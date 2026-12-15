@@ -136,7 +136,9 @@ The host serves one person, so it bounds what strangers on the network can make 
    while the host starts its capture.
 2. Host starts capture and encoding through `HostPlatform::start_session`, sized to fit the
    client's monitor, and replies `HostHello::Accepted` with the codec, size and frame rate it chose
-   and the audio it will send and take.
+   and the audio it will send and take. It wakes the Mac's display first and keeps it awake until
+   the session ends, since a display that is off gives the capture nothing and a quiet session
+   would otherwise let it sleep.
    One session runs at a time: a new one closes the old with `CloseCode::Replaced` and starts only
    once the old capture has stopped and its input is released.
 3. Video: each encoded frame goes on its own unidirectional stream: a 32-byte `FrameHeader`, then

@@ -2,6 +2,7 @@
 //! permissions and the menu bar.
 
 pub mod app;
+mod awake;
 mod capture;
 mod cf;
 mod cursor;

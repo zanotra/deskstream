@@ -8,6 +8,7 @@ use macstream_proto::input::InputEvent;
 use objc2_core_graphics::CGDisplayBounds;
 use tracing::{info, warn};
 
+use super::awake::KeepAwake;
 use super::capture::{self, Capture};
 use super::cursor::CursorMonitor;
 use super::display;
@@ -37,6 +38,7 @@ struct MacSession {
     capture: Mutex<Option<Capture>>,
     _encoder: Arc<Encoder>,
     injector: Injector,
+    _awake: KeepAwake,
 }
 
 impl PlatformSession for MacSession {
@@ -136,6 +138,8 @@ impl HostPlatform for MacPlatform {
                 warn!(%error, "streaming without sound");
                 None
             });
+        // Before capture starts, which needs the display on.
+        let awake = KeepAwake::new();
         let capture = capture::start(
             screen.id,
             capture::Format {
@@ -164,6 +168,7 @@ impl HostPlatform for MacPlatform {
             capture: Mutex::new(Some(capture)),
             _encoder: encoder,
             injector: Injector::new(screen.id),
+            _awake: awake,
         }))
     }
 }
