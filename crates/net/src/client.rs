@@ -3,8 +3,8 @@
 
 use macstream_proto::audio::{ClientAudio, HostAudio, MAX_PACKET_BYTES};
 use macstream_proto::control::{
-    ClientHello, ClientMessage, ClientOpening, Codec, CursorImage, Datagram, HostHello,
-    HostMessage, StreamInfo, encode_datagram,
+    ClientHello, ClientMessage, ClientOpening, CursorImage, Datagram, HostHello, HostMessage,
+    StreamInfo, VideoFormat, encode_datagram,
 };
 use macstream_proto::input::InputEvent;
 use macstream_proto::video::{FrameHeader, HEADER_LEN, MAX_FRAME_BYTES};
@@ -35,12 +35,15 @@ const PING_INTERVAL: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Debug)]
 pub struct SessionOptions {
-    /// Codecs this machine decodes in hardware, most preferred first.
-    pub decoders: Vec<Codec>,
+    /// The formats this machine decodes in hardware and shows, most preferred first.
+    pub formats: Vec<VideoFormat>,
     pub max_width: u32,
     pub max_height: u32,
     pub max_fps: u32,
     pub audio: ClientAudio,
+    /// The most bytes one encoded frame of a `max_width` by `max_height` stream may take for
+    /// this machine's decoder, or None when it has no such limit.
+    pub max_frame_bytes: Option<u32>,
 }
 
 /// A running session. Dropping it leaves the session running until [`ClientSession::close`] or
@@ -141,11 +144,12 @@ impl Connected {
             .map_err(NetError::from_connection)?;
         let hello = ClientHello {
             protocol: PROTOCOL_VERSION,
-            decoders: options.decoders,
+            formats: options.formats,
             max_width: options.max_width,
             max_height: options.max_height,
             max_fps: options.max_fps,
             audio: options.audio,
+            max_frame_bytes: options.max_frame_bytes,
         };
         framing::send(&mut send, &ClientOpening::Session(hello)).await?;
         let reply = match framing::recv::<HostHello>(&mut recv).await {

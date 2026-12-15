@@ -10,10 +10,10 @@ pipeline (capture, encode, transport, decode, present, input) is judged by measu
 client reports each stage's time and the end-to-end latency on a clock it synchronizes with the
 host.
 
-Hardware on the reference pair sets the ceiling. The M5 Pro encodes HEVC Main, Main 10, Main 4:4:4
-and Main 4:4:4 10-bit in hardware with low-latency rate control; the RTX 4090 decodes all of them
-through D3D11 (DXVA HEVC Main 4:4:4, Main 10 4:4:4). So text can stream at full chroma, which
-4:2:0 video blurs.
+Hardware on the reference pair sets the ceiling. The M5 Pro encodes HEVC Main, Main 10 and Main
+4:4:4 10-bit in hardware with low-latency rate control (its 8-bit 4:4:4 stays off; see the
+platform notes); the RTX 4090 decodes all of them through D3D11 (DXVA HEVC Main 4:4:4, Main 10
+4:4:4). So text streams at full chroma, which 4:2:0 video blurs.
 
 ## Roadmap
 
@@ -25,15 +25,17 @@ through D3D11 (DXVA HEVC Main 4:4:4, Main 10 4:4:4). So text can stream at full 
    other apps.
 3. Measurement: clock sync over the control stream, per-stage timings in the
    frame header and the client, a stats overlay, and a repeatable benchmark run.
-4. Launcher (this milestone): a Slint window and tray icon on the PC for paired hosts, whether
+4. Launcher: a Slint window and tray icon on the PC for paired hosts, whether
    each answers and its round trip, pairing and settings, so nothing needs a terminal. The session window stays raw Win32 and Direct3D, and overlays on it are drawn with
    Direct2D, because a UI toolkit in the video path costs a copy or a frame.
 5. Browser client: WebTransport and WebCodecs, Chromium first, as the nothing-to-install option.
    It starts with a spike on how a browser can trust the host over HTTPS on a LAN, which decides
    how smooth this can be. The native client stays the fast path.
-6. Quality: HEVC 4:4:4 (8- and 10-bit) end to end. Media Foundation's HEVC decoder handles only
-   Main and Main 10, so decoding moves to FFmpeg's HEVC decoder on D3D11VA, which drives the
-   4:4:4 DXVA profiles and outputs D3D11 textures without copies. Bitrate and resolution chosen for the LAN, up to native 5K.
+6. Quality (this milestone): HEVC Main 4:4:4 10 end to end, chosen when both machines can do it,
+   with 4:2:0 as the fallback (see [video formats](#video-formats)). Media Foundation's HEVC
+   decoder handles only Main and Main 10, so the client decodes with FFmpeg on D3D11VA, which
+   outputs D3D11 textures without copies. Bitrate follows the format and the pixels sent, up to
+   native 5K.
 7. Speed: the client connects while its GPU starts, so the first picture shows in about 140 ms
    instead of 400. Measured and left out because they gained nothing: presenting on vblank
    through a waitable swap chain (the display stage stayed about 5.7 ms in every present mode,
@@ -58,7 +60,7 @@ through D3D11 (DXVA HEVC Main 4:4:4, Main 10 4:4:4). So text can stream at full 
 | `macstream-net` | anywhere | QUIC endpoints, identities, pairing, the paired-peer stores, and both sides of a session. Platform work plugs in through `HostPlatform` and its per-client `PlatformSession` on the host, and the frame channel and `InputSender` on the client. |
 | `macstream-audio` | anywhere | Opus encoding, and the playout that turns packets back into sound for a device on its own clock. |
 | `macstream-host` | macOS | The host app: ScreenCaptureKit capture of the screen and sound, VideoToolbox encoding, CGEvent input, the menu bar item and the local control socket. |
-| `macstream-client` | Windows | The client app: Media Foundation decoding on D3D11, presentation, sound through WASAPI, keyboard and mouse capture. |
+| `macstream-client` | Windows | The client app: FFmpeg decoding on D3D11VA, presentation, sound through WASAPI, keyboard and mouse capture. |
 | `macstream-launcher` | Windows | The launcher: a tray icon and Slint window listing paired Macs with their presence and round trip, pairing and settings. Sessions run in its process through `macstream-client`, one at a time, each on its own thread. |
 
 `macstream-net` is where protocol behaviour lives and is tested, on loopback with a fake platform
@@ -130,15 +132,19 @@ The host serves one person, so it bounds what strangers on the network can make 
 
 ## Session
 
-1. Client sends `ClientHello`: protocol version, hardware decoders in preference order, its
-   monitor's size and refresh rate, and which [audio](#audio) it takes and offers. The client lists
-   its decoders and makes its GPU device while the handshake runs, and keeps making the device
-   while the host starts its capture.
-2. Host starts capture and encoding through `HostPlatform::start_session`, sized to fit the
-   client's monitor, and replies `HostHello::Accepted` with the codec, size and frame rate it chose
-   and the audio it will send and take. It wakes the Mac's display first and keeps it awake until
-   the session ends, since a display that is off gives the capture nothing and a quiet session
-   would otherwise let it sleep.
+1. Client sends `ClientHello`: protocol version, the video formats it can decode and show in
+   order of preference, its monitor's size and refresh rate, the most bytes one frame of a stream
+   that size may take for its decoder, and which [audio](#audio) it takes and offers. Finding
+   those out needs the GPU device, which takes about 80 ms to make, longer than the handshake. So
+   the client sends what it measured last time on the same adapter, driver and screen size, kept
+   in `decoding.json`, and measures again on its device thread for the next session. Only a first
+   session, or one after a driver or screen change, waits for the device. If the host picks a
+   format the GPU turns out not to decode any more, the session ends asking to connect again.
+2. Host starts capture and encoding through `HostPlatform::start_session`, in the first format of
+   the client's list it can encode, sized to fit the client's monitor, and replies
+   `HostHello::Accepted` with the format, size and frame rate it chose and the audio it will send
+   and take. It wakes the Mac's display first and keeps it awake until the session ends, since a
+   display that is off gives the capture nothing and a quiet session would otherwise let it sleep.
    One session runs at a time: a new one closes the old with `CloseCode::Replaced` and starts only
    once the old capture has stopped and its input is released.
 3. Video: each encoded frame goes on its own unidirectional stream: a 32-byte `FrameHeader`, then
@@ -231,6 +237,58 @@ into it through Core Audio. The host offers the microphone when it finds the dev
 the PC sends into its output through the same playout, and apps record its input. The client
 captures the default microphone through WASAPI, mono at 48 kHz.
 
+## Video formats
+
+A `VideoFormat` names the codec, profile, chroma and bit depth together: HEVC Main 4:4:4 10, HEVC
+Main 4:4:4, HEVC Main (4:2:0) and H.264 High (4:2:0).
+
+- The client offers what its GPU decodes in hardware and its video processor can draw, full
+  chroma first: `decodable_formats` checks the DXVA profile, its texture format (Y410, AYUV or
+  NV12) and the processor's input support.
+- The host keeps the client's formats it can encode (`HostPlatform::formats`, from the encoder's
+  supported profiles), in the client's order. With none in common it refuses the session, naming
+  both lists, before it captures anything or ends a session already running. The platform starts
+  the first of them that works, and the host refuses a session the platform started in a format
+  the client did not offer.
+- 4:4:4 is captured as ScreenCaptureKit's full-range 10-bit 4:4:4 (`xf44`), which the 10-bit
+  4:4:4 encoder takes as it is. 4:2:0 is captured as video-range NV12 (`420v`). The encoder
+  refuses any frame in another pixel format than the one tested with its profile.
+- Frames keep the display's own colours, and the stream carries the colours and range the
+  captured frames carry. Converting them cost a lot of time at 2560x1440: about 1.9 ms a frame
+  when the capture converted to sRGB, and about 2.4 ms more when the encoder set colours of its
+  own, which made VideoToolbox convert every frame. The client's video processor converts with
+  the range and matrix each decoded frame says.
+- Bitrate is bits per pixel at the stream's size and frame rate: 0.14 for H.264, 0.1 for HEVC
+  4:2:0, 0.15 for 4:4:4, between 8 and 200 Mbps. 2560x1440 at 60 fps in 4:4:4 is 33 Mbps, 5K is
+  133 Mbps, both well within a gigabit LAN.
+
+### Frames too large for the decoder
+
+FFmpeg's D3D11VA path writes each frame into a bitstream buffer the GPU's driver sizes, and a
+frame that does not fit fails to decode. The RTX 4090's driver gives max(2 MiB, about 1.5 bytes a
+pixel), the same for every profile; NVDEC itself takes larger frames. The low-latency encoder
+does not bound keyframes: it accepts `DataRateLimits` and `MinAllowedFrameQP` and ignores both.
+Desktop pictures make keyframes of about 0.1 to 0.5 bytes a pixel in 10-bit 4:4:4, but a screen
+of dense coloured text reached 1.66, which no picture of that size could decode.
+
+- The client measures its decoder's buffer at its monitor's size for each format it offers and
+  sends the smallest as `ClientHello::max_frame_bytes`. A smaller stream gets a share in
+  proportion to its pixels.
+- The platform tells the `FrameSink` each encoder's picture size (`begin_stream`) before its first
+  frame. The sink drops a frame over the limit, and everything after it until a keyframe, and
+  reports it to the session rather than asking for a keyframe, which would be as large.
+- The session then restarts the encoder through `PlatformSession::restart`: first at half the
+  bitrate, which raises the keyframe's quantiser (at 2560x1440 a 6.1 MB keyframe at QP 24 became
+  4.7 MB at QP 30, about 6 dB less PSNR); then, for a full-chroma stream, in the client's favourite
+  4:2:0 format at its full bitrate, sent to the client as `HostMessage::StreamChanged`; after that,
+  halving again down to a quarter, below which the Mac's encoder drops frames instead. With no
+  setting left, or when a restart fails, it asks for another keyframe each second in case the
+  picture got simpler. The session never ends over it.
+- A restart stops the capture, finishes the old encoder so its frames come first, and captures
+  again in the new encoder's pixel format. The Mac's sound pauses meanwhile and goes on through
+  the same sound encoder. The client's FFmpeg decoder follows the switch at the
+  new keyframe's parameter sets, and the stats overlay names the format being sent.
+
 ## Measurement
 
 Every frame carries the host's timings in its header: when it was sent, on the host's session
@@ -281,5 +339,16 @@ points.
 
 - macOS ties Screen Recording and Accessibility permission to the app's signature. The host is a
   signed `.app` bundle with a stable identity, so permission survives rebuilds.
-- Windows decodes HEVC through Microsoft's HEVC Video Extensions (Media Foundation). Without them
-  the client offers only H.264, which Windows decodes itself.
+- The client decodes with FFmpeg's HEVC and H.264 decoders on D3D11VA, from `avcodec-63.dll` and
+  `avutil-61.dll` beside the executables. It loads them at run time, so the executables start
+  without them and say what is missing. Upstream FFmpeg drives only HEVC Main and Main 10 through
+  DXVA; `tools/ffmpeg/` carries the patch that adds the range-extension (4:4:4) profiles, which
+  `tools/build-ffmpeg.sh` applies before building. `tools/cross.sh windows` builds FFmpeg with the
+  same cross toolchain as the client.
+- The M5 Pro's 8-bit 4:4:4 encoder (`HEVC_Main444_AutoLevel`) stays off. It keeps 4:4:4 only when
+  fed 8-bit 4:4:4 pictures, which ScreenCaptureKit cannot capture, and fed full-range 8-bit 4:4:4
+  (`444f`) at 2560x1440 it hung the hardware encoder until macOS 26.7.3 panicked (a DART fault in
+  `dart-ave0`), three times. Turn it on only after testing it on a Mac whose work is saved, at
+  every size a session uses.
+- VideoToolbox can answer a question about an encoder's supported profiles with those of another
+  session's codec while that session is open, so the host asks before opening any.

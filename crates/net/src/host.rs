@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use macstream_proto::audio::{AudioPacket, ClientAudio, HostAudio, MAX_PACKET_BYTES};
 use macstream_proto::control::{
-    ClientHello, ClientMessage, ClientOpening, Codec, CursorImage, Datagram, HostHello,
-    HostMessage, Machine, PairRefusal, Presence, StreamInfo, Streaming,
+    ClientHello, ClientMessage, ClientOpening, CursorImage, Datagram, HostHello, HostMessage,
+    Machine, PairRefusal, Presence, StreamInfo, Streaming, VideoFormat,
 };
 use macstream_proto::input::InputEvent;
 use macstream_proto::video::FrameHeader;
@@ -22,6 +22,7 @@ use tracing::{debug, info, warn};
 use crate::audio::{AudioSink, EncodedAudio, MicrophonePacket, send_audio};
 use crate::cursor::CursorSink;
 use crate::error::{NetError, Result};
+use crate::fit::fit_frames_to_client;
 use crate::frames::{EncodedFrame, FrameSink, HOST_QUEUE};
 use crate::framing;
 use crate::identity::Fingerprint;
@@ -48,8 +49,9 @@ const KEYFRAME_INTERVAL: Duration = Duration::from_millis(250);
 /// What a client asked to see.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StreamRequest {
-    /// Codecs the client decodes, most preferred first.
-    pub decoders: Vec<Codec>,
+    /// The formats both sides support, in the client's order of preference: the platform sends
+    /// the first one it can start, and never one outside this list.
+    pub formats: Vec<VideoFormat>,
     pub max_width: u32,
     pub max_height: u32,
     pub max_fps: u32,
@@ -60,6 +62,7 @@ pub struct StreamRequest {
 /// the display being captured. Dropping it stops the capture and releases every key and button
 /// this session still holds. The drop runs on a blocking thread, so it may wait on the OS.
 pub trait PlatformSession: Send + Sync + 'static {
+    /// The stream being sent now.
     fn info(&self) -> StreamInfo;
 
     /// What the session does with sound. It may only claim what the request asked for; the
@@ -72,14 +75,24 @@ pub trait PlatformSession: Send + Sync + 'static {
     /// order it was sent in. Only called when [`PlatformSession::audio`] takes the microphone.
     /// Called on the network's thread, so it must not block.
     fn microphone(&self, packet: MicrophonePacket);
+
+    /// Starts encoding again in `format`, one of the formats requested, at the bitrate it would
+    /// choose divided by `bitrate_divisor`, and returns the new stream. Every frame from before
+    /// reaches the sink before [`FrameSink::begin_stream`], which comes before any frame from
+    /// after. Called on a blocking thread. On an error the stream carries on as it was.
+    fn restart(&self, format: VideoFormat, bitrate_divisor: u32) -> Result<StreamInfo, String>;
 }
 
 /// Capture, encoding and input injection on the host machine.
 pub trait HostPlatform: Send + Sync + 'static {
+    /// The formats this machine can encode, in any order.
+    fn formats(&self) -> Vec<VideoFormat>;
+
     /// Starts capturing and encoding into `sink`. Called on a blocking thread, so it may wait for
-    /// the capture to start, and never while another session is still running. The encoder must
-    /// check [`FrameSink::take_keyframe_request`] before every frame and report a frame it failed
-    /// to produce with [`FrameSink::lost`], and a capture that stopped with
+    /// the capture to start, and never while another session is still running. The platform
+    /// calls [`FrameSink::begin_stream`] before the first frame. The
+    /// encoder must check [`FrameSink::take_keyframe_request`] before every frame and report a
+    /// frame it failed to produce with [`FrameSink::lost`], and a capture that stopped with
     /// [`FrameSink::capture_stopped`]. The error is a lower-case reason shown to the client
     /// after a colon.
     ///
@@ -566,6 +579,18 @@ impl Inner {
             return Err(NetError::Closed(CloseCode::VersionMismatch));
         }
 
+        // Before registering, which would end the session already running.
+        let encodable = self.platform.formats();
+        let formats = common_formats(&hello.formats, &encodable);
+        if formats.is_empty() {
+            let reason = format!(
+                "the host encodes {} and the client decodes {}",
+                VideoFormat::names(&encodable),
+                VideoFormat::names(&hello.formats)
+            );
+            return refuse(&connection, &mut send, reason).await;
+        }
+
         let Some((client, mut registration)) = self.register(fingerprint, &connection).await else {
             close(&connection, CloseCode::NotPaired);
             return Err(NetError::Closed(CloseCode::NotPaired));
@@ -575,11 +600,17 @@ impl Inner {
             return Err(NetError::Closed(CloseCode::Replaced));
         }
 
-        let (sink, frames) = FrameSink::new(HOST_QUEUE);
+        let client_limit = hello.max_frame_bytes.map(|bytes| {
+            (
+                bytes,
+                u64::from(hello.max_width) * u64::from(hello.max_height),
+            )
+        });
+        let (sink, frames) = FrameSink::limited(HOST_QUEUE, client_limit);
         let (cursor, cursor_updates) = CursorSink::new();
         let (sound, sound_packets) = AudioSink::new();
         let request = StreamRequest {
-            decoders: hello.decoders,
+            formats: formats.clone(),
             max_width: hello.max_width,
             max_height: hello.max_height,
             max_fps: hello.max_fps,
@@ -595,14 +626,28 @@ impl Inner {
         .await;
         let platform: Arc<dyn PlatformSession> = match started {
             Ok(Ok(platform)) => platform.into(),
-            Ok(Err(reason)) => return refuse(registration, &connection, &mut send, reason).await,
+            Ok(Err(reason)) => {
+                drop(registration);
+                return refuse(&connection, &mut send, reason).await;
+            }
             Err(_) => {
+                drop(registration);
                 let reason = "the capture crashed while starting".to_owned();
-                return refuse(registration, &connection, &mut send, reason).await;
+                return refuse(&connection, &mut send, reason).await;
             }
         };
         registration.platform = Some(Arc::clone(&platform));
         let info = platform.info();
+        if !formats.contains(&info.format) {
+            let reason = format!(
+                "the host started {}, which was not asked for",
+                info.format.name()
+            );
+            // Both references, so the capture has stopped once the next session may start.
+            drop(platform);
+            drop(registration);
+            return refuse(&connection, &mut send, reason).await;
+        }
         let audio = platform.audio().within(hello.audio);
         // Without sound the packets are dropped before the client hears, which closes the
         // platform's sink.
@@ -617,7 +662,7 @@ impl Inner {
             },
         )
         .await?;
-        info!(client = %client.name, codec = info.codec.name(), width = info.width, height = info.height, fps = info.fps, sound = audio.sound, microphone = audio.microphone, "session started");
+        info!(client = %client.name, format = info.format.name(), width = info.width, height = info.height, fps = info.fps, sound = audio.sound, microphone = audio.microphone, "session started");
         self.status.send_modify(|status| {
             status.session = Some(SessionClient {
                 name: client.name.clone(),
@@ -627,15 +672,18 @@ impl Inner {
 
         // The host's clock for this session; the client relates frame times to it by pinging.
         let epoch = std::time::Instant::now();
-        let (pongs, pongs_rx) = mpsc::channel(PONG_QUEUE);
-        let video = tokio::spawn(send_video(
-            connection.clone(),
-            frames,
-            info.codec,
+        let (messages, messages_rx) = mpsc::channel(MESSAGE_QUEUE);
+        let video = tokio::spawn(send_video(connection.clone(), frames, sink.clone(), epoch));
+        let control_out = tokio::spawn(write_control(send, cursor_updates, messages_rx));
+        let restarting = Arc::new(tokio::sync::Mutex::new(()));
+        let adapting = tokio::spawn(fit_frames_to_client(
+            Arc::clone(&platform),
+            Arc::clone(&restarting),
             sink.clone(),
-            epoch,
+            formats,
+            info,
+            messages.clone(),
         ));
-        let control_out = tokio::spawn(write_control(send, cursor_updates, pongs_rx));
         let order = Arc::new(PointerOrder::default());
         let datagrams = tokio::spawn(read_datagrams(
             connection.clone(),
@@ -651,7 +699,10 @@ impl Inner {
             platform: &*platform,
             sink: &sink,
             order: &order,
-            pongs: Pongs { tx: pongs, epoch },
+            pongs: Pongs {
+                tx: messages,
+                epoch,
+            },
             sound_on,
         };
         let (result, code) = tokio::select! {
@@ -669,9 +720,13 @@ impl Inner {
         if let Some(sound) = sound {
             sound.abort();
         }
+        adapting.abort();
         // The aborted tasks hold the platform session; once they are gone the registration holds
-        // the last reference, so the capture stops on its blocking thread.
+        // the last reference, so the capture stops on its blocking thread. A restart cannot be
+        // aborted, so it is waited for.
         let _ = datagrams.await;
+        let _ = adapting.await;
+        let _ = restarting.lock().await;
         drop(platform);
         drop(registration);
         close(&connection, code);
@@ -745,14 +800,23 @@ impl Inner {
     }
 }
 
+/// The formats in both lists, in the client's order of preference.
+fn common_formats(client: &[VideoFormat], host: &[VideoFormat]) -> Vec<VideoFormat> {
+    let mut common: Vec<VideoFormat> = Vec::new();
+    for format in client {
+        if host.contains(format) && !common.contains(format) {
+            common.push(*format);
+        }
+    }
+    common
+}
+
 async fn refuse(
-    registration: Registration,
     connection: &quinn::Connection,
     send: &mut quinn::SendStream,
     reason: String,
 ) -> Result<()> {
     warn!(%reason, "could not start the stream");
-    drop(registration);
     framing::send(
         send,
         &HostHello::Refused {
@@ -770,7 +834,6 @@ async fn refuse(
 async fn send_video(
     connection: quinn::Connection,
     mut frames: mpsc::Receiver<EncodedFrame>,
-    codec: Codec,
     sink: FrameSink,
     epoch: std::time::Instant,
 ) -> Result<()> {
@@ -788,7 +851,7 @@ async fn send_video(
             encode_us: frame.encode_us,
             queue_us: micros(now - frame.encoded_at) as u32,
             host_dropped: sink.dropped(),
-            codec,
+            codec: frame.codec,
             keyframe: frame.keyframe,
         };
         stream.write_all(&header.encode()).await?;
@@ -866,8 +929,9 @@ fn micros(duration: Duration) -> u64 {
     duration.as_micros() as u64
 }
 
-/// Answers to pings waiting to go out. A client sends one every half second.
-const PONG_QUEUE: usize = 4;
+/// Messages waiting to go out on the control stream, mostly answers to pings: a client sends
+/// one every half second.
+const MESSAGE_QUEUE: usize = 4;
 
 struct Pongs {
     tx: mpsc::Sender<HostMessage>,
@@ -875,11 +939,11 @@ struct Pongs {
 }
 
 /// The host's side of the control stream: each pointer shape the platform reports, skipping any
-/// it replaced before they went out, and answers to pings.
+/// it replaced before they went out, and `messages`.
 async fn write_control(
     mut send: quinn::SendStream,
     mut cursor: watch::Receiver<Option<CursorImage>>,
-    mut pongs: mpsc::Receiver<HostMessage>,
+    mut messages: mpsc::Receiver<HostMessage>,
 ) {
     let mut shapes = true;
     loop {
@@ -891,8 +955,8 @@ async fn write_control(
                 }
                 HostMessage::Cursor(cursor.borrow_and_update().clone())
             }
-            pong = pongs.recv() => match pong {
-                Some(pong) => pong,
+            message = messages.recv() => match message {
+                Some(message) => message,
                 None => return,
             },
         };

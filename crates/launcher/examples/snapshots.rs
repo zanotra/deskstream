@@ -17,7 +17,7 @@ use macstream_net::NetError;
 use macstream_net::identity::Fingerprint;
 use macstream_net::store::KnownHost;
 use macstream_proto::PROTOCOL_VERSION;
-use macstream_proto::control::{Codec, Machine, Presence, Streaming};
+use macstream_proto::control::{Machine, Presence, Streaming, VideoFormat};
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
 use slint::platform::{Platform, WindowAdapter, WindowEvent};
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
@@ -106,7 +106,7 @@ fn main() -> Result<()> {
         now,
     );
     studio.last_stream = Some(Format {
-        codec: Codec::Hevc,
+        video: VideoFormat::HevcMain444_10,
         width: 2560,
         height: 1440,
         fps: 60,

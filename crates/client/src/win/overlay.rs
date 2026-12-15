@@ -36,8 +36,7 @@ impl Overlay {
     pub fn new(device: &Device) -> Result<Self> {
         // SAFETY: COM calls on live interfaces with valid arguments.
         unsafe {
-            // Media Foundation's decoder shares the D3D device from its own threads, so Direct2D
-            // must lock it too.
+            // Direct2D shares the D3D device with the decoder, so it must lock it too.
             let factory: ID2D1Factory1 = D2D1CreateFactory(
                 D2D1_FACTORY_TYPE_MULTI_THREADED,
                 Some(&D2D1_FACTORY_OPTIONS::default()),

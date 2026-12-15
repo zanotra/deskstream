@@ -1,5 +1,7 @@
 //! Hardware HEVC or H.264 encoding with VideoToolbox, tuned for latency: real time, no frame
-//! reordering, and keyframes only when the session asks for one.
+//! reordering, and keyframes only when the session asks for one. The session sets no colours of
+//! its own, so streams carry the colours the captured frames carry: colours that differ from the
+//! frames' make VideoToolbox convert every frame, which cost about 2.4 ms at 2560x1440.
 
 use std::ffi::{c_int, c_void};
 use std::ptr::{self, NonNull};
@@ -7,24 +9,28 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use macstream_net::{EncodedFrame, FrameSink};
-use macstream_proto::control::Codec;
-use objc2_core_foundation::{CFBoolean, CFNumber, CFRetained, CFString, CFType};
+use macstream_proto::control::{Codec, VideoFormat};
+use objc2_core_foundation::{
+    CFArray, CFBoolean, CFData, CFDictionary, CFNumber, CFRetained, CFString, CFType,
+};
 use objc2_core_media::{
     CMClock, CMFormatDescription, CMSampleBuffer, CMTime,
     CMVideoFormatDescriptionGetH264ParameterSetAtIndex,
-    CMVideoFormatDescriptionGetHEVCParameterSetAtIndex, kCMSampleAttachmentKey_NotSync,
+    CMVideoFormatDescriptionGetHEVCParameterSetAtIndex,
+    kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms, kCMSampleAttachmentKey_NotSync,
     kCMTimeInvalid, kCMVideoCodecType_H264, kCMVideoCodecType_HEVC,
 };
-use objc2_core_video::CVImageBuffer;
+use objc2_core_video::{CVImageBuffer, CVPixelBufferGetPixelFormatType};
 use objc2_video_toolbox::{
-    VTCompressionSession, VTEncodeInfoFlags, VTSessionSetProperty,
-    kVTCompressionPropertyKey_AllowFrameReordering, kVTCompressionPropertyKey_AverageBitRate,
-    kVTCompressionPropertyKey_ExpectedFrameRate, kVTCompressionPropertyKey_MaxKeyFrameInterval,
+    VTCompressionSession, VTCopySupportedPropertyDictionaryForEncoder, VTEncodeInfoFlags,
+    VTSessionSetProperty, kVTCompressionPropertyKey_AllowFrameReordering,
+    kVTCompressionPropertyKey_AverageBitRate, kVTCompressionPropertyKey_ExpectedFrameRate,
+    kVTCompressionPropertyKey_MaxKeyFrameInterval,
     kVTCompressionPropertyKey_MaximumRealTimeFrameRate,
     kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
     kVTCompressionPropertyKey_ProfileLevel, kVTCompressionPropertyKey_RealTime,
-    kVTEncodeFrameOptionKey_ForceKeyFrame, kVTProfileLevel_H264_High_AutoLevel,
-    kVTProfileLevel_HEVC_Main_AutoLevel, kVTVideoEncoderSpecification_EnableLowLatencyRateControl,
+    kVTEncodeFrameOptionKey_ForceKeyFrame, kVTPropertySupportedValueListKey,
+    kVTVideoEncoderSpecification_EnableLowLatencyRateControl,
     kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder,
 };
 use tracing::{debug, info, warn};
@@ -32,8 +38,134 @@ use tracing::{debug, info, warn};
 use super::cf::{dictionary, sample_attachment};
 use crate::bitstream;
 
+/// NV12 with video-range luma: what ScreenCaptureKit subsamples to, for 4:2:0 formats.
+const PIXEL_FORMAT_420V: u32 = u32::from_be_bytes(*b"420v");
+/// Full-range 10-bit 4:4:4 in two planes, which ScreenCaptureKit makes from the display's RGB
+/// without subsampling and the 10-bit 4:4:4 encoder takes as it is.
+const PIXEL_FORMAT_XF44: u32 = u32::from_be_bytes(*b"xf44");
+
+/// VideoToolbox's name for the profile that encodes `format`, when this host encodes it at all.
+/// The 4:4:4 one appears in the encoder's list of supported profiles but the SDK exports no
+/// constant for it.
+///
+/// 8-bit 4:4:4 stays off. The M5 Pro's encoder keeps it 4:4:4 only when given 8-bit 4:4:4
+/// pictures, which the capture cannot make, and given full-range ones (444f) at 2560x1440 it hung
+/// and panicked macOS 26.7.3 (a DART fault in dart-ave0). Test it at every size a session uses
+/// before turning it on.
+fn profile_name(format: VideoFormat) -> Option<&'static str> {
+    match format {
+        VideoFormat::H264 => Some("H264_High_AutoLevel"),
+        VideoFormat::HevcMain => Some("HEVC_Main_AutoLevel"),
+        VideoFormat::HevcMain444 => None,
+        VideoFormat::HevcMain444_10 => Some("HEVC_Main44410_AutoLevel"),
+    }
+}
+
+/// The pixel format to capture for `format`, and the only one its encoder is ever given: each
+/// profile gets only the input it was tested with, since an untested pairing can hang the
+/// hardware encoder.
+pub fn capture_pixel_format(format: VideoFormat) -> u32 {
+    if format.full_chroma() {
+        PIXEL_FORMAT_XF44
+    } else {
+        PIXEL_FORMAT_420V
+    }
+}
+
+fn codec_type(codec: Codec) -> u32 {
+    match codec {
+        Codec::Hevc => kCMVideoCodecType_HEVC,
+        Codec::H264 => kCMVideoCodecType_H264,
+    }
+}
+
+/// The hardware encoder's specification, with or without low-latency rate control.
+fn specification(low_latency: bool) -> CFRetained<CFDictionary<CFString, CFType>> {
+    let yes: &CFType = CFBoolean::new(true);
+    // SAFETY: framework constants.
+    let (hardware, low_latency_key) = unsafe {
+        (
+            kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder,
+            kVTVideoEncoderSpecification_EnableLowLatencyRateControl,
+        )
+    };
+    if low_latency {
+        dictionary(&[(hardware, yes), (low_latency_key, yes)])
+    } else {
+        dictionary(&[(hardware, yes)])
+    }
+}
+
+/// The profiles the hardware encoder for `codec` lists, low-latency first.
+fn supported_profiles(codec: Codec) -> Vec<String> {
+    for low_latency in [true, false] {
+        let specification = specification(low_latency);
+        let mut properties: *const CFDictionary = ptr::null();
+        // SAFETY: the out-pointer is valid; a successful call returns a +1 dictionary.
+        let status = unsafe {
+            VTCopySupportedPropertyDictionaryForEncoder(
+                1920,
+                1080,
+                codec_type(codec),
+                Some(specification.as_opaque()),
+                ptr::null_mut(),
+                &mut properties,
+            )
+        };
+        let Some(properties) = NonNull::new(properties.cast_mut()) else {
+            debug!(
+                status,
+                low_latency,
+                codec = codec.name(),
+                "no hardware encoder"
+            );
+            continue;
+        };
+        // SAFETY: the copy is ours. It maps property names to dictionaries describing them, and
+        // the profile's lists the names of the profiles as strings.
+        let profiles = unsafe {
+            let properties: CFRetained<CFDictionary> = CFRetained::from_raw(properties);
+            properties
+                .cast_unchecked::<CFString, CFType>()
+                .get(kVTCompressionPropertyKey_ProfileLevel)
+                .and_then(|entry| entry.downcast::<CFDictionary>().ok())
+                .and_then(|entry| {
+                    entry
+                        .cast_unchecked::<CFString, CFType>()
+                        .get(kVTPropertySupportedValueListKey)
+                })
+                .and_then(|list| list.downcast::<CFArray>().ok())
+                .map(|list| {
+                    list.cast_unchecked::<CFString>()
+                        .iter()
+                        .map(|profile| profile.to_string())
+                        .collect()
+                })
+        };
+        return profiles.unwrap_or_default();
+    }
+    Vec::new()
+}
+
+/// The formats this Mac's hardware encoders offer. Ask while no compression session is open:
+/// with one open, VideoToolbox can answer with the open session's codec instead.
+pub fn supported_formats() -> Vec<VideoFormat> {
+    let hevc = supported_profiles(Codec::Hevc);
+    let h264 = supported_profiles(Codec::H264);
+    VideoFormat::ALL
+        .into_iter()
+        .filter(|&format| {
+            let profiles = match format.codec() {
+                Codec::Hevc => &hevc,
+                Codec::H264 => &h264,
+            };
+            profile_name(format).is_some_and(|name| profiles.iter().any(|profile| profile == name))
+        })
+        .collect()
+}
+
 pub struct EncoderConfig {
-    pub codec: Codec,
+    pub format: VideoFormat,
     pub width: u32,
     pub height: u32,
     pub fps: u32,
@@ -44,11 +176,50 @@ pub struct EncoderConfig {
 struct Output {
     codec: Codec,
     frames: FrameSink,
+    /// What the encoder actually produces, read from its first keyframe.
+    shape: std::sync::OnceLock<StreamShape>,
+}
+
+/// The profile, chroma and depth an HEVC stream declares in its parameter sets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StreamShape {
+    /// `general_profile_idc`: 1 Main, 2 Main 10, 4 range extensions (4:4:4 among them).
+    pub profile: u8,
+    /// `chroma_format_idc`: 1 for 4:2:0, 3 for 4:4:4.
+    pub chroma: u8,
+    pub bit_depth: u8,
+}
+
+/// Reads the shape from the format description's hvcC record (ISO/IEC 14496-15), whose fixed
+/// header holds the profile at byte 1, the chroma format at 16 and the luma depth less 8 at 17.
+fn stream_shape(format: &CMFormatDescription) -> Option<StreamShape> {
+    // SAFETY: framework constant; the atoms extension maps atom names to their bytes.
+    let atoms =
+        unsafe { format.extension(kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms) }?
+            .downcast::<CFDictionary>()
+            .ok()?;
+    // SAFETY: as above.
+    let hvcc = unsafe { atoms.cast_unchecked::<CFString, CFType>() }
+        .get(&CFString::from_static_str("hvcC"))?
+        .downcast::<CFData>()
+        .ok()?
+        .to_vec();
+    (hvcc.len() > 17).then(|| StreamShape {
+        profile: hvcc[1] & 0x1f,
+        chroma: hvcc[16] & 0x03,
+        bit_depth: 8 + (hvcc[17] & 0x07),
+    })
 }
 
 pub struct Encoder {
     session: CFRetained<VTCompressionSession>,
     output: Arc<Output>,
+    /// The pixel format every picture handed to the session has.
+    pixel_format: u32,
+}
+
+fn fourcc(code: u32) -> String {
+    String::from_utf8_lossy(&code.to_be_bytes()).into_owned()
 }
 
 // SAFETY: a compression session may be used from any thread; frames are submitted from the
@@ -59,12 +230,14 @@ unsafe impl Sync for Encoder {}
 impl Encoder {
     /// Creates a hardware encoder, with low-latency rate control where the encoder supports it.
     pub fn new(config: &EncoderConfig, frames: FrameSink) -> Result<Self, String> {
+        let profile = profile_name(config.format)
+            .ok_or_else(|| format!("this host does not encode {}", config.format.name()))?;
         let mut failure = 0;
         for low_latency in [true, false] {
-            match Self::create(config, frames.clone(), low_latency) {
+            match Self::create(config, profile, frames.clone(), low_latency) {
                 Ok(encoder) => {
                     info!(
-                        codec = config.codec.name(),
+                        format = config.format.name(),
                         width = config.width,
                         height = config.height,
                         fps = config.fps,
@@ -78,7 +251,7 @@ impl Encoder {
                     debug!(
                         status,
                         low_latency,
-                        codec = config.codec.name(),
+                        format = config.format.name(),
                         "encoder creation failed"
                     );
                     failure = status;
@@ -87,38 +260,26 @@ impl Encoder {
         }
         Err(format!(
             "this Mac has no hardware {} encoder for {}x{} (VideoToolbox error {failure})",
-            config.codec.name(),
+            config.format.name(),
             config.width,
             config.height
         ))
     }
 
-    fn create(config: &EncoderConfig, frames: FrameSink, low_latency: bool) -> Result<Self, i32> {
-        let (codec_type, profile) = match config.codec {
-            // SAFETY: framework constants.
-            Codec::Hevc => (kCMVideoCodecType_HEVC, unsafe {
-                kVTProfileLevel_HEVC_Main_AutoLevel
-            }),
-            Codec::H264 => (kCMVideoCodecType_H264, unsafe {
-                kVTProfileLevel_H264_High_AutoLevel
-            }),
-        };
+    fn create(
+        config: &EncoderConfig,
+        profile: &'static str,
+        frames: FrameSink,
+        low_latency: bool,
+    ) -> Result<Self, i32> {
+        let codec = config.format.codec();
+        let profile = CFString::from_static_str(profile);
         let yes: &CFType = CFBoolean::new(true);
-        // SAFETY: framework constants.
-        let (hardware, low_latency_key) = unsafe {
-            (
-                kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder,
-                kVTVideoEncoderSpecification_EnableLowLatencyRateControl,
-            )
-        };
-        let specification = if low_latency {
-            dictionary(&[(hardware, yes), (low_latency_key, yes)])
-        } else {
-            dictionary(&[(hardware, yes)])
-        };
+        let specification = specification(low_latency);
         let output = Arc::new(Output {
-            codec: config.codec,
+            codec,
             frames,
+            shape: std::sync::OnceLock::new(),
         });
         let mut session: *mut VTCompressionSession = ptr::null_mut();
         // SAFETY: the callback's refcon is `output`, which the encoder keeps alive until the session
@@ -128,7 +289,7 @@ impl Encoder {
                 None,
                 config.width as i32,
                 config.height as i32,
-                codec_type,
+                codec_type(codec),
                 Some(specification.as_opaque()),
                 None,
                 None,
@@ -143,7 +304,11 @@ impl Encoder {
         let session = NonNull::new(session).ok_or(-1)?;
         // SAFETY: VTCompressionSessionCreate returned a +1 reference.
         let session = unsafe { CFRetained::from_raw(session) };
-        let encoder = Self { session, output };
+        let encoder = Self {
+            session,
+            output,
+            pixel_format: capture_pixel_format(config.format),
+        };
 
         let no: &CFType = CFBoolean::new(false);
         let bitrate = CFNumber::new_i64(i64::from(config.bitrate));
@@ -154,7 +319,7 @@ impl Encoder {
         unsafe {
             encoder.set(kVTCompressionPropertyKey_RealTime, yes, true)?;
             encoder.set(kVTCompressionPropertyKey_AllowFrameReordering, no, true)?;
-            encoder.set(kVTCompressionPropertyKey_ProfileLevel, profile, false)?;
+            encoder.set(kVTCompressionPropertyKey_ProfileLevel, &profile, true)?;
             encoder.set(kVTCompressionPropertyKey_AverageBitRate, &bitrate, true)?;
             encoder.set(kVTCompressionPropertyKey_ExpectedFrameRate, &fps, false)?;
             encoder.set(
@@ -198,6 +363,16 @@ impl Encoder {
 
     /// Encodes one captured frame, as a keyframe when the session asked for one.
     pub fn encode(&self, image: &CVImageBuffer, presentation: CMTime) {
+        let pixel_format = CVPixelBufferGetPixelFormatType(image);
+        if pixel_format != self.pixel_format {
+            warn!(
+                given = fourcc(pixel_format),
+                expected = fourcc(self.pixel_format),
+                "not encoding a frame in a pixel format the encoder was not tested with"
+            );
+            self.output.frames.lost();
+            return;
+        }
         let keyframe = self.output.frames.take_keyframe_request();
         let properties = keyframe.then(|| {
             // SAFETY: framework constant.
@@ -222,6 +397,15 @@ impl Encoder {
             warn!(status, "could not encode a frame");
             self.output.frames.lost();
         }
+    }
+}
+
+impl Encoder {
+    /// Hands every frame still being encoded to the sink, so they arrive before any frame of an
+    /// encoder that replaces this one.
+    pub fn finish(&self) {
+        // SAFETY: the session is valid until Drop.
+        unsafe { self.session.complete_frames(kCMTimeInvalid) };
     }
 }
 
@@ -255,7 +439,7 @@ unsafe extern "C-unwind" fn output_callback(
         output.frames.lost();
         return;
     };
-    match frame_from(output.codec, sample) {
+    match frame_from(output, sample) {
         Ok(frame) => output.frames.push(frame),
         Err(error) => {
             warn!(%error, "could not convert an encoded frame");
@@ -264,7 +448,8 @@ unsafe extern "C-unwind" fn output_callback(
     }
 }
 
-fn frame_from(codec: Codec, sample: &CMSampleBuffer) -> Result<EncodedFrame, String> {
+fn frame_from(output: &Output, sample: &CMSampleBuffer) -> Result<EncodedFrame, String> {
+    let codec = output.codec;
     // SAFETY: framework constant.
     let not_sync = sample_attachment(sample, unsafe { kCMSampleAttachmentKey_NotSync })
         .and_then(|value| value.downcast::<CFBoolean>().ok())
@@ -287,6 +472,19 @@ fn frame_from(codec: Codec, sample: &CMSampleBuffer) -> Result<EncodedFrame, Str
     };
     // SAFETY: an encoded sample buffer has a format description.
     let format = unsafe { sample.format_description() }.ok_or("encoded frame has no format")?;
+    if keyframe
+        && codec == Codec::Hevc
+        && output.shape.get().is_none()
+        && let Some(shape) = stream_shape(&format)
+    {
+        info!(
+            profile = shape.profile,
+            chroma = shape.chroma,
+            bit_depth = shape.bit_depth,
+            "the encoder's stream"
+        );
+        let _ = output.shape.set(shape);
+    }
     let (length_size, parameter_sets) = parameter_sets(codec, &format, keyframe)?;
     let sets: Vec<&[u8]> = parameter_sets.iter().map(Vec::as_slice).collect();
     let mut annex_b = Vec::new();
@@ -300,6 +498,7 @@ fn frame_from(codec: Codec, sample: &CMSampleBuffer) -> Result<EncodedFrame, Str
         CMClock::host_time_clock().time().seconds() - sample.presentation_time_stamp().seconds()
     };
     Ok(EncodedFrame {
+        codec,
         data: Bytes::from(annex_b),
         keyframe,
         // A stamp that is missing or absurd reads as no time at all.
@@ -370,59 +569,153 @@ fn parameter_sets(
 
 #[cfg(test)]
 mod tests {
-
     use objc2_core_video::{
-        CVPixelBuffer, CVPixelBufferCreate, CVPixelBufferGetBaseAddressOfPlane,
-        CVPixelBufferGetBytesPerRowOfPlane, CVPixelBufferGetHeightOfPlane,
-        CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress,
-        kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+        CVPixelBuffer, CVPixelBufferCreate, CVPixelBufferGetBaseAddress,
+        CVPixelBufferGetBytesPerRow, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags,
+        CVPixelBufferUnlockBaseAddress, kCVImageBufferColorPrimaries_ITU_R_709_2,
+        kCVImageBufferTransferFunction_sRGB, kCVImageBufferYCbCrMatrix_ITU_R_709_2,
+        kCVPixelBufferIOSurfacePropertiesKey, kCVPixelFormatType_32BGRA,
+    };
+    use objc2_video_toolbox::{
+        VTPixelTransferSession, kVTPixelTransferPropertyKey_DestinationColorPrimaries,
+        kVTPixelTransferPropertyKey_DestinationTransferFunction,
+        kVTPixelTransferPropertyKey_DestinationYCbCrMatrix,
     };
 
     use super::*;
 
-    const WIDTH: usize = 640;
-    const HEIGHT: usize = 360;
+    /// The size of the clips every test run encodes.
+    const SMALL: (usize, usize) = (640, 360);
     const FRAMES: i64 = 60;
     const REQUESTED_KEYFRAME: usize = 30;
 
-    /// A frame with a bar that moves, so every frame differs from the last.
-    fn picture(index: usize) -> CFRetained<CVPixelBuffer> {
+    /// A 5x7 font for the letters of the test pattern, one row of five bits per byte.
+    const GLYPHS: [[u8; 7]; 4] = [
+        [
+            0b01110, 0b10001, 0b10000, 0b10000, 0b10000, 0b10001, 0b01110,
+        ],
+        [
+            0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001,
+        ],
+        [
+            0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110,
+        ],
+        [
+            0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100,
+        ],
+    ];
+    /// Text and background colours that differ mostly in chroma, which 4:2:0 smears.
+    const COLOURS: [([u8; 3], [u8; 3]); 6] = [
+        ([255, 0, 0], [0, 0, 255]),
+        ([0, 200, 0], [200, 0, 200]),
+        ([255, 255, 0], [90, 0, 160]),
+        ([255, 255, 255], [200, 0, 0]),
+        ([0, 255, 255], [160, 40, 0]),
+        ([255, 120, 0], [0, 110, 255]),
+    ];
+
+    /// Rows of one-pixel-stroke coloured letters, as RGBA, with a bar that moves so every frame
+    /// differs from the last. The decoder test on the PC compares its pictures with this.
+    fn pattern(width: usize, height: usize, index: usize) -> Vec<u8> {
+        let mut rgba = vec![0u8; width * height * 4];
+        for y in 0..height {
+            for x in 0..width {
+                let (cell_x, cell_y) = (x / 6, y / 9);
+                let (text, background) = COLOURS[(cell_x / 8 + cell_y) % COLOURS.len()];
+                let glyph = GLYPHS[(cell_x + cell_y) % GLYPHS.len()];
+                let (gx, gy) = (x % 6, y % 9);
+                let ink = gx < 5 && (1..8).contains(&gy) && glyph[gy - 1] & (0x10 >> gx) != 0;
+                let moving = (x + index * 8) % width < 16;
+                let colour = if moving {
+                    [128, 128, 128]
+                } else if ink {
+                    text
+                } else {
+                    background
+                };
+                rgba[(y * width + x) * 4..][..4]
+                    .copy_from_slice(&[colour[0], colour[1], colour[2], 255]);
+            }
+        }
+        rgba
+    }
+
+    fn pixel_buffer(width: usize, height: usize, pixel_format: u32) -> CFRetained<CVPixelBuffer> {
+        let empty = CFDictionary::<CFString, CFType>::empty();
+        // SAFETY: framework constant.
+        let key = unsafe { kCVPixelBufferIOSurfacePropertiesKey };
+        // IOSurface backing lets VideoToolbox convert and encode it on the GPU.
+        let attributes = dictionary(&[(key, &*empty)]);
         let mut buffer: *mut CVPixelBuffer = ptr::null_mut();
         let status = unsafe {
             CVPixelBufferCreate(
                 None,
-                WIDTH,
-                HEIGHT,
-                kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
-                None,
+                width,
+                height,
+                pixel_format,
+                Some(attributes.as_opaque()),
                 NonNull::from(&mut buffer),
             )
         };
         assert_eq!(status, 0);
-        let buffer = unsafe { CFRetained::from_raw(NonNull::new(buffer).unwrap()) };
-        assert_eq!(
-            unsafe { CVPixelBufferLockBaseAddress(&buffer, CVPixelBufferLockFlags(0)) },
-            0
-        );
-        for plane in 0..2 {
-            let rows = CVPixelBufferGetHeightOfPlane(&buffer, plane);
-            let stride = CVPixelBufferGetBytesPerRowOfPlane(&buffer, plane);
-            let base = CVPixelBufferGetBaseAddressOfPlane(&buffer, plane).cast::<u8>();
-            let bytes = unsafe { std::slice::from_raw_parts_mut(base, rows * stride) };
-            for (row, line) in bytes.chunks_mut(stride).enumerate() {
-                for (column, byte) in line.iter_mut().enumerate() {
-                    *byte = if plane == 1 {
-                        128
-                    } else if (column + index * 8) % WIDTH < 64 {
-                        235
-                    } else {
-                        16 + ((row + column) % 200) as u8
-                    };
+        unsafe { CFRetained::from_raw(NonNull::new(buffer).unwrap()) }
+    }
+
+    /// The pattern in the pixel format the capture delivers for `format`, converted the way
+    /// ScreenCaptureKit converts the display: BT.709 matrix, sRGB transfer.
+    fn captured(
+        format: VideoFormat,
+        (width, height): (usize, usize),
+        index: usize,
+    ) -> CFRetained<CVPixelBuffer> {
+        let rgba = pattern(width, height, index);
+        let bgra = pixel_buffer(width, height, kCVPixelFormatType_32BGRA);
+        unsafe {
+            assert_eq!(
+                CVPixelBufferLockBaseAddress(&bgra, CVPixelBufferLockFlags(0)),
+                0
+            );
+            let stride = CVPixelBufferGetBytesPerRow(&bgra);
+            let base = CVPixelBufferGetBaseAddress(&bgra).cast::<u8>();
+            let bytes = std::slice::from_raw_parts_mut(base, stride * height);
+            for y in 0..height {
+                for x in 0..width {
+                    let from = &rgba[(y * width + x) * 4..][..4];
+                    bytes[y * stride + x * 4..][..4]
+                        .copy_from_slice(&[from[2], from[1], from[0], from[3]]);
                 }
             }
+            CVPixelBufferUnlockBaseAddress(&bgra, CVPixelBufferLockFlags(0));
         }
-        unsafe { CVPixelBufferUnlockBaseAddress(&buffer, CVPixelBufferLockFlags(0)) };
-        buffer
+        let converted = pixel_buffer(width, height, capture_pixel_format(format));
+        let mut session: *mut VTPixelTransferSession = ptr::null_mut();
+        unsafe {
+            assert_eq!(
+                VTPixelTransferSession::create(None, NonNull::from(&mut session)),
+                0
+            );
+            let session = CFRetained::from_raw(NonNull::new(session).unwrap());
+            let target: &CFType = &session;
+            for (key, value) in [
+                (
+                    kVTPixelTransferPropertyKey_DestinationYCbCrMatrix,
+                    kCVImageBufferYCbCrMatrix_ITU_R_709_2,
+                ),
+                (
+                    kVTPixelTransferPropertyKey_DestinationColorPrimaries,
+                    kCVImageBufferColorPrimaries_ITU_R_709_2,
+                ),
+                (
+                    kVTPixelTransferPropertyKey_DestinationTransferFunction,
+                    kCVImageBufferTransferFunction_sRGB,
+                ),
+            ] {
+                assert_eq!(VTSessionSetProperty(target, key, Some(value)), 0);
+            }
+            assert_eq!(session.transfer_image(&bgra, &converted), 0);
+            session.invalidate();
+        }
+        converted
     }
 
     fn nal_types(codec: Codec, data: &[u8]) -> Vec<u8> {
@@ -435,25 +728,32 @@ mod tests {
             .collect()
     }
 
-    /// Encodes a short clip on the hardware encoder. Set MACSTREAM_ENCODER_OUT to a directory to
-    /// keep the Annex B streams for inspection with ffprobe.
-    fn encode_clip(codec: Codec) {
+    /// Encodes a short clip of the pattern on the hardware encoder at a session's bitrate. Set
+    /// MACSTREAM_ENCODER_OUT to a directory to keep the Annex B stream and the pattern's frames as
+    /// raw RGBA, for the decoder test on the PC.
+    fn encode_clip(format: VideoFormat, size: (usize, usize)) -> Option<StreamShape> {
+        let _alone = ALONE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let codec = format.codec();
         let (sink, mut received) = FrameSink::new(FRAMES as usize);
+        let (width, height) = (size.0 as u32, size.1 as u32);
         let config = EncoderConfig {
-            codec,
-            width: WIDTH as u32,
-            height: HEIGHT as u32,
+            format,
+            width,
+            height,
             fps: 60,
-            bitrate: 4_000_000,
+            bitrate: crate::sizing::bitrate((width, height), 60, format),
         };
         let encoder = Encoder::new(&config, sink.clone()).unwrap();
         for index in 0..FRAMES {
             if index as usize == REQUESTED_KEYFRAME {
                 sink.request_keyframe();
             }
-            let image = picture(index as usize);
+            let image = captured(format, size, index as usize);
             encoder.encode(&image, unsafe { CMTime::new(index, 60) });
         }
+        let shape = encoder.output.shape.get().copied();
         drop(encoder);
 
         let frames: Vec<EncodedFrame> = std::iter::from_fn(|| received.try_recv().ok()).collect();
@@ -473,25 +773,89 @@ mod tests {
             }
         }
         if let Some(dir) = std::env::var_os("MACSTREAM_ENCODER_OUT") {
+            let dir = std::path::Path::new(&dir);
             let stream: Vec<u8> = frames
                 .iter()
                 .flat_map(|frame| frame.data.to_vec())
                 .collect();
-            let name = match codec {
-                Codec::Hevc => "clip.h265",
-                Codec::H264 => "clip.h264",
+            let extension = match codec {
+                Codec::Hevc => "h265",
+                Codec::H264 => "h264",
             };
-            std::fs::write(std::path::Path::new(&dir).join(name), stream).unwrap();
+            let name = format!("{}-{width}x{height}", format.id());
+            std::fs::write(dir.join(format!("{name}.{extension}")), stream).unwrap();
+            // Beyond the small size, the first two frames: enough for the decoder test, which
+            // compares as many as there are, without gigabytes of RGBA.
+            let kept = if size == SMALL { FRAMES as usize } else { 2 };
+            let source: Vec<u8> = (0..kept)
+                .flat_map(|index| pattern(size.0, size.1, index))
+                .collect();
+            std::fs::write(dir.join(format!("pattern-{width}x{height}.rgba")), source).unwrap();
         }
+        shape
+    }
+
+    /// Keeps encoder sessions from overlapping the question of what the encoders support.
+    static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn the_mac_offers_hevc() {
+        let _alone = ALONE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let formats = supported_formats();
+        assert!(
+            formats.contains(&VideoFormat::HevcMain),
+            "{formats:?} from {:?}",
+            supported_profiles(Codec::Hevc)
+        );
+        assert!(!formats.contains(&VideoFormat::HevcMain444));
     }
 
     #[test]
-    fn encodes_hevc_with_keyframes_on_request() {
-        encode_clip(Codec::Hevc);
+    fn encodes_hevc_444_10_bit() {
+        let shape = encode_clip(VideoFormat::HevcMain444_10, SMALL);
+        assert_eq!(
+            shape,
+            Some(StreamShape {
+                profile: 4,
+                chroma: 3,
+                bit_depth: 10
+            })
+        );
+    }
+
+    #[test]
+    fn encodes_hevc_420() {
+        let shape = encode_clip(VideoFormat::HevcMain, SMALL);
+        assert_eq!(
+            shape,
+            Some(StreamShape {
+                profile: 1,
+                chroma: 1,
+                bit_depth: 8
+            })
+        );
     }
 
     #[test]
     fn encodes_h264_with_keyframes_on_request() {
-        encode_clip(Codec::H264);
+        encode_clip(VideoFormat::H264, SMALL);
+    }
+
+    /// The 10-bit 4:4:4 encoder at the sizes sessions use, which a fault in the hardware encoder
+    /// can turn into a kernel panic: run only on a Mac whose work is saved, one test at a time.
+    #[test]
+    #[ignore = "can panic the Mac; run alone by name on a Mac whose work is saved"]
+    fn encodes_hevc_444_10_bit_at_1440p() {
+        let shape = encode_clip(VideoFormat::HevcMain444_10, (2560, 1440));
+        assert_eq!(shape.map(|shape| shape.chroma), Some(3));
+    }
+
+    #[test]
+    #[ignore = "can panic the Mac; run alone by name on a Mac whose work is saved"]
+    fn encodes_hevc_444_10_bit_at_5k() {
+        let shape = encode_clip(VideoFormat::HevcMain444_10, (5120, 2880));
+        assert_eq!(shape.map(|shape| shape.chroma), Some(3));
     }
 }

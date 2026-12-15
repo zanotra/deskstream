@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result};
-use macstream_proto::control::{Codec, Machine, StreamInfo};
-use serde::{Deserialize, Serialize};
+use macstream_proto::control::{Machine, StreamInfo, VideoFormat};
+use serde::{Deserialize, Deserializer, Serialize};
 
 #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -28,14 +28,30 @@ pub struct Notes {
     /// The kind of Mac its last presence named.
     pub machine: Option<Machine>,
     /// How its last session from this PC streamed.
+    #[serde(deserialize_with = "stream_or_none")]
     pub stream: Option<Format>,
+}
+
+/// A remembered stream in a shape this launcher cannot read, such as an older launcher's, is
+/// dropped rather than making the whole file unreadable: the next session writes it again.
+fn stream_or_none<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Format>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Stream {
+        Known(Format),
+        Other(serde::de::IgnoredAny),
+    }
+    Ok(match Option::<Stream>::deserialize(deserializer)? {
+        Some(Stream::Known(format)) => Some(format),
+        Some(Stream::Other(_)) | None => None,
+    })
 }
 
 /// A session's stream as the launcher keeps it: its own copy, so the wire type can change shape
 /// without making the file unreadable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Format {
-    pub codec: Codec,
+    pub video: VideoFormat,
     pub width: u32,
     pub height: u32,
     pub fps: u32,
@@ -44,7 +60,7 @@ pub struct Format {
 impl From<StreamInfo> for Format {
     fn from(stream: StreamInfo) -> Self {
         Self {
-            codec: stream.codec,
+            video: stream.format,
             width: stream.width,
             height: stream.height,
             fps: stream.fps,
@@ -153,7 +169,7 @@ mod tests {
         let when = SystemTime::UNIX_EPOCH + Duration::from_secs(1_765_000_000);
         remembered.used("Studio.local", when);
         let format = Format {
-            codec: Codec::Hevc,
+            video: VideoFormat::HevcMain444_10,
             width: 2560,
             height: 1440,
             fps: 60,
@@ -186,6 +202,25 @@ mod tests {
         assert!(loaded.show_stats);
         assert!(loaded.last_used("studio.local").is_some());
         assert_eq!(loaded.notes("studio.local"), Notes::default());
+    }
+
+    #[test]
+    fn a_stream_kept_in_an_older_shape_is_dropped_not_fatal() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("launcher.json"),
+            r#"{ "hosts": { "studio.local": { "machine": "Compact",
+                "stream": { "codec": "Hevc", "width": 2560, "height": 1440, "fps": 60 } } } }"#,
+        )
+        .unwrap();
+        let loaded = Store::new(dir.path()).load().unwrap();
+        assert_eq!(
+            loaded.notes("studio.local"),
+            Notes {
+                machine: Some(Machine::Compact),
+                stream: None,
+            }
+        );
     }
 
     #[test]

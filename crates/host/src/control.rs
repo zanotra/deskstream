@@ -208,6 +208,10 @@ mod tests {
     struct NoPlatform;
 
     impl HostPlatform for NoPlatform {
+        fn formats(&self) -> Vec<macstream_proto::control::VideoFormat> {
+            Vec::new()
+        }
+
         fn start_session(
             &self,
             _: &StreamRequest,

@@ -23,6 +23,83 @@ impl Codec {
     }
 }
 
+/// A stream's codec, profile, chroma sampling and bit depth: what a client can decode and show,
+/// and what a host sends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum VideoFormat {
+    /// H.264 High: 4:2:0, 8-bit.
+    H264,
+    /// HEVC Main: 4:2:0, 8-bit.
+    HevcMain,
+    /// HEVC Main 4:4:4: full chroma, 8-bit.
+    HevcMain444,
+    /// HEVC Main 4:4:4 10: full chroma, 10-bit.
+    HevcMain444_10,
+}
+
+impl VideoFormat {
+    pub const ALL: [Self; 4] = [
+        Self::HevcMain444_10,
+        Self::HevcMain444,
+        Self::HevcMain,
+        Self::H264,
+    ];
+
+    pub fn codec(self) -> Codec {
+        match self {
+            Self::H264 => Codec::H264,
+            Self::HevcMain | Self::HevcMain444 | Self::HevcMain444_10 => Codec::Hevc,
+        }
+    }
+
+    /// Whether colour has as many samples as brightness, which keeps coloured text sharp.
+    pub fn full_chroma(self) -> bool {
+        matches!(self, Self::HevcMain444 | Self::HevcMain444_10)
+    }
+
+    /// A short name for command lines.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::H264 => "h264",
+            Self::HevcMain => "hevc",
+            Self::HevcMain444 => "hevc-444",
+            Self::HevcMain444_10 => "hevc-444-10",
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::H264 => "H.264 4:2:0",
+            Self::HevcMain => "HEVC 4:2:0",
+            Self::HevcMain444 => "HEVC 4:4:4",
+            Self::HevcMain444_10 => "HEVC 4:4:4 10-bit",
+        }
+    }
+
+    /// The names of `formats` as one phrase for messages and logs.
+    pub fn names(formats: &[Self]) -> String {
+        if formats.is_empty() {
+            return "no video format".to_owned();
+        }
+        let names: Vec<&str> = formats.iter().map(|format| format.name()).collect();
+        names.join(", ")
+    }
+}
+
+impl std::str::FromStr for VideoFormat {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        Self::ALL
+            .into_iter()
+            .find(|format| format.id() == text)
+            .ok_or_else(|| {
+                let ids: Vec<&str> = Self::ALL.iter().map(|format| format.id()).collect();
+                format!("unknown video format {text}; use one of {}", ids.join(", "))
+            })
+    }
+}
+
 /// The first message a client sends. It decides what the connection is for.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ClientOpening {
@@ -72,19 +149,23 @@ pub enum Streaming {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ClientHello {
     pub protocol: u32,
-    /// Codecs the client can decode in hardware, most preferred first.
-    pub decoders: Vec<Codec>,
+    /// The formats the client can decode in hardware and show, most preferred first.
+    pub formats: Vec<VideoFormat>,
     /// The largest picture worth sending: the client's monitor in pixels.
     pub max_width: u32,
     pub max_height: u32,
     /// The client monitor's refresh rate; the host captures no faster.
     pub max_fps: u32,
     pub audio: ClientAudio,
+    /// The most bytes one encoded frame of a `max_width` by `max_height` stream may take for the
+    /// client's decoder to accept it, or None when it has no such limit. A smaller stream gets a
+    /// share in proportion to its pixels.
+    pub max_frame_bytes: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StreamInfo {
-    pub codec: Codec,
+    pub format: VideoFormat,
     pub width: u32,
     pub height: u32,
     pub fps: u32,
@@ -122,7 +203,9 @@ pub enum ClientMessage {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum HostMessage {
-    /// The capture size or codec changed; frames after this message use the new stream.
+    /// The host restarted the stream in another format or size. Video and control travel apart,
+    /// so frames of the new stream can arrive before this message; each starts with a keyframe
+    /// whose parameter sets describe it.
     StreamChanged(StreamInfo),
     /// The host's pointer changed shape, or None when it is hidden. The host leaves the pointer
     /// out of the video and the client draws it as its own, so it moves without waiting for a
@@ -302,6 +385,19 @@ mod tests {
         for image in broken {
             assert!(!image.is_valid(), "{image:?}");
         }
+    }
+
+    #[test]
+    fn formats_parse_from_their_ids() {
+        for format in VideoFormat::ALL {
+            assert_eq!(format.id().parse::<VideoFormat>(), Ok(format));
+        }
+        assert!("hevc-422".parse::<VideoFormat>().is_err());
+        assert_eq!(
+            VideoFormat::names(&[VideoFormat::HevcMain, VideoFormat::H264]),
+            "HEVC 4:2:0, H.264 4:2:0"
+        );
+        assert_eq!(VideoFormat::names(&[]), "no video format");
     }
 
     #[test]

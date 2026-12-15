@@ -1,369 +1,407 @@
-//! Hardware decoding through a Media Foundation transform on the shared D3D11 device.
+//! Hardware decoding with FFmpeg on D3D11VA, on the shared D3D11 device. Pictures stay where the
+//! GPU decoded them: each is a slice of the decoder's texture array, which the renderer reads
+//! directly.
 
-use std::mem::ManuallyDrop;
+use std::ffi::c_int;
+use std::ptr;
 
 use anyhow::{Context, Result, bail};
-use macstream_proto::control::Codec;
+use macstream_proto::control::{Codec, VideoFormat};
 use windows::Win32::Foundation::RECT;
-use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
-use windows::Win32::Media::MediaFoundation::{
-    IMFActivate, IMFDXGIBuffer, IMFDXGIDeviceManager, IMFMediaType, IMFSample, IMFTransform,
-    MF_E_NOTACCEPTING, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE,
-    MF_LOW_LATENCY, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
-    MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_SUBTYPE, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_YUV_MATRIX,
-    MF_SA_D3D11_AWARE, MFCreateDXGIDeviceManager, MFCreateMediaType, MFCreateMemoryBuffer,
-    MFCreateSample, MFMediaType_Video, MFNominalRange_0_255, MFSampleExtension_CleanPoint,
-    MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_LOCALMFT, MFT_ENUM_FLAG_SORTANDFILTER,
-    MFT_ENUM_FLAG_SYNCMFT, MFT_FRIENDLY_NAME_Attribute, MFT_MESSAGE_COMMAND_FLUSH,
-    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
-    MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES,
-    MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoArea,
-    MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
-    MFVideoTransferMatrix_BT601,
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_BIND_DECODER, D3D11_DECODER_PROFILE_H264_VLD_NOFGT, D3D11_DECODER_PROFILE_HEVC_VLD_MAIN,
+    D3D11_TEX2D_VDOV, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_VDOV_DIMENSION_TEXTURE2D,
+    D3D11_VIDEO_DECODER_BUFFER_BITSTREAM, D3D11_VIDEO_DECODER_CONFIG, D3D11_VIDEO_DECODER_DESC,
+    D3D11_VIDEO_DECODER_OUTPUT_VIEW_DESC, D3D11_VIDEO_DECODER_OUTPUT_VIEW_DESC_0,
+    D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
+    D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT, D3D11_VIDEO_USAGE_OPTIMAL_SPEED, ID3D11Device,
+    ID3D11Texture2D, ID3D11VideoContext, ID3D11VideoDevice,
 };
-use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT, DXGI_FORMAT_AYUV, DXGI_FORMAT_NV12, DXGI_FORMAT_Y410, DXGI_SAMPLE_DESC,
+};
 use windows_core::{GUID, Interface};
 
-fn subtype(codec: Codec) -> GUID {
-    match codec {
-        Codec::Hevc => MFVideoFormat_HEVC,
-        Codec::H264 => MFVideoFormat_H264,
+use super::d3d::Device;
+use super::ffmpeg::{self, AVCodecContext, AVCodecID, AVFrame, AVPacket, AVPixelFormat, Ffmpeg};
+
+/// The DXVA profiles of HEVC's range extensions, which the Windows SDK names only for D3D12
+/// (`D3D12_VIDEO_DECODE_PROFILE_HEVC_MAIN_444`, `…_MAIN10_444`) though D3D11 decoders offer them.
+const HEVC_MAIN_444: GUID = GUID::from_u128(0x4008018f_f537_4b36_98cf_61af8a2c1a33);
+const HEVC_MAIN10_444: GUID = GUID::from_u128(0x0dabeffa_4458_4602_bc03_0795659d617c);
+
+/// The DXVA profile that decodes `format` and the texture format it decodes into.
+fn dxva_profile(format: VideoFormat) -> (GUID, DXGI_FORMAT) {
+    match format {
+        VideoFormat::H264 => (D3D11_DECODER_PROFILE_H264_VLD_NOFGT, DXGI_FORMAT_NV12),
+        VideoFormat::HevcMain => (D3D11_DECODER_PROFILE_HEVC_VLD_MAIN, DXGI_FORMAT_NV12),
+        VideoFormat::HevcMain444 => (HEVC_MAIN_444, DXGI_FORMAT_AYUV),
+        VideoFormat::HevcMain444_10 => (HEVC_MAIN10_444, DXGI_FORMAT_Y410),
     }
 }
 
-/// The synchronous decoders Media Foundation offers for `codec`, best first. Synchronous only:
-/// the hardware path of these decoders runs through D3D11, and the sync interface lets one thread
-/// feed a frame and take the picture straight back.
-pub fn find_decoders(codec: Codec) -> Result<Vec<IMFActivate>> {
-    let input = MFT_REGISTER_TYPE_INFO {
-        guidMajorType: MFMediaType_Video,
-        guidSubtype: subtype(codec),
-    };
-    let output = MFT_REGISTER_TYPE_INFO {
-        guidMajorType: MFMediaType_Video,
-        guidSubtype: MFVideoFormat_NV12,
-    };
-    let mut array: *mut Option<IMFActivate> = std::ptr::null_mut();
-    let mut count = 0u32;
-    // SAFETY: MFTEnumEx fills `array` with `count` activation objects that we take ownership of,
-    // then the array itself is freed with CoTaskMemFree.
+/// The formats this PC decodes on `device` and can draw, in order of preference: full chroma
+/// first, then 4:2:0, which needs half the bitrate of H.264.
+pub fn decodable_formats(device: &ID3D11Device) -> Result<Vec<VideoFormat>> {
+    ffmpeg::ffmpeg()?;
+    let video: ID3D11VideoDevice = device
+        .cast()
+        .context("the D3D11 device cannot decode video")?;
+    // SAFETY: COM calls on the live video device with valid arguments.
     unsafe {
-        MFTEnumEx(
-            MFT_CATEGORY_VIDEO_DECODER,
-            MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_SORTANDFILTER,
-            Some(&input),
-            Some(&output),
-            &mut array,
-            &mut count,
-        )
-        .with_context(|| format!("could not list {} decoders", codec.name()))?;
-        if array.is_null() {
-            return Ok(Vec::new());
-        }
-        let found = (0..count as usize)
-            .filter_map(|index| (*array.add(index)).take())
+        let profiles: Vec<GUID> = (0..video.GetVideoDecoderProfileCount())
+            .filter_map(|index| video.GetVideoDecoderProfile(index).ok())
             .collect();
-        CoTaskMemFree(Some(array as *const _));
-        Ok(found)
+        // The renderer's video processor must take the decoder's texture as input too.
+        let desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+            InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+            InputWidth: 1920,
+            InputHeight: 1080,
+            OutputWidth: 1920,
+            OutputHeight: 1080,
+            Usage: D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
+            ..Default::default()
+        };
+        let processor = video
+            .CreateVideoProcessorEnumerator(&desc)
+            .context("the GPU has no video processor")?;
+        Ok(VideoFormat::ALL
+            .into_iter()
+            .filter(|&format| {
+                let (profile, texture) = dxva_profile(format);
+                profiles.contains(&profile)
+                    && video
+                        .CheckVideoDecoderFormat(&profile, texture)
+                        .is_ok_and(|supported| supported.as_bool())
+                    && processor
+                        .CheckVideoProcessorFormat(texture)
+                        .is_ok_and(|flags| {
+                            flags & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT.0 as u32 != 0
+                        })
+            })
+            .collect())
     }
 }
 
-/// The codecs this machine can decode, HEVC first since it needs half the bitrate.
-pub fn available_codecs() -> Vec<Codec> {
-    [Codec::Hevc, Codec::H264]
-        .into_iter()
-        .filter(|codec| find_decoders(*codec).is_ok_and(|found| !found.is_empty()))
-        .collect()
-}
-
-pub fn friendly_name(activate: &IMFActivate) -> String {
-    let mut buffer = [0u16; 256];
-    let mut length = 0u32;
-    // SAFETY: the buffer outlives the call and GetString writes at most its length.
-    match unsafe {
-        activate.GetString(&MFT_FRIENDLY_NAME_Attribute, &mut buffer, Some(&mut length))
-    } {
-        Ok(()) => String::from_utf16_lossy(&buffer[..length as usize]),
-        Err(_) => "unnamed decoder".to_owned(),
+/// The most bytes one frame of a `width` by `height` stream in `format` may take: the bitstream
+/// buffer the GPU's driver gives a D3D11 decoder of that size, which FFmpeg fills with the whole
+/// frame and cannot enlarge. The RTX 4090's driver gives about 1.5 bytes a pixel, which a 4:4:4
+/// keyframe of dense text can outgrow.
+pub fn frame_limit(device: &Device, format: VideoFormat, width: u32, height: u32) -> Result<u32> {
+    let (profile, texture_format) = dxva_profile(format);
+    let video: ID3D11VideoDevice = device.device.cast()?;
+    let context: ID3D11VideoContext = device.context.cast()?;
+    let desc = D3D11_VIDEO_DECODER_DESC {
+        Guid: profile,
+        SampleWidth: width,
+        SampleHeight: height,
+        OutputFormat: texture_format,
+    };
+    // SAFETY: COM calls on live interfaces with valid descriptions; the buffer is mapped and
+    // released between beginning and ending one frame that decodes nothing.
+    unsafe {
+        let config = (0..video.GetVideoDecoderConfigCount(&desc)?)
+            .find_map(|index| {
+                let mut config = D3D11_VIDEO_DECODER_CONFIG::default();
+                video
+                    .GetVideoDecoderConfig(&desc, index, &mut config)
+                    .ok()
+                    .filter(|()| config.ConfigBitstreamRaw == 1)
+                    .map(|()| config)
+            })
+            .context("the GPU has no decoder for whole frames at this size")?;
+        let decoder = video.CreateVideoDecoder(&desc, &config)?;
+        let texture_desc = D3D11_TEXTURE2D_DESC {
+            Width: width,
+            Height: height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: texture_format,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_DECODER.0 as u32,
+            ..Default::default()
+        };
+        let mut texture = None;
+        device
+            .device
+            .CreateTexture2D(&texture_desc, None, Some(&mut texture))?;
+        let texture = texture.context("D3D11 returned no texture")?;
+        let view_desc = D3D11_VIDEO_DECODER_OUTPUT_VIEW_DESC {
+            DecodeProfile: profile,
+            ViewDimension: D3D11_VDOV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_VIDEO_DECODER_OUTPUT_VIEW_DESC_0 {
+                Texture2D: D3D11_TEX2D_VDOV { ArraySlice: 0 },
+            },
+        };
+        let mut view = None;
+        video.CreateVideoDecoderOutputView(&texture, &view_desc, Some(&mut view))?;
+        let view = view.context("D3D11 returned no decoder view")?;
+        context.DecoderBeginFrame(&decoder, &view, 0, None)?;
+        let mut size = 0u32;
+        let mut data = ptr::null_mut();
+        let mapped = context.GetDecoderBuffer(
+            &decoder,
+            D3D11_VIDEO_DECODER_BUFFER_BITSTREAM,
+            &mut size,
+            &mut data,
+        );
+        let released = match mapped {
+            Ok(()) => context.ReleaseDecoderBuffer(&decoder, D3D11_VIDEO_DECODER_BUFFER_BITSTREAM),
+            Err(_) => Ok(()),
+        };
+        // Ends a frame given no work; the decoder is dropped right after.
+        let _ = context.DecoderEndFrame(&decoder);
+        mapped?;
+        released?;
+        Ok(size)
     }
 }
 
-/// How the decoder's pictures are laid out and what colors they hold.
+/// How a decoded picture is laid out and what colours it holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OutputFormat {
-    /// The visible picture inside the decoder's possibly padded texture.
+    /// The visible picture inside the decoder's padded texture.
     pub visible: RECT,
     pub full_range: bool,
     pub bt601: bool,
 }
 
-/// One decoded picture: a slice of the decoder's texture array. Holding the sample keeps the
+/// One decoded picture: a slice of the decoder's texture array. Holding the frame keeps the
 /// decoder from reusing the slice.
 pub struct Picture {
     pub texture: ID3D11Texture2D,
     pub index: u32,
     pub format: OutputFormat,
-    _sample: IMFSample,
+    _frame: Frame,
+}
+
+/// An `AVFrame` this side owns.
+struct Frame {
+    ffmpeg: &'static Ffmpeg,
+    frame: *mut AVFrame,
+}
+
+impl Drop for Frame {
+    fn drop(&mut self) {
+        // SAFETY: the frame was allocated by av_frame_alloc and is freed once.
+        unsafe { (self.ffmpeg.avutil.av_frame_free)(&mut self.frame) };
+    }
 }
 
 pub struct Decoder {
-    transform: IMFTransform,
     pub codec: Codec,
-    pub name: String,
-    format: Option<OutputFormat>,
-    _manager: IMFDXGIDeviceManager,
+    ffmpeg: &'static Ffmpeg,
+    context: *mut AVCodecContext,
+    packet: *mut AVPacket,
+}
+
+// SAFETY: the decoder is only ever used from one thread at a time; FFmpeg's context has no
+// thread affinity.
+unsafe impl Send for Decoder {}
+
+/// Picks D3D11 textures, the one output that never leaves the GPU. Without it FFmpeg would fall
+/// back to decoding on the CPU, which is far too slow for a stream, so that fails instead.
+unsafe extern "C" fn hardware_only(
+    _context: *mut AVCodecContext,
+    offered: *const AVPixelFormat,
+) -> AVPixelFormat {
+    let mut at = offered;
+    // SAFETY: FFmpeg ends the list with AV_PIX_FMT_NONE.
+    unsafe {
+        while *at != AVPixelFormat::AV_PIX_FMT_NONE {
+            if *at == AVPixelFormat::AV_PIX_FMT_D3D11 {
+                return *at;
+            }
+            at = at.add(1);
+        }
+    }
+    tracing::warn!("FFmpeg offers no D3D11 decoding for this stream");
+    AVPixelFormat::AV_PIX_FMT_NONE
 }
 
 impl Decoder {
-    /// `size` is the stream's expected picture size: the HEVC Store decoder offers no output
-    /// until its input type has one. A different size in the bitstream is a stream change.
-    pub fn new(device: &ID3D11Device, codec: Codec, size: (u32, u32)) -> Result<Self> {
-        let activate = find_decoders(codec)?
-            .into_iter()
-            .next()
-            .with_context(|| format!("this PC has no {} decoder", codec.name()))?;
-        let name = friendly_name(&activate);
-        // SAFETY: every call below is a COM call on live interfaces with valid arguments.
+    pub fn new(device: &ID3D11Device, codec: Codec) -> Result<Self> {
+        let ffmpeg = ffmpeg::ffmpeg()?;
+        let id = match codec {
+            Codec::Hevc => AVCodecID::AV_CODEC_ID_HEVC,
+            Codec::H264 => AVCodecID::AV_CODEC_ID_H264,
+        };
+        // SAFETY: FFmpeg calls with the pointers it returned; every allocation is owned by the
+        // decoder from here and freed in its Drop, or freed here on failure.
         unsafe {
-            let transform: IMFTransform = activate
-                .ActivateObject()
-                .with_context(|| format!("could not start the decoder {name}"))?;
-            let attributes = transform
-                .GetAttributes()
-                .context("decoder has no attributes")?;
-            if attributes.GetUINT32(&MF_SA_D3D11_AWARE).unwrap_or(0) == 0 {
-                bail!("the decoder {name} cannot decode on D3D11");
+            let decoder = (ffmpeg.avcodec.avcodec_find_decoder)(id);
+            if decoder.is_null() {
+                bail!("FFmpeg has no {} decoder", codec.name());
             }
-            attributes
-                .SetUINT32(&MF_LOW_LATENCY, 1)
-                .context("could not ask for low latency")?;
-
-            let mut token = 0u32;
-            let mut manager = None;
-            MFCreateDXGIDeviceManager(&mut token, &mut manager)
-                .context("could not create a DXGI device manager")?;
-            let manager = manager.context("no DXGI device manager")?;
-            manager
-                .ResetDevice(device, token)
-                .context("could not give the device to Media Foundation")?;
-            transform
-                .ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager.as_raw() as usize)
-                .with_context(|| format!("the decoder {name} refused the D3D11 device"))?;
-
-            let input = MFCreateMediaType()?;
-            input.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-            input.SetGUID(&MF_MT_SUBTYPE, &subtype(codec))?;
-            input.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
-            input.SetUINT64(
-                &MF_MT_FRAME_SIZE,
-                (u64::from(size.0) << 32) | u64::from(size.1),
-            )?;
-            transform
-                .SetInputType(0, &input, 0)
-                .with_context(|| format!("the decoder {name} refused {}", codec.name()))?;
-
-            let mut decoder = Self {
-                transform,
+            let mut hardware = (ffmpeg.avutil.av_hwdevice_ctx_alloc)(
+                ffmpeg::AVHWDeviceType::AV_HWDEVICE_TYPE_D3D11VA,
+            );
+            if hardware.is_null() {
+                bail!("FFmpeg could not make a D3D11VA device");
+            }
+            let context = (*hardware).data.cast::<ffmpeg::AVHWDeviceContext>();
+            let d3d11 = (*context).hwctx.cast::<ffmpeg::AVD3D11VADeviceContext>();
+            // FFmpeg releases the reference when the device context is freed. It fills in the
+            // video interfaces and a lock around the immediate context itself.
+            (*d3d11).device = device.clone().into_raw();
+            let status = (ffmpeg.avutil.av_hwdevice_ctx_init)(hardware);
+            if status < 0 {
+                (ffmpeg.avutil.av_buffer_unref)(&mut hardware);
+                bail!(
+                    "FFmpeg could not use the D3D11 device: {}",
+                    ffmpeg::error_text(status)
+                );
+            }
+            let mut decoder_context = (ffmpeg.avcodec.avcodec_alloc_context3)(decoder);
+            if decoder_context.is_null() {
+                (ffmpeg.avutil.av_buffer_unref)(&mut hardware);
+                bail!("FFmpeg could not make a decoder");
+            }
+            // The decoder context takes this reference over and releases it when freed.
+            (*decoder_context).hw_device_ctx = hardware;
+            (*decoder_context).get_format = Some(hardware_only);
+            // Every frame out as soon as it is in: the host sends no reordered frames, and a
+            // decoding thread per frame would hold frames back.
+            (*decoder_context).flags |= ffmpeg::AV_CODEC_FLAG_LOW_DELAY as c_int;
+            (*decoder_context).thread_count = 1;
+            // The renderer holds the picture on screen while the next one decodes.
+            (*decoder_context).extra_hw_frames = 2;
+            let status = (ffmpeg.avcodec.avcodec_open2)(decoder_context, decoder, ptr::null_mut());
+            if status < 0 {
+                (ffmpeg.avcodec.avcodec_free_context)(&mut decoder_context);
+                bail!(
+                    "FFmpeg could not open its {} decoder: {}",
+                    codec.name(),
+                    ffmpeg::error_text(status)
+                );
+            }
+            let packet = (ffmpeg.avcodec.av_packet_alloc)();
+            if packet.is_null() {
+                (ffmpeg.avcodec.avcodec_free_context)(&mut decoder_context);
+                bail!("FFmpeg could not allocate a packet");
+            }
+            Ok(Self {
                 codec,
-                name,
-                format: None,
-                _manager: manager,
-            };
-            // Some decoders only offer an output type once they have seen the parameter sets;
-            // those report a stream change on the first frame instead.
-            if let Err(error) = decoder.choose_output() {
-                tracing::debug!("decoder: no output type yet: {error:#}");
-            }
-            decoder
-                .transform
-                .ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
-            decoder
-                .transform
-                .ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
-            Ok(decoder)
+                ffmpeg,
+                context: decoder_context,
+                packet,
+            })
         }
-    }
-
-    fn choose_output(&mut self) -> Result<()> {
-        // SAFETY: COM calls on the live transform.
-        unsafe {
-            for index in 0.. {
-                let available = self
-                    .transform
-                    .GetOutputAvailableType(0, index)
-                    .context("the decoder offers no NV12 output")?;
-                if available.GetGUID(&MF_MT_SUBTYPE)? == MFVideoFormat_NV12 {
-                    self.transform.SetOutputType(0, &available, 0)?;
-                    // Asked only now: the HEVC Store decoder crashes when asked before it has an
-                    // output type.
-                    let info = self.transform.GetOutputStreamInfo(0)?;
-                    let provides = MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32
-                        | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0 as u32;
-                    if info.dwFlags & provides == 0 {
-                        bail!(
-                            "the decoder {} does not allocate its own pictures",
-                            self.name
-                        );
-                    }
-                    self.format = Some(read_format(&available)?);
-                    return Ok(());
-                }
-            }
-        }
-        unreachable!("the loop only ends by returning")
     }
 
     /// Discards everything queued in the decoder, before restarting at a keyframe.
     pub fn flush(&mut self) {
-        // SAFETY: COM call on the live transform. A failed flush leaves frames that the next
-        // keyframe supersedes anyway.
-        let _ = unsafe { self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0) };
+        // SAFETY: the context is live.
+        unsafe { (self.ffmpeg.avcodec.avcodec_flush_buffers)(self.context) };
     }
 
-    /// Decodes one access unit and hands every picture it produced to `picture`. With low
-    /// latency on, a picture comes out for every frame that goes in.
+    /// Decodes one access unit and hands every picture it produced to `picture`. A picture comes
+    /// out for every frame that goes in.
     pub fn decode(
         &mut self,
         data: &[u8],
-        time_us: u64,
         keyframe: bool,
         picture: &mut dyn FnMut(Picture),
     ) -> Result<()> {
-        let sample = make_sample(data, time_us, keyframe)?;
-        // SAFETY: COM call with a live sample.
-        match unsafe { self.transform.ProcessInput(0, &sample, 0) } {
-            Ok(()) => {}
-            Err(error) if error.code() == MF_E_NOTACCEPTING => {
-                self.drain(picture)?;
-                // SAFETY: as above.
-                unsafe { self.transform.ProcessInput(0, &sample, 0) }
-                    .context("decoder refused a frame")?;
-            }
-            Err(error) => return Err(error).context("decoder refused a frame"),
-        }
-        self.drain(picture)
-    }
-
-    fn drain(&mut self, picture: &mut dyn FnMut(Picture)) -> Result<()> {
-        loop {
-            let mut buffers = [MFT_OUTPUT_DATA_BUFFER {
-                dwStreamID: 0,
-                pSample: ManuallyDrop::new(None),
-                dwStatus: 0,
-                pEvents: ManuallyDrop::new(None),
-            }];
-            let mut status = 0u32;
-            // SAFETY: the buffer array is valid; whatever the decoder put in it is taken back
-            // out below so each reference is released exactly once.
-            let result = unsafe { self.transform.ProcessOutput(0, &mut buffers, &mut status) };
-            let sample = unsafe { ManuallyDrop::take(&mut buffers[0].pSample) };
-            drop(unsafe { ManuallyDrop::take(&mut buffers[0].pEvents) });
-            match result {
-                Ok(()) => {
-                    if let Some(sample) = sample {
-                        picture(self.picture(sample)?);
-                    }
-                }
-                Err(error) if error.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(()),
-                Err(error) if error.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
-                    self.choose_output()?
-                }
-                Err(error) => return Err(error).context("decoder failed on a frame"),
-            }
-        }
-    }
-
-    fn picture(&mut self, sample: IMFSample) -> Result<Picture> {
-        let format = match self.format {
-            Some(format) => format,
-            None => {
-                self.choose_output()?;
-                self.format
-                    .context("decoder produced a picture before its format")?
-            }
-        };
-        // SAFETY: COM calls on the live sample; GetResource writes one interface pointer of the
-        // requested type, which `from_raw` takes ownership of.
+        let ffmpeg = self.ffmpeg;
+        // SAFETY: the packet borrows `data` only for the send, which copies it since the packet
+        // owns no buffer; the context and packet are live.
         unsafe {
-            let buffer: IMFDXGIBuffer = sample
-                .GetBufferByIndex(0)?
-                .cast()
-                .context("decoder output is not on the GPU")?;
-            let mut raw = std::ptr::null_mut();
-            buffer.GetResource(&ID3D11Texture2D::IID, &mut raw)?;
-            let texture = ID3D11Texture2D::from_raw(raw);
-            let index = buffer.GetSubresourceIndex()?;
-            Ok(Picture {
-                texture,
-                index,
-                format,
-                _sample: sample,
-            })
-        }
-    }
-}
-
-fn make_sample(data: &[u8], time_us: u64, keyframe: bool) -> Result<IMFSample> {
-    let length = u32::try_from(data.len()).context("frame larger than 4 GiB")?;
-    // SAFETY: Lock returns a writable pointer to at least `length` bytes until Unlock.
-    unsafe {
-        let buffer = MFCreateMemoryBuffer(length)?;
-        let mut bytes = std::ptr::null_mut();
-        buffer.Lock(&mut bytes, None, None)?;
-        std::ptr::copy_nonoverlapping(data.as_ptr(), bytes, data.len());
-        buffer.Unlock()?;
-        buffer.SetCurrentLength(length)?;
-        let sample = MFCreateSample()?;
-        sample.AddBuffer(&buffer)?;
-        // Media Foundation counts time in 100 ns units.
-        sample.SetSampleTime(time_us.saturating_mul(10) as i64)?;
-        if keyframe {
-            sample.SetUINT32(&MFSampleExtension_CleanPoint, 1)?;
-        }
-        Ok(sample)
-    }
-}
-
-fn read_format(media_type: &IMFMediaType) -> Result<OutputFormat> {
-    // SAFETY: COM calls on a live media type; the blob is read into a struct of its exact size.
-    unsafe {
-        let size = media_type
-            .GetUINT64(&MF_MT_FRAME_SIZE)
-            .context("decoder output has no size")?;
-        let (width, height) = ((size >> 32) as i32, size as u32 as i32);
-        let mut visible = RECT {
-            left: 0,
-            top: 0,
-            right: width,
-            bottom: height,
-        };
-        let mut area = MFVideoArea::default();
-        let bytes = std::slice::from_raw_parts_mut(
-            (&mut area as *mut MFVideoArea).cast::<u8>(),
-            std::mem::size_of::<MFVideoArea>(),
-        );
-        if media_type
-            .GetBlob(&MF_MT_MINIMUM_DISPLAY_APERTURE, bytes, None)
-            .is_ok()
-            && area.Area.cx > 0
-            && area.Area.cy > 0
-        {
-            let (left, top) = (i32::from(area.OffsetX.value), i32::from(area.OffsetY.value));
-            visible = RECT {
-                left,
-                top,
-                right: left + area.Area.cx,
-                bottom: top + area.Area.cy,
+            (*self.packet).data = data.as_ptr().cast_mut();
+            (*self.packet).size = c_int::try_from(data.len()).context("frame larger than 2 GiB")?;
+            (*self.packet).flags = if keyframe {
+                ffmpeg::AV_PKT_FLAG_KEY as c_int
+            } else {
+                0
             };
+            let mut status = (ffmpeg.avcodec.avcodec_send_packet)(self.context, self.packet);
+            if status == ffmpeg::AGAIN {
+                self.receive(picture)?;
+                status = (ffmpeg.avcodec.avcodec_send_packet)(self.context, self.packet);
+            }
+            (*self.packet).data = ptr::null_mut();
+            (*self.packet).size = 0;
+            if status < 0 {
+                bail!(
+                    "the decoder refused a frame: {}",
+                    ffmpeg::error_text(status)
+                );
+            }
         }
-        let full_range = media_type.GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE).ok()
-            == Some(MFNominalRange_0_255.0 as u32);
-        let bt601 = media_type.GetUINT32(&MF_MT_YUV_MATRIX).ok()
-            == Some(MFVideoTransferMatrix_BT601.0 as u32);
-        Ok(OutputFormat {
-            visible,
-            full_range,
-            bt601,
+        self.receive(picture)
+    }
+
+    fn receive(&mut self, picture: &mut dyn FnMut(Picture)) -> Result<()> {
+        let ffmpeg = self.ffmpeg;
+        loop {
+            // SAFETY: the context is live; each frame is owned by a `Frame` from allocation.
+            let frame = Frame {
+                ffmpeg,
+                frame: unsafe { (ffmpeg.avutil.av_frame_alloc)() },
+            };
+            if frame.frame.is_null() {
+                bail!("FFmpeg could not allocate a frame");
+            }
+            let status =
+                unsafe { (ffmpeg.avcodec.avcodec_receive_frame)(self.context, frame.frame) };
+            match status {
+                0 => picture(picture_from(frame)?),
+                ffmpeg::AGAIN | ffmpeg::END_OF_FILE => return Ok(()),
+                status => bail!(
+                    "the decoder failed on a frame: {}",
+                    ffmpeg::error_text(status)
+                ),
+            }
+        }
+    }
+}
+
+fn picture_from(frame: Frame) -> Result<Picture> {
+    // SAFETY: a D3D11 frame holds its texture array in data[0] and the slice in data[1]; the
+    // texture is borrowed from the frame and AddRef'd by the clone.
+    unsafe {
+        let raw = &*frame.frame;
+        if raw.format != AVPixelFormat::AV_PIX_FMT_D3D11.0 {
+            bail!("the decoder produced a picture outside the GPU");
+        }
+        let texture = ID3D11Texture2D::from_raw_borrowed(&raw.data[0].cast())
+            .context("the decoder produced no texture")?
+            .clone();
+        let index = u32::try_from(raw.data[1] as usize).context("bad texture slice")?;
+        // FFmpeg takes right and bottom cropping off a hardware frame's size but leaves left and
+        // top as offsets.
+        let format = OutputFormat {
+            visible: RECT {
+                left: i32::try_from(raw.crop_left).unwrap_or(0),
+                top: i32::try_from(raw.crop_top).unwrap_or(0),
+                right: raw.width,
+                bottom: raw.height,
+            },
+            full_range: raw.color_range == ffmpeg::AVColorRange::AVCOL_RANGE_JPEG,
+            bt601: matches!(
+                raw.colorspace,
+                ffmpeg::AVColorSpace::AVCOL_SPC_BT470BG | ffmpeg::AVColorSpace::AVCOL_SPC_SMPTE170M
+            ),
+        };
+        Ok(Picture {
+            texture,
+            index,
+            format,
+            _frame: frame,
         })
+    }
+}
+
+impl Drop for Decoder {
+    fn drop(&mut self) {
+        // SAFETY: both were allocated by FFmpeg in `new` and are freed once.
+        unsafe {
+            (self.ffmpeg.avcodec.av_packet_free)(&mut self.packet);
+            (self.ffmpeg.avcodec.avcodec_free_context)(&mut self.context);
+        }
     }
 }

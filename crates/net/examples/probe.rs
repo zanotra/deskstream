@@ -1,7 +1,7 @@
 //! A headless client for checking a host by hand: pair with it, then record what it streams.
 //!
 //!     cargo run -p macstream-net --example probe -- --dir <dir> pair <address> <pin>
-//!     cargo run -p macstream-net --example probe -- --dir <dir> record <address> <frames> <out> [--h264] [--sound <wav>]
+//!     cargo run -p macstream-net --example probe -- --dir <dir> record <address> <frames> <out> [--format <id>] [--sound <wav>]
 //!
 //! The identity and known hosts live in `--dir`, so the probe never touches a real client's data.
 //! `record` writes the Annex B stream as received, ready for ffprobe or a decoder test. With
@@ -19,9 +19,9 @@ use macstream_net::client::{self, SessionOptions};
 use macstream_net::identity::Identity;
 use macstream_net::store::KnownHosts;
 use macstream_proto::audio::ClientAudio;
-use macstream_proto::control::Codec;
+use macstream_proto::control::VideoFormat;
 
-const USAGE: &str = "usage: probe --dir <dir> pair <address> <pin>\n       probe --dir <dir> record <address> <frames> <out> [--h264] [--sound <wav>]";
+const USAGE: &str = "usage: probe --dir <dir> pair <address> <pin>\n       probe --dir <dir> record <address> <frames> <out> [--format <id>] [--sound <wav>]";
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -35,7 +35,10 @@ async fn main() -> ExitCode {
 }
 
 async fn run(mut args: Vec<String>) -> Result<(), String> {
-    let h264 = take_flag(&mut args, "--h264");
+    let formats = match take_option(&mut args, "--format") {
+        Some(id) => vec![id.parse::<VideoFormat>()?],
+        None => VideoFormat::ALL.to_vec(),
+    };
     let sound = take_option(&mut args, "--sound").map(PathBuf::from);
     let dir = take_option(&mut args, "--dir").ok_or(USAGE)?;
     let dir = PathBuf::from(dir);
@@ -57,16 +60,18 @@ async fn run(mut args: Vec<String>) -> Result<(), String> {
                 .find(address)
                 .map_err(|error| error.to_string())?
                 .clone();
-            record(&identity, &host, frames, &PathBuf::from(out), h264, sound).await
+            record(
+                &identity,
+                &host,
+                frames,
+                &PathBuf::from(out),
+                formats,
+                sound,
+            )
+            .await
         }
         _ => Err(USAGE.to_owned()),
     }
-}
-
-fn take_flag(args: &mut Vec<String>, flag: &str) -> bool {
-    let before = args.len();
-    args.retain(|arg| arg != flag);
-    args.len() != before
 }
 
 fn take_option(args: &mut Vec<String>, name: &str) -> Option<String> {
@@ -81,15 +86,11 @@ async fn record(
     host: &macstream_net::store::KnownHost,
     count: usize,
     out: &PathBuf,
-    h264: bool,
+    formats: Vec<VideoFormat>,
     sound: Option<PathBuf>,
 ) -> Result<(), String> {
     let options = SessionOptions {
-        decoders: if h264 {
-            vec![Codec::H264]
-        } else {
-            vec![Codec::Hevc, Codec::H264]
-        },
+        formats,
         max_width: 3840,
         max_height: 2160,
         max_fps: 120,
@@ -97,6 +98,8 @@ async fn record(
             sound: sound.is_some(),
             microphone: false,
         },
+        // Saves frames rather than decoding them.
+        max_frame_bytes: None,
     };
     let started = Instant::now();
     let (session, incoming) = client::connect(identity, host)
@@ -116,7 +119,7 @@ async fn record(
     println!(
         "session with {}: {} {}x{} at {} fps",
         session.host_name,
-        stream.codec.name(),
+        stream.format.name(),
         stream.width,
         stream.height,
         stream.fps

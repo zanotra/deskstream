@@ -26,16 +26,14 @@ use super::cf::{SendBox, sample_attachment};
 use super::encoder::Encoder;
 use super::sound::SoundEncoder;
 
-/// NV12 with video-range luma, the format VideoToolbox encodes without converting.
-const PIXEL_FORMAT_420V: u32 = u32::from_be_bytes(*b"420v");
 const START_TIMEOUT: Duration = Duration::from_secs(5);
 const STOP_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub struct OutputIvars {
     encoder: Arc<Encoder>,
     sink: FrameSink,
-    /// Only its own serial queue calls it; the mutex makes that visible to the type system.
-    sound: Option<Mutex<SoundEncoder>>,
+    /// Only its own serial queue calls it while the capture runs; a restart hands it to the next.
+    sound: Option<Arc<Mutex<SoundEncoder>>>,
 }
 
 define_class!(
@@ -88,11 +86,15 @@ define_class!(
 );
 
 impl CaptureOutput {
-    fn new(encoder: Arc<Encoder>, sink: FrameSink, sound: Option<SoundEncoder>) -> Retained<Self> {
+    fn new(
+        encoder: Arc<Encoder>,
+        sink: FrameSink,
+        sound: Option<Arc<Mutex<SoundEncoder>>>,
+    ) -> Retained<Self> {
         let this = Self::alloc().set_ivars(OutputIvars {
             encoder,
             sink,
-            sound: sound.map(Mutex::new),
+            sound,
         });
         // SAFETY: plain NSObject initialisation.
         unsafe { msg_send![super(this), init] }
@@ -174,10 +176,12 @@ pub struct Format {
     pub width: u32,
     pub height: u32,
     pub fps: u32,
+    /// The pixels' layout as a Core Video four-character code.
+    pub pixel_format: u32,
     /// Draw the pointer into the video, for when the client cannot draw it itself.
     pub shows_cursor: bool,
     /// Where the Mac's sound goes, when the client takes it.
-    pub sound: Option<SoundEncoder>,
+    pub sound: Option<Arc<Mutex<SoundEncoder>>>,
 }
 
 /// Starts capturing `display` into `encoder`, telling `sink` if the capture stops on its own.
@@ -191,6 +195,7 @@ pub fn start(
         width,
         height,
         fps,
+        pixel_format,
         shows_cursor,
         sound,
     } = format;
@@ -213,7 +218,9 @@ pub fn start(
         let config = SCStreamConfiguration::new();
         config.setWidth(width as usize);
         config.setHeight(height as usize);
-        config.setPixelFormat(PIXEL_FORMAT_420V);
+        config.setPixelFormat(pixel_format);
+        // Left in the display's own colour space: converting it to sRGB here cost about 1.9 ms a
+        // frame at 2560x1440.
         config.setMinimumFrameInterval(CMTime::new(1, fps.max(1) as i32));
         // Few buffers: a frame waiting in a queue is latency.
         config.setQueueDepth(3);
@@ -274,10 +281,11 @@ pub fn start(
             START_TIMEOUT,
         )
         .map_err(|error| format!("could not start capturing the display: {error}"))?;
+        let pixel_format = String::from_utf8_lossy(&pixel_format.to_be_bytes()).into_owned();
         let captures_sound = sound_queue.is_some();
         info!(
             width,
-            height, fps, shows_cursor, captures_sound, "capture started"
+            height, fps, pixel_format, shows_cursor, captures_sound, "capture started"
         );
         Ok(Capture {
             stream,

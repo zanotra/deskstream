@@ -4,6 +4,8 @@
 pub mod annexb;
 pub mod cli;
 pub mod data;
+pub mod decoding;
+pub mod fidelity;
 pub mod geometry;
 pub mod held;
 pub mod keymap;
@@ -17,7 +19,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use macstream_net::store::{KnownHost, LookupError};
-use macstream_proto::control::StreamInfo;
+use macstream_proto::control::{StreamInfo, VideoFormat};
 
 use crate::cli::{Cli, Command};
 use crate::data::Data;
@@ -29,6 +31,10 @@ pub struct View {
     pub stats: bool,
     /// End the session after this long, as a benchmark does.
     pub close_after: Option<Duration>,
+    /// Ask for this format only, instead of every one this PC can show.
+    pub format: Option<VideoFormat>,
+    /// Report this frame limit instead of the decoder's.
+    pub max_frame_bytes: Option<u32>,
 }
 
 pub struct Ended {
@@ -77,7 +83,11 @@ pub fn run(cli: Cli) -> Result<()> {
             );
             Ok(())
         }
-        Command::Connect { host, stats } => {
+        Command::Connect {
+            host,
+            stats,
+            format,
+        } => {
             let known = known_host(&data, &host)?;
             let ended = session(
                 &data,
@@ -85,6 +95,8 @@ pub fn run(cli: Cli) -> Result<()> {
                 View {
                     stats,
                     close_after: None,
+                    format,
+                    max_frame_bytes: None,
                 },
             )?;
             if let Some(summary) = &ended.summary {
@@ -99,6 +111,8 @@ pub fn run(cli: Cli) -> Result<()> {
             host,
             seconds,
             json,
+            format,
+            max_frame_bytes,
         } => {
             let known = known_host(&data, &host)?;
             let ended = session(
@@ -107,6 +121,8 @@ pub fn run(cli: Cli) -> Result<()> {
                 View {
                     stats: false,
                     close_after: Some(Duration::from_secs(seconds.into())),
+                    format,
+                    max_frame_bytes,
                 },
             )?;
             let summary = ended
@@ -126,13 +142,17 @@ pub fn run(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
-        Command::DecodeTest { file, codec, size } => {
+        Command::DecodeTest {
+            file,
+            codec,
+            reference,
+        } => {
             let codec = match codec {
                 Some(codec) => codec.into(),
                 None => cli::codec_from_extension(&file)
                     .with_context(|| format!("say the codec of {} with --codec", file.display()))?,
             };
-            decode_test(&file, codec, (size.width, size.height))
+            decode_test(&file, codec, reference.as_deref())
         }
     }
 }
@@ -196,18 +216,18 @@ pub fn session(_data: &Data, _host: KnownHost, _view: View) -> Result<Ended> {
 
 #[cfg(windows)]
 fn decode_test(
-    file: &std::path::Path,
+    file: &Path,
     codec: macstream_proto::control::Codec,
-    size: (u32, u32),
+    reference: Option<&Path>,
 ) -> Result<()> {
-    win::decode_test(file, codec, size)
+    win::decode_test(file, codec, reference)
 }
 
 #[cfg(not(windows))]
 fn decode_test(
-    _file: &std::path::Path,
+    _file: &Path,
     _codec: macstream_proto::control::Codec,
-    _size: (u32, u32),
+    _reference: Option<&Path>,
 ) -> Result<()> {
     anyhow::bail!("decoding runs on Windows")
 }

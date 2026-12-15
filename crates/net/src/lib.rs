@@ -6,6 +6,7 @@ mod audio;
 mod clock;
 mod cursor;
 mod error;
+mod fit;
 mod frames;
 mod framing;
 mod names;

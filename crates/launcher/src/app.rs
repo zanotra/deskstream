@@ -408,6 +408,8 @@ impl App {
         let view = View {
             stats: self.remembered.show_stats,
             close_after: None,
+            format: None,
+            max_frame_bytes: None,
         };
         let started = std::thread::Builder::new()
             .name("macstream-session".into())

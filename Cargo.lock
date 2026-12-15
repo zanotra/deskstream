@@ -3315,6 +3315,7 @@ dependencies = [
  "cpal",
  "directories",
  "hdrhistogram",
+ "libloading",
  "macstream-audio",
  "macstream-net",
  "macstream-proto",

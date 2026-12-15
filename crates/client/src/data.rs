@@ -8,6 +8,8 @@ use macstream_net::identity::Identity;
 use macstream_net::store::{self, KnownHosts};
 use serde::{Deserialize, Serialize};
 
+use crate::decoding::Decoding;
+
 #[derive(Clone)]
 pub struct Data {
     dir: PathBuf,
@@ -47,9 +49,19 @@ impl Data {
     pub fn set_audio(&self, settings: &AudioSettings) -> Result<()> {
         Ok(store::save(&self.dir.join(AUDIO_FILE), settings)?)
     }
+
+    /// What the GPU decoded when last measured.
+    pub fn decoding(&self) -> Result<Decoding> {
+        Ok(store::load(&self.dir.join(DECODING_FILE))?)
+    }
+
+    pub fn set_decoding(&self, decoding: &Decoding) -> Result<()> {
+        Ok(store::save(&self.dir.join(DECODING_FILE), decoding)?)
+    }
 }
 
 const AUDIO_FILE: &str = "audio.json";
+const DECODING_FILE: &str = "decoding.json";
 
 /// What sessions do with sound. A session reads it as it starts; muting during a session changes
 /// only that session.
@@ -91,5 +103,20 @@ mod tests {
             reopened.audio().is_err(),
             "a damaged file is an error, not silent defaults"
         );
+    }
+
+    #[test]
+    fn decoding_survives_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = Data::open(Some(dir.path().join("data"))).unwrap();
+        assert_eq!(data.decoding().unwrap(), Decoding::default());
+        let decoding = Decoding {
+            gpu: "10de:2684 driver 1".into(),
+            screen: (2560, 1440),
+            formats: vec![(macstream_proto::control::VideoFormat::HevcMain, Some(6_000))],
+        };
+        data.set_decoding(&decoding).unwrap();
+        let reopened = Data::open(Some(dir.path().join("data"))).unwrap();
+        assert_eq!(reopened.decoding().unwrap(), decoding);
     }
 }

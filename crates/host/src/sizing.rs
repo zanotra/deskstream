@@ -1,5 +1,7 @@
 //! How big, how fast and at what bitrate to stream, from the display and what the client asked for.
 
+use macstream_proto::control::VideoFormat;
+
 /// Frame rates above this gain little on a desktop and cost encoder time.
 pub const MAX_FPS: u32 = 120;
 
@@ -34,14 +36,20 @@ pub fn frame_rate(display_hz: f64, client_max: u32) -> u32 {
     display.min(client_max.max(1)).min(MAX_FPS)
 }
 
-/// Average bitrate in bits per second: 0.1 bits per pixel per frame for HEVC, 40% more for
-/// H.264, clamped to 8..=150 Mbps. Desktop content is sharp text and flat colour that must stay
-/// crisp at low latency, which needs more than film-like content: 2560x1440 at 60 fps in HEVC
-/// gets 22 Mbps, 4K at 60 fps gets 50 Mbps.
-pub fn bitrate(size: (u32, u32), fps: u32, hevc: bool) -> u32 {
+/// Average bitrate in bits per second, clamped to 8..=200 Mbps: 0.1 bits per pixel per frame for
+/// HEVC 4:2:0, 40% more for H.264, and half as much again for 4:4:4, which carries twice the
+/// colour samples. Desktop content is sharp text and flat colour that must stay crisp at low
+/// latency, which needs more than film-like content: 2560x1440 at 60 fps gets 22 Mbps in 4:2:0
+/// and 33 Mbps in 4:4:4, the Mac's native 5K at 60 fps 133 Mbps in 4:4:4. The ceiling keeps a
+/// frame's time on a gigabit LAN near 3 ms at 60 fps.
+pub fn bitrate(size: (u32, u32), fps: u32, format: VideoFormat) -> u32 {
     let pixels_per_second = f64::from(size.0) * f64::from(size.1) * f64::from(fps);
-    let bits_per_pixel = if hevc { 0.1 } else { 0.14 };
-    (pixels_per_second * bits_per_pixel).clamp(8e6, 150e6) as u32
+    let bits_per_pixel = match format {
+        VideoFormat::H264 => 0.14,
+        VideoFormat::HevcMain => 0.1,
+        VideoFormat::HevcMain444 | VideoFormat::HevcMain444_10 => 0.15,
+    };
+    (pixels_per_second * bits_per_pixel).clamp(8e6, 200e6) as u32
 }
 
 #[cfg(test)]
@@ -72,10 +80,13 @@ mod tests {
     }
 
     #[test]
-    fn bitrate_follows_pixels_and_codec() {
-        assert_eq!(bitrate((2560, 1440), 60, true), 22_118_400);
-        assert!(bitrate((2560, 1440), 60, false) > bitrate((2560, 1440), 60, true));
-        assert_eq!(bitrate((640, 360), 30, true), 8_000_000);
-        assert_eq!(bitrate((7680, 4320), 120, true), 150_000_000);
+    fn bitrate_follows_pixels_and_format() {
+        use VideoFormat::*;
+        assert_eq!(bitrate((2560, 1440), 60, HevcMain), 22_118_400);
+        assert!(bitrate((2560, 1440), 60, H264) > bitrate((2560, 1440), 60, HevcMain));
+        assert_eq!(bitrate((2560, 1440), 60, HevcMain444_10), 33_177_600);
+        assert_eq!(bitrate((5120, 2880), 60, HevcMain444_10), 132_710_400);
+        assert_eq!(bitrate((640, 360), 30, HevcMain), 8_000_000);
+        assert_eq!(bitrate((7680, 4320), 120, HevcMain444_10), 200_000_000);
     }
 }

@@ -32,10 +32,15 @@ Download the `macstream-windows` artifact from the latest CI run, or cross-build
 tools/cross.sh windows build --release -p macstream-client -p macstream-launcher
 ```
 
-It holds two single files with no installer:
+Keep its files together in one folder; there is no installer:
 
 - `macstream-launcher.exe`, the app: a tray icon and a small window listing your Macs.
 - `macstream.exe`, the same sessions from a terminal, for scripts and benchmarks.
+- `avcodec-63.dll` and `avutil-61.dll`, FFmpeg's video decoders, which both load from their own
+  folder, and `FFmpeg-COPYING.LGPLv2.1.txt`, their license.
+
+The cross build puts them all in `target/x86_64-pc-windows-msvc/release/`. It builds FFmpeg from
+source the first time, which takes a few minutes.
 
 ## Pair and connect
 
@@ -98,6 +103,10 @@ the session, closes it after the time given, and prints and saves the report: th
 from the PC presenting a frame to its display showing it, the display's refresh rate, and how long
 each step of connecting took.
 
+Sessions use the sharpest video format both machines support: HEVC 4:4:4 10-bit when they can,
+else HEVC or H.264 at 4:2:0. `--format hevc-444-10`, `hevc-444`, `hevc` or `h264` on `connect` or
+`bench` asks for one format only, to compare them.
+
 ## Manage pairings
 
 On the Mac, `macstream-host status` lists paired PCs and the current session, and
@@ -110,6 +119,15 @@ The host listens on UDP 7420. To use another port, start it with
 Allow the port through any firewall between the two machines.
 
 ## Licenses
+
+The Windows client decodes video with [FFmpeg](https://ffmpeg.org) 9.1, licensed under the GNU
+Lesser General Public License, version 2.1 or later, whose text ships beside the client as
+`FFmpeg-COPYING.LGPLv2.1.txt`. It is built from the unmodified 9.1 release (see
+`tools/toolchain.env` for its address and checksum) with one patch, `tools/ffmpeg/*.patch`, which
+adds HEVC 4:4:4 hardware decoding, by `tools/build-ffmpeg.sh`; that script and the patch are the
+complete corresponding source beside FFmpeg's own. The client loads FFmpeg's DLLs at run time,
+so you can rebuild them, or build them with other options, and replace them, as long as they
+keep the same major versions.
 
 The launcher's window is built with [Slint](https://slint.dev) under its royalty-free license,
 which asks for this badge where the app is downloaded. It embeds the Inter and JetBrains Mono

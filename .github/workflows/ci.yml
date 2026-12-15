@@ -65,11 +65,14 @@ jobs:
           - platform: macos
             target: aarch64-apple-darwin
             packages: -p macstream-host
-            binaries: macstream-host
+            files: macstream-host
           - platform: windows
             target: x86_64-pc-windows-msvc
             packages: -p macstream-client -p macstream-launcher
-            binaries: macstream.exe macstream-launcher.exe
+            # FFmpeg's DLLs and license go beside the client, which loads them from its folder.
+            files: >-
+              macstream.exe macstream-launcher.exe avcodec-63.dll avutil-61.dll
+              FFmpeg-COPYING.LGPLv2.1.txt
     env:
       CARGO_TERM_COLOR: always
     steps:
@@ -99,8 +102,8 @@ jobs:
       - name: Gather the binaries
         run: |
           mkdir -p dist
-          for binary in ${{ matrix.binaries }}; do
-            cp "target/${{ matrix.target }}/release/$binary" dist/
+          for file in ${{ matrix.files }}; do
+            cp "target/${{ matrix.target }}/release/$file" dist/
           done
       - name: Keep the binaries
         uses: actions/upload-artifact@v7

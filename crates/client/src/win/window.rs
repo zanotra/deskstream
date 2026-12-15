@@ -110,7 +110,8 @@ pub fn run(
     feed: Feed,
     view: View,
 ) -> Result<Ended> {
-    let shared = Arc::new(Shared::new((feed.stream.width, feed.stream.height)));
+    let stream = *feed.stream.borrow();
+    let shared = Arc::new(Shared::new((stream.width, stream.height)));
     let sound = feed.sound.clone();
     if view.stats {
         shared.toggle_stats();

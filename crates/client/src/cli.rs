@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use macstream_proto::control::Codec;
+use macstream_proto::control::{Codec, VideoFormat};
 
 /// Remote desktop to a Mac running macstream Host.
 #[derive(Debug, Parser)]
@@ -32,6 +32,8 @@ pub enum Command {
         /// Start with the stats overlay showing; Ctrl+Alt+Shift+S toggles it.
         #[arg(long)]
         stats: bool,
+        #[arg(long, value_name = "FORMAT", help = FORMAT_HELP)]
+        format: Option<VideoFormat>,
     },
     /// Stream from a paired host for a while, then report where each frame's time went. Keep
     /// the same thing moving on the Mac between runs, such as a video playing full screen, so
@@ -44,6 +46,12 @@ pub enum Command {
         /// Also write the report as JSON here.
         #[arg(long, value_name = "FILE")]
         json: Option<PathBuf>,
+        #[arg(long, value_name = "FORMAT", help = FORMAT_HELP)]
+        format: Option<VideoFormat>,
+        /// Tell the host the decoder takes frames of at most this many bytes, instead of what
+        /// the GPU says, to try how the host handles frames too large.
+        #[arg(long, value_name = "BYTES", hide = true)]
+        max_frame_bytes: Option<u32>,
     },
     /// List paired hosts.
     Hosts,
@@ -57,11 +65,15 @@ pub enum Command {
         /// The file's codec; guessed from its extension when left out.
         #[arg(long)]
         codec: Option<CodecArg>,
-        /// The picture size the stream announces, as WIDTHxHEIGHT.
-        #[arg(long, default_value = "1920x1080")]
-        size: Size,
+        /// The source pictures, raw RGBA at the stream's size one after another, to measure how
+        /// closely the decoded pictures match them after conversion to RGB.
+        #[arg(long, value_name = "FILE")]
+        reference: Option<PathBuf>,
     },
 }
+
+const FORMAT_HELP: &str = "Ask for this video format only, instead of the best both machines can do: hevc-444-10, \
+     hevc-444, hevc or h264";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum OnOff {
@@ -115,6 +127,8 @@ pub fn codec_from_extension(file: &std::path::Path) -> Option<Codec> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
 
     #[test]
@@ -126,7 +140,21 @@ mod tests {
         assert!(Cli::try_parse_from(["macstream", "pair", "10.0.0.5"]).is_err());
         let cli = Cli::parse_from(["macstream", "--data-dir", "x", "connect", "Studio"]);
         assert_eq!(cli.data_dir, Some(PathBuf::from("x")));
-        assert!(matches!(cli.command, Command::Connect { host, stats: false } if host == "Studio"));
+        assert!(matches!(
+            cli.command,
+            Command::Connect { host, stats: false, format: None } if host == "Studio"
+        ));
+        let cli = Cli::parse_from(["macstream", "bench", "Studio", "--format", "hevc-444"]);
+        assert!(matches!(
+            cli.command,
+            Command::Bench {
+                format: Some(VideoFormat::HevcMain444),
+                ..
+            }
+        ));
+        assert!(
+            Cli::try_parse_from(["macstream", "connect", "Studio", "--format", "av1"]).is_err()
+        );
         let cli = Cli::parse_from(["macstream", "decode-test", "a.bin", "--codec", "h264"]);
         assert!(matches!(
             cli.command,
@@ -135,18 +163,22 @@ mod tests {
                 ..
             }
         ));
-        let cli = Cli::parse_from(["macstream", "decode-test", "a.bin", "--size", "2560x1440"]);
+        let cli = Cli::parse_from(["macstream", "decode-test", "a.bin", "--reference", "a.rgba"]);
         assert!(matches!(
             cli.command,
             Command::DecodeTest {
-                size: Size {
-                    width: 2560,
-                    height: 1440
-                },
+                reference: Some(path),
                 ..
-            }
+            } if path == Path::new("a.rgba")
         ));
-        assert!(Cli::try_parse_from(["macstream", "decode-test", "a", "--size", "0x5"]).is_err());
+        assert_eq!(
+            "2560x1440".parse(),
+            Ok(Size {
+                width: 2560,
+                height: 1440
+            })
+        );
+        assert!("0x5".parse::<Size>().is_err());
         let cli = Cli::parse_from(["macstream", "sound", "off"]);
         assert!(matches!(
             cli.command,

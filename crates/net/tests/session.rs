@@ -22,7 +22,9 @@ use macstream_net::{
 };
 use macstream_proto::CloseCode;
 use macstream_proto::audio::{ClientAudio, HostAudio};
-use macstream_proto::control::{Codec, CursorImage, Machine, PairRefusal, StreamInfo, Streaming};
+use macstream_proto::control::{
+    Codec, CursorImage, Machine, PairRefusal, StreamInfo, Streaming, VideoFormat,
+};
 use macstream_proto::input::{InputEvent, MouseButton};
 use tokio::sync::mpsc;
 
@@ -36,6 +38,15 @@ struct FakePlatform {
     audio: HostAudio,
     sounds: Mutex<Vec<AudioSink>>,
     microphone: Arc<Mutex<Vec<MicrophonePacket>>>,
+    /// What it can encode; every format when None.
+    encodes: Option<Vec<VideoFormat>>,
+    /// Starts this format whatever was asked, like a platform with a bug.
+    starts: Option<VideoFormat>,
+    /// How many bytes a keyframe takes in a format at a bitrate divisor; 8 like every other
+    /// frame when None.
+    keyframe_bytes: Option<fn(VideoFormat, u32) -> usize>,
+    /// Every restart asked for, in order.
+    restarts: Arc<Mutex<Vec<(VideoFormat, u32)>>>,
     /// Sessions running now, and whether a session ever started while another still ran.
     running: Arc<AtomicUsize>,
     overlapped: AtomicBool,
@@ -55,6 +66,10 @@ impl Default for FakePlatform {
             },
             sounds: Mutex::default(),
             microphone: Arc::default(),
+            encodes: None,
+            starts: None,
+            keyframe_bytes: None,
+            restarts: Arc::default(),
             running: Arc::default(),
             overlapped: AtomicBool::default(),
             sinks: Mutex::default(),
@@ -63,19 +78,67 @@ impl Default for FakePlatform {
     }
 }
 
-/// Stands in for a capture: a thread pushing numbered frames until the session drops.
+const FAKE_SIZE: (u32, u32) = (640, 360);
+
+/// Stands in for an encoder fed by a capture: a thread pushing numbered frames until stopped.
+struct FakeEncoder {
+    stop: Arc<AtomicBool>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+impl FakeEncoder {
+    fn start(
+        sink: FrameSink,
+        format: VideoFormat,
+        divisor: u32,
+        keyframe_bytes: Option<fn(VideoFormat, u32) -> usize>,
+    ) -> Self {
+        sink.begin_stream(FAKE_SIZE.0, FAKE_SIZE.1);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
+        let thread = std::thread::spawn(move || {
+            let mut index = 0u64;
+            while !stopped.load(Ordering::Acquire) && !sink.is_closed() {
+                let keyframe = sink.take_keyframe_request();
+                let mut data = index.to_le_bytes().to_vec();
+                if keyframe && let Some(bytes) = keyframe_bytes {
+                    data.resize(bytes(format, divisor), 0);
+                }
+                sink.push(EncodedFrame {
+                    codec: format.codec(),
+                    data: Bytes::from(data),
+                    keyframe,
+                    encode_us: 1_000,
+                    encoded_at: std::time::Instant::now(),
+                });
+                index += 1;
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        Self { stop, thread }
+    }
+
+    /// Stops it once every frame it made is in the sink.
+    fn finish(self) {
+        self.stop.store(true, Ordering::Release);
+        self.thread.join().unwrap();
+    }
+}
+
 struct FakeSession {
-    info: StreamInfo,
+    stream: Mutex<(StreamInfo, Option<FakeEncoder>)>,
+    sink: FrameSink,
+    keyframe_bytes: Option<fn(VideoFormat, u32) -> usize>,
+    restarts: Arc<Mutex<Vec<(VideoFormat, u32)>>>,
     audio: HostAudio,
     inputs: Arc<Mutex<Vec<InputEvent>>>,
     microphone: Arc<Mutex<Vec<MicrophonePacket>>>,
     running: Arc<AtomicUsize>,
-    stop: Arc<AtomicBool>,
 }
 
 impl PlatformSession for FakeSession {
     fn info(&self) -> StreamInfo {
-        self.info
+        self.stream.lock().unwrap().0
     }
 
     fn audio(&self) -> HostAudio {
@@ -89,11 +152,32 @@ impl PlatformSession for FakeSession {
     fn microphone(&self, packet: MicrophonePacket) {
         self.microphone.lock().unwrap().push(packet);
     }
+
+    fn restart(&self, format: VideoFormat, bitrate_divisor: u32) -> Result<StreamInfo, String> {
+        self.restarts
+            .lock()
+            .unwrap()
+            .push((format, bitrate_divisor));
+        let mut stream = self.stream.lock().unwrap();
+        if let Some(encoder) = stream.1.take() {
+            encoder.finish();
+        }
+        stream.0.format = format;
+        stream.1 = Some(FakeEncoder::start(
+            self.sink.clone(),
+            format,
+            bitrate_divisor,
+            self.keyframe_bytes,
+        ));
+        Ok(stream.0)
+    }
 }
 
 impl Drop for FakeSession {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
+        if let Some(encoder) = self.stream.get_mut().unwrap().1.take() {
+            encoder.stop.store(true, Ordering::Release);
+        }
         // A real capture takes a while to stop; this makes a session that starts too early
         // overlap with it.
         std::thread::sleep(Duration::from_millis(100));
@@ -103,6 +187,10 @@ impl Drop for FakeSession {
 }
 
 impl HostPlatform for FakePlatform {
+    fn formats(&self) -> Vec<VideoFormat> {
+        self.encodes.clone().unwrap_or(VideoFormat::ALL.to_vec())
+    }
+
     fn start_session(
         &self,
         request: &StreamRequest,
@@ -120,35 +208,24 @@ impl HostPlatform for FakePlatform {
         if self.running.fetch_add(1, Ordering::AcqRel) != 0 {
             self.overlapped.store(true, Ordering::Release);
         }
-        let stop = Arc::new(AtomicBool::new(false));
-        let stopped = Arc::clone(&stop);
-        std::thread::spawn(move || {
-            let mut index = 0u64;
-            while !stopped.load(Ordering::Acquire) && !sink.is_closed() {
-                let keyframe = sink.take_keyframe_request();
-                sink.push(EncodedFrame {
-                    data: Bytes::from(index.to_le_bytes().to_vec()),
-                    keyframe,
-                    encode_us: 1_000,
-                    encoded_at: std::time::Instant::now(),
-                });
-                index += 1;
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        });
+        let format = self.starts.unwrap_or(request.formats[0]);
+        let encoder = FakeEncoder::start(sink.clone(), format, 1, self.keyframe_bytes);
+        let info = StreamInfo {
+            format,
+            width: FAKE_SIZE.0,
+            height: FAKE_SIZE.1,
+            fps: 60,
+        };
         Ok(Box::new(FakeSession {
-            info: StreamInfo {
-                codec: request.decoders[0],
-                width: 640,
-                height: 360,
-                fps: 60,
-            },
+            stream: Mutex::new((info, Some(encoder))),
+            sink,
+            keyframe_bytes: self.keyframe_bytes,
+            restarts: Arc::clone(&self.restarts),
             // Claims everything it can, as a careless platform might; the host narrows it.
             audio: self.audio,
             inputs: Arc::clone(&self.inputs),
             microphone: Arc::clone(&self.microphone),
             running: Arc::clone(&self.running),
-            stop,
         }))
     }
 }
@@ -189,7 +266,7 @@ fn start_host(platform: FakePlatform) -> Fixture {
 
 fn options() -> SessionOptions {
     SessionOptions {
-        decoders: vec![Codec::Hevc, Codec::H264],
+        formats: VideoFormat::ALL.to_vec(),
         max_width: 2560,
         max_height: 1440,
         max_fps: 120,
@@ -197,6 +274,7 @@ fn options() -> SessionOptions {
             sound: true,
             microphone: true,
         },
+        max_frame_bytes: None,
     }
 }
 
@@ -359,7 +437,7 @@ async fn session_streams_frames_in_order_and_carries_input() {
     let (session, incoming) = open_session(&client, &known, options()).await.unwrap();
     let mut frames = incoming.frames;
     assert_eq!(session.host_name, "Test Mac");
-    assert_eq!(session.stream.borrow().codec, Codec::Hevc);
+    assert_eq!(session.stream.borrow().format, VideoFormat::HevcMain444_10);
     let request = fixture.platform.requests.lock().unwrap()[0].clone();
     assert_eq!(
         (request.max_width, request.max_height, request.max_fps),
@@ -467,6 +545,248 @@ async fn capture_failure_reaches_the_client() {
         "{error}"
     );
     no_session(&fixture).await;
+}
+
+/// Opens a session where the client decodes `client` and the host encodes `host`, and says what
+/// the host chose and what the platform was asked for.
+async fn negotiate(
+    client: &[VideoFormat],
+    host: &[VideoFormat],
+) -> (Result<VideoFormat, NetError>, Vec<StreamRequest>) {
+    let platform = FakePlatform {
+        encodes: Some(host.to_vec()),
+        ..FakePlatform::default()
+    };
+    let fixture = start_host(platform);
+    let (identity, known) = paired(&fixture).await;
+    let options = SessionOptions {
+        formats: client.to_vec(),
+        ..options()
+    };
+    let chosen = open_session(&identity, &known, options)
+        .await
+        .map(|(session, _incoming)| {
+            let format = session.stream.borrow().format;
+            session.close();
+            format
+        });
+    let requests = fixture.platform.requests.lock().unwrap().clone();
+    (chosen, requests)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_host_sends_the_clients_favourite_format_it_can_encode() {
+    use VideoFormat::*;
+    let (chosen, requests) = negotiate(&VideoFormat::ALL, &VideoFormat::ALL).await;
+    assert_eq!(chosen.unwrap(), HevcMain444_10, "full chroma when both can");
+    assert_eq!(requests[0].formats, VideoFormat::ALL);
+
+    let (chosen, requests) = negotiate(&VideoFormat::ALL, &[H264, HevcMain]).await;
+    assert_eq!(
+        chosen.unwrap(),
+        HevcMain,
+        "4:2:0 when the host has no 4:4:4"
+    );
+    assert_eq!(
+        requests[0].formats,
+        [HevcMain, H264],
+        "the platform is offered only what both support, in the client's order"
+    );
+
+    let (chosen, _) = negotiate(&[HevcMain, H264], &VideoFormat::ALL).await;
+    assert_eq!(
+        chosen.unwrap(),
+        HevcMain,
+        "4:2:0 when the client has no 4:4:4"
+    );
+
+    let (chosen, _) = negotiate(&[HevcMain444, HevcMain444_10], &VideoFormat::ALL).await;
+    assert_eq!(chosen.unwrap(), HevcMain444, "the client's order decides");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_common_format_refuses_the_session_before_capture() {
+    use VideoFormat::*;
+    let (chosen, requests) = negotiate(&[H264], &[HevcMain, HevcMain444]).await;
+    let error = chosen.unwrap_err();
+    assert!(
+        matches!(&error, NetError::SessionRefused(reason)
+            if reason == "the host encodes HEVC 4:2:0, HEVC 4:4:4 and the client decodes H.264 4:2:0"),
+        "{error}"
+    );
+    assert!(requests.is_empty(), "no capture starts");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_with_no_common_format_leaves_the_running_session_alone() {
+    let platform = FakePlatform {
+        encodes: Some(vec![VideoFormat::HevcMain]),
+        ..FakePlatform::default()
+    };
+    let fixture = start_host(platform);
+    let (client, known) = paired(&fixture).await;
+    let (running, mut incoming) = open_session(&client, &known, options()).await.unwrap();
+    next_frame(&mut incoming.frames).await;
+    let options = SessionOptions {
+        formats: vec![VideoFormat::H264],
+        ..options()
+    };
+    let error = open_session(&client, &known, options).await.err();
+    assert!(
+        matches!(error, Some(NetError::SessionRefused(_))),
+        "{error:?}"
+    );
+    next_frame(&mut incoming.frames).await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), running.closed())
+            .await
+            .is_err(),
+        "the running session was closed"
+    );
+    assert_eq!(fixture.platform.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_format_the_client_did_not_offer_is_never_sent() {
+    let platform = FakePlatform {
+        starts: Some(VideoFormat::HevcMain444_10),
+        ..FakePlatform::default()
+    };
+    let fixture = start_host(platform);
+    let (client, known) = paired(&fixture).await;
+    let options = SessionOptions {
+        formats: vec![VideoFormat::HevcMain],
+        ..options()
+    };
+    let error = open_session(&client, &known, options).await.err().unwrap();
+    assert!(
+        matches!(&error, NetError::SessionRefused(reason)
+            if reason == "the host started HEVC 4:4:4 10-bit, which was not asked for"),
+        "{error}"
+    );
+    tokio::time::timeout(WAIT, async {
+        while fixture.platform.running.load(Ordering::Acquire) != 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the capture it started stops");
+}
+
+/// A client whose decoder takes at most 16 000 bytes a frame at 2560x1440, which leaves 1 000 for
+/// the fake's 640x360 pictures.
+fn limited_options() -> SessionOptions {
+    SessionOptions {
+        max_frame_bytes: Some(16_000),
+        ..options()
+    }
+}
+
+/// Frames until a keyframe of this many bytes, checking that none is over the client's limit.
+async fn keyframe_of(frames: &mut Frames, bytes: usize) -> VideoFrame {
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let frame = next_frame(frames).await;
+            assert!(
+                frame.data.len() <= 1_000,
+                "{} bytes reached the client",
+                frame.data.len()
+            );
+            if frame.keyframe && frame.data.len() == bytes {
+                return frame;
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("a keyframe of {bytes} bytes in time"))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_keyframe_too_large_for_the_client_halves_the_bitrate() {
+    let platform = FakePlatform {
+        keyframe_bytes: Some(|_, divisor| if divisor == 1 { 1_500 } else { 900 }),
+        ..FakePlatform::default()
+    };
+    let fixture = start_host(platform);
+    let (client, known) = paired(&fixture).await;
+    let (session, incoming) = open_session(&client, &known, limited_options())
+        .await
+        .unwrap();
+    let mut frames = incoming.frames;
+    keyframe_of(&mut frames, 900).await;
+    assert_eq!(
+        *fixture.platform.restarts.lock().unwrap(),
+        [(VideoFormat::HevcMain444_10, 2)]
+    );
+    assert_eq!(session.stream.borrow().format, VideoFormat::HevcMain444_10);
+    session.input.request_keyframe();
+    keyframe_of(&mut frames, 900).await;
+    assert_eq!(fixture.platform.restarts.lock().unwrap().len(), 1);
+    session.close();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn keyframes_still_too_large_switch_full_chroma_to_4_2_0() {
+    let platform = FakePlatform {
+        keyframe_bytes: Some(|format, _| if format.full_chroma() { 1_500 } else { 600 }),
+        ..FakePlatform::default()
+    };
+    let fixture = start_host(platform);
+    let (client, known) = paired(&fixture).await;
+    let (mut session, incoming) = open_session(&client, &known, limited_options())
+        .await
+        .unwrap();
+    let mut frames = incoming.frames;
+    let first = keyframe_of(&mut frames, 600).await;
+    assert_eq!(first.codec, Codec::Hevc);
+    assert_eq!(
+        *fixture.platform.restarts.lock().unwrap(),
+        [(VideoFormat::HevcMain444_10, 2), (VideoFormat::HevcMain, 1)]
+    );
+    tokio::time::timeout(
+        WAIT,
+        session
+            .stream
+            .wait_for(|stream| stream.format == VideoFormat::HevcMain),
+    )
+    .await
+    .expect("the client hears of the new stream")
+    .unwrap();
+    assert!(next_frame(&mut frames).await.data.len() <= 1_000);
+    session.close();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn keyframes_too_large_at_every_setting_are_retried() {
+    // Every setting is tried and too large; the next keyframe, of a simpler picture, fits.
+    static KEYFRAMES: AtomicUsize = AtomicUsize::new(0);
+    let platform = FakePlatform {
+        keyframe_bytes: Some(|_, _| {
+            if KEYFRAMES.fetch_add(1, Ordering::AcqRel) < 5 {
+                1_500
+            } else {
+                600
+            }
+        }),
+        ..FakePlatform::default()
+    };
+    let fixture = start_host(platform);
+    let (client, known) = paired(&fixture).await;
+    let (session, incoming) = open_session(&client, &known, limited_options())
+        .await
+        .unwrap();
+    let mut frames = incoming.frames;
+    keyframe_of(&mut frames, 600).await;
+    assert_eq!(
+        *fixture.platform.restarts.lock().unwrap(),
+        [
+            (VideoFormat::HevcMain444_10, 2),
+            (VideoFormat::HevcMain, 1),
+            (VideoFormat::HevcMain, 2),
+            (VideoFormat::HevcMain, 4)
+        ]
+    );
+    session.close();
 }
 
 #[tokio::test(flavor = "multi_thread")]

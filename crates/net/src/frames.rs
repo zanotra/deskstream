@@ -16,6 +16,7 @@ use tokio::sync::{Notify, mpsc};
 /// every keyframe.
 #[derive(Clone, Debug)]
 pub struct EncodedFrame {
+    pub codec: Codec,
     pub data: Bytes,
     pub keyframe: bool,
     /// From the frame's presentation time to the encoder handing it over; negative when
@@ -37,6 +38,13 @@ struct SinkState {
     dropped: AtomicU32,
     /// The capture stopped for good; holds its signal until the session waits for it.
     stopped: Notify,
+    /// The client's decoder limit as bytes for a picture of so many pixels, and what that
+    /// leaves one frame of the picture size the encoder last reported, `usize::MAX` for none.
+    client_limit: Option<(u64, u64)>,
+    frame_limit: AtomicUsize,
+    /// The size of the last frame too large for the client, 0 once the session has seen it.
+    oversized: AtomicUsize,
+    oversized_signal: Notify,
 }
 
 /// Where the host's encoder delivers frames. Cheap to clone and safe to call from the encoder's
@@ -51,6 +59,15 @@ impl FrameSink {
     /// A sink holding up to `capacity` frames. Sessions use [`HOST_QUEUE`]; a larger one suits a
     /// test that collects a whole clip.
     pub fn new(capacity: usize) -> (Self, mpsc::Receiver<EncodedFrame>) {
+        Self::limited(capacity, None)
+    }
+
+    /// A sink that keeps frames from the client that its decoder would refuse: at most `bytes`
+    /// for a picture of `pixels`, and proportionally fewer for a smaller one.
+    pub(crate) fn limited(
+        capacity: usize,
+        client_limit: Option<(u32, u64)>,
+    ) -> (Self, mpsc::Receiver<EncodedFrame>) {
         let (tx, rx) = mpsc::channel(capacity);
         // A session starts broken: the client can only begin decoding at a keyframe.
         let state = Arc::new(SinkState {
@@ -58,13 +75,50 @@ impl FrameSink {
             keyframe_wanted: AtomicBool::new(true),
             dropped: AtomicU32::new(0),
             stopped: Notify::new(),
+            client_limit: client_limit.map(|(bytes, pixels)| (u64::from(bytes), pixels.max(1))),
+            frame_limit: AtomicUsize::new(usize::MAX),
+            oversized: AtomicUsize::new(0),
+            oversized_signal: Notify::new(),
         });
         (Self { tx, state }, rx)
     }
 
+    /// Starts a stream of `width` by `height` pictures, whose size decides how large a frame the
+    /// client's decoder takes. Call it before an encoder hands over its first frame, and again
+    /// before a replacement does: frames too large from before say nothing about the new one,
+    /// and its first frame is a keyframe.
+    pub fn begin_stream(&self, width: u32, height: u32) {
+        let limit = self
+            .state
+            .client_limit
+            .map_or(usize::MAX, |(bytes, pixels)| {
+                let share = bytes * u64::from(width) * u64::from(height) / pixels;
+                usize::try_from(share).unwrap_or(usize::MAX)
+            });
+        self.state.frame_limit.store(limit, Ordering::Release);
+        self.state.oversized.store(0, Ordering::Release);
+        self.request_keyframe();
+    }
+
+    /// The most bytes a frame may take for the client to decode it.
+    pub(crate) fn frame_limit(&self) -> usize {
+        self.state.frame_limit.load(Ordering::Acquire)
+    }
+
     /// Queues a frame, or drops it when the network has not taken the previous ones yet. A drop
-    /// asks the encoder for a keyframe and discards later frames until it arrives.
+    /// asks the encoder for a keyframe and discards later frames until it arrives. A frame too
+    /// large for the client's decoder is dropped too, but asks for nothing: another at the same
+    /// settings would be as large, so the session changes them first.
     pub fn push(&self, frame: EncodedFrame) {
+        if frame.data.len() > self.frame_limit() {
+            self.state.dropped.fetch_add(1, Ordering::Relaxed);
+            self.state.broken.store(true, Ordering::Release);
+            self.state
+                .oversized
+                .store(frame.data.len(), Ordering::Release);
+            self.state.oversized_signal.notify_one();
+            return;
+        }
         if frame.keyframe {
             self.state.broken.store(false, Ordering::Release);
         } else if self.state.broken.load(Ordering::Acquire) {
@@ -100,6 +154,17 @@ impl FrameSink {
 
     pub(crate) async fn stopped(&self) {
         self.state.stopped.notified().await;
+    }
+
+    /// Waits for a frame too large for the client and returns its size.
+    pub(crate) async fn oversized(&self) -> usize {
+        loop {
+            let bytes = self.state.oversized.swap(0, Ordering::AcqRel);
+            if bytes != 0 {
+                return bytes;
+            }
+            self.state.oversized_signal.notified().await;
+        }
     }
 
     /// Frames dropped so far, whether the network fell behind or the encoder failed them.
@@ -311,6 +376,7 @@ mod tests {
 
     fn encoded(keyframe: bool) -> EncodedFrame {
         EncodedFrame {
+            codec: Codec::Hevc,
             data: Bytes::new(),
             keyframe,
             encode_us: 0,

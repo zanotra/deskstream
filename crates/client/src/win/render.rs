@@ -11,7 +11,7 @@ use anyhow::{Context, Result};
 use macstream_net::client::InputSender;
 use macstream_net::{Frames, SessionClock, VideoFrame};
 use macstream_proto::control::StreamInfo;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 use tracing::{debug, warn};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
@@ -25,7 +25,6 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice, IDXGIDevice1,
     IDXGIFactory2, IDXGIFactory5, IDXGISwapChain1,
 };
-use windows::Win32::System::Com::COINIT_MULTITHREADED;
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows_core::{BOOL, Interface};
 
@@ -112,7 +111,8 @@ pub struct Feed {
     pub input: InputSender,
     pub clock: Arc<SessionClock>,
     pub video_bytes: Arc<AtomicU64>,
-    pub stream: StreamInfo,
+    /// The stream the host sends now, which it can change mid-session.
+    pub stream: watch::Receiver<StreamInfo>,
     /// The connect steps so far, which this thread completes.
     pub startup: Startup,
     pub sound: Option<Sound>,
@@ -166,9 +166,9 @@ fn render(
         startup: _,
         sound,
     } = feed;
-    super::start_media(COINIT_MULTITHREADED)?;
     let mut screen = Screen::new(&device, window)?;
-    let mut decoder = Decoder::new(&device.device, stream.codec, (stream.width, stream.height))?;
+    let codec = stream.borrow().format.codec();
+    let mut decoder = Decoder::new(&device.device, codec)?;
     let mut converter = Converter::new(&device.device, &device.context)?;
     stats.startup.renderer_ms = stats.startup.at(Instant::now());
     // Made when first shown, so it never delays the first picture.
@@ -213,7 +213,7 @@ fn render(
                     video_bytes.load(Ordering::Relaxed),
                 );
                 if frame.codec != decoder.codec {
-                    decoder = Decoder::new(&device.device, frame.codec, shared.video_size())?;
+                    decoder = Decoder::new(&device.device, frame.codec)?;
                     waiting_for_keyframe = true;
                 }
                 if waiting_for_keyframe && !frame.keyframe {
@@ -222,14 +222,9 @@ fn render(
                     continue;
                 }
                 let mut newest = None;
-                let decoded = decoder.decode(
-                    &frame.data,
-                    frame.timing.sent_us,
-                    frame.keyframe,
-                    &mut |picture| {
-                        newest = Some(picture);
-                    },
-                );
+                let decoded = decoder.decode(&frame.data, frame.keyframe, &mut |picture| {
+                    newest = Some(picture);
+                });
                 if let Err(error) = decoded {
                     warn!("{error:#}; waiting for a keyframe");
                     decoder.flush();
@@ -279,8 +274,12 @@ fn render(
         let stale = overlay_written
             .is_none_or(|written: u64| now >= written + OVERLAY_REFRESH.as_micros() as u64);
         if visible && stale {
+            let format = stream.borrow().format.name();
             let sound = sound.as_ref().map_or(SoundState::Off, Sound::state);
-            overlay_text = stats.overlay(now, clock.round_trip_us(), sound);
+            overlay_text = format!(
+                "{format}\n{}",
+                stats.overlay(now, clock.round_trip_us(), sound)
+            );
             overlay_written = Some(now);
         }
         if visible && overlay.is_none() {

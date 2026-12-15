@@ -2,7 +2,9 @@
 //! at a fixed rate, in a loop, with a 440 Hz tone as its sound, and prints the input it receives
 //! and how much microphone arrives.
 //!
-//! cargo run -p macstream-client --example fake_host -- <file> <width>x<height> [listen address]
+//! cargo run -p macstream-client --example fake_host -- <file> <width>x<height> [listen address] [format]
+//!
+//! The format, such as hevc-444-10, is what the file holds; HEVC 4:2:0 or H.264 when left out.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -22,14 +24,14 @@ use macstream_net::{
     AudioSink, CursorSink, EncodedAudio, EncodedFrame, FrameSink, MicrophonePacket, transport,
 };
 use macstream_proto::audio::HostAudio;
-use macstream_proto::control::{Codec, Machine, StreamInfo};
+use macstream_proto::control::{Codec, Machine, StreamInfo, VideoFormat};
 use macstream_proto::input::InputEvent;
 
 const FPS: u32 = 60;
 
 struct FilePlatform {
     units: Arc<Vec<(Bytes, bool)>>,
-    codec: Codec,
+    format: VideoFormat,
     size: (u32, u32),
 }
 
@@ -62,6 +64,10 @@ impl PlatformSession for FileSession {
             );
         }
     }
+
+    fn restart(&self, _: VideoFormat, _: u32) -> Result<StreamInfo, String> {
+        Err("a file cannot be encoded again".to_owned())
+    }
 }
 
 impl Drop for FileSession {
@@ -71,6 +77,10 @@ impl Drop for FileSession {
 }
 
 impl HostPlatform for FilePlatform {
+    fn formats(&self) -> Vec<VideoFormat> {
+        vec![self.format]
+    }
+
     fn start_session(
         &self,
         request: &StreamRequest,
@@ -79,13 +89,12 @@ impl HostPlatform for FilePlatform {
         _cursor: CursorSink,
         sound: AudioSink,
     ) -> Result<Box<dyn PlatformSession>, String> {
-        if !request.decoders.contains(&self.codec) {
-            return Err(format!("the client cannot decode {}", self.codec.name()));
-        }
         println!(
             "streaming to a client that shows up to {}x{} at {} fps",
             request.max_width, request.max_height, request.max_fps
         );
+        sink.begin_stream(self.size.0, self.size.1);
+        let codec = self.format.codec();
         let stop = Arc::new(AtomicBool::new(false));
         if request.audio.sound {
             play_tone(sound, Arc::clone(&stop))?;
@@ -105,6 +114,7 @@ impl HostPlatform for FilePlatform {
                 }
                 let (data, keyframe) = &units[index];
                 sink.push(EncodedFrame {
+                    codec,
                     data: data.clone(),
                     keyframe: *keyframe,
                     // A file takes no time to capture or encode.
@@ -120,7 +130,7 @@ impl HostPlatform for FilePlatform {
         });
         Ok(Box::new(FileSession {
             info: StreamInfo {
-                codec: self.codec,
+                format: self.format,
                 width: self.size.0,
                 height: self.size.1,
                 fps: FPS,
@@ -179,7 +189,7 @@ async fn main() -> Result<()> {
         )
         .init();
     let mut args = std::env::args().skip(1);
-    let usage = "usage: fake_host <file> <width>x<height> [listen address]";
+    let usage = "usage: fake_host <file> <width>x<height> [listen address] [format]";
     let file = PathBuf::from(args.next().context(usage)?);
     let size: macstream_client::cli::Size = args
         .next()
@@ -191,6 +201,17 @@ async fn main() -> Result<()> {
         None => transport::default_listen_addr(),
     };
     let codec = codec_from_extension(&file).context("name the file .h265 or .h264")?;
+    let format = match args.next() {
+        Some(id) => id.parse::<VideoFormat>().map_err(anyhow::Error::msg)?,
+        None if codec == Codec::Hevc => VideoFormat::HevcMain,
+        None => VideoFormat::H264,
+    };
+    anyhow::ensure!(
+        format.codec() == codec,
+        "{} is not {}",
+        file.display(),
+        format.name()
+    );
     let bytes =
         std::fs::read(&file).with_context(|| format!("could not read {}", file.display()))?;
     let units: Vec<(Bytes, bool)> = annexb::access_units(&bytes, codec)
@@ -207,7 +228,7 @@ async fn main() -> Result<()> {
     let clients = PairedClients::load(dir.join("clients.json"))?;
     let platform = Arc::new(FilePlatform {
         units: Arc::new(units),
-        codec,
+        format,
         size: (size.width, size.height),
     });
     let host = Host::new(

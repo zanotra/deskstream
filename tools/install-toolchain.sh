@@ -4,7 +4,7 @@
 # is kept, so a second run costs only its check, and cross.sh runs this before every build.
 #
 # Usage: install-toolchain.sh <dir> [piece…]
-#   pieces: zig cargo-zigbuild cargo-xwin macos-sdk xwin; all when none is named
+#   pieces: zig cargo-zigbuild cargo-xwin macos-sdk xwin ffmpeg; all when none is named
 #
 # CI keeps <dir> in the runner's tool cache, which outlives the job and serves later jobs, a pull
 # request's included. So a piece is never trusted for being there: every run hashes each one whole
@@ -33,7 +33,7 @@ fail() {
 mkdir -p "$1"
 dir="$(cd "$1" && pwd)"
 shift
-PIECES=(zig cargo-zigbuild cargo-xwin macos-sdk xwin)
+PIECES=(zig cargo-zigbuild cargo-xwin macos-sdk xwin ffmpeg)
 wanted=("$@")
 [ ${#wanted[@]} -gt 0 ] || wanted=("${PIECES[@]}")
 for piece in "${wanted[@]}"; do
@@ -113,6 +113,13 @@ answers() {
 	}
 }
 
+has_configure() {
+	[ -x "$1/configure" ] || {
+		echo "$1 holds no configure script, so it is not FFmpeg's source" >&2
+		return 1
+	}
+}
+
 has_sdk_settings() {
 	[ -f "$1/SDKSettings.json" ] || {
 		echo "$1 holds no SDKSettings.json, so it is not a macOS SDK" >&2
@@ -131,6 +138,8 @@ has_sdk_settings() {
 # quarter of its size, stay in the archive, since the CI hosts keep the toolchain on a tight disk.
 ! wants macos-sdk || install "macos-sdk-$MACOS_SDK_VERSION" "$MACOS_SDK_URL" "$MACOS_SDK_SHA256" "$MACOS_SDK_TREE" \
 	"--strip-components=1 --exclude=*.swiftmodule --exclude=*/usr/share/man" has_sdk_settings
+! wants ffmpeg || install "ffmpeg-$FFMPEG_VERSION" "$FFMPEG_URL" "$FFMPEG_SHA256" "$FFMPEG_TREE" \
+	--strip-components=1 has_configure
 
 # Microsoft's CRT and SDK come from Microsoft's own manifest, which cargo-xwin reads and checks;
 # there is no single archive to pin, so the versions and the tree digest are the pin. DONE lists

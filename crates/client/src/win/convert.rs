@@ -182,6 +182,19 @@ impl Converter {
         // after the call through ManuallyDrop.
         unsafe {
             if processor.format != Some(picture.format) {
+                tracing::info!(
+                    range = if picture.format.full_range {
+                        "full"
+                    } else {
+                        "video"
+                    },
+                    matrix = if picture.format.bt601 {
+                        "BT.601"
+                    } else {
+                        "BT.709"
+                    },
+                    "converting decoded pictures"
+                );
                 context.VideoProcessorSetStreamColorSpace(
                     &processor.processor,
                     0,

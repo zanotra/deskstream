@@ -278,11 +278,12 @@ fn health(round_trip: Duration) -> Tone {
     }
 }
 
-/// A session's stream as the selected card shows it, such as "HEVC · 2560×1440 · 60 Hz".
+/// A session's stream as the selected card shows it, such as "HEVC 4:4:4 10-bit · 2560×1440 ·
+/// 60 Hz".
 fn describe(format: Format) -> String {
     format!(
         "{} · {}×{} · {} Hz",
-        format.codec.name(),
+        format.video.name(),
         format.width,
         format.height,
         format.fps
@@ -621,12 +622,15 @@ mod tests {
         let mut host = entry();
         assert_eq!(host.row(at(0)).format, "");
         host.last_stream = Some(Format {
-            codec: macstream_proto::control::Codec::Hevc,
+            video: macstream_proto::control::VideoFormat::HevcMain444_10,
             width: 2560,
             height: 1440,
             fps: 60,
         });
-        assert_eq!(host.row(at(0)).format, "HEVC · 2560×1440 · 60 Hz");
+        assert_eq!(
+            host.row(at(0)).format,
+            "HEVC 4:4:4 10-bit · 2560×1440 · 60 Hz"
+        );
     }
 
     #[test]
