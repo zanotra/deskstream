@@ -37,9 +37,25 @@ pub enum ClientOpening {
 /// Whether a host is free, sent to a paired client watching it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Presence {
+    /// First, so a client on another version can still read it whatever follows.
     pub protocol: u32,
     pub host_name: String,
     pub streaming: Streaming,
+    /// What kind of Mac the host is, None when it could not tell.
+    pub machine: Option<Machine>,
+}
+
+/// The shape of a host's computer, for the icon beside its name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Machine {
+    /// MacBook, MacBook Air and MacBook Pro.
+    Laptop,
+    /// iMac: the screen is the computer.
+    AllInOne,
+    /// Mac mini and Mac Studio.
+    Compact,
+    /// Mac Pro.
+    Tower,
 }
 
 /// Who a host is streaming to, as the client watching it sees it.

@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use macstream_proto::control::{
     ClientHello, ClientMessage, ClientOpening, Codec, CursorImage, Datagram, HostHello,
-    HostMessage, PairRefusal, Presence, StreamInfo, Streaming,
+    HostMessage, Machine, PairRefusal, Presence, StreamInfo, Streaming,
 };
 use macstream_proto::input::InputEvent;
 use macstream_proto::video::FrameHeader;
@@ -136,6 +136,7 @@ impl Drop for Registration {
 
 struct Inner {
     name: String,
+    machine: Option<Machine>,
     clients: Mutex<PairedClients>,
     pairing: Mutex<PairingSlot>,
     platform: Arc<dyn HostPlatform>,
@@ -167,6 +168,7 @@ impl Host {
     /// `runtime` runs the timer that closes pairing windows.
     pub fn new(
         name: String,
+        machine: Option<Machine>,
         clients: PairedClients,
         platform: Arc<dyn HostPlatform>,
         runtime: Handle,
@@ -174,6 +176,7 @@ impl Host {
         Self {
             inner: Arc::new(Inner {
                 name,
+                machine,
                 clients: Mutex::new(clients),
                 pairing: Mutex::new(PairingSlot::default()),
                 platform,
@@ -493,6 +496,7 @@ impl Inner {
                     protocol: PROTOCOL_VERSION,
                     host_name: self.name.clone(),
                     streaming: streaming.clone(),
+                    machine: self.machine,
                 };
                 framing::send(&mut send, &presence).await?;
                 sent = Some(streaming);

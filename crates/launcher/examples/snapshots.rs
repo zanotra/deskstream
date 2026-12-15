@@ -1,31 +1,66 @@
 //! Draws the launcher's window in each of its states to PNG files, without a display, from the
-//! same rows the app builds. The Macs are made up.
+//! same rows the app builds. The Macs are made up. The clock is the example's own, so it also
+//! draws frames in the middle of a transition.
 //!
 //! cargo run -p macstream-launcher --example snapshots -- <dir> [scale]
 
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result};
 use macstream_launcher::rows::{HostEntry, Observation};
+use macstream_launcher::state::{Format, Notes};
 use macstream_launcher::ui::{HostRow, Launcher, Page};
 use macstream_net::NetError;
 use macstream_net::identity::Fingerprint;
 use macstream_net::store::KnownHost;
 use macstream_proto::PROTOCOL_VERSION;
-use macstream_proto::control::{Presence, Streaming};
+use macstream_proto::control::{Codec, Machine, Presence, Streaming};
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
 use slint::platform::{Platform, WindowAdapter, WindowEvent};
-use slint::{ComponentHandle, ModelRc, VecModel};
+use slint::{ComponentHandle, Model, ModelRc, VecModel};
+
+/// Long enough for every transition to finish.
+const SETTLE: Duration = Duration::from_secs(1);
 
 struct Offscreen {
     window: Rc<MinimalSoftwareWindow>,
+    clock: Rc<Cell<Duration>>,
 }
 
 impl Platform for Offscreen {
     fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
         Ok(self.window.clone())
+    }
+
+    fn duration_since_start(&self) -> Duration {
+        self.clock.get()
+    }
+}
+
+struct Camera {
+    ui: Launcher,
+    clock: Rc<Cell<Duration>>,
+    dir: PathBuf,
+}
+
+impl Camera {
+    /// Moves the clock on and lets animations catch up.
+    fn advance(&self, by: Duration) {
+        self.clock.set(self.clock.get() + by);
+        slint::platform::update_timers_and_animations();
+    }
+
+    /// Saves the window once whatever just changed has finished moving.
+    fn settled(&self, name: &str) -> Result<()> {
+        self.advance(SETTLE);
+        self.save(name)
+    }
+
+    fn save(&self, name: &str) -> Result<()> {
+        save(&self.ui, &self.dir, name)
     }
 }
 
@@ -36,8 +71,10 @@ fn main() -> Result<()> {
     std::fs::create_dir_all(&dir)?;
 
     let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    let clock = Rc::new(Cell::new(Duration::ZERO));
     slint::platform::set_platform(Box::new(Offscreen {
         window: Rc::clone(&window),
+        clock: Rc::clone(&clock),
     }))
     .map_err(|error| anyhow::anyhow!("{error}"))?;
     window.dispatch_event(WindowEvent::ScaleFactorChanged {
@@ -47,40 +84,77 @@ fn main() -> Result<()> {
     let ui = Launcher::new()?;
     ui.show()?;
     ui.set_version("0.1.0".into());
+    let camera = Camera { ui, clock, dir };
+    let ui = &camera.ui;
 
     let now = SystemTime::now();
-    let rows = |entries: &[HostEntry]| -> ModelRc<HostRow> {
+    let rows = |entries: &[HostEntry]| -> Rc<VecModel<HostRow>> {
         Rc::new(VecModel::from(
             entries
                 .iter()
                 .map(|entry| entry.row(now))
                 .collect::<Vec<_>>(),
         ))
-        .into()
     };
 
+    // Every kind of Mac, and a reading in each tone.
+    let mut studio = answering(
+        "Mac Studio",
+        "192.168.1.31",
+        Machine::Compact,
+        &[1.1, 1.3, 1.2, 0.9, 1.6, 1.2, 1.1, 1.2],
+        now,
+    );
+    studio.last_stream = Some(Format {
+        codec: Codec::Hevc,
+        width: 2560,
+        height: 1440,
+        fps: 60,
+    });
     let list = [
         streaming(now),
-        answering(
-            "Mac Studio",
-            "192.168.1.31",
-            &[1.1, 1.3, 1.2, 0.9, 1.6, 1.2, 1.1, 1.2],
-            now,
-        ),
+        studio,
         answering(
             "iMac, home",
             "10.8.0.12",
-            &[14.1, 15.0, 14.6, 16.2, 14.6],
+            Machine::AllInOne,
+            &[14.1, 15.0, 16.6, 18.2, 21.4],
+            now,
+        ),
+        answering(
+            "Mac Pro, studio",
+            "10.8.0.40",
+            Machine::Tower,
+            &[62.0, 75.5, 81.2, 79.9, 80.4, 84.1],
             now,
         ),
         away(now),
     ];
-    ui.set_hosts(rows(&list));
-    ui.set_online(3);
+    let hosts = rows(&list);
+    ui.set_hosts(ModelRc::from(Rc::clone(&hosts)));
+    ui.set_online(4);
     ui.set_selected(1);
-    save(&ui, &dir, "hosts")?;
+    camera.settled("hosts")?;
+
+    // Halfway through opening the next card, while the last one stays open through the time a
+    // double-click takes, then halfway through closing it.
+    ui.set_selected(3);
+    camera.advance(Duration::from_millis(70));
+    camera.save("opening")?;
+    camera.advance(Duration::from_millis(490));
+    camera.save("closing")?;
+    camera.settled("slow")?;
+
+    // A reading rolling from healthy towards slow.
+    let mut row = hosts.row_data(1).context("the Mac Studio row")?;
+    row.reading = 38.0;
+    row.tone = macstream_launcher::ui::Tone::Warn;
+    hosts.set_row_data(1, row);
+    camera.advance(Duration::from_millis(120));
+    camera.save("rolling")?;
+    camera.advance(SETTLE);
     ui.set_selected(0);
-    save(&ui, &dir, "streaming")?;
+    camera.settled("streaming")?;
 
     let trouble = [
         in_use(now),
@@ -94,34 +168,67 @@ fn main() -> Result<()> {
             "192.168.1.60",
             NetError::VersionMismatch { host: None },
         ),
-        answering("Mac Studio", "192.168.1.31", &[1.1, 1.3, 1.2], now),
+        answering(
+            "Mac Studio",
+            "192.168.1.31",
+            Machine::Compact,
+            &[1.1, 1.3, 1.2],
+            now,
+        ),
     ];
-    ui.set_hosts(rows(&trouble));
+    ui.set_hosts(ModelRc::from(rows(&trouble)));
     ui.set_online(2);
     ui.set_selected(3);
     ui.set_confirming_forget(true);
     ui.set_notice("The session with Mac Studio ended: the Mac stopped sharing its screen.".into());
-    save(&ui, &dir, "states")?;
+    camera.settled("states")?;
     ui.set_confirming_forget(false);
     ui.set_selected(1);
-    save(&ui, &dir, "not-paired")?;
+    camera.settled("not-paired")?;
+    ui.set_selected(0);
+    camera.settled("in-use")?;
 
+    let mut connecting = answering(
+        "MacBook Pro",
+        "192.168.1.20",
+        Machine::Laptop,
+        &[0.9, 1.0],
+        now,
+    );
+    connecting.session_here = true;
+    let pending = [
+        HostEntry::new(known("Mac mini", "192.168.1.44"), None, Notes::default()),
+        connecting,
+        answering("Mac Studio", "192.168.1.31", Machine::Compact, &[], now),
+        refused(
+            "iMac",
+            "192.168.1.52",
+            NetError::Protocol("the host sent a malformed reply"),
+        ),
+    ];
     ui.set_notice("".into());
-    ui.set_confirming_forget(false);
+    ui.set_hosts(ModelRc::from(rows(&pending)));
+    ui.set_online(2);
     ui.set_selected(-1);
-    ui.set_hosts(rows(&[]));
+    camera.settled("pending")?;
+
+    ui.set_hosts(ModelRc::from(rows(&[])));
     ui.set_online(0);
-    save(&ui, &dir, "empty")?;
+    camera.settled("empty")?;
 
     ui.set_page(Page::Pair);
     ui.set_pair_address("192.168.1.20".into());
     ui.set_pair_pin("483 21".into());
     ui.set_pair_error("The PIN is wrong. Check the six digits the Mac shows and try again.".into());
-    save(&ui, &dir, "pair")?;
+    camera.settled("pair")?;
+    ui.set_pair_error("".into());
+    ui.set_pair_pin("483 210".into());
+    ui.set_pairing(true);
+    camera.settled("pairing")?;
 
     ui.set_page(Page::Settings);
     ui.set_show_stats(true);
-    save(&ui, &dir, "settings")?;
+    camera.settled("settings")?;
     Ok(())
 }
 
@@ -133,20 +240,28 @@ fn known(name: &str, address: &str) -> KnownHost {
     }
 }
 
-fn presence(name: &str, streaming: Streaming) -> Observation {
+fn presence(name: &str, streaming: Streaming, machine: Machine) -> Observation {
     Observation::Presence(Presence {
         protocol: PROTOCOL_VERSION,
         host_name: name.into(),
         streaming,
+        machine: Some(machine),
     })
 }
 
-fn answering(name: &str, address: &str, round_trips: &[f64], now: SystemTime) -> HostEntry {
+fn answering(
+    name: &str,
+    address: &str,
+    machine: Machine,
+    round_trips: &[f64],
+    now: SystemTime,
+) -> HostEntry {
     let mut entry = HostEntry::new(
         known(name, address),
         Some(now - Duration::from_secs(86_400 + 3_600)),
+        Notes::default(),
     );
-    entry.observe(presence(name, Streaming::Nobody), now);
+    entry.observe(presence(name, Streaming::Nobody, machine), now);
     for ms in round_trips {
         entry.observe(
             Observation::RoundTrip(Duration::from_secs_f64(ms / 1e3)),
@@ -157,25 +272,40 @@ fn answering(name: &str, address: &str, round_trips: &[f64], now: SystemTime) ->
 }
 
 fn streaming(now: SystemTime) -> HostEntry {
-    let mut entry = HostEntry::new(known("MacBook Pro", "192.168.1.20"), Some(now));
+    let mut entry = HostEntry::new(
+        known("MacBook Pro", "192.168.1.20"),
+        Some(now),
+        Notes::default(),
+    );
     entry.session_here = true;
-    entry.observe(presence("MacBook Pro", Streaming::You), now);
+    entry.observe(
+        presence("MacBook Pro", Streaming::You, Machine::Laptop),
+        now,
+    );
     entry
 }
 
 fn in_use(now: SystemTime) -> HostEntry {
-    let mut entry = HostEntry::new(known("MacBook Pro", "192.168.1.20"), None);
+    let mut entry = HostEntry::new(known("MacBook Pro", "192.168.1.20"), None, Notes::default());
     entry.observe(
-        presence("MacBook Pro", Streaming::Other("LAPTOP".into())),
+        presence(
+            "MacBook Pro",
+            Streaming::Other("LAPTOP".into()),
+            Machine::Laptop,
+        ),
         now,
     );
     entry
 }
 
 fn away(now: SystemTime) -> HostEntry {
-    let mut entry = HostEntry::new(known("Mac mini, office", "192.168.1.44"), None);
+    let mut entry = HostEntry::new(
+        known("Mac mini, office", "192.168.1.44"),
+        None,
+        Notes::default(),
+    );
     entry.observe(
-        presence("Mac mini, office", Streaming::Nobody),
+        presence("Mac mini, office", Streaming::Nobody, Machine::Compact),
         now - Duration::from_secs(400),
     );
     entry.observe(
@@ -186,7 +316,7 @@ fn away(now: SystemTime) -> HostEntry {
 }
 
 fn refused(name: &str, address: &str, error: NetError) -> HostEntry {
-    let mut entry = HostEntry::new(known(name, address), None);
+    let mut entry = HostEntry::new(known(name, address), None, Notes::default());
     entry.observe(Observation::Failed(error), SystemTime::now());
     entry
 }

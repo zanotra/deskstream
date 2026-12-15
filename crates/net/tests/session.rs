@@ -18,7 +18,7 @@ use macstream_net::presence::PresenceWatch;
 use macstream_net::store::{KnownHost, PairedClients};
 use macstream_net::{EncodedFrame, FrameSink, NetError, VideoFrame, pair, transport};
 use macstream_proto::CloseCode;
-use macstream_proto::control::{Codec, CursorImage, PairRefusal, StreamInfo, Streaming};
+use macstream_proto::control::{Codec, CursorImage, Machine, PairRefusal, StreamInfo, Streaming};
 use macstream_proto::input::{InputEvent, MouseButton};
 use tokio::sync::mpsc;
 
@@ -126,6 +126,7 @@ fn start_host(platform: FakePlatform) -> Fixture {
     let platform = Arc::new(platform);
     let host = Host::new(
         "Test Mac".into(),
+        Some(Machine::Laptop),
         clients,
         Arc::clone(&platform) as Arc<dyn HostPlatform>,
         tokio::runtime::Handle::current(),
@@ -595,6 +596,7 @@ async fn presence_follows_the_session_and_measures_the_round_trip() {
     let (mut other_watch, _) = PresenceWatch::open(&other, &other_known).await.unwrap();
     assert_eq!(presence.host_name, "Test Mac");
     assert_eq!(presence.streaming, Streaming::Nobody);
+    assert_eq!(presence.machine, Some(Machine::Laptop));
     assert!(watch.round_trip().get() > Duration::ZERO);
 
     let (session, mut frames) = client::connect(&client, &known, options()).await.unwrap();

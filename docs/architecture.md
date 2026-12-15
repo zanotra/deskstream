@@ -92,14 +92,22 @@ from the host. The export binds the proof to this TLS session and so to both cer
 The launcher keeps a connection open to each paired Mac, opened with `ClientOpening::Presence`,
 to show whether it answers and who is streaming from it.
 
-- The host replies with `Presence`: its protocol version, its name, and who it is streaming to:
-  nobody, the asking client, or another client by name. The asking client is recognised by its
-  certificate, so a renamed PC still knows its own session. The host sends another each time the
-  session changes.
+- The host replies with `Presence`: its protocol version, its name, who it is streaming to
+  (nobody, the asking client, or another client by name) and what kind of Mac it is (laptop,
+  all-in-one, compact or tower), which the launcher draws beside the name. The asking client is
+  recognised by its certificate, so a renamed PC still knows its own session. The host sends
+  another each time the session changes.
+- The host reads its kind once at start: the marketing name Apple silicon keeps in the device
+  tree (`IODeviceTree:/product`, `product-name`), or on Intel the model identifier (`hw.model`).
+  A model it does not recognise sends none, and the launcher draws a plain monitor.
+- The launcher keeps the kind each Mac last named, and the codec, size and frame rate of its last
+  session from this PC, in `launcher.json`, so a card shows them before the Mac answers again.
 - Only paired clients get one. Others, and a watch whose client is unpaired later, are closed with
   `CloseCode::NotPaired`.
 - When the protocol versions differ, the host still sends its `Presence`, then closes with
-  `CloseCode::VersionMismatch`, so the launcher can say which side to update.
+  `CloseCode::VersionMismatch`, so the launcher can say which side to update. The version leads
+  every `Presence` and the client reads it before the rest, so this holds even when the message
+  has changed shape between the versions.
 - The round trip on each card is QUIC's own estimate, which the keep-alive refreshes each second,
   so watching costs no traffic beyond the keep-alive.
 

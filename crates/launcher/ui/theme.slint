@@ -1,0 +1,32 @@
+// Plant Notice's graphite and chalk, scaled to a tray window.
+export global Theme {
+    out property <color> bg: #0a0a0a;
+    out property <color> card: #171717;
+    out property <color> muted: #262626;
+    out property <color> border: #282828;
+    out property <color> border-strong: #3a3a3a;
+    out property <color> selected-border: #525252;
+    out property <color> fg: #fafafa;
+    out property <color> muted-fg: #a3a3a3;
+    out property <color> primary: #e5e5e5;
+    out property <color> primary-fg: #171717;
+    out property <color> ok: #4fbf86;
+    out property <color> ok-surface: #0f2e1d;
+    out property <color> ok-border: #1b4a31;
+    out property <color> warn: #e8b54a;
+    out property <color> warn-surface: #33260a;
+    out property <color> warn-border: #5a4413;
+    out property <color> error: #f0726b;
+    out property <color> error-surface: #2d0d0b;
+    out property <color> error-border: #6a1f1b;
+    out property <color> focus: #a3a3a3;
+    out property <string> mono: "JetBrains Mono";
+}
+
+// Windows' "Animation effects" setting: off makes every transition instant and stops the loader.
+export global Motion {
+    in property <bool> reduced;
+    // Windows' double-click time: a click that changes the layout waits this long to move
+    // anything, so the second click of a double-click still lands on what the first one hit.
+    in property <duration> double-click: 500ms;
+}

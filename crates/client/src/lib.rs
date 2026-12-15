@@ -17,6 +17,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use macstream_net::store::{KnownHost, LookupError};
+use macstream_proto::control::StreamInfo;
 
 use crate::cli::{Cli, Command};
 use crate::data::Data;
@@ -37,6 +38,8 @@ pub struct Ended {
     pub summary: Option<Summary>,
     /// The window closed because `View::close_after` ran out, not because someone closed it.
     pub timed_out: bool,
+    /// The last stream the host sent: codec, size and frame rate.
+    pub stream: StreamInfo,
 }
 
 pub fn run(cli: Cli) -> Result<()> {

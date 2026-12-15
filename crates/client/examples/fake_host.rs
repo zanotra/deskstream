@@ -17,7 +17,7 @@ use macstream_net::host::{Host, HostPlatform, PlatformSession, StreamRequest};
 use macstream_net::identity::Identity;
 use macstream_net::store::PairedClients;
 use macstream_net::{CursorSink, EncodedFrame, FrameSink, transport};
-use macstream_proto::control::{Codec, StreamInfo};
+use macstream_proto::control::{Codec, Machine, StreamInfo};
 use macstream_proto::input::InputEvent;
 
 const FPS: u32 = 60;
@@ -141,6 +141,7 @@ async fn main() -> Result<()> {
     });
     let host = Host::new(
         "Fake Mac".into(),
+        Some(Machine::Compact),
         clients,
         platform,
         tokio::runtime::Handle::current(),

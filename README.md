@@ -99,4 +99,9 @@ The launcher's window is built with [Slint](https://slint.dev) under its royalty
 which asks for this badge where the app is downloaded. It embeds the Inter and JetBrains Mono
 fonts under the SIL Open Font License; their license texts are in `crates/launcher/ui/fonts/`.
 
+Its icons are drawn from [Lucide](https://lucide.dev): Copyright (c) 2026 Lucide Icons and
+Contributors, under the ISC License, with the icons Lucide derived from Feather Copyright (c)
+2013-present Cole Bemis, under the MIT License. Both notices are in full in
+`crates/launcher/ui/Lucide-LICENSE.txt`.
+
 [![Made with Slint](https://raw.githubusercontent.com/slint-ui/slint/master/logo/MadeWithSlint-logo-light-whitebg.svg)](https://slint.dev)

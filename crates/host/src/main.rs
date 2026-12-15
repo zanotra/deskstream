@@ -184,7 +184,13 @@ mod host {
 
         let name = name.unwrap_or_else(mac::computer_name);
         let platform = Arc::new(MacPlatform::new(bitrate_mbps.map(|mbps| mbps * 1_000_000)));
-        let host = Host::new(name.clone(), clients, platform, runtime.handle().clone());
+        let host = Host::new(
+            name.clone(),
+            mac::machine(),
+            clients,
+            platform,
+            runtime.handle().clone(),
+        );
         let info = HostInfo {
             host_name: name.clone(),
             fingerprint: identity.fingerprint().to_string(),

@@ -7,9 +7,11 @@ mod cursor;
 mod display;
 mod encoder;
 mod input;
+mod machine;
 pub mod permissions;
 mod platform;
 
+pub use machine::machine;
 pub use platform::MacPlatform;
 
 use std::ffi::c_void;

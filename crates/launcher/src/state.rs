@@ -1,11 +1,13 @@
-//! What the launcher remembers between runs: its settings and when each Mac was last used. It
-//! lives beside the client's identity and paired hosts.
+//! What the launcher remembers between runs: its settings, and when each Mac was last used, what
+//! kind of Mac it is and how its last session streamed. It lives beside the client's identity and
+//! paired hosts.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result};
+use macstream_proto::control::{Codec, Machine, StreamInfo};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -15,6 +17,39 @@ pub struct Remembered {
     pub show_stats: bool,
     /// Seconds since the Unix epoch when a session with each address last ran.
     last_used: BTreeMap<String, u64>,
+    /// What each address told the launcher about itself, so its card shows it before it answers.
+    #[serde(default)]
+    hosts: BTreeMap<String, Notes>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Notes {
+    /// The kind of Mac its last presence named.
+    pub machine: Option<Machine>,
+    /// How its last session from this PC streamed.
+    pub stream: Option<Format>,
+}
+
+/// A session's stream as the launcher keeps it: its own copy, so the wire type can change shape
+/// without making the file unreadable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Format {
+    pub codec: Codec,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+}
+
+impl From<StreamInfo> for Format {
+    fn from(stream: StreamInfo) -> Self {
+        Self {
+            codec: stream.codec,
+            width: stream.width,
+            height: stream.height,
+            fps: stream.fps,
+        }
+    }
 }
 
 impl Remembered {
@@ -32,8 +67,32 @@ impl Remembered {
         self.last_used.insert(address.to_ascii_lowercase(), seconds);
     }
 
+    pub fn notes(&self, address: &str) -> Notes {
+        self.hosts
+            .get(&address.to_ascii_lowercase())
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Records the kind of Mac at `address`, and says whether that changed what is kept.
+    pub fn saw_machine(&mut self, address: &str, machine: Option<Machine>) -> bool {
+        let notes = self.hosts.entry(address.to_ascii_lowercase()).or_default();
+        let changed = notes.machine != machine;
+        notes.machine = machine;
+        changed
+    }
+
+    pub fn streamed(&mut self, address: &str, format: Format) {
+        self.hosts
+            .entry(address.to_ascii_lowercase())
+            .or_default()
+            .stream = Some(format);
+    }
+
     pub fn forget(&mut self, address: &str) {
-        self.last_used.remove(&address.to_ascii_lowercase());
+        let address = address.to_ascii_lowercase();
+        self.last_used.remove(&address);
+        self.hosts.remove(&address);
     }
 }
 
@@ -93,10 +152,48 @@ mod tests {
         };
         let when = SystemTime::UNIX_EPOCH + Duration::from_secs(1_765_000_000);
         remembered.used("Studio.local", when);
+        let format = Format {
+            codec: Codec::Hevc,
+            width: 2560,
+            height: 1440,
+            fps: 60,
+        };
+        remembered.streamed("Studio.local", format);
+        assert!(remembered.saw_machine("studio.local", Some(Machine::Compact)));
+        assert!(!remembered.saw_machine("studio.local", Some(Machine::Compact)));
         store.save(&remembered).unwrap();
         let loaded = store.load().unwrap();
         assert!(loaded.show_stats);
         assert_eq!(loaded.last_used("studio.local"), Some(when));
+        assert_eq!(
+            loaded.notes("STUDIO.local"),
+            Notes {
+                machine: Some(Machine::Compact),
+                stream: Some(format),
+            }
+        );
+    }
+
+    #[test]
+    fn a_file_from_before_host_notes_still_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("launcher.json"),
+            r#"{ "show_stats": true, "last_used": { "studio.local": 1765000000 } }"#,
+        )
+        .unwrap();
+        let loaded = Store::new(dir.path()).load().unwrap();
+        assert!(loaded.show_stats);
+        assert!(loaded.last_used("studio.local").is_some());
+        assert_eq!(loaded.notes("studio.local"), Notes::default());
+    }
+
+    #[test]
+    fn forgetting_a_mac_forgets_its_notes() {
+        let mut remembered = Remembered::default();
+        remembered.saw_machine("studio.local", Some(Machine::Tower));
+        remembered.forget("Studio.local");
+        assert_eq!(remembered.notes("studio.local"), Notes::default());
     }
 
     #[test]

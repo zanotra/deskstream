@@ -187,13 +187,13 @@ This system describes the Windows launcher as built: the window in `crates/launc
 
 A paired Mac is a live instrument, not a contact. Each card leads with the Mac's current round trip as a reading in large mono figures beside an eight-sample sparkline, so the list answers "which one is up, and how fast" before anything is clicked. The world is graphite and chalk: a near-black ground, graphite cards drawn with one-pixel hairlines, chalk text in two strengths, and three signal colors that each mean one thing. It is the same instrument-panel language as the developer's Plant Notice client, scaled down to a 420 by 600 tray window.
 
-The launcher is small and quiet. One window, one list, one footer; settings and pairing are pages that replace the list behind a back arrow rather than dialogs or tabs. Nothing moves except what reports a real change: the reading updates every second and the toggle knob slides. Everything else, including hover, changes instantly. Surfaces are flat; depth is a step in gray, never a shadow.
+The launcher is small and quiet. One window, one list, one footer; settings and pairing are pages that replace the list behind a back arrow rather than dialogs or tabs. Motion is short and explains a change: the reading rolls to each new value, the selected card opens downward, hover and selection fade their colors, and the toggle knob slides. Only the loader turns continuously, and only while something is in progress. Surfaces are flat; depth is a step in gray, never a shadow.
 
-The system refuses the default device list: icon tiles, status dots and a Connect button on every row. Only the selected card opens its second line with Forget and the primary action, and only a reading or a status chip occupies the right side, never both.
+The system refuses the default device list: icon tiles, status dots and a Connect button on every row. Each card names its Mac's shape with a bare line icon, never a tile. Only the selected card opens its second line with Forget and the primary action, and only a reading or a status chip occupies the right side, never both.
 
 **Key Characteristics:**
 - Graphite and chalk on near-black, flat, with 1px hairlines doing all separation.
-- The round trip is the headline of every healthy card: JetBrains Mono, 18px, semibold, right-aligned in a fixed column.
+- The round trip is the headline of every answering card: JetBrains Mono, 18px, semibold, right-aligned in a fixed column, in the tone of its health.
 - Three signal hues, each with a matched surface, border and text: green for a healthy reading, amber for in use, streaming or update, coral for refusals and failures.
 - Statuses are small tracked capitals in outlined chips; everything else is sentence case.
 - Progressive disclosure inside the card: selection reveals the second line; Forget confirms inline.
@@ -208,11 +208,11 @@ A monochrome graphite ramp carries the whole interface; color appears only as a 
 - **Graphite Ink** (`primary-fg`): text on Chalk Key, and the knob of a toggle that is on. It equals the card fill, so the primary button reads as a hole punched through to chalk.
 
 ### Secondary
-- **Reading Green** (`ok`): a healthy reading. It strokes the sparkline and colors the ONLINE chip, which shows only until the first round trip arrives. Its surface (`ok-surface`) and border (`ok-border`) dress that chip.
+- **Reading Green** (`ok`): a healthy reading, a round trip under 15 ms. It colors the reading and strokes the sparkline, and colors the ONLINE chip, which shows only until the first round trip arrives. Its surface (`ok-surface`) and border (`ok-border`) dress that chip.
 
 ### Tertiary
-- **Signal Amber** (`warn`): the Mac is busy or needs attention without anything being wrong: IN USE (streaming to another PC), STREAMING (streaming to this PC) and UPDATE (protocol versions differ). Surface `warn-surface`, border `warn-border`.
-- **Refusal Coral** (`error`): something refused or failed: NOT PAIRED, PROBLEM, the dismissable session notice, a pairing failure, and the destructive Forget confirmation. Surface `error-surface`, border `error-border`. Coral text always sits on its own dark coral surface or on graphite.
+- **Signal Amber** (`warn`): the Mac is busy or needs attention without anything being wrong: IN USE (streaming to another PC), STREAMING (streaming to this PC), UPDATE (protocol versions differ), and a reading from 15 ms up to 50 ms, which works but no longer feels local. Surface `warn-surface`, border `warn-border`.
+- **Refusal Coral** (`error`): something refused or failed: NOT PAIRED, PROBLEM, the dismissable session notice and its dismiss cross, a pairing failure, the destructive Forget confirmation, and a reading of 50 ms or more, too slow to type on comfortably. Surface `error-surface`, border `error-border`. Coral text always sits on its own dark coral surface or on graphite.
 
 ### Neutral
 - **Near-Black Ground** (`bg`): the window behind everything.
@@ -224,12 +224,12 @@ A monochrome graphite ramp carries the whole interface; color appears only as a 
 - **Strong Hairline** (`border-strong`): secondary button outlines, field outlines at rest, card borders on hover, the scroll thumb, and the app icon's tile edge.
 - **Selected Hairline** (`selected-border`): the border of the selected card.
 - **Placeholder Gray** (`placeholder`): example text in an empty field.
-- **Chalk Dust** (`muted-fg`): secondary text: addresses, detail lines, the "ms" unit, footnotes, explanations, the footer count, icon strokes.
+- **Chalk Dust** (`muted-fg`): secondary text: addresses, detail lines, the "ms" unit, footnotes, the last stream line, explanations, the footer count, icon strokes, and a card's machine icon until the card is selected.
 - **Focus Gray** (`focus`): every keyboard focus indicator. It shares Chalk Dust's value but is its own token.
-- **Chalk White** (`fg`): names, headings, readings, labels, and the primary button's hover fill.
+- **Chalk White** (`fg`): names, headings, labels, the selected card's machine icon, and the primary button's hover fill.
 
 ### Named Rules
-**The One Meaning Rule.** Green means a healthy reading, amber means in use or attention, coral means refused or failed. A hue never decorates, and a state never borrows another state's hue.
+**The One Meaning Rule.** Green means a healthy reading, amber means in use or attention, coral means refused or failed. A reading takes the hue of its health by the same meaning: slow is attention, too slow is a failure of the link. A hue never decorates, and a state never borrows another state's hue. The app mark's green play triangle is the one exception, carried over from the app icon.
 
 **The Matched Triple Rule.** Every tone renders as a set of three: a dark surface, a border one step lighter, and text at full signal strength. Never put signal text on another tone's surface or signal color as a large fill.
 
@@ -247,14 +247,14 @@ A monochrome graphite ramp carries the whole interface; color appears only as a 
 - **Title** (Inter 600, 14px): a Mac's name on its card, elided when long.
 - **Body** (Inter 400, 14px): the window default. Instructions, notices, empty-state text, wrapped to the window width.
 - **Label** (Inter 500, 14px): button text, field labels, toggle labels.
-- **Caption** (Inter 400, 12px): detail lines under a name, the selected card's footnote, the Forget confirmation, toggle explanations, the footer count, the version line, and the "ms" unit beside a reading.
+- **Caption** (Inter 400, 12px): detail lines under a name, the selected card's "Last used" footnote, the Forget confirmation, toggle explanations, the footer count, the version line, and the "ms" unit beside a reading.
 - **Status** (Inter 600, 11px, 0.5px tracking, upper case): chip text only. The upper case comes from the copy (`to_uppercase` in `rows.rs`), not from a text transform.
-- **Reading** (JetBrains Mono 600, 18px): the round trip, right-aligned in a 46px minimum column so every card's sparkline starts at the same x.
-- **Address** (JetBrains Mono 400, 12px): a Mac's address when it is the detail line.
+- **Reading** (JetBrains Mono 600, 18px): the round trip, right-aligned in a 46px minimum column so every card's sparkline starts at the same x. Fixed-width figures keep its width steady while it rolls.
+- **Address** (JetBrains Mono 400, 12px): a Mac's address when it is the detail line, and the last stream line ("HEVC · 2560×1440 · 60 Hz") under "Last used".
 - **Field Mono** (JetBrains Mono 400, 14px): the Address and PIN fields and their placeholders.
 
 ### Named Rules
-**The Mono Means Measured Rule.** JetBrains Mono is for numbers and addresses only: readings, host addresses, the address and PIN a person types. Names, statuses and sentences stay in Inter.
+**The Mono Means Measured Rule.** JetBrains Mono is for numbers and addresses only: readings, host addresses, stream formats, the address and PIN a person types. Names, statuses and sentences stay in Inter.
 
 **The Capitals Are For Status Rule.** Tracked capitals appear only inside a status chip. Headings, buttons and labels are sentence case.
 
@@ -262,11 +262,11 @@ A monochrome graphite ramp carries the whole interface; color appears only as a 
 
 A single column in a resizable native window: preferred 420 by 600, minimum 360 by 440, with the maximize box disabled. The window title is "macstream".
 
-- **Header** (60px tall): 16px padding (12px below), the title at left, one optional action at right. Pages with a back arrow pull the left padding in to 8px so the 32px back button's icon aligns optically with the content edge.
+- **Header** (60px tall): 16px padding (12px below), the title at left, one optional action at right. The list page leads its title with the 22px app mark, 10px before it. Pages with a back arrow pull the left padding in to 8px so the 32px back button's icon aligns optically with the content edge.
 - **Host list**: a scrolling column with 12px side and bottom gutters and 8px between cards. When the list is taller than the window, a 3px thumb in `border-strong` appears 6px from the right edge; there is no track and no native scrollbar.
 - **Footer** (56px): a full-width hairline rule, then the Mac count at 16px from the left and the settings gear at the right.
 - **Pages** (Pair a Mac, Settings): 16px padding with 4px at the top, content aligned to the top. Pair stacks with 16px gaps; Settings separates toggles with 20px gaps and a hairline rule. The version line sits at the bottom in a 40px band.
-- **Empty state**: centered vertically with 32px padding and 12px gaps; the primary Pair a Mac button sits 8px further below the text.
+- **Empty state**: centered vertically with 32px padding and 12px gaps: a 152 by 76 hairline tile on Graphite Card holding a laptop and a monitor (32px, 1.5px stroke, Chalk Dust) joined by five dashes in Selected Hairline, then the title and text, and the primary Pair a Mac button 8px further below.
 
 Spacing is a tight set of small steps (2, 4, 6, 8, 10, 12, 14, 16, 20, 32px) chosen per relationship rather than a strict multiple: 8px between siblings of a kind, 12px for gutters and card internals, 16px for page margins, 20px between settings groups.
 
@@ -284,30 +284,42 @@ Flat. There are no shadows, gradients, blurs or glass anywhere. Depth is tonal l
 
 Soft rectangles at three radii: chips at 4px (nearly square, like a stamped label), controls at 10px (buttons, icon buttons, fields, the notice, and the 20px-tall toggle track, which this makes a full pill), and cards at 14px. Focus rings sit outside their control at the control's radius plus 2px (12px). The toggle knob is a 14px circle. The scroll thumb is a 3px bar with 1.5px ends.
 
-Icons are drawn as stroked Slint paths, never font glyphs: the plus (1.5px stroke, 14px box), back chevron, dismiss cross and settings gear (1.4px stroke, 16px box). The sparkline is a 1.5px stroke in a 56 by 20 box.
+Icons are Lucide's (ISC, path data taken from the lucide-icons repository, rects, circles and lines converted to path commands), drawn by one `Icon` component keyed by the `Glyph` enum as stroked Slint paths, never font glyphs: a 24-unit viewbox, a stroke of 2 units with round caps and joins, at 16px (1.33px stroke) on buttons and icon buttons and 12px (1px) in chips. The machine icon on a card is 20px at a 1.5px stroke, and the empty state's pair 32px at 1.5px. Shapes Lucide lacks are drawn in its style: the all-in-one (its monitor with an iMac's chin), the compact Mac (a low box with a slot and a light) and the app mark. The sparkline is a 1.5px stroke with round caps and joins in a 56 by 20 box.
 
-The app icon (`crates/launcher/ui/icon.svg`, rasterized to `icon.png` for the tray and window) repeats the system: a graphite tile with 14-unit corners on a 64-unit grid and a `border-strong` edge, a chalk display outline and stand, and one green play triangle.
+The app icon (`crates/launcher/ui/icon.svg`, rasterized to `icon.png` for the tray and window) repeats the system: a graphite tile with 14-unit corners on a 64-unit grid and a `border-strong` edge, a chalk display outline and stand, and one green play triangle. The header's app mark draws the same shapes as Slint paths at 22px.
+
+## Motion
+
+Every transition is short, eases out, and explains a change; none loops except the loader.
+
+- **Reading:** rolls from the old value to the new over 400ms, and its tone color fades over 200ms, as does the sparkline's.
+- **Selected card:** its second line opens downward over 160ms and closes over 120ms, clipped, holding its buttons until it has closed. A card that loses the selection stays open for Windows' double-click time first, so the cards below hold still between the two clicks of a double-click; the wait stays when animations are off. While it waits its buttons are inert, and a click on them selects the card again.
+- **Hover and selection:** card borders and the machine icon fade over 120ms; button and icon-button fills over 100ms.
+- **Toggle knob:** slides over 120ms.
+- **Loader:** Lucide's loader-circle turns once a second in the CHECKING and CONNECTING chips and on the Pair button while pairing runs.
+- **Reduced motion:** when Windows' Animation effects setting is off (read each time the window opens), every duration is zero and the loader stands still.
 
 ## Components
 
 ### Buttons
-Restrained and solid; text-only, with an optional drawn plus.
-- **Shape:** gently rounded (10px), 32px tall, sized to their label with 14px side padding (10px on the left when a plus icon leads, with 6px between icon and text).
+Restrained and solid; a label, led by a 16px icon in the label's color when the action has one.
+- **Shape:** gently rounded (10px), 32px tall, sized to their label with 14px side padding (10px on the left when an icon leads, with 6px between icon and text).
+- **Icons:** Connect a play arrow, Take over a swap arrow, Pair again and Pair a link (a turning loader while pairing runs), Forget a trash can, Pair a Mac a plus. Cancel has none.
 - **Primary:** Chalk Key fill, Graphite Ink label, no border. Used for Connect, Take over, Pair again, Pair and the empty state's Pair a Mac.
 - **Secondary:** transparent with a 1px `border-strong` outline and Chalk White label. Used for Forget, Cancel and the header's Pair a Mac.
 - **Destructive:** the secondary shape with a coral outline (`error-border`) and coral label. Used only for confirming Forget.
-- **Hover:** primary brightens to Chalk White; secondary and destructive fill with Muted Graphite. Instant, no transition. The cursor becomes a pointer.
+- **Hover:** primary brightens to Chalk White; secondary and destructive fill with Muted Graphite, fading over 100ms. The cursor becomes a pointer.
 - **Disabled:** Muted Graphite fill, Chalk Dust label, default cursor, not focusable. A disabled Connect stays visible so the card still says what it would do.
 - **Focus:** a 2px Focus Gray ring 3px outside the button at 12px radius, shown only when focus arrived by Tab. Enter or Space activates.
 
 ### Icon Buttons
-- **Style:** 32px square, transparent, a 16px stroked path in Chalk Dust; Muted Graphite fill on hover.
-- **Uses:** Back, Dismiss (inside a notice) and Settings. Each carries an accessible label naming its action.
+- **Style:** 32px square, transparent, a 16px icon in Chalk Dust (Refusal Coral for Dismiss, on its coral notice); Muted Graphite fill on hover.
+- **Uses:** Back (chevron), Dismiss (cross, inside a notice) and Settings (gear). Each carries an accessible label naming its action.
 - **Focus:** a 2px Focus Gray ring 2px outside at 12px radius, Tab only.
 
 ### Status Chips
-- **Style:** 20px tall, 4px radius, 1px border, 8px padding each side, Status type. Each tone uses its matched surface, border and text.
-- **States:** neutral for CHECKING, CONNECTING and OFFLINE; ok for ONLINE; warn for IN USE, STREAMING and UPDATE; error for NOT PAIRED and PROBLEM.
+- **Style:** 20px tall, 4px radius, 1px border, Status type, a 12px glyph 4px before the word in the chip's text color. 8px padding each side, 6px on the left when a glyph leads. Each tone uses its matched surface, border and text.
+- **States:** neutral for CHECKING and CONNECTING (a turning loader) and OFFLINE (wifi-off); ok for ONLINE (wifi); warn for IN USE and STREAMING (cast) and UPDATE (an up arrow); error for NOT PAIRED (a broken link) and PROBLEM (a warning triangle). `rows.rs` picks the glyph in the same match arm as the word and tone.
 - **Placement:** right side of a card, vertically centered, only when there is no reading.
 
 ### Host Card (signature component)
@@ -315,9 +327,10 @@ The instrument. One per paired Mac.
 - **Corner Style:** 14px.
 - **Background:** Graphite Card with a 1px border: `border` at rest, `border-strong` on hover, `selected-border` when selected, `focus` when focused by Tab.
 - **Internal Padding:** 12px top and bottom, 14px sides, 10px between the first and second line.
-- **First line:** the name (Title) over a detail line (Caption, or Address when the detail is the address) at left; at right either the sparkline and reading, or a status chip. The reading has a 4px gap to its "ms" unit, and 10px separates sparkline from reading.
-- **Sparkline:** the last eight round trips, one a second, drawn left to right in Reading Green, right-aligned so the newest point sits beside the reading while the graph fills. The vertical scale starts at zero and never stands for less than 2 ms, so a steady link draws flat instead of magnifying jitter. It appears from the second sample.
-- **Selected:** a hairline rule, then 11px below it a second line with the footnote at left ("Last used 3 min ago", "Not used yet"), Forget, and the primary action when the card has one. A card streaming to this PC shows Forget alone.
+- **First line:** the machine icon (20px, from the kind the Mac's presence names: laptop, all-in-one, compact or tower, and a plain monitor when it never said), 12px before the name (Title) over a detail line (Caption, or Address when the detail is the address); at right either the sparkline and reading, or a status chip. The reading has a 4px gap to its "ms" unit, and 10px separates sparkline from reading.
+- **Sparkline:** the last eight round trips, one a second, drawn left to right in the reading's tone, right-aligned so the newest point sits beside the reading while the graph fills. The vertical scale starts at zero and never stands for less than 2 ms, so a steady link draws flat instead of magnifying jitter. It appears from the second sample.
+- **Health:** the latest round trip sets the reading's tone: Reading Green under 15 ms, Signal Amber under 50 ms, Refusal Coral from 50 ms.
+- **Selected:** 10px below the first line a hairline rule, then 10px below it the second line: at left the footnote ("Last used 3 min ago", "Not used yet") over the last stream line (Address type, "HEVC · 2560×1440 · 60 Hz", only once a session has run from this PC); at right Forget and the primary action when the card has one. When the footnote and stream line would not fit beside the buttons, they sit above them and the buttons align right 10px below. A card streaming to this PC shows Forget alone.
 - **Confirming Forget:** the second line becomes a Caption sentence ("Forget Mac Studio? Connecting again will need a new PIN from the Mac.") with Cancel and the destructive Forget aligned right. Selecting another card cancels the confirmation.
 - **Interaction:** click selects; double-click or Enter performs the action when it is available. Tab reaches each card and selects it, so its buttons come next in order.
 - **Accessibility:** a list item whose label is the name and whose description is the status, or the reading followed by "milliseconds"; it reports its selection.
@@ -334,12 +347,12 @@ The instrument. One per paired Mac.
 - **Uses:** a session that ended with a reason, shown above the list with a Dismiss icon button; a pairing failure, shown under the PIN field without one.
 
 ### Toggles
-- **Style:** a Label over a Caption explanation at left, 16px gap, then a 36 by 20 pill track at right. On: Chalk Key track with a Graphite Ink knob at the right. Off: Muted Graphite track with a Chalk Dust knob at the left. The knob slides in 120ms, easing out; it is the only animation in the window.
+- **Style:** a Label over a Caption explanation at left, 16px gap, then a 36 by 20 pill track at right. On: Chalk Key track with a Graphite Ink knob at the right. Off: Muted Graphite track with a Chalk Dust knob at the left. The knob slides in 120ms, easing out.
 - **Interaction:** the whole row is the hit target; Space or Enter flips it. Accessible role is switch.
 - **Focus:** a 2px Focus Gray border on the track, Tab only.
 
 ### Navigation
-- **Header:** the page title, plus a back chevron on Pair a Mac and Settings. The list page's header carries the secondary Pair a Mac button once at least one Mac exists; with none, the empty state's primary button is the only way in.
+- **Header:** the page title, led by the app mark on the list page and by a back chevron on Pair a Mac and Settings. The list page's header carries the secondary Pair a Mac button once at least one Mac exists; with none, the empty state's primary button is the only way in.
 - **Footer:** the count ("4 Macs, 2 online", "1 Mac, online") and the settings gear.
 
 ### Tray Icon and Menu
@@ -349,7 +362,7 @@ A native Windows system tray icon with the app icon and the tooltip "macstream".
 
 ### Do:
 - **Do** take colors from the `Theme` global and add a token there before using a new value. The neutral chip, field, placeholder and selection grays are still written inline in their components.
-- **Do** lead a healthy card with its reading (JetBrains Mono 600, 18px) and the eight-sample sparkline in Reading Green.
+- **Do** lead an answering card with its reading (JetBrains Mono 600, 18px) and the eight-sample sparkline, both in the tone of the latest round trip.
 - **Do** keep one primary (Chalk Key) button per view, and keep a disabled primary visible when it explains what the card would do.
 - **Do** show keyboard focus as a 2px Focus Gray ring (or border swap on cards and fields) and only after Tab, except in text fields, which show focus on any focus.
 - **Do** give every interactive element an accessible role and label, and Enter or Space activation.
@@ -362,9 +375,9 @@ A native Windows system tray icon with the app icon and the tooltip "macstream".
 ### Don't:
 - **Don't** add shadows, gradients, blur or glass; separate surfaces with a gray step and a 1px hairline.
 - **Don't** show both a reading and a status chip on one card, or put a Connect button on every card; actions appear on the selected card only.
-- **Don't** use a signal hue for decoration or outside its meaning, and don't use status dots or icon tiles to show state.
+- **Don't** use a signal hue for decoration or outside its meaning, and don't use status dots or icon tiles to show state; icons sit bare, in the color of the text they lead.
 - **Don't** use JetBrains Mono for names or sentences, or tracked capitals outside a chip.
 - **Don't** open dialogs, sheets or tabs; pairing and settings are pages behind a back arrow.
-- **Don't** animate hover or selection; motion is reserved for the toggle knob and the live reading.
-- **Don't** use font glyphs for icons; draw them as stroked paths.
+- **Don't** add motion that only decorates, or any loop but the loader; keep every transition under half a second, easing out, and zero when Windows' Animation effects is off.
+- **Don't** use font glyphs for icons or draw new ones freehand; add Lucide's path data to the `Icon` component, or draw a missing shape in its 24-unit, 2-unit-stroke style.
 - **Don't** invent states a real check did not report; every status in the card comes from the presence watch.

@@ -227,6 +227,7 @@ mod tests {
         clients.add("PC".into(), fingerprint).unwrap();
         let host = Host::new(
             "Test Mac".into(),
+            None,
             clients,
             Arc::new(NoPlatform),
             tokio::runtime::Handle::current(),

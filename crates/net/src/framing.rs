@@ -13,6 +13,14 @@ pub(crate) async fn send<T: Serialize>(stream: &mut quinn::SendStream, message: 
 
 /// Reads the next message, or `None` when the peer finished the stream between messages.
 pub(crate) async fn recv<T: DeserializeOwned>(stream: &mut quinn::RecvStream) -> Result<Option<T>> {
+    match recv_body(stream).await? {
+        Some(body) => Ok(Some(decode_body(&body)?)),
+        None => Ok(None),
+    }
+}
+
+/// Reads the next message undecoded, for one whose shape depends on what it says first.
+pub(crate) async fn recv_body(stream: &mut quinn::RecvStream) -> Result<Option<Vec<u8>>> {
     let mut prefix = [0u8; 4];
     match stream.read_exact(&mut prefix).await {
         Ok(()) => {}
@@ -24,7 +32,7 @@ pub(crate) async fn recv<T: DeserializeOwned>(stream: &mut quinn::RecvStream) ->
     }
     let mut body = vec![0u8; frame_len(prefix)?];
     match stream.read_exact(&mut body).await {
-        Ok(()) => Ok(Some(decode_body(&body)?)),
+        Ok(()) => Ok(Some(body)),
         Err(quinn::ReadExactError::FinishedEarly(_)) => {
             Err(NetError::Protocol("stream ended inside a message"))
         }

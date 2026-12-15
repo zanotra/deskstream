@@ -11,8 +11,8 @@ use anyhow::{Context, Result};
 use macstream_client::data::{self, Data};
 use macstream_client::{Ended, View};
 use macstream_launcher::rows::{self, Action, HostEntry};
-use macstream_launcher::state::{Remembered, Store};
-use macstream_launcher::ui::{HostRow, Launcher, Page, Tray, TrayHost};
+use macstream_launcher::state::{Format, Remembered, Store};
+use macstream_launcher::ui::{HostRow, Launcher, Motion, Page, Tray, TrayHost};
 use macstream_launcher::watch::watch;
 use macstream_net::identity::Identity;
 use macstream_net::store::KnownHost;
@@ -158,6 +158,9 @@ struct App {
     runtime: tokio::runtime::Runtime,
     store: Store,
     remembered: Remembered,
+    /// False when the settings file could not be read. Saving then waits for something the
+    /// person does, so a file they might still repair isn't replaced behind their back.
+    settings_read: bool,
     hosts: Vec<Watched>,
     next_id: u64,
     /// The Mac with a session running from here. One at a time: each takes the whole screen.
@@ -186,7 +189,9 @@ impl App {
         let store = Store::new(data.dir());
         let window = Launcher::new().context("could not create the window")?;
         let tray = Tray::new().context("could not create the tray icon")?;
-        let remembered = store.load().unwrap_or_else(|error| {
+        let loaded = store.load();
+        let settings_read = loaded.is_ok();
+        let remembered = loaded.unwrap_or_else(|error| {
             tracing::error!("{error:#}");
             window.set_notice(
                 rows::capitalized(&format!("{error:#}; settings are back to their defaults"))
@@ -234,6 +239,7 @@ impl App {
             runtime,
             store,
             remembered,
+            settings_read,
             hosts: Vec::new(),
             next_id: 0,
             session: None,
@@ -245,13 +251,16 @@ impl App {
             app.start_at_sign_in(true);
         }
         for host in known.list() {
-            let last_used = app.remembered.last_used(&host.address);
-            app.watch(HostEntry::new(host.clone(), last_used));
+            app.watch(host.clone());
         }
         Ok(app)
     }
 
-    fn watch(&mut self, entry: HostEntry) {
+    /// Starts watching a paired Mac, with what the launcher remembers of it.
+    fn watch(&mut self, host: KnownHost) {
+        let last_used = self.remembered.last_used(&host.address);
+        let notes = self.remembered.notes(&host.address);
+        let entry = HostEntry::new(host, last_used, notes);
         let id = self.next_id;
         self.next_id += 1;
         let task = self.runtime.spawn(watch(
@@ -264,10 +273,21 @@ impl App {
 
     fn observe(&mut self, id: u64, observation: rows::Observation) {
         // A watch stopped by forgetting its Mac may still have news on the way.
-        if let Some(watched) = self.hosts.iter_mut().find(|watched| watched.id == id) {
-            watched.entry.observe(observation, SystemTime::now());
-            self.retell();
+        let Some(watched) = self.hosts.iter_mut().find(|watched| watched.id == id) else {
+            return;
+        };
+        let presence = matches!(observation, rows::Observation::Presence(_));
+        watched.entry.observe(observation, SystemTime::now());
+        // Kept so the card draws the right Mac before it answers on the next start.
+        if presence
+            && self
+                .remembered
+                .saw_machine(&watched.entry.known.address, watched.entry.machine)
+            && self.settings_read
+        {
+            self.save();
         }
+        self.retell();
     }
 
     /// Brings the window and every Mac's card up to date.
@@ -304,6 +324,10 @@ impl App {
     }
 
     fn open(&mut self) {
+        // Read on each opening, so a change in Settings applies without a restart.
+        let motion = self.window.global::<Motion>();
+        motion.set_reduced(!system::animates());
+        motion.set_double_click(system::double_click_time());
         if let Err(error) = self.window.show() {
             tracing::error!("could not show the window: {error}");
             return;
@@ -405,6 +429,13 @@ impl App {
         self.session = None;
         if let Some(watched) = self.hosts.iter_mut().find(|watched| watched.id == id) {
             watched.entry.session_here = false;
+            if let Ok(ended) = &ended {
+                let format = Format::from(ended.stream);
+                watched.entry.last_stream = Some(format);
+                self.remembered
+                    .streamed(&watched.entry.known.address, format);
+                self.save();
+            }
         }
         self.retell();
         match ended {
@@ -474,8 +505,7 @@ impl App {
                 .address
                 .eq_ignore_ascii_case(&host.address)
         });
-        let last_used = self.remembered.last_used(&host.address);
-        self.watch(HostEntry::new(host, last_used));
+        self.watch(host);
         self.window.set_pair_address("".into());
         self.window.set_pair_pin("".into());
         self.window.set_confirming_forget(false);

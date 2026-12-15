@@ -5,10 +5,11 @@ use std::time::{Duration, SystemTime};
 
 use macstream_net::NetError;
 use macstream_net::store::KnownHost;
-use macstream_proto::control::{PairRefusal, Presence, Streaming};
+use macstream_proto::control::{Machine, PairRefusal, Presence, Streaming};
 use macstream_proto::{CloseCode, PROTOCOL_VERSION};
 
-use crate::ui::{HostRow, Tone};
+use crate::state::{Format, Notes};
+use crate::ui::{Glyph, HostRow, Tone};
 
 /// Round trips the card's graph shows, one a second.
 const HISTORY: usize = 8;
@@ -18,6 +19,10 @@ const GRAPH_HEIGHT: f32 = 20.0;
 /// The least round trip the graph's height stands for, so a steady link draws flat instead of
 /// magnifying a few microseconds of jitter.
 const GRAPH_FLOOR: Duration = Duration::from_millis(2);
+/// Round trips below this read as healthy: a LAN, or a VPN close by.
+const HEALTHY: Duration = Duration::from_millis(15);
+/// Round trips from here on make typing and the pointer feel late.
+const SLOW: Duration = Duration::from_millis(50);
 
 /// What a presence watch saw.
 #[derive(Debug)]
@@ -66,12 +71,17 @@ pub struct HostEntry {
     round_trips: VecDeque<Duration>,
     last_seen: Option<SystemTime>,
     pub last_used: Option<SystemTime>,
+    /// What kind of Mac it said it is, or last said in an earlier run.
+    pub machine: Option<Machine>,
+    /// How its last session from this PC streamed.
+    pub last_stream: Option<Format>,
     /// This launcher is running a session with the Mac.
     pub session_here: bool,
 }
 
 impl HostEntry {
-    pub fn new(known: KnownHost, last_used: Option<SystemTime>) -> Self {
+    /// A Mac as the launcher last knew it: when it was used and what it said of itself.
+    pub fn new(known: KnownHost, last_used: Option<SystemTime>, notes: Notes) -> Self {
         Self {
             known,
             name: None,
@@ -79,6 +89,8 @@ impl HostEntry {
             round_trips: VecDeque::with_capacity(HISTORY),
             last_seen: None,
             last_used,
+            machine: notes.machine,
+            last_stream: notes.stream,
             session_here: false,
         }
     }
@@ -91,6 +103,7 @@ impl HostEntry {
         match observation {
             Observation::Presence(presence) => {
                 self.name = Some(presence.host_name);
+                self.machine = presence.machine;
                 self.reach = Reach::Answering {
                     streaming: presence.streaming,
                 };
@@ -165,44 +178,53 @@ impl HostEntry {
 
     pub fn row(&self, now: SystemTime) -> HostRow {
         let address = self.known.address.as_str();
+        let (action, action_glyph) = match self.action() {
+            Some(Action::PairAgain) => ("Pair again", Glyph::Link),
+            // Nothing to offer while streaming here; elsewhere a disabled Connect says why.
+            None if self.streaming_here() => ("", Glyph::None),
+            _ => ("Connect", Glyph::Play),
+        };
         let mut row = HostRow {
             name: self.name().into(),
             address: address.into(),
+            machine: match self.machine {
+                Some(Machine::Laptop) => Glyph::Laptop,
+                Some(Machine::AllInOne) => Glyph::AllInOne,
+                Some(Machine::Compact) => Glyph::Compact,
+                Some(Machine::Tower) => Glyph::Tower,
+                None => Glyph::Monitor,
+            },
             detail: address.into(),
             footnote: match self.last_used {
                 Some(used) => format!("Last used {}", ago(now, used)),
                 None => "Not used yet".to_owned(),
             }
             .into(),
-            action: match self.action() {
-                Some(Action::PairAgain) => "Pair again",
-                // Nothing to offer while streaming here; elsewhere a disabled Connect says why.
-                None if self.streaming_here() => "",
-                _ => "Connect",
-            }
-            .into(),
+            format: self.last_stream.map(describe).unwrap_or_default().into(),
+            action: action.into(),
+            action_glyph,
             can_act: self.action().is_some(),
             ..HostRow::default()
         };
-        let (status, tone) = match &self.reach {
+        let (status, glyph, tone) = match &self.reach {
             Reach::Answering {
                 streaming: Streaming::You,
             } => {
                 row.detail = "Streaming on this PC".into();
-                ("Streaming", Tone::Warn)
+                ("Streaming", Glyph::Cast, Tone::Warn)
             }
             // Until the Mac reports the session it is still starting.
-            _ if self.session_here => ("Connecting", Tone::Neutral),
-            Reach::Checking => ("Checking", Tone::Neutral),
+            _ if self.session_here => ("Connecting", Glyph::Loader, Tone::Neutral),
+            Reach::Checking => ("Checking", Glyph::Loader, Tone::Neutral),
             Reach::Answering {
                 streaming: Streaming::Nobody,
             } => {
                 if let Some(latest) = self.round_trips.back() {
-                    row.reading = milliseconds(*latest).into();
+                    row.reading = (latest.as_secs_f64() * 1e3) as f32;
                     row.history = graph(&self.round_trips).into();
-                    ("", Tone::Neutral)
+                    ("", Glyph::None, health(*latest))
                 } else {
-                    ("Online", Tone::Ok)
+                    ("Online", Glyph::Wifi, Tone::Ok)
                 }
             }
             Reach::Answering {
@@ -210,7 +232,8 @@ impl HostEntry {
             } => {
                 row.detail = format!("Streaming to {client}").into();
                 row.action = "Take over".into();
-                ("In use", Tone::Warn)
+                row.action_glyph = Glyph::Swap;
+                ("In use", Glyph::Cast, Tone::Warn)
             }
             Reach::Away { seen } => {
                 row.detail = match seen {
@@ -218,11 +241,11 @@ impl HostEntry {
                     None => "Not answering".to_owned(),
                 }
                 .into();
-                ("Offline", Tone::Neutral)
+                ("Offline", Glyph::WifiOff, Tone::Neutral)
             }
             Reach::NotPaired => {
                 row.detail = "This Mac forgot this PC. Pair it again.".into();
-                ("Not paired", Tone::Error)
+                ("Not paired", Glyph::LinkBroken, Tone::Error)
             }
             Reach::Outdated { host } => {
                 row.detail = match host {
@@ -230,27 +253,40 @@ impl HostEntry {
                     _ => "Update macstream on the Mac",
                 }
                 .into();
-                ("Update", Tone::Warn)
+                ("Update", Glyph::ArrowUp, Tone::Warn)
             }
             Reach::Failed(reason) => {
                 row.detail = capitalized(reason).into();
-                ("Problem", Tone::Error)
+                ("Problem", Glyph::Alert, Tone::Error)
             }
         };
         row.status = status.to_uppercase().into();
+        row.glyph = glyph;
         row.tone = tone;
         row
     }
 }
 
-/// A round trip in milliseconds, to a tenth below 100.
-fn milliseconds(round_trip: Duration) -> String {
-    let ms = round_trip.as_secs_f64() * 1e3;
-    if ms < 100.0 {
-        format!("{ms:.1}")
+/// How a round trip feels: fine for anything, workable, or too slow to type on comfortably.
+fn health(round_trip: Duration) -> Tone {
+    if round_trip < HEALTHY {
+        Tone::Ok
+    } else if round_trip < SLOW {
+        Tone::Warn
     } else {
-        format!("{ms:.0}")
+        Tone::Error
     }
+}
+
+/// A session's stream as the selected card shows it, such as "HEVC · 2560×1440 · 60 Hz".
+fn describe(format: Format) -> String {
+    format!(
+        "{} · {}×{} · {} Hz",
+        format.codec.name(),
+        format.width,
+        format.height,
+        format.fps
+    )
 }
 
 /// Path commands drawing the round trips left to right, the highest at the top.
@@ -342,6 +378,7 @@ mod tests {
                 fingerprint: Fingerprint([1; 32]),
             },
             None,
+            Notes::default(),
         )
     }
 
@@ -350,6 +387,7 @@ mod tests {
             protocol: PROTOCOL_VERSION,
             host_name: "Mac Studio".into(),
             streaming,
+            machine: Some(Machine::Compact),
         })
     }
 
@@ -380,8 +418,10 @@ mod tests {
         }
         let row = host.row(at(1));
         assert_eq!(row.name, "Mac Studio");
+        assert_eq!(row.machine, Glyph::Compact);
         assert_eq!(row.status, "");
-        assert_eq!(row.reading, "14.6");
+        assert!((row.reading - 14.6).abs() < 1e-3, "{}", row.reading);
+        assert_eq!(row.action_glyph, Glyph::Play);
         assert!(row.history.starts_with('M'));
         assert_eq!(row.history.matches('L').count(), 2);
         assert!(row.can_act);
@@ -396,7 +436,7 @@ mod tests {
             host.observe(Observation::RoundTrip(Duration::from_millis(ms)), at(ms));
         }
         let row = host.row(at(12));
-        assert_eq!(row.reading, "12.0");
+        assert!((row.reading - 12.0).abs() < 1e-3, "{}", row.reading);
         assert_eq!(row.history.matches(['M', 'L']).count(), HISTORY);
         // Drawn from zero: the oldest kept, 5 ms, sits five twelfths up.
         assert!(row.history.starts_with("M0.0 11.3"), "{}", row.history);
@@ -428,6 +468,8 @@ mod tests {
         assert_eq!(row.status, "IN USE");
         assert_eq!(row.detail, "Streaming to LAPTOP");
         assert_eq!(row.action, "Take over");
+        assert_eq!(row.action_glyph, Glyph::Swap);
+        assert_eq!(row.glyph, Glyph::Cast);
         assert!(row.can_act);
         assert_eq!(host.tray_title(), "Take over Mac Studio");
     }
@@ -472,7 +514,9 @@ mod tests {
         );
         let row = host.row(at(0));
         assert_eq!(row.status, "NOT PAIRED");
+        assert_eq!(row.glyph, Glyph::LinkBroken);
         assert_eq!(row.action, "Pair again");
+        assert_eq!(row.action_glyph, Glyph::Link);
         assert_eq!(host.action(), Some(Action::PairAgain));
         host.observe(
             Observation::Failed(NetError::VersionMismatch { host: None }),
@@ -527,8 +571,86 @@ mod tests {
     }
 
     #[test]
-    fn sub_100_ms_round_trips_keep_a_decimal() {
-        assert_eq!(milliseconds(Duration::from_micros(760)), "0.8");
-        assert_eq!(milliseconds(Duration::from_millis(250)), "250");
+    fn the_reading_takes_the_tone_of_its_latest_round_trip() {
+        let mut host = entry();
+        host.observe(presence(Streaming::Nobody), at(0));
+        for (us, tone) in [
+            (600, Tone::Ok),
+            (14_999, Tone::Ok),
+            (15_000, Tone::Warn),
+            (49_999, Tone::Warn),
+            (50_000, Tone::Error),
+            (80_000, Tone::Error),
+            // Back to healthy at once: the latest sample decides, not the graph.
+            (700, Tone::Ok),
+        ] {
+            host.observe(Observation::RoundTrip(Duration::from_micros(us)), at(1));
+            let row = host.row(at(1));
+            assert_eq!(row.status, "");
+            assert_eq!(row.tone, tone, "{us} µs");
+        }
+    }
+
+    #[test]
+    fn a_mac_that_never_said_its_kind_draws_as_a_monitor() {
+        let host = entry();
+        assert_eq!(host.row(at(0)).machine, Glyph::Monitor);
+        let mut host = HostEntry::new(
+            host.known.clone(),
+            None,
+            Notes {
+                machine: Some(Machine::Laptop),
+                stream: None,
+            },
+        );
+        assert_eq!(host.row(at(0)).machine, Glyph::Laptop);
+        host.observe(
+            Observation::Presence(Presence {
+                protocol: PROTOCOL_VERSION,
+                host_name: "Mac Pro".into(),
+                streaming: Streaming::Nobody,
+                machine: Some(Machine::Tower),
+            }),
+            at(0),
+        );
+        assert_eq!(host.row(at(0)).machine, Glyph::Tower);
+    }
+
+    #[test]
+    fn the_last_stream_shows_only_once_a_session_ran() {
+        let mut host = entry();
+        assert_eq!(host.row(at(0)).format, "");
+        host.last_stream = Some(Format {
+            codec: macstream_proto::control::Codec::Hevc,
+            width: 2560,
+            height: 1440,
+            fps: 60,
+        });
+        assert_eq!(host.row(at(0)).format, "HEVC · 2560×1440 · 60 Hz");
+    }
+
+    #[test]
+    fn each_status_carries_its_glyph() {
+        let mut host = entry();
+        assert_eq!(host.row(at(0)).glyph, Glyph::Loader);
+        host.observe(presence(Streaming::Nobody), at(0));
+        assert_eq!(host.row(at(0)).glyph, Glyph::Wifi);
+        host.observe(Observation::Failed(timed_out()), at(0));
+        assert_eq!(host.row(at(0)).glyph, Glyph::WifiOff);
+        host.observe(
+            Observation::Failed(NetError::VersionMismatch { host: None }),
+            at(0),
+        );
+        assert_eq!(host.row(at(0)).glyph, Glyph::ArrowUp);
+        host.observe(
+            Observation::Failed(NetError::Protocol("the host sent a malformed reply")),
+            at(0),
+        );
+        assert_eq!(host.row(at(0)).glyph, Glyph::Alert);
+        host.observe(presence(Streaming::Nobody), at(0));
+        host.session_here = true;
+        assert_eq!(host.row(at(0)).glyph, Glyph::Loader);
+        host.observe(presence(Streaming::You), at(0));
+        assert_eq!(host.row(at(0)).glyph, Glyph::Cast);
     }
 }

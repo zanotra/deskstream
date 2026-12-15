@@ -257,6 +257,7 @@ pub fn run(
             .take(),
         summary,
         timed_out: timed_out.load(Ordering::Acquire),
+        stream: *session.stream.borrow(),
     })
 }
 

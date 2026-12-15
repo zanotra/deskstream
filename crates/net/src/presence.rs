@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use macstream_proto::control::{ClientOpening, Presence, Streaming};
+use macstream_proto::control::{ClientOpening, Presence, Streaming, decode_body};
 use macstream_proto::{CloseCode, PROTOCOL_VERSION};
 
 use crate::error::{NetError, Result};
@@ -46,8 +46,8 @@ impl PresenceWatch {
         framing::send(&mut send, &opening).await?;
         // The host only writes from here on; it watches the connection, not this stream.
         let _ = send.finish();
-        let presence = match framing::recv::<Presence>(&mut recv).await {
-            Ok(Some(presence)) => tidy(presence),
+        let body = match framing::recv_body(&mut recv).await {
+            Ok(Some(body)) => body,
             Ok(None) => {
                 return Err(NetError::Protocol(
                     "the host closed without saying if it is free",
@@ -59,12 +59,13 @@ impl PresenceWatch {
             }
             Err(error) => return Err(error),
         };
-        if presence.protocol != PROTOCOL_VERSION {
-            close(&connection);
-            return Err(NetError::VersionMismatch {
-                host: Some(presence.protocol),
-            });
-        }
+        let presence = match read_first(&body) {
+            Ok(presence) => presence,
+            Err(error) => {
+                close(&connection);
+                return Err(error);
+            }
+        };
         let watch = Self { connection, recv };
         Ok((watch, presence))
     }
@@ -88,6 +89,19 @@ impl Drop for PresenceWatch {
     }
 }
 
+/// Reads the host's first presence, checking its version before the rest, whose shape may differ
+/// on another version.
+fn read_first(body: &[u8]) -> Result<Presence> {
+    // The version leads every presence, and decoding ignores whatever follows it.
+    let protocol: u32 = decode_body(body)?;
+    if protocol != PROTOCOL_VERSION {
+        return Err(NetError::VersionMismatch {
+            host: Some(protocol),
+        });
+    }
+    Ok(tidy(decode_body(body)?))
+}
+
 /// Names from the host are shown in the launcher and tray, so they get the same cleaning as
 /// names at pairing.
 fn tidy(mut presence: Presence) -> Presence {
@@ -100,4 +114,46 @@ fn tidy(mut presence: Presence) -> Presence {
 
 fn close(connection: &quinn::Connection) {
     connection.close(quinn::VarInt::from_u32(CloseCode::Normal as u32), b"");
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use macstream_proto::control::encode_frame;
+    use serde::Serialize;
+
+    use super::*;
+
+    /// The presence protocol 3 sent, before it said what kind of Mac the host is.
+    #[derive(Serialize)]
+    struct PresenceV3 {
+        protocol: u32,
+        host_name: String,
+        streaming: Streaming,
+    }
+
+    #[test]
+    fn a_host_on_another_version_is_named_by_version_whatever_its_presence_holds() {
+        let older = encode_frame(&PresenceV3 {
+            protocol: 3,
+            host_name: "Mac Studio".into(),
+            streaming: Streaming::Nobody,
+        })
+        .unwrap();
+        // Past the length prefix.
+        assert!(matches!(
+            read_first(&older[4..]),
+            Err(NetError::VersionMismatch { host: Some(3) })
+        ));
+
+        let current = Presence {
+            protocol: PROTOCOL_VERSION,
+            host_name: "Mac\u{7}Studio".into(),
+            streaming: Streaming::Nobody,
+            machine: None,
+        };
+        let read = read_first(&encode_frame(&current).unwrap()[4..]).unwrap();
+        assert_eq!(read.host_name, clean_name(&current.host_name));
+    }
 }

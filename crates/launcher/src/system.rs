@@ -1,5 +1,5 @@
-//! What the launcher asks of Windows itself: one copy running, starting at sign-in and a last
-//! word when it cannot start.
+//! What the launcher asks of Windows itself: one copy running, starting at sign-in, whether to
+//! animate, and a last word when it cannot start.
 
 use std::path::Path;
 
@@ -11,8 +11,10 @@ use windows::Win32::System::Registry::{
     HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW,
 };
 use windows::Win32::System::Threading::{CreateEventW, INFINITE, SetEvent, WaitForSingleObject};
+use windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
 use windows::Win32::UI::WindowsAndMessaging::{
-    MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MessageBoxW,
+    MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MessageBoxW, SPI_GETCLIENTAREAANIMATION,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
 };
 use windows_core::{HSTRING, w};
 
@@ -63,6 +65,27 @@ impl Instance {
 }
 
 /// Whether Windows starts the launcher at sign-in.
+/// Whether Settings > Accessibility > Visual effects > Animation effects is on.
+pub fn animates() -> bool {
+    let mut on = windows_core::BOOL(1);
+    // SAFETY: the setting is a BOOL written to the pointer given.
+    let read = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some((&raw mut on).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    // Unreadable means an unusual Windows; animating is its default.
+    read.is_err() || on.as_bool()
+}
+
+pub fn double_click_time() -> i64 {
+    // SAFETY: plain call with no arguments.
+    i64::from(unsafe { GetDoubleClickTime() })
+}
+
 pub fn starts_at_sign_in() -> bool {
     // SAFETY: plain call with no output buffer; only the result is read.
     let found = unsafe {

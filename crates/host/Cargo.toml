@@ -29,6 +29,8 @@ objc2-core-graphics = "0.3.2"
 objc2-core-media = "0.3.2"
 objc2-core-video = "0.3.2"
 objc2-foundation = "0.3.2"
+objc2-io-kit = { version = "0.3.2", default-features = false, features = ["std", "libc"] }
+libc = "0.2"
 objc2-screen-capture-kit = "0.3.2"
 objc2-video-toolbox = "0.3.2"
 tracing-subscriber.workspace = true
