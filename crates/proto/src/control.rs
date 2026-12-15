@@ -76,6 +76,37 @@ pub enum ClientMessage {
 pub enum HostMessage {
     /// The capture size or codec changed; frames after this message use the new stream.
     StreamChanged(StreamInfo),
+    /// The host's pointer changed shape, or None when it is hidden. The host leaves the pointer
+    /// out of the video and the client draws it as its own, so it moves without waiting for a
+    /// frame.
+    Cursor(Option<CursorImage>),
+}
+
+/// Pointer images larger than this, in either direction, are refused.
+pub const MAX_CURSOR_SIDE: u16 = 256;
+
+/// A pointer image at the stream's scale: one pixel here covers one pixel of the video.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CursorImage {
+    pub width: u16,
+    pub height: u16,
+    /// The point that sits at the pointer's position, from the top left.
+    pub hot_x: u16,
+    pub hot_y: u16,
+    /// Rows from the top, four bytes per pixel: red, green, blue and straight (not
+    /// premultiplied) alpha.
+    pub rgba: Vec<u8>,
+}
+
+impl CursorImage {
+    /// Whether the fields agree with each other, so a client can build a cursor from it.
+    pub fn is_valid(&self) -> bool {
+        (1..=MAX_CURSOR_SIDE).contains(&self.width)
+            && (1..=MAX_CURSOR_SIDE).contains(&self.height)
+            && self.hot_x < self.width
+            && self.hot_y < self.height
+            && self.rgba.len() == usize::from(self.width) * usize::from(self.height) * 4
+    }
 }
 
 /// Pointer motion travels as unreliable datagrams: a lost move is superseded by the next one.
@@ -184,6 +215,41 @@ pub fn decode_datagram(bytes: &[u8]) -> Result<Datagram, FrameError> {
 mod tests {
     use super::*;
     use crate::input::{InputEvent, MouseButton};
+
+    #[test]
+    fn cursor_images_must_add_up() {
+        let image = CursorImage {
+            width: 2,
+            height: 1,
+            hot_x: 1,
+            hot_y: 0,
+            rgba: vec![0; 8],
+        };
+        assert!(image.is_valid());
+        let broken = [
+            CursorImage {
+                rgba: vec![0; 7],
+                ..image.clone()
+            },
+            CursorImage {
+                hot_x: 2,
+                ..image.clone()
+            },
+            CursorImage {
+                width: 0,
+                rgba: vec![],
+                ..image.clone()
+            },
+            CursorImage {
+                width: MAX_CURSOR_SIDE + 1,
+                rgba: vec![0; 257 * 4],
+                ..image.clone()
+            },
+        ];
+        for image in broken {
+            assert!(!image.is_valid(), "{image:?}");
+        }
+    }
 
     #[test]
     fn frames_round_trip() {

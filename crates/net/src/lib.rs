@@ -2,6 +2,7 @@
 //! accept loop and session, and the client's session. The host and client apps plug capture,
 //! encoding, decoding and input into it.
 
+mod cursor;
 mod error;
 mod frames;
 mod framing;
@@ -16,6 +17,7 @@ pub mod identity;
 pub mod store;
 pub mod transport;
 
+pub use cursor::CursorSink;
 pub use error::{NetError, Result};
 pub use frames::{EncodedFrame, FrameSink, VideoFrame};
 pub use names::{MAX_NAME_CHARS, clean_name};

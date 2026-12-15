@@ -1,8 +1,8 @@
 //! The client's side of a session: receiving video in order and sending input.
 
 use macstream_proto::control::{
-    ClientHello, ClientMessage, ClientOpening, Codec, Datagram, HostHello, HostMessage, StreamInfo,
-    encode_datagram,
+    ClientHello, ClientMessage, ClientOpening, Codec, CursorImage, Datagram, HostHello,
+    HostMessage, StreamInfo, encode_datagram,
 };
 use macstream_proto::input::InputEvent;
 use macstream_proto::video::{FrameHeader, HEADER_LEN, MAX_FRAME_BYTES};
@@ -35,6 +35,9 @@ pub struct SessionOptions {
 pub struct ClientSession {
     pub host_name: String,
     pub stream: watch::Receiver<StreamInfo>,
+    /// The host's pointer to draw over the video, or None to show none: either it is hidden,
+    /// or the host draws it into the video itself and never sends one.
+    pub cursor: watch::Receiver<Option<CursorImage>>,
     pub input: InputSender,
     connection: quinn::Connection,
 }
@@ -117,18 +120,20 @@ pub async fn connect(
     };
 
     let (stream_tx, stream_rx) = watch::channel(stream);
+    let (cursor_tx, cursor_rx) = watch::channel(None);
     let (input_tx, input_rx) = mpsc::unbounded_channel();
     let input = InputSender { tx: input_tx };
     let (frames_tx, frames_rx) = mpsc::channel(DECODE_QUEUE);
 
     tokio::spawn(write_control(connection.clone(), send, input_rx));
-    tokio::spawn(read_control(recv, stream_tx));
+    tokio::spawn(read_control(recv, stream_tx, cursor_tx));
     tokio::spawn(receive_video(connection.clone(), frames_tx, input.clone()));
 
     Ok((
         ClientSession {
             host_name,
             stream: stream_rx,
+            cursor: cursor_rx,
             input,
             connection,
         },
@@ -209,11 +214,22 @@ async fn send_one(
     }
 }
 
-async fn read_control(mut recv: quinn::RecvStream, stream: watch::Sender<StreamInfo>) {
+async fn read_control(
+    mut recv: quinn::RecvStream,
+    stream: watch::Sender<StreamInfo>,
+    cursor: watch::Sender<Option<CursorImage>>,
+) {
     loop {
         match framing::recv::<HostMessage>(&mut recv).await {
             Ok(Some(HostMessage::StreamChanged(info))) => {
                 let _ = stream.send(info);
+            }
+            Ok(Some(HostMessage::Cursor(image))) => {
+                if image.as_ref().is_some_and(|image| !image.is_valid()) {
+                    warn!("the host sent a pointer image that does not add up; keeping the last");
+                    continue;
+                }
+                cursor.send_replace(image);
             }
             Ok(None) => return,
             Err(error) => {

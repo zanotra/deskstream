@@ -10,13 +10,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
+use macstream_net::CursorSink;
 use macstream_net::client::{self, SessionOptions};
 use macstream_net::host::{Host, HostPlatform, PlatformSession, StreamRequest};
 use macstream_net::identity::{Fingerprint, Identity};
 use macstream_net::store::{KnownHost, PairedClients};
 use macstream_net::{EncodedFrame, FrameSink, NetError, VideoFrame, pair, transport};
 use macstream_proto::CloseCode;
-use macstream_proto::control::{Codec, PairRefusal, StreamInfo};
+use macstream_proto::control::{Codec, CursorImage, PairRefusal, StreamInfo};
 use macstream_proto::input::{InputEvent, MouseButton};
 use tokio::sync::mpsc;
 
@@ -31,6 +32,7 @@ struct FakePlatform {
     running: Arc<AtomicUsize>,
     overlapped: AtomicBool,
     sinks: Mutex<Vec<FrameSink>>,
+    cursors: Mutex<Vec<CursorSink>>,
 }
 
 /// Stands in for a capture: a thread pushing numbered frames until the session drops.
@@ -67,8 +69,10 @@ impl HostPlatform for FakePlatform {
         &self,
         request: &StreamRequest,
         sink: FrameSink,
+        cursor: CursorSink,
     ) -> Result<Box<dyn PlatformSession>, String> {
         self.requests.lock().unwrap().push(request.clone());
+        self.cursors.lock().unwrap().push(cursor);
         if let Some(reason) = &self.refuse {
             return Err(reason.clone());
         }
@@ -495,4 +499,41 @@ async fn a_capture_that_stops_ends_the_session() {
         inputs.last() == Some(&InputEvent::ReleaseAll)
     })
     .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_hosts_pointer_shape_reaches_the_client() {
+    let fixture = start_host(FakePlatform::default());
+    let (client, known) = paired(&fixture).await;
+    let (session, mut frames) = client::connect(&client, &known, options()).await.unwrap();
+    next_frame(&mut frames).await;
+    let mut cursor = session.cursor.clone();
+    assert_eq!(
+        *cursor.borrow(),
+        None,
+        "no pointer until the host sends one"
+    );
+
+    let arrow = CursorImage {
+        width: 2,
+        height: 1,
+        hot_x: 1,
+        hot_y: 0,
+        rgba: vec![255, 0, 0, 255, 0, 0, 255, 128],
+    };
+    let sink = fixture.platform.cursors.lock().unwrap()[0].clone();
+    sink.update(Some(arrow.clone()));
+    tokio::time::timeout(
+        WAIT,
+        cursor.wait_for(|image| image.as_ref() == Some(&arrow)),
+    )
+    .await
+    .expect("the shape in time")
+    .unwrap();
+
+    sink.update(None);
+    tokio::time::timeout(WAIT, cursor.wait_for(Option::is_none))
+        .await
+        .expect("hiding in time")
+        .unwrap();
 }

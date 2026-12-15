@@ -8,7 +8,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use macstream_proto::control::{
-    ClientHello, ClientMessage, ClientOpening, Codec, Datagram, HostHello, PairRefusal, StreamInfo,
+    ClientHello, ClientMessage, ClientOpening, Codec, CursorImage, Datagram, HostHello,
+    HostMessage, PairRefusal, StreamInfo,
 };
 use macstream_proto::input::InputEvent;
 use macstream_proto::video::FrameHeader;
@@ -17,6 +18,7 @@ use tokio::runtime::Handle;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tracing::{debug, info, warn};
 
+use crate::cursor::CursorSink;
 use crate::error::{NetError, Result};
 use crate::frames::{EncodedFrame, FrameSink, HOST_QUEUE};
 use crate::framing;
@@ -68,10 +70,14 @@ pub trait HostPlatform: Send + Sync + 'static {
     /// to produce with [`FrameSink::lost`], and a capture that stopped with
     /// [`FrameSink::capture_stopped`]. The error is a lower-case reason shown to the client
     /// after a colon.
+    ///
+    /// A platform that can leave the pointer out of the video reports its shape to `cursor`, and
+    /// the client draws it locally. One that cannot draws it into the video and never reports.
     fn start_session(
         &self,
         request: &StreamRequest,
         sink: FrameSink,
+        cursor: CursorSink,
     ) -> Result<Box<dyn PlatformSession>, String>;
 }
 
@@ -464,6 +470,7 @@ impl Inner {
         }
 
         let (sink, frames) = FrameSink::new(HOST_QUEUE);
+        let (cursor, cursor_updates) = CursorSink::new();
         let request = StreamRequest {
             decoders: hello.decoders,
             max_width: hello.max_width,
@@ -472,9 +479,10 @@ impl Inner {
         };
         let inner = Arc::clone(&self);
         let starting = sink.clone();
-        let started =
-            tokio::task::spawn_blocking(move || inner.platform.start_session(&request, starting))
-                .await;
+        let started = tokio::task::spawn_blocking(move || {
+            inner.platform.start_session(&request, starting, cursor)
+        })
+        .await;
         let platform: Arc<dyn PlatformSession> = match started {
             Ok(Ok(platform)) => platform.into(),
             Ok(Err(reason)) => return refuse(registration, &connection, &mut send, reason).await,
@@ -499,6 +507,7 @@ impl Inner {
             .send_modify(|status| status.session = Some(client.name.clone()));
 
         let video = tokio::spawn(send_video(connection.clone(), frames, info.codec));
+        let pointer_shapes = tokio::spawn(send_cursor(send, cursor_updates));
         let order = Arc::new(PointerOrder::default());
         let pointer = tokio::spawn(read_datagrams(
             connection.clone(),
@@ -515,6 +524,7 @@ impl Inner {
         };
 
         video.abort();
+        pointer_shapes.abort();
         pointer.abort();
         // The aborted tasks hold the platform session; once they are gone the registration holds
         // the last reference, so the capture stops on its blocking thread.
@@ -664,6 +674,20 @@ impl PointerOrder {
             *last = Some(pointer_seq);
         }
         apply();
+    }
+}
+
+/// Sends each pointer shape the platform reports, skipping any it replaced before they went out.
+async fn send_cursor(
+    mut send: quinn::SendStream,
+    mut updates: watch::Receiver<Option<CursorImage>>,
+) {
+    while updates.changed().await.is_ok() {
+        let image = updates.borrow_and_update().clone();
+        if let Err(error) = framing::send(&mut send, &HostMessage::Cursor(image)).await {
+            debug!(%error, "control stream to the client closed");
+            return;
+        }
     }
 }
 

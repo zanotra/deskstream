@@ -1,12 +1,14 @@
 use std::sync::{Arc, Mutex};
 
-use macstream_net::FrameSink;
 use macstream_net::host::{HostPlatform, PlatformSession, StreamRequest};
+use macstream_net::{CursorSink, FrameSink};
 use macstream_proto::control::{Codec, StreamInfo};
 use macstream_proto::input::InputEvent;
+use objc2_core_graphics::CGDisplayBounds;
 use tracing::info;
 
 use super::capture::{self, Capture};
+use super::cursor::CursorMonitor;
 use super::display;
 use super::encoder::{Encoder, EncoderConfig};
 use super::input::Injector;
@@ -26,6 +28,7 @@ impl MacPlatform {
 
 struct MacSession {
     info: StreamInfo,
+    _cursor: Option<CursorMonitor>,
     /// Only ever taken in `drop`; the mutex makes the session shareable without claiming that
     /// SCStream is safe to use from two threads at once.
     capture: Mutex<Option<Capture>>,
@@ -60,6 +63,7 @@ impl HostPlatform for MacPlatform {
         &self,
         request: &StreamRequest,
         sink: FrameSink,
+        cursor: CursorSink,
     ) -> Result<Box<dyn PlatformSession>, String> {
         if !permissions::screen_recording_allowed() {
             return Err("Screen Recording is not allowed for macstream Host on the Mac".to_owned());
@@ -105,7 +109,23 @@ impl HostPlatform for MacPlatform {
             });
         };
         let encoder = Arc::new(encoder);
-        let capture = capture::start(screen.id, width, height, fps, Arc::clone(&encoder), sink)?;
+        // Video pixels per point of the display, so the pointer is drawn at the video's scale.
+        let scale = f64::from(width) / CGDisplayBounds(screen.id).size.width;
+        let monitor = CursorMonitor::start(scale, cursor);
+        if monitor.is_none() {
+            info!("macOS does not share the pointer's shape, so the video carries the pointer");
+        }
+        let capture = capture::start(
+            screen.id,
+            capture::Format {
+                width,
+                height,
+                fps,
+                shows_cursor: monitor.is_none(),
+            },
+            Arc::clone(&encoder),
+            sink,
+        )?;
         Ok(Box::new(MacSession {
             info: StreamInfo {
                 codec,
@@ -113,6 +133,7 @@ impl HostPlatform for MacPlatform {
                 height,
                 fps,
             },
+            _cursor: monitor,
             capture: Mutex::new(Some(capture)),
             _encoder: encoder,
             injector: Injector::new(screen.id),

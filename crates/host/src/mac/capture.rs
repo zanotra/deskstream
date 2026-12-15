@@ -145,16 +145,28 @@ fn shareable_content() -> Result<Retained<SCShareableContent>, String> {
         .0
 }
 
-/// Starts capturing `display` at `width`x`height` and `fps` into `encoder`, telling `sink` if
-/// the capture stops on its own.
+/// What the capture produces.
+pub struct Format {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    /// Draw the pointer into the video, for when the client cannot draw it itself.
+    pub shows_cursor: bool,
+}
+
+/// Starts capturing `display` into `encoder`, telling `sink` if the capture stops on its own.
 pub fn start(
     display: CGDirectDisplayID,
-    width: u32,
-    height: u32,
-    fps: u32,
+    format: Format,
     encoder: Arc<Encoder>,
     sink: FrameSink,
 ) -> Result<Capture, String> {
+    let Format {
+        width,
+        height,
+        fps,
+        shows_cursor,
+    } = format;
     let content =
         shareable_content().map_err(|error| format!("could not list the displays: {error}"))?;
     // SAFETY: plain property access on the returned content.
@@ -177,7 +189,7 @@ pub fn start(
         config.setMinimumFrameInterval(CMTime::new(1, fps.max(1) as i32));
         // Few buffers: a frame waiting in a queue is latency.
         config.setQueueDepth(3);
-        config.setShowsCursor(true);
+        config.setShowsCursor(shows_cursor);
         config.setCapturesAudio(false);
 
         let output = CaptureOutput::new(encoder, sink);
@@ -206,7 +218,7 @@ pub fn start(
             START_TIMEOUT,
         )
         .map_err(|error| format!("could not start capturing the display: {error}"))?;
-        info!(width, height, fps, "capture started");
+        info!(width, height, fps, shows_cursor, "capture started");
         Ok(Capture {
             stream,
             _output: output,

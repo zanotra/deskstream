@@ -1,6 +1,7 @@
 //! Everything that needs Windows: decoding, presenting, the window and input capture.
 
 mod convert;
+mod cursor;
 mod d3d;
 mod decoder;
 mod monitor;

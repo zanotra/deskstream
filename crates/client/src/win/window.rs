@@ -1,6 +1,7 @@
 //! The session window: a Win32 window on the main thread showing the Mac's screen, with the
 //! keyboard captured through a low-level hook while it has focus so system shortcuts reach the
-//! Mac, and the mouse taken from the window's own messages.
+//! Mac, and the mouse taken from the window's own messages. The Mac's pointer is drawn as a local
+//! cursor rather than in the video, so it moves without waiting for the network.
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -9,9 +10,9 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context, Result};
 use macstream_net::VideoFrame;
 use macstream_net::client::{ClientSession, InputSender};
-use macstream_proto::control::StreamInfo;
+use macstream_proto::control::{CursorImage, StreamInfo};
 use macstream_proto::input::{InputEvent, MouseButton};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromWindow, ScreenToClient,
@@ -21,29 +22,33 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    MAPVK_VK_TO_VSC_EX, MapVirtualKeyW, ReleaseCapture, SetCapture,
+    GetCapture, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW, ReleaseCapture, SetCapture,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CW_USEDEFAULT, CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow,
     DispatchMessageW, GWL_STYLE, GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW,
-    GetWindowLongW, GetWindowPlacement, HC_ACTION, HTCLIENT, HWND_TOP, IDC_ARROW, KBDLLHOOKSTRUCT,
-    LLKHF_EXTENDED, LLKHF_UP, LoadCursorW, MSG, PostMessageW, PostQuitMessage, RegisterClassExW,
-    SW_SHOW, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SetCursor,
-    SetWindowLongW, SetWindowPlacement, SetWindowPos, SetWindowsHookExW, ShowWindow,
-    TranslateMessage, UnhookWindowsHookEx, WA_INACTIVE, WH_KEYBOARD_LL, WINDOWPLACEMENT,
-    WM_ACTIVATE, WM_APP, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW,
+    GetWindowLongW, GetWindowPlacement, HC_ACTION, HCURSOR, HTCLIENT, HWND_TOP, IDC_ARROW,
+    KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_UP, LoadCursorW, MSG, PostMessageW, PostQuitMessage,
+    RegisterClassExW, SW_SHOW, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
+    SWP_NOZORDER, SetCursor, SetWindowLongW, SetWindowPlacement, SetWindowPos, SetWindowsHookExW,
+    ShowWindow, TranslateMessage, UnhookWindowsHookEx, WA_INACTIVE, WH_KEYBOARD_LL,
+    WINDOWPLACEMENT, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW,
     WS_OVERLAPPEDWINDOW, XBUTTON1,
 };
 use windows_core::{HSTRING, PCWSTR, w};
 
+use super::cursor::OwnedCursor;
 use super::render::{self, Shared, WindowHandle};
 use crate::geometry::{Rect, letterbox, normalize};
 use crate::held::{Held, Shortcut};
+use crate::pointer;
 
 /// Posted by other threads when the session ends without the user closing the window.
 const WM_SESSION_ENDED: u32 = WM_APP + 1;
+/// Posted when the Mac's pointer changes shape or hides.
+const WM_POINTER_CHANGED: u32 = WM_APP + 2;
 
 pub fn enable_dpi_awareness() {
     // SAFETY: plain call. It fails only when awareness was already set, which is fine.
@@ -57,6 +62,30 @@ struct State {
     held: Held,
     last_pointer: Option<(u16, u16)>,
     windowed: Option<WINDOWPLACEMENT>,
+    host_pointer: watch::Receiver<Option<CursorImage>>,
+    /// The Mac's pointer at `pointer_scale` window pixels per video pixel.
+    shown_pointer: HostPointer,
+    pointer_scale: f64,
+}
+
+enum HostPointer {
+    /// The Mac hides its pointer, or has not said what it looks like. Until it does, any pointer
+    /// is in the video.
+    Hidden,
+    Shown(OwnedCursor),
+    /// The shape could not be made into a cursor; an arrow keeps the pointer usable.
+    Failed,
+}
+
+impl HostPointer {
+    fn handle(&self) -> Option<HCURSOR> {
+        match self {
+            Self::Hidden => None,
+            Self::Shown(cursor) => Some(cursor.handle()),
+            // SAFETY: loads a shared system cursor.
+            Self::Failed => unsafe { LoadCursorW(None, IDC_ARROW) }.ok(),
+        }
+    }
 }
 
 thread_local! {
@@ -83,6 +112,7 @@ pub fn run(
     // SAFETY: valid window and out pointer.
     unsafe { GetClientRect(hwnd, &mut client) }.context("could not size the window")?;
     shared.set_window_size((client.right as u32, client.bottom as u32));
+    let window = WindowHandle(hwnd.0 as isize);
     STATE.with(|state| {
         *state.borrow_mut() = Some(State {
             hwnd,
@@ -91,12 +121,30 @@ pub fn run(
             held: Held::default(),
             last_pointer: None,
             windowed: None,
+            host_pointer: session.cursor.clone(),
+            shown_pointer: HostPointer::Hidden,
+            pointer_scale: 0.0,
         })
     });
+    let pointer_changes = {
+        let mut changes = session.cursor.clone();
+        runtime.spawn(async move {
+            while changes.changed().await.is_ok() {
+                // SAFETY: posting to a window that may already be gone fails harmlessly.
+                let _ = unsafe {
+                    PostMessageW(
+                        Some(HWND(window.0 as *mut _)),
+                        WM_POINTER_CHANGED,
+                        WPARAM(0),
+                        LPARAM(0),
+                    )
+                };
+            }
+        })
+    };
 
     let reason = Arc::new(Mutex::new(None::<String>));
     let user_quit = Arc::new(AtomicBool::new(false));
-    let window = WindowHandle(hwnd.0 as isize);
     let end = {
         let reason = Arc::clone(&reason);
         move |why: String| {
@@ -167,6 +215,7 @@ pub fn run(
     // SAFETY: the hook was installed above. Failing to remove it only matters to a process that
     // goes on running, and this one is about to exit.
     let _ = unsafe { UnhookWindowsHookEx(hook) };
+    pointer_changes.abort();
     // A panicked render thread already lost its frame; the session is over either way.
     let _ = renderer.join();
     STATE.with(|state| state.borrow_mut().take());
@@ -284,6 +333,54 @@ impl State {
             (lparam.0 >> 16) as u16 as i16 as i32,
         );
         normalize(self.video_rect(), x, y)
+    }
+
+    /// Whether the pointer shown now belongs to the Mac: over the video, or dragging from it.
+    fn over_video(&self) -> bool {
+        let mut point = POINT::default();
+        // SAFETY: plain queries with a valid out pointer; none of them sends messages.
+        unsafe {
+            GetCapture() == self.hwnd
+                || (GetCursorPos(&mut point).is_ok()
+                    && ScreenToClient(self.hwnd, &mut point).as_bool()
+                    && self.video_rect().contains(point.x, point.y))
+        }
+    }
+
+    /// Remakes the Mac's pointer when its shape or the video's scale changed, so it stays the
+    /// size it has in the video. A shape that arrives while the window is minimized waits in the
+    /// receiver until the window is restored.
+    fn update_pointer(&mut self) {
+        let video = self.video_rect();
+        if video.width <= 0 {
+            return;
+        }
+        let scale = f64::from(video.width) / f64::from(self.shared.video_size().0);
+        // An error means the session ended; the last shape stays until the window closes.
+        let shape_changed = self.host_pointer.has_changed().unwrap_or(false);
+        if !shape_changed && scale == self.pointer_scale {
+            return;
+        }
+        self.pointer_scale = scale;
+        let next = match &*self.host_pointer.borrow_and_update() {
+            None => HostPointer::Hidden,
+            Some(image) => match OwnedCursor::new(&pointer::scale(image, scale)) {
+                Ok(cursor) => HostPointer::Shown(cursor),
+                Err(error) => {
+                    eprintln!(
+                        "showing an arrow for the Mac's {}x{} pointer: {error:#}",
+                        image.width, image.height
+                    );
+                    HostPointer::Failed
+                }
+            },
+        };
+        // Show the new cursor before the old one is destroyed.
+        if self.over_video() {
+            // SAFETY: plain call with a live cursor or none.
+            unsafe { SetCursor(next.handle()) };
+        }
+        self.shown_pointer = next;
     }
 
     fn release_all(&mut self) {
@@ -412,25 +509,28 @@ unsafe extern "system" fn window_proc(
             LRESULT(0)
         }
         WM_SETCURSOR if (lparam.0 & 0xffff) as u32 == HTCLIENT => {
-            let mut point = POINT::default();
-            // SAFETY: Win32 calls on our window with valid out pointers.
-            unsafe {
-                let inside = GetCursorPos(&mut point).is_ok()
-                    && ScreenToClient(hwnd, &mut point).as_bool()
-                    && with_state(|state| state.video_rect().contains(point.x, point.y))
-                        .unwrap_or(false);
-                // The stream draws the Mac's own pointer; a local one over it would be a second.
-                if inside {
-                    SetCursor(None);
+            let cursor = with_state(|state| {
+                if state.over_video() {
+                    state.shown_pointer.handle()
                 } else {
-                    SetCursor(LoadCursorW(None, IDC_ARROW).ok());
+                    // SAFETY: loads a shared system cursor.
+                    unsafe { LoadCursorW(None, IDC_ARROW) }.ok()
                 }
-            }
+            });
+            // SAFETY: plain call with a live cursor or none.
+            unsafe { SetCursor(cursor.flatten()) };
             LRESULT(1)
+        }
+        WM_POINTER_CHANGED => {
+            with_state(|state| state.update_pointer());
+            LRESULT(0)
         }
         WM_SIZE => {
             let (width, height) = (lparam.0 as u16 as u32, (lparam.0 >> 16) as u16 as u32);
-            with_state(|state| state.shared.set_window_size((width, height)));
+            with_state(|state| {
+                state.shared.set_window_size((width, height));
+                state.update_pointer();
+            });
             LRESULT(0)
         }
         WM_ACTIVATE => {

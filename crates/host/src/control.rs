@@ -212,6 +212,7 @@ mod tests {
             &self,
             _: &StreamRequest,
             _: FrameSink,
+            _: macstream_net::CursorSink,
         ) -> Result<Box<dyn PlatformSession>, String> {
             Err("no capture in tests".into())
         }

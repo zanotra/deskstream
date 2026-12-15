@@ -3,6 +3,7 @@
 pub mod app;
 mod capture;
 mod cf;
+mod cursor;
 mod display;
 mod encoder;
 mod input;

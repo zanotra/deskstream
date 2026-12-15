@@ -16,7 +16,7 @@ use macstream_client::cli::codec_from_extension;
 use macstream_net::host::{Host, HostPlatform, PlatformSession, StreamRequest};
 use macstream_net::identity::Identity;
 use macstream_net::store::PairedClients;
-use macstream_net::{EncodedFrame, FrameSink, transport};
+use macstream_net::{CursorSink, EncodedFrame, FrameSink, transport};
 use macstream_proto::control::{Codec, StreamInfo};
 use macstream_proto::input::InputEvent;
 
@@ -54,6 +54,8 @@ impl HostPlatform for FilePlatform {
         &self,
         request: &StreamRequest,
         sink: FrameSink,
+        // The file's video has no pointer; the client shows none.
+        _cursor: CursorSink,
     ) -> Result<Box<dyn PlatformSession>, String> {
         if !request.decoders.contains(&self.codec) {
             return Err(format!("the client cannot decode {}", self.codec.name()));

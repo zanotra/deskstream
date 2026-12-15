@@ -17,12 +17,12 @@ through D3D11 (DXVA HEVC Main 4:4:4, Main 10 4:4:4). So text can stream at full 
 
 ## Roadmap
 
-1. Video plus keyboard and mouse (this milestone): the whole path working, HEVC 4:2:0, Media
-   Foundation decoding.
-2. Local cursor: the host leaves the pointer out of the video and sends its shape, hotspot and
-   visibility when they change; the client shows it as the real Windows cursor, so the pointer
-   moves at the PC's own speed instead of waiting a whole video round trip. The host also reports
-   pointer moves it makes itself.
+1. Video plus keyboard and mouse: the whole path working, HEVC 4:2:0, Media Foundation decoding.
+2. Local cursor (this milestone): the host leaves the pointer out of the video and sends its shape
+   and hotspot when they change; the client shows it as the real Windows cursor, so the pointer
+   moves at the PC's own speed instead of waiting a whole video round trip. Still to come: pointer
+   moves the Mac makes itself, and hiding the pointer while typing, which macOS does not report to
+   other apps.
 3. Measurement: clock sync over the control stream, per-stage timings in the frame header and the
    client, a stats overlay, and a repeatable benchmark run.
 4. Launcher: a Slint window on the PC for paired hosts, pairing and settings, so nothing needs a
@@ -116,6 +116,10 @@ The host serves one person, so it bounds what strangers on the network can make 
    stops capture and releases every key and button the client held. If the capture stops on its
    own, for example when someone stops sharing on the Mac, the session ends with
    `CloseCode::CaptureStopped`.
+6. Pointer: the host sends `HostMessage::Cursor` on the control stream whenever the Mac's pointer
+   changes shape, latest only, with `None` while it is hidden. The client turns it into a Windows
+   cursor over the video, scaled with the video. A host that cannot read the pointer leaves it in
+   the video and sends nothing, and the client then shows no cursor of its own.
 
 ### Latency rules
 

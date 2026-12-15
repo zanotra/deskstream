@@ -7,6 +7,7 @@ pub mod data;
 pub mod geometry;
 pub mod held;
 pub mod keymap;
+pub mod pointer;
 #[cfg(windows)]
 mod win;
 
