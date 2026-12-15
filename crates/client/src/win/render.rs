@@ -115,6 +115,7 @@ pub struct Feed {
 /// Starts the render thread, which ends with the session's timing summary.
 pub fn spawn(
     window: WindowHandle,
+    device: Device,
     runtime: tokio::runtime::Handle,
     feed: Feed,
     shared: Arc<Shared>,
@@ -126,7 +127,7 @@ pub fn spawn(
             let clock = Arc::clone(&feed.clock);
             let video_bytes = Arc::clone(&feed.video_bytes);
             let mut stats = Stats::new(clock.now_us());
-            if let Err(error) = render(window, &runtime, feed, &shared, &mut stats) {
+            if let Err(error) = render(window, device, &runtime, feed, &shared, &mut stats) {
                 failed(format!("{error:#}"));
             }
             stats.summary(
@@ -144,6 +145,7 @@ enum Wake {
 
 fn render(
     window: WindowHandle,
+    device: Device,
     runtime: &tokio::runtime::Handle,
     feed: Feed,
     shared: &Shared,
@@ -157,7 +159,6 @@ fn render(
         stream,
     } = feed;
     super::start_media(COINIT_MULTITHREADED)?;
-    let device = Device::new()?;
     let mut screen = Screen::new(&device, window)?;
     let mut decoder = Decoder::new(&device.device, stream.codec, (stream.width, stream.height))?;
     let mut converter = Converter::new(&device.device, &device.context)?;

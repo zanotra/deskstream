@@ -64,6 +64,9 @@ pub fn connect(
         max_height: screen.height,
         max_fps: screen.refresh,
     };
+    // The host streams from the moment the session opens, and frames that arrive while a device
+    // is still being made (tens of milliseconds) would overflow the decode queue.
+    let device = d3d::Device::new()?;
     eprintln!("Connecting to {} at {}...", host.name, host.address);
     let (session, frames) = runtime
         .block_on(macstream_net::client::connect(&identity, &host, options))
@@ -77,7 +80,7 @@ pub fn connect(
         stream.height,
         stream.fps
     );
-    let outcome = window::run(&runtime, &session, frames, stream, view);
+    let outcome = window::run(&runtime, &session, device, frames, stream, view);
     session.close();
     runtime.shutdown_timeout(Duration::from_secs(1));
     outcome

@@ -40,6 +40,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows_core::{HSTRING, PCWSTR, w};
 
 use super::cursor::OwnedCursor;
+use super::d3d::Device;
 use super::render::{self, Feed, Shared, WindowHandle};
 use crate::geometry::{Rect, letterbox, normalize};
 use crate::held::{Held, Shortcut};
@@ -103,6 +104,7 @@ fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
 pub fn run(
     runtime: &tokio::runtime::Runtime,
     session: &ClientSession,
+    device: Device,
     frames: mpsc::Receiver<VideoFrame>,
     stream: StreamInfo,
     view: View,
@@ -169,6 +171,7 @@ pub fn run(
     };
     let renderer = render::spawn(
         window,
+        device,
         runtime.handle().clone(),
         Feed {
             frames,
