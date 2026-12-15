@@ -27,6 +27,29 @@ impl Codec {
 pub enum ClientOpening {
     Pair(PairStart),
     Session(ClientHello),
+    /// Asks for the host's [`Presence`] now and each time it changes, for as long as the client
+    /// keeps the connection open. The connection's round trip time doubles as a ping.
+    Presence {
+        protocol: u32,
+    },
+}
+
+/// Whether a host is free, sent to a paired client watching it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Presence {
+    pub protocol: u32,
+    pub host_name: String,
+    pub streaming: Streaming,
+}
+
+/// Who a host is streaming to, as the client watching it sees it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Streaming {
+    Nobody,
+    /// The watching client itself, known by its certificate rather than its name.
+    You,
+    /// Another client, by the name it paired with.
+    Other(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

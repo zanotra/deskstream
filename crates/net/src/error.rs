@@ -28,6 +28,10 @@ pub enum NetError {
     PairingRefused(PairRefusal),
     #[error("pairing failed: the host did not prove it knows the PIN")]
     HostNotAuthenticated,
+    /// A presence watch found the host on another protocol version; None when the host is too
+    /// old to say which.
+    #[error("{}", version_mismatch(*.host))]
+    VersionMismatch { host: Option<u32> },
     #[error("the host refused the session: {0}")]
     SessionRefused(String),
     #[error("protocol error: {0}")]
@@ -37,6 +41,11 @@ pub enum NetError {
 }
 
 impl NetError {
+    /// Whether nothing answered: the host is off, asleep, or out of reach.
+    pub fn is_unanswered(&self) -> bool {
+        matches!(self, Self::Connection(quinn::ConnectionError::TimedOut))
+    }
+
     /// Turns a connection loss caused by the peer's close code into [`NetError::Closed`].
     pub(crate) fn from_connection(error: quinn::ConnectionError) -> Self {
         if let quinn::ConnectionError::ApplicationClosed(close) = &error
@@ -47,6 +56,14 @@ impl NetError {
             return Self::Closed(code);
         }
         Self::Connection(error)
+    }
+}
+
+fn version_mismatch(host: Option<u32>) -> String {
+    let client = macstream_proto::PROTOCOL_VERSION;
+    match host {
+        Some(host) => format!("the host speaks protocol {host} and this client {client}"),
+        None => format!("the host speaks a protocol older than this client's {client}"),
     }
 }
 

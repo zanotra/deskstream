@@ -15,6 +15,7 @@ mod tls;
 pub mod client;
 pub mod host;
 pub mod identity;
+pub mod presence;
 pub mod store;
 pub mod transport;
 

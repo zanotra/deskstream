@@ -6,6 +6,7 @@ use anyhow::{Context, Result};
 use macstream_net::identity::Identity;
 use macstream_net::store::KnownHosts;
 
+#[derive(Clone)]
 pub struct Data {
     dir: PathBuf,
 }
@@ -21,6 +22,11 @@ impl Data {
                 .to_owned(),
         };
         Ok(Self { dir })
+    }
+
+    /// Where everything is kept, for other files that belong beside it.
+    pub fn dir(&self) -> &std::path::Path {
+        &self.dir
     }
 
     pub fn identity(&self) -> Result<Identity> {

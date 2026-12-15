@@ -96,7 +96,7 @@ impl MenuController {
         menu.removeAllItems();
         let status = self.ivars().host.status().borrow().clone();
         let line = match (&status.session, &status.pairing_pin) {
-            (Some(client), _) => format!("Connected to {client}"),
+            (Some(client), _) => format!("Connected to {}", client.name),
             (None, Some(pin)) => format!("Pairing PIN: {pin}"),
             (None, None) => "Waiting for a Connection".to_owned(),
         };

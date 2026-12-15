@@ -23,10 +23,10 @@ through D3D11 (DXVA HEVC Main 4:4:4, Main 10 4:4:4). So text can stream at full 
    moves at the PC's own speed instead of waiting a whole video round trip. Still to come: pointer
    moves the Mac makes itself, and hiding the pointer while typing, which macOS does not report to
    other apps.
-3. Measurement (this milestone): clock sync over the control stream, per-stage timings in the
+3. Measurement: clock sync over the control stream, per-stage timings in the
    frame header and the client, a stats overlay, and a repeatable benchmark run.
-4. Launcher: a Slint window on the PC for paired hosts, pairing and settings, so nothing needs a
-   terminal. The session window stays raw Win32 and Direct3D, and overlays on it are drawn with
+4. Launcher (this milestone): a Slint window and tray icon on the PC for paired hosts, whether
+   each answers and its round trip, pairing and settings, so nothing needs a terminal. The session window stays raw Win32 and Direct3D, and overlays on it are drawn with
    Direct2D, because a UI toolkit in the video path costs a copy or a frame.
 5. Browser client: WebTransport and WebCodecs, Chromium first, as the nothing-to-install option.
    It starts with a spike on how a browser can trust the host over HTTPS on a LAN, which decides
@@ -53,13 +53,14 @@ through D3D11 (DXVA HEVC Main 4:4:4, Main 10 4:4:4). So text can stream at full 
 | `macstream-net` | anywhere | QUIC endpoints, identities, pairing, the paired-peer stores, and both sides of a session. Platform work plugs in through `HostPlatform` and its per-client `PlatformSession` on the host, and the frame channel and `InputSender` on the client. |
 | `macstream-host` | macOS | The host app: ScreenCaptureKit capture, VideoToolbox encoding, CGEvent input, the menu bar item and the local control socket. |
 | `macstream-client` | Windows | The client app: Media Foundation decoding on D3D11, presentation, keyboard and mouse capture. |
+| `macstream-launcher` | Windows | The launcher: a tray icon and Slint window listing paired Macs with their presence and round trip, pairing and settings. Sessions run in its process through `macstream-client`, one at a time, each on its own thread. |
 
 `macstream-net` is where protocol behaviour lives and is tested, on loopback with a fake platform
 (`crates/net/tests/session.rs`). The apps hold only what needs the OS.
 
 ## Connection
 
-One QUIC connection per session, TLS 1.3 with hybrid post-quantum key exchange (aws-lc-rs).
+One QUIC connection per session or presence watch, TLS 1.3 with hybrid post-quantum key exchange (aws-lc-rs).
 Both sides present self-signed certificates; trust is by SHA-256 fingerprint, pinned at pairing:
 
 - The client refuses a host whose certificate differs from the one it paired with, inside the
@@ -85,6 +86,22 @@ from the host. The export binds the proof to this TLS session and so to both cer
   client hears why.
 - Unpairing a client ends its session. Checking that a client is paired and making it the active
   session happen under one lock, so an unpair cannot miss a session that is starting.
+
+## Presence
+
+The launcher keeps a connection open to each paired Mac, opened with `ClientOpening::Presence`,
+to show whether it answers and who is streaming from it.
+
+- The host replies with `Presence`: its protocol version, its name, and who it is streaming to:
+  nobody, the asking client, or another client by name. The asking client is recognised by its
+  certificate, so a renamed PC still knows its own session. The host sends another each time the
+  session changes.
+- Only paired clients get one. Others, and a watch whose client is unpaired later, are closed with
+  `CloseCode::NotPaired`.
+- When the protocol versions differ, the host still sends its `Presence`, then closes with
+  `CloseCode::VersionMismatch`, so the launcher can say which side to update.
+- The round trip on each card is QUIC's own estimate, which the keep-alive refreshes each second,
+  so watching costs no traffic beyond the keep-alive.
 
 ## Connection limits
 

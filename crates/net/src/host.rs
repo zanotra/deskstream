@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use macstream_proto::control::{
     ClientHello, ClientMessage, ClientOpening, Codec, CursorImage, Datagram, HostHello,
-    HostMessage, PairRefusal, StreamInfo,
+    HostMessage, PairRefusal, Presence, StreamInfo, Streaming,
 };
 use macstream_proto::input::InputEvent;
 use macstream_proto::video::FrameHeader;
@@ -83,12 +83,19 @@ pub trait HostPlatform: Send + Sync + 'static {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HostStatus {
-    /// The name of the client in session.
-    pub session: Option<String>,
+    /// The client in session.
+    pub session: Option<SessionClient>,
     /// The PIN while pairing is open.
     pub pairing_pin: Option<Pin>,
     /// The client that paired most recently.
     pub last_paired: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionClient {
+    /// The name it paired with.
+    pub name: String,
+    pub fingerprint: Fingerprint,
 }
 
 struct Active {
@@ -135,6 +142,8 @@ struct Inner {
     active: Mutex<Option<Active>>,
     next_session: AtomicU64,
     status: watch::Sender<HostStatus>,
+    /// Changes whenever a client is unpaired, so connections watching presence can recheck.
+    unpaired: watch::Sender<()>,
     runtime: Handle,
 }
 
@@ -171,6 +180,7 @@ impl Host {
                 active: Mutex::new(None),
                 next_session: AtomicU64::new(0),
                 status: watch::Sender::new(HostStatus::default()),
+                unpaired: watch::Sender::new(()),
                 runtime,
             }),
         }
@@ -187,6 +197,7 @@ impl Host {
     /// Forgets a client and ends its session if it has one.
     pub fn unpair(&self, fingerprint: Fingerprint) -> Result<bool> {
         let removed = lock(&self.inner.clients).remove(fingerprint)?;
+        self.inner.unpaired.send_replace(());
         if let Some(active) = lock(&self.inner.active).as_ref()
             && active.fingerprint == fingerprint
         {
@@ -426,6 +437,81 @@ impl Inner {
                 self.session(connection, fingerprint, send, recv, hello)
                     .await
             }
+            ClientOpening::Presence { protocol } => {
+                self.presence(connection, fingerprint, send, protocol).await
+            }
+        }
+    }
+
+    /// Tells a paired client whether the host is free, then again on every change, until the
+    /// client closes the connection or is unpaired.
+    async fn presence(
+        &self,
+        connection: quinn::Connection,
+        fingerprint: Fingerprint,
+        send: quinn::SendStream,
+        protocol: u32,
+    ) -> Result<()> {
+        let mut unpaired = self.unpaired.subscribe();
+        // Watched beside the replies rather than between them, so a client that stops reading
+        // cannot outlast its pairing behind a blocked write.
+        let revoked = async {
+            while lock(&self.clients).find(fingerprint).is_some() {
+                if unpaired.changed().await.is_err() {
+                    break;
+                }
+            }
+        };
+        tokio::select! {
+            // First, so a stranger hears nothing before it is closed.
+            biased;
+            () = revoked => {
+                close(&connection, CloseCode::NotPaired);
+                Err(NetError::Closed(CloseCode::NotPaired))
+            }
+            answered = self.answer_presence(&connection, fingerprint, send, protocol) => answered,
+        }
+    }
+
+    async fn answer_presence(
+        &self,
+        connection: &quinn::Connection,
+        fingerprint: Fingerprint,
+        mut send: quinn::SendStream,
+        protocol: u32,
+    ) -> Result<()> {
+        let mut status = self.status.subscribe();
+        let mut sent = None;
+        loop {
+            let streaming = match &status.borrow_and_update().session {
+                None => Streaming::Nobody,
+                Some(client) if client.fingerprint == fingerprint => Streaming::You,
+                Some(client) => Streaming::Other(client.name.clone()),
+            };
+            if sent.as_ref() != Some(&streaming) {
+                let presence = Presence {
+                    protocol: PROTOCOL_VERSION,
+                    host_name: self.name.clone(),
+                    streaming: streaming.clone(),
+                };
+                framing::send(&mut send, &presence).await?;
+                sent = Some(streaming);
+            }
+            if protocol != PROTOCOL_VERSION {
+                // The client reads the host's version from the reply, then closes.
+                let _ = send.finish();
+                let _ = tokio::time::timeout(OPENING_TIMEOUT, connection.closed()).await;
+                close(connection, CloseCode::VersionMismatch);
+                return Err(NetError::Closed(CloseCode::VersionMismatch));
+            }
+            tokio::select! {
+                changed = status.changed() => {
+                    if changed.is_err() {
+                        return Ok(());
+                    }
+                }
+                _ = connection.closed() => return Ok(()),
+            }
         }
     }
 
@@ -503,8 +589,12 @@ impl Inner {
         )
         .await?;
         info!(client = %client.name, codec = info.codec.name(), width = info.width, height = info.height, fps = info.fps, "session started");
-        self.status
-            .send_modify(|status| status.session = Some(client.name.clone()));
+        self.status.send_modify(|status| {
+            status.session = Some(SessionClient {
+                name: client.name.clone(),
+                fingerprint,
+            });
+        });
 
         // The host's clock for this session; the client relates frame times to it by pinging.
         let epoch = std::time::Instant::now();

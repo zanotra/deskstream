@@ -1,0 +1,821 @@
+import "fonts/Inter-Regular.ttf";
+import "fonts/Inter-Medium.ttf";
+import "fonts/Inter-SemiBold.ttf";
+import "fonts/JetBrainsMono-Regular.ttf";
+import "fonts/JetBrainsMono-SemiBold.ttf";
+
+// Plant Notice's graphite and chalk, scaled to a tray window.
+export global Theme {
+    out property <color> bg: #0a0a0a;
+    out property <color> card: #171717;
+    out property <color> muted: #262626;
+    out property <color> border: #282828;
+    out property <color> border-strong: #3a3a3a;
+    out property <color> selected-border: #525252;
+    out property <color> fg: #fafafa;
+    out property <color> muted-fg: #a3a3a3;
+    out property <color> primary: #e5e5e5;
+    out property <color> primary-fg: #171717;
+    out property <color> ok: #4fbf86;
+    out property <color> ok-surface: #0f2e1d;
+    out property <color> ok-border: #1b4a31;
+    out property <color> warn: #e8b54a;
+    out property <color> warn-surface: #33260a;
+    out property <color> warn-border: #5a4413;
+    out property <color> error: #f0726b;
+    out property <color> error-surface: #2d0d0b;
+    out property <color> error-border: #6a1f1b;
+    out property <color> focus: #a3a3a3;
+    out property <string> mono: "JetBrains Mono";
+}
+
+export enum Tone { neutral, ok, warn, error }
+
+export enum Page { hosts, pair, settings }
+
+export struct HostRow {
+    name: string,
+    address: string,
+    // The chip, empty when the round trip shows instead.
+    status: string,
+    tone: Tone,
+    // The line under the name.
+    detail: string,
+    // The round trip in milliseconds, empty when there is none.
+    reading: string,
+    // Recent round trips as path commands in a 56 by 20 box.
+    history: string,
+    // The selected card's second line, such as when it was last used.
+    footnote: string,
+    // The primary button's label, empty when the card has none.
+    action: string,
+    can-act: bool,
+}
+
+component Button inherits Rectangle {
+    in property <string> text;
+    in property <bool> primary;
+    in property <bool> destructive;
+    in property <bool> enabled: true;
+    in property <bool> plus;
+    callback clicked();
+    // Windows shows the ring after keyboard use only, not after a click.
+    property <bool> keyboard-focus;
+
+    height: 32px;
+    horizontal-stretch: 0;
+    border-radius: 10px;
+    background: !root.enabled ? Theme.muted : root.primary ? (touch.has-hover ? #fafafa : Theme.primary) : touch.has-hover ? Theme.muted : transparent;
+    border-width: root.primary ? 0 : 1px;
+    border-color: root.destructive ? Theme.error-border : Theme.border-strong;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if (root.enabled) { root.clicked(); } }
+    forward-focus: focus;
+
+    focus := FocusScope {
+        enabled: root.enabled;
+        focus-gained(reason) => { root.keyboard-focus = reason == FocusReason.tab-navigation; }
+        focus-lost => { root.keyboard-focus = false; }
+        key-pressed(event) => {
+            if (event.text == Key.Return || event.text == " ") {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => {
+            focus.focus();
+            root.clicked();
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: root.plus ? 10px : 14px;
+        padding-right: 14px;
+        spacing: 6px;
+        alignment: center;
+        if root.plus: Path {
+            width: 14px;
+            height: 14px;
+            y: (parent.height - self.height) / 2;
+            viewbox-width: 14;
+            viewbox-height: 14;
+            commands: "M7 2v10M2 7h10";
+            stroke: Theme.fg;
+            stroke-width: 1.5px;
+        }
+        Text {
+            text: root.text;
+            vertical-alignment: center;
+            font-weight: 500;
+            color: !root.enabled ? Theme.muted-fg : root.primary ? Theme.primary-fg : root.destructive ? Theme.error : Theme.fg;
+        }
+    }
+
+    Rectangle {
+        border-radius: root.border-radius + 2px;
+        x: -3px;
+        y: -3px;
+        width: parent.width + 6px;
+        height: parent.height + 6px;
+        border-width: root.keyboard-focus ? 2px : 0;
+        border-color: Theme.focus;
+    }
+}
+
+component IconButton inherits Rectangle {
+    in property <string> label;
+    in property <string> icon;
+    callback clicked();
+    property <bool> keyboard-focus;
+
+    width: 32px;
+    height: 32px;
+    border-radius: 10px;
+    background: touch.has-hover ? Theme.muted : transparent;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => { root.clicked(); }
+    forward-focus: focus;
+
+    focus := FocusScope {
+        focus-gained(reason) => { root.keyboard-focus = reason == FocusReason.tab-navigation; }
+        focus-lost => { root.keyboard-focus = false; }
+        key-pressed(event) => {
+            if (event.text == Key.Return || event.text == " ") {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            focus.focus();
+            root.clicked();
+        }
+    }
+
+    Path {
+        width: 16px;
+        height: 16px;
+        viewbox-width: 16;
+        viewbox-height: 16;
+        commands: root.icon;
+        stroke: Theme.muted-fg;
+        stroke-width: 1.4px;
+    }
+
+    Rectangle {
+        border-radius: 12px;
+        x: -2px;
+        y: -2px;
+        width: parent.width + 4px;
+        height: parent.height + 4px;
+        border-width: root.keyboard-focus ? 2px : 0;
+        border-color: Theme.focus;
+    }
+}
+
+component Chip inherits Rectangle {
+    in property <string> text;
+    in property <Tone> tone;
+
+    height: 20px;
+    width: label.preferred-width + 16px;
+    border-radius: 4px;
+    border-width: 1px;
+    background: root.tone == Tone.ok ? Theme.ok-surface : root.tone == Tone.warn ? Theme.warn-surface : root.tone == Tone.error ? Theme.error-surface : #1f1f1f;
+    border-color: root.tone == Tone.ok ? Theme.ok-border : root.tone == Tone.warn ? Theme.warn-border : root.tone == Tone.error ? Theme.error-border : #333333;
+
+    label := Text {
+        text: root.text;
+        font-size: 11px;
+        font-weight: 600;
+        letter-spacing: 0.5px;
+        color: root.tone == Tone.ok ? Theme.ok : root.tone == Tone.warn ? Theme.warn : root.tone == Tone.error ? Theme.error : #8a8a8a;
+    }
+}
+
+component Notice inherits Rectangle {
+    in property <string> text;
+    in property <bool> dismissable;
+    callback dismissed();
+
+    border-radius: 10px;
+    border-width: 1px;
+    background: Theme.error-surface;
+    border-color: Theme.error-border;
+    accessible-role: AccessibleRole.text;
+    accessible-label: root.text;
+
+    HorizontalLayout {
+        padding: 10px;
+        padding-left: 12px;
+        spacing: 8px;
+        Text {
+            text: root.text;
+            color: Theme.error;
+            wrap: word-wrap;
+            vertical-alignment: center;
+        }
+        if root.dismissable: IconButton {
+            label: "Dismiss";
+            icon: "M4 4l8 8M12 4l-8 8";
+            clicked => { root.dismissed(); }
+        }
+    }
+}
+
+component Field inherits VerticalLayout {
+    in property <string> label;
+    in property <string> placeholder;
+    in property <bool> mono;
+    in property <bool> enabled: true;
+    in-out property <string> text;
+    callback accepted();
+
+    spacing: 6px;
+    forward-focus: input;
+
+    Text {
+        text: root.label;
+        font-weight: 500;
+        color: Theme.fg;
+    }
+
+    Rectangle {
+        height: 36px;
+        border-radius: 10px;
+        border-width: 1px;
+        border-color: input.has-focus ? Theme.focus : Theme.border-strong;
+        background: #121212;
+
+        Text {
+            x: 12px;
+            visible: root.text == "";
+            text: root.placeholder;
+            color: #808080;
+            font-family: root.mono ? Theme.mono : "Inter";
+            vertical-alignment: center;
+            height: parent.height;
+        }
+
+        input := TextInput {
+            x: 12px;
+            width: parent.width - 24px;
+            height: parent.height;
+            vertical-alignment: center;
+            single-line: true;
+            enabled: root.enabled;
+            text <=> root.text;
+            color: Theme.fg;
+            font-family: root.mono ? Theme.mono : "Inter";
+            selection-background-color: #404040;
+            accessible-label: root.label;
+            accepted => { root.accepted(); }
+        }
+    }
+}
+
+component Toggle inherits Rectangle {
+    in property <string> label;
+    in property <string> explanation;
+    in-out property <bool> checked;
+    callback toggled(bool);
+    property <bool> keyboard-focus;
+
+    height: layout.preferred-height;
+    accessible-role: switch;
+    accessible-label: root.label;
+    accessible-checked: root.checked;
+    accessible-action-default => { root.flip(); }
+    forward-focus: focus;
+
+    function flip() {
+        root.checked = !root.checked;
+        root.toggled(root.checked);
+    }
+
+    focus := FocusScope {
+        focus-gained(reason) => { root.keyboard-focus = reason == FocusReason.tab-navigation; }
+        focus-lost => { root.keyboard-focus = false; }
+        key-pressed(event) => {
+            if (event.text == " " || event.text == Key.Return) {
+                root.flip();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            focus.focus();
+            root.flip();
+        }
+    }
+
+    layout := HorizontalLayout {
+        spacing: 16px;
+        VerticalLayout {
+            spacing: 2px;
+            alignment: center;
+            Text {
+                color: Theme.fg;
+                text: root.label;
+                font-weight: 500;
+            }
+            Text {
+                text: root.explanation;
+                font-size: 12px;
+                color: Theme.muted-fg;
+                wrap: word-wrap;
+            }
+        }
+        Rectangle {
+            width: 36px;
+            height: 20px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 10px;
+            background: root.checked ? Theme.primary : Theme.muted;
+            border-width: root.keyboard-focus ? 2px : 0;
+            border-color: Theme.focus;
+            Rectangle {
+                width: 14px;
+                height: 14px;
+                border-radius: 7px;
+                x: root.checked ? parent.width - self.width - 3px : 3px;
+                background: root.checked ? Theme.primary-fg : Theme.muted-fg;
+                animate x { duration: 120ms; easing: ease-out; }
+            }
+        }
+    }
+}
+
+component HostCard inherits Rectangle {
+    in property <HostRow> host;
+    in property <bool> selected;
+    in property <bool> confirming-forget;
+    callback select();
+    callback act();
+    callback forget();
+    callback confirm-forget();
+    callback cancel-forget();
+
+    border-radius: 14px;
+    border-width: 1px;
+    // The ring shows for Tab only: a clicked card already shows it is selected.
+    property <bool> keyboard-focus;
+
+    border-color: root.keyboard-focus ? Theme.focus : root.selected ? Theme.selected-border : touch.has-hover ? Theme.border-strong : Theme.border;
+    background: Theme.card;
+    height: layout.preferred-height;
+    accessible-role: list-item;
+    accessible-label: root.host.name;
+    accessible-description: root.host.status != "" ? root.host.status : root.host.reading + " milliseconds";
+    accessible-item-selected: root.selected;
+    accessible-action-default => { root.select(); }
+
+    // Tab reaches each card and selects it, so its buttons come next; Enter connects.
+    focus := FocusScope {
+        focus-gained(reason) => {
+            root.keyboard-focus = reason == FocusReason.tab-navigation;
+            root.select();
+        }
+        focus-lost => { root.keyboard-focus = false; }
+        key-pressed(event) => {
+            if (event.text == Key.Return && root.host.can-act) {
+                root.act();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            focus.focus();
+            root.select();
+        }
+        double-clicked => {
+            if (root.host.can-act) {
+                root.act();
+            }
+        }
+    }
+
+    layout := VerticalLayout {
+        padding: 12px;
+        padding-left: 14px;
+        padding-right: 14px;
+        spacing: 10px;
+
+        HorizontalLayout {
+            spacing: 12px;
+            VerticalLayout {
+                alignment: center;
+                Text {
+                    color: Theme.fg;
+                    text: root.host.name;
+                    font-weight: 600;
+                    overflow: elide;
+                }
+                Text {
+                    text: root.host.detail;
+                    font-size: 12px;
+                    color: Theme.muted-fg;
+                    font-family: root.host.detail == root.host.address ? Theme.mono : "Inter";
+                    overflow: elide;
+                }
+            }
+            HorizontalLayout {
+                alignment: end;
+                spacing: 10px;
+                if root.host.history != "": Path {
+                    width: 56px;
+                    height: 20px;
+                    y: (parent.height - self.height) / 2;
+                    viewbox-width: 56;
+                    viewbox-height: 20;
+                    commands: root.host.history;
+                    stroke: Theme.ok;
+                    stroke-width: 1.5px;
+                }
+                if root.host.reading != "": HorizontalLayout {
+                    spacing: 4px;
+                    alignment: end;
+                    // A fixed column, so every card's graph starts at the same place.
+                    Text {
+                        color: Theme.fg;
+                        text: root.host.reading;
+                        font-family: Theme.mono;
+                        font-size: 18px;
+                        font-weight: 600;
+                        min-width: 46px;
+                        horizontal-alignment: right;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        text: "ms";
+                        font-size: 12px;
+                        color: Theme.muted-fg;
+                        vertical-alignment: center;
+                    }
+                }
+                if root.host.status != "": Chip {
+                    y: (parent.height - self.height) / 2;
+                    text: root.host.status;
+                    tone: root.host.tone;
+                }
+            }
+        }
+
+        if root.selected && !root.confirming-forget: Rectangle {
+            height: second.preferred-height;
+            Rectangle {
+                y: 0;
+                height: 1px;
+                background: Theme.border;
+            }
+            second := HorizontalLayout {
+                padding-top: 11px;
+                spacing: 8px;
+                Text {
+                    text: root.host.footnote;
+                    font-size: 12px;
+                    color: Theme.muted-fg;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    horizontal-stretch: 1;
+                }
+                Button {
+                    text: "Forget";
+                    clicked => { root.forget(); }
+                }
+                if root.host.action != "": Button {
+                    text: root.host.action;
+                    primary: true;
+                    enabled: root.host.can-act;
+                    clicked => { root.act(); }
+                }
+            }
+        }
+
+        if root.selected && root.confirming-forget: Rectangle {
+            height: confirm.preferred-height;
+            Rectangle {
+                y: 0;
+                height: 1px;
+                background: Theme.border;
+            }
+            confirm := VerticalLayout {
+                padding-top: 11px;
+                spacing: 10px;
+                Text {
+                    text: "Forget " + root.host.name + "? Connecting again will need a new PIN from the Mac.";
+                    font-size: 12px;
+                    color: Theme.muted-fg;
+                    wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 8px;
+                    Button {
+                        text: "Cancel";
+                        clicked => { root.cancel-forget(); }
+                    }
+                    Button {
+                        text: "Forget";
+                        destructive: true;
+                        clicked => { root.confirm-forget(); }
+                    }
+                }
+            }
+        }
+    }
+}
+
+component Header inherits HorizontalLayout {
+    in property <string> title;
+    in property <bool> back;
+    callback go-back();
+
+    padding: 16px;
+    padding-bottom: 12px;
+    padding-left: root.back ? 8px : 16px;
+    spacing: 4px;
+    height: 60px;
+
+    if root.back: IconButton {
+        y: (parent.height - self.height) / 2;
+        label: "Back";
+        icon: "M10 3L5 8l5 5";
+        clicked => { root.go-back(); }
+    }
+    Text {
+        color: Theme.fg;
+        text: root.title;
+        font-size: 16px;
+        font-weight: 600;
+        vertical-alignment: center;
+    }
+    @children
+}
+
+component Rule inherits Rectangle {
+    height: 1px;
+    background: Theme.border;
+}
+
+export component Launcher inherits Window {
+    in property <[HostRow]> hosts;
+    in property <int> online;
+    in-out property <int> selected: -1;
+    in-out property <bool> confirming-forget;
+    in-out property <Page> page: Page.hosts;
+    in property <string> notice;
+
+    in-out property <string> pair-address;
+    in-out property <string> pair-pin;
+    in property <bool> pairing;
+    in property <string> pair-error;
+
+    in-out property <bool> show-stats;
+    in-out property <bool> start-at-sign-in;
+    in property <string> version;
+    // Decoding images needs the Windows backend, so the Windows build passes the icon in.
+    in property <image> window-icon;
+
+    callback act(int);
+    callback forget(int);
+    callback pair(string, string);
+    callback dismiss-notice();
+    callback show-stats-changed(bool);
+    callback start-at-sign-in-changed(bool);
+
+    title: "macstream";
+    icon: root.window-icon;
+    background: Theme.bg;
+    default-font-family: "Inter";
+    default-font-size: 14px;
+    preferred-width: 420px;
+    preferred-height: 600px;
+    min-width: 360px;
+    min-height: 440px;
+
+    function open-pair() {
+        root.page = Page.pair;
+        root.confirming-forget = false;
+    }
+
+    if root.page == Page.hosts: VerticalLayout {
+        Header {
+            title: "Your Macs";
+            Rectangle { }
+            if root.hosts.length > 0: Button {
+                y: (parent.height - self.height) / 2;
+                text: "Pair a Mac";
+                plus: true;
+                clicked => { root.open-pair(); }
+            }
+        }
+
+        if root.notice != "": HorizontalLayout {
+            padding-left: 12px;
+            padding-right: 12px;
+            padding-bottom: 8px;
+            Notice {
+                text: root.notice;
+                dismissable: true;
+                dismissed => { root.dismiss-notice(); }
+            }
+        }
+
+        if root.hosts.length == 0: VerticalLayout {
+            alignment: center;
+            padding: 32px;
+            spacing: 12px;
+            Text {
+                color: Theme.fg;
+                text: "No Macs yet";
+                font-size: 16px;
+                font-weight: 600;
+                horizontal-alignment: center;
+            }
+            Text {
+                text: "Pair a Mac running macstream to stream its screen here. You'll need its address and the PIN it shows.";
+                color: Theme.muted-fg;
+                wrap: word-wrap;
+                horizontal-alignment: center;
+            }
+            HorizontalLayout {
+                alignment: center;
+                padding-top: 8px;
+                Button {
+                    text: "Pair a Mac";
+                    primary: true;
+                    clicked => { root.open-pair(); }
+                }
+            }
+        }
+
+        if root.hosts.length > 0: Rectangle {
+            vertical-stretch: 1;
+            list := Flickable {
+                content-height: cards.preferred-height;
+                cards := VerticalLayout {
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    padding-bottom: 12px;
+                    spacing: 8px;
+                    alignment: start;
+                    for host[index] in root.hosts: HostCard {
+                        host: host;
+                        selected: index == root.selected;
+                        confirming-forget: root.confirming-forget;
+                        select => {
+                            if (root.selected != index) {
+                                root.confirming-forget = false;
+                            }
+                            root.selected = index;
+                        }
+                        act => { root.act(index); }
+                        forget => { root.confirming-forget = true; }
+                        cancel-forget => { root.confirming-forget = false; }
+                        confirm-forget => {
+                            root.confirming-forget = false;
+                            root.forget(index);
+                        }
+                    }
+                }
+            }
+            // Where the list is, when it is longer than the window.
+            if list.content-height > list.height: Rectangle {
+                x: parent.width - 6px;
+                width: 3px;
+                border-radius: 1.5px;
+                background: Theme.border-strong;
+                height: max(24px, list.height * list.height / list.content-height);
+                y: -list.content-y / (list.content-height - list.height) * (list.height - self.height);
+            }
+        }
+
+        Rule { }
+        HorizontalLayout {
+            padding: 12px;
+            padding-left: 16px;
+            height: 56px;
+            Text {
+                text: root.hosts.length == 0 ? "" : root.hosts.length == 1 ? "1 Mac, " + (root.online == 1 ? "online" : "offline") : root.hosts.length + " Macs, " + root.online + " online";
+                font-size: 12px;
+                color: Theme.muted-fg;
+                vertical-alignment: center;
+            }
+            IconButton {
+                y: (parent.height - self.height) / 2;
+                label: "Settings";
+                icon: "M8 5.8a2.2 2.2 0 1 0 0 4.4a2.2 2.2 0 1 0 0-4.4M8 1.5v2M8 12.5v2M1.5 8h2M12.5 8h2M3.4 3.4l1.4 1.4M11.2 11.2l1.4 1.4M3.4 12.6l1.4-1.4M11.2 4.8l1.4-1.4";
+                clicked => {
+                    root.page = Page.settings;
+                    root.confirming-forget = false;
+                }
+            }
+        }
+    }
+
+    if root.page == Page.pair: VerticalLayout {
+        Header {
+            title: "Pair a Mac";
+            back: true;
+            go-back => { root.page = Page.hosts; }
+        }
+        VerticalLayout {
+            padding: 16px;
+            padding-top: 4px;
+            spacing: 16px;
+            alignment: start;
+            Text {
+                text: "On the Mac, click macstream in the menu bar and choose Pair a Device. It shows a six-digit PIN for two minutes.";
+                color: Theme.muted-fg;
+                wrap: word-wrap;
+            }
+            address := Field {
+                label: "Address";
+                placeholder: "192.168.1.20 or macbook.local";
+                mono: true;
+                enabled: !root.pairing;
+                text <=> root.pair-address;
+                accepted => { pin.focus(); }
+            }
+            pin := Field {
+                label: "PIN";
+                placeholder: "123 456";
+                mono: true;
+                enabled: !root.pairing;
+                text <=> root.pair-pin;
+                accepted => { root.pair(root.pair-address, root.pair-pin); }
+            }
+            if root.pair-error != "": Notice {
+                text: root.pair-error;
+            }
+            HorizontalLayout {
+                alignment: end;
+                Button {
+                    text: root.pairing ? "Pairing…" : "Pair";
+                    primary: true;
+                    enabled: !root.pairing && root.pair-address != "" && root.pair-pin != "";
+                    clicked => { root.pair(root.pair-address, root.pair-pin); }
+                }
+            }
+        }
+    }
+
+    if root.page == Page.settings: VerticalLayout {
+        Header {
+            title: "Settings";
+            back: true;
+            go-back => { root.page = Page.hosts; }
+        }
+        VerticalLayout {
+            padding: 16px;
+            padding-top: 4px;
+            spacing: 20px;
+            alignment: start;
+            Toggle {
+                label: "Show stats";
+                explanation: "Start each session with latency and frame rate over the picture. Ctrl+Alt+Shift+S shows or hides them.";
+                checked <=> root.show-stats;
+                toggled(on) => { root.show-stats-changed(on); }
+            }
+            Rule { }
+            Toggle {
+                label: "Start when you sign in";
+                explanation: "Keep macstream in the tray so your Macs are a click away.";
+                checked <=> root.start-at-sign-in;
+                toggled(on) => { root.start-at-sign-in-changed(on); }
+            }
+        }
+        Rectangle { vertical-stretch: 1; }
+        HorizontalLayout {
+            padding-left: 16px;
+            height: 40px;
+            Text {
+                text: "macstream " + root.version;
+                font-size: 12px;
+                color: Theme.muted-fg;
+            }
+        }
+    }
+}

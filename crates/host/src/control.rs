@@ -117,7 +117,7 @@ async fn answer(stream: tokio::net::UnixStream, host: &Host, info: &HostInfo) ->
                 host_name: info.host_name.clone(),
                 fingerprint: info.fingerprint.clone(),
                 port: info.port,
-                session: status.session,
+                session: status.session.map(|client| client.name),
                 pairing_open: status.pairing_pin.is_some(),
                 paired: host.paired_clients(),
             })

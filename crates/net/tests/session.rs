@@ -14,10 +14,11 @@ use macstream_net::CursorSink;
 use macstream_net::client::{self, SessionOptions};
 use macstream_net::host::{Host, HostPlatform, PlatformSession, StreamRequest};
 use macstream_net::identity::{Fingerprint, Identity};
+use macstream_net::presence::PresenceWatch;
 use macstream_net::store::{KnownHost, PairedClients};
 use macstream_net::{EncodedFrame, FrameSink, NetError, VideoFrame, pair, transport};
 use macstream_proto::CloseCode;
-use macstream_proto::control::{Codec, CursorImage, PairRefusal, StreamInfo};
+use macstream_proto::control::{Codec, CursorImage, PairRefusal, StreamInfo, Streaming};
 use macstream_proto::input::{InputEvent, MouseButton};
 use tokio::sync::mpsc;
 
@@ -375,7 +376,13 @@ async fn a_new_session_replaces_the_current_one() {
         "{reason}"
     );
     assert_eq!(
-        fixture.host.status().borrow().session.as_deref(),
+        fixture
+            .host
+            .status()
+            .borrow()
+            .session
+            .as_ref()
+            .map(|client| client.name.as_str()),
         Some("Test PC")
     );
     assert!(
@@ -571,4 +578,71 @@ async fn frames_carry_their_timing_and_the_clocks_relate() {
         "sent {sent} µs, arrived {arrived} µs on the client's clock"
     );
     assert!(session.clock.round_trip_us().is_some());
+}
+
+async fn next_streaming(watch: &mut PresenceWatch) -> Streaming {
+    let presence = tokio::time::timeout(WAIT, watch.changed()).await.unwrap();
+    presence.unwrap().streaming
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn presence_follows_the_session_and_measures_the_round_trip() {
+    let fixture = start_host(FakePlatform::default());
+    let (client, known) = paired(&fixture).await;
+    // Paired under the same name, so only the certificate tells the two apart.
+    let (other, other_known) = paired(&fixture).await;
+    let (mut watch, presence) = PresenceWatch::open(&client, &known).await.unwrap();
+    let (mut other_watch, _) = PresenceWatch::open(&other, &other_known).await.unwrap();
+    assert_eq!(presence.host_name, "Test Mac");
+    assert_eq!(presence.streaming, Streaming::Nobody);
+    assert!(watch.round_trip().get() > Duration::ZERO);
+
+    let (session, mut frames) = client::connect(&client, &known, options()).await.unwrap();
+    next_frame(&mut frames).await;
+    assert_eq!(next_streaming(&mut watch).await, Streaming::You);
+    assert_eq!(
+        next_streaming(&mut other_watch).await,
+        Streaming::Other("Test PC".into())
+    );
+
+    session.close();
+    assert_eq!(next_streaming(&mut watch).await, Streaming::Nobody);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn presence_is_only_for_paired_clients() {
+    let fixture = start_host(FakePlatform::default());
+    let (client, known) = paired(&fixture).await;
+    let stranger = Identity::generate().unwrap();
+    let error = PresenceWatch::open(&stranger, &known).await.err().unwrap();
+    assert!(
+        matches!(error, NetError::Closed(CloseCode::NotPaired)),
+        "{error}"
+    );
+
+    let (mut watch, _) = PresenceWatch::open(&client, &known).await.unwrap();
+    assert!(fixture.host.unpair(client.fingerprint()).unwrap());
+    let error = tokio::time::timeout(WAIT, watch.changed())
+        .await
+        .unwrap()
+        .err()
+        .unwrap();
+    assert!(
+        matches!(error, NetError::Closed(CloseCode::NotPaired)),
+        "{error}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn presence_reports_an_unanswered_address() {
+    let client = Identity::generate().unwrap();
+    // Nothing listens here, so the handshake waits out the idle timeout.
+    let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let known = KnownHost {
+        name: "Gone Mac".into(),
+        address: silent.local_addr().unwrap().to_string(),
+        fingerprint: Fingerprint([4; 32]),
+    };
+    let error = PresenceWatch::open(&client, &known).await.err().unwrap();
+    assert!(error.is_unanswered(), "{error}");
 }

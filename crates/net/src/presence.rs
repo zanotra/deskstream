@@ -1,0 +1,103 @@
+//! Watching whether a paired host is reachable and free, without starting a session.
+
+use std::time::Duration;
+
+use macstream_proto::control::{ClientOpening, Presence, Streaming};
+use macstream_proto::{CloseCode, PROTOCOL_VERSION};
+
+use crate::error::{NetError, Result};
+use crate::framing;
+use crate::identity::Identity;
+use crate::names::clean_name;
+use crate::store::KnownHost;
+use crate::transport;
+
+/// An open line to a paired host that reports its presence as it changes. Dropping it closes the
+/// connection.
+pub struct PresenceWatch {
+    connection: quinn::Connection,
+    recv: quinn::RecvStream,
+}
+
+/// Reads a watched host's round trip, apart from the watch so reading never waits on a reply.
+#[derive(Clone)]
+pub struct RoundTrip(quinn::Connection);
+
+impl RoundTrip {
+    /// The connection's smoothed round trip time, kept current by its keep-alives.
+    pub fn get(&self) -> Duration {
+        self.0.rtt()
+    }
+}
+
+impl PresenceWatch {
+    /// Connects to `host` and reads its presence. Fails with [`NetError::is_unanswered`] when
+    /// nothing answers at the host's address.
+    pub async fn open(identity: &Identity, host: &KnownHost) -> Result<(Self, Presence)> {
+        let connection =
+            transport::connect(identity, &host.address, Some(host.fingerprint)).await?;
+        let (mut send, mut recv) = connection
+            .open_bi()
+            .await
+            .map_err(NetError::from_connection)?;
+        let opening = ClientOpening::Presence {
+            protocol: PROTOCOL_VERSION,
+        };
+        framing::send(&mut send, &opening).await?;
+        // The host only writes from here on; it watches the connection, not this stream.
+        let _ = send.finish();
+        let presence = match framing::recv::<Presence>(&mut recv).await {
+            Ok(Some(presence)) => tidy(presence),
+            Ok(None) => {
+                return Err(NetError::Protocol(
+                    "the host closed without saying if it is free",
+                ));
+            }
+            // A host from before presence existed cannot read the request and closes.
+            Err(NetError::Closed(CloseCode::Normal | CloseCode::ProtocolError)) => {
+                return Err(NetError::VersionMismatch { host: None });
+            }
+            Err(error) => return Err(error),
+        };
+        if presence.protocol != PROTOCOL_VERSION {
+            close(&connection);
+            return Err(NetError::VersionMismatch {
+                host: Some(presence.protocol),
+            });
+        }
+        let watch = Self { connection, recv };
+        Ok((watch, presence))
+    }
+
+    /// Waits for the host's presence to change. Fails once the connection ends. Not
+    /// cancellation safe: a reply cut off mid-read loses the stream's framing.
+    pub async fn changed(&mut self) -> Result<Presence> {
+        framing::expect(&mut self.recv, "the host stopped reporting if it is free")
+            .await
+            .map(tidy)
+    }
+
+    pub fn round_trip(&self) -> RoundTrip {
+        RoundTrip(self.connection.clone())
+    }
+}
+
+impl Drop for PresenceWatch {
+    fn drop(&mut self) {
+        close(&self.connection);
+    }
+}
+
+/// Names from the host are shown in the launcher and tray, so they get the same cleaning as
+/// names at pairing.
+fn tidy(mut presence: Presence) -> Presence {
+    presence.host_name = clean_name(&presence.host_name);
+    if let Streaming::Other(client) = &mut presence.streaming {
+        *client = clean_name(client);
+    }
+    presence
+}
+
+fn close(connection: &quinn::Connection) {
+    connection.close(quinn::VarInt::from_u32(CloseCode::Normal as u32), b"");
+}

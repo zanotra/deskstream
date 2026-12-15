@@ -1,0 +1,131 @@
+//! What the launcher asks of Windows itself: one copy running, starting at sign-in and a last
+//! word when it cannot start.
+
+use std::path::Path;
+
+use anyhow::{Context, Result};
+use windows::Win32::Foundation::{
+    ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, GetLastError, HANDLE,
+};
+use windows::Win32::System::Registry::{
+    HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW,
+};
+use windows::Win32::System::Threading::{CreateEventW, INFINITE, SetEvent, WaitForSingleObject};
+use windows::Win32::UI::WindowsAndMessaging::{
+    MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MessageBoxW,
+};
+use windows_core::{HSTRING, w};
+
+const RUN_KEY: windows_core::PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
+const RUN_VALUE: windows_core::PCWSTR = w!("macstream");
+
+/// The running launcher's request to show itself. Holding it marks this copy as the one running.
+pub struct Instance(HANDLE);
+
+// SAFETY: an event handle may be waited on and signalled from any thread.
+unsafe impl Send for Instance {}
+
+impl Instance {
+    /// Claims the launcher for this process, or None after asking the copy already running to
+    /// show its window.
+    pub fn claim() -> Result<Option<Self>> {
+        let name = w!(r"Local\macstream-launcher");
+        // SAFETY: plain call; the name is a static wide string.
+        let event = unsafe { CreateEventW(None, false, false, name) }
+            .context("could not create the launcher's event")?;
+        // SAFETY: plain call, read straight after the call that set it.
+        if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+            // SAFETY: the handle came from CreateEventW above.
+            unsafe { SetEvent(event) }.context("could not reach the running launcher")?;
+            return Ok(None);
+        }
+        Ok(Some(Self(event)))
+    }
+
+    fn wait(&self) {
+        // SAFETY: the handle stays open for the life of the process.
+        unsafe { WaitForSingleObject(self.0, INFINITE) };
+    }
+
+    /// Calls `show` each time another copy starts, for as long as the process runs.
+    pub fn listen(self, show: impl Fn() + Send + 'static) -> Result<()> {
+        std::thread::Builder::new()
+            .name("macstream-instance".into())
+            .spawn(move || {
+                loop {
+                    self.wait();
+                    show();
+                }
+            })
+            .context("could not start the launcher's instance thread")?;
+        Ok(())
+    }
+}
+
+/// Whether Windows starts the launcher at sign-in.
+pub fn starts_at_sign_in() -> bool {
+    // SAFETY: plain call with no output buffer; only the result is read.
+    let found = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            RUN_KEY,
+            RUN_VALUE,
+            RRF_RT_REG_SZ,
+            None,
+            None,
+            None,
+        )
+    };
+    found.is_ok()
+}
+
+/// Adds or removes the sign-in entry. Adding again points it at this executable, wherever it now
+/// is, and at `data_dir` when the launcher keeps its data somewhere other than the default.
+pub fn start_at_sign_in(enabled: bool, data_dir: Option<&Path>) -> Result<()> {
+    if !enabled {
+        // SAFETY: plain call with static wide strings.
+        let removed = unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_VALUE) };
+        if removed == ERROR_FILE_NOT_FOUND {
+            return Ok(());
+        }
+        return removed
+            .ok()
+            .context("could not remove macstream from sign-in");
+    }
+    let exe = std::env::current_exe().context("could not find the launcher's executable")?;
+    let mut command = format!("\"{}\" --background", exe.display());
+    if let Some(dir) = data_dir {
+        let mut dir = dir.display().to_string();
+        // A backslash before the closing quote would escape it.
+        if dir.ends_with('\\') {
+            dir.push('\\');
+        }
+        command.push_str(&format!(" --data-dir \"{dir}\""));
+    }
+    let command = HSTRING::from(command);
+    let bytes = (command.len() + 1) * size_of::<u16>();
+    // SAFETY: the data pointer and its length, terminator included, describe `command`.
+    unsafe {
+        RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            RUN_KEY,
+            RUN_VALUE,
+            REG_SZ.0,
+            Some(command.as_ptr().cast()),
+            u32::try_from(bytes).context("the launcher's path is too long")?,
+        )
+    }
+    .ok()
+    .context("could not add macstream to sign-in")
+}
+
+/// Shows `text` in a message box: the launcher has no console to say it on.
+pub fn tell(text: &str, error: bool) {
+    let icon = if error {
+        MB_ICONERROR
+    } else {
+        MB_ICONINFORMATION
+    };
+    // SAFETY: plain call with owned wide strings that outlive it.
+    unsafe { MessageBoxW(None, &HSTRING::from(text), w!("macstream"), MB_OK | icon) };
+}

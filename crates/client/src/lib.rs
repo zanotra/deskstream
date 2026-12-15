@@ -60,7 +60,7 @@ pub fn run(cli: Cli) -> Result<()> {
         }
         Command::Connect { host, stats } => {
             let known = known_host(&data, &host)?;
-            let ended = connect(
+            let ended = session(
                 &data,
                 known,
                 View {
@@ -82,7 +82,7 @@ pub fn run(cli: Cli) -> Result<()> {
             json,
         } => {
             let known = known_host(&data, &host)?;
-            let ended = connect(
+            let ended = session(
                 &data,
                 known,
                 View {
@@ -163,13 +163,15 @@ fn pair(data: &Data, address: &str, pin: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// Shows a session with `host` until it ends, on the calling thread, which runs the window's
+/// message loop.
 #[cfg(windows)]
-fn connect(data: &Data, host: KnownHost, view: View) -> Result<Ended> {
+pub fn session(data: &Data, host: KnownHost, view: View) -> Result<Ended> {
     win::connect(data, host, runtime()?, view)
 }
 
 #[cfg(not(windows))]
-fn connect(_data: &Data, _host: KnownHost, _view: View) -> Result<Ended> {
+pub fn session(_data: &Data, _host: KnownHost, _view: View) -> Result<Ended> {
     anyhow::bail!("sessions run on Windows; this build can only pair and list hosts")
 }
 

@@ -25,17 +25,33 @@ is already there, remove it with the minus button and add the app again.
 
 ## Get the client on the PC
 
-Download `macstream.exe` from the latest CI run's artifacts, or cross-build it on Linux:
+Download the `macstream-windows` artifact from the latest CI run, or cross-build on Linux:
 
 ```sh
-tools/cross.sh windows build --release -p macstream-client --bin macstream
+tools/cross.sh windows build --release -p macstream-client -p macstream-launcher
 ```
 
-It is a single file with no installer. Keep it anywhere and run it from a terminal.
+It holds two single files with no installer:
+
+- `macstream-launcher.exe`, the app: a tray icon and a small window listing your Macs.
+- `macstream.exe`, the same sessions from a terminal, for scripts and benchmarks.
 
 ## Pair and connect
 
-1. On the Mac, choose Pair a Device… in the menu bar item, or run
+With the launcher:
+
+1. On the Mac, choose Pair a Device… in the menu bar item. It shows a six-digit PIN for two
+   minutes.
+2. On the PC, open `macstream-launcher.exe`, choose Pair a Mac, and enter the Mac's address and
+   the PIN.
+3. The Mac appears in the list with its round trip once it answers. Select it and choose Connect.
+
+Closing the window keeps the launcher in the tray, where a click opens it again and the menu
+connects to any Mac that answers. Settings, behind the gear, can start it when you sign in.
+
+From a terminal:
+
+1. On the Mac, choose Pair a Device…, or run
    `~/Applications/"macstream Host.app"/Contents/MacOS/macstream-host pair`.
 2. On the PC, within two minutes: `macstream pair <mac address> <PIN>`, for example
    `macstream pair 192.168.1.20 740 938`.
@@ -71,8 +87,16 @@ the session, closes it after the time given, and prints and saves the report.
 On the Mac, `macstream-host status` lists paired PCs and the current session, and
 `macstream-host unpair <name or fingerprint start>` forgets a PC and ends its session. The command
 is inside the app, at `~/Applications/macstream Host.app/Contents/MacOS/macstream-host`. On the PC,
-`macstream hosts` lists paired Macs.
+the launcher lists paired Macs and forgets one from its card, and `macstream hosts` lists them too.
 
 The host listens on UDP 7420. To use another port, start it with
 `open ~/Applications/"macstream Host.app" --args --port <port>` and pair with `<mac address>:<port>`.
 Allow the port through any firewall between the two machines.
+
+## Licenses
+
+The launcher's window is built with [Slint](https://slint.dev) under its royalty-free license,
+which asks for this badge where the app is downloaded. It embeds the Inter and JetBrains Mono
+fonts under the SIL Open Font License; their license texts are in `crates/launcher/ui/fonts/`.
+
+[![Made with Slint](https://raw.githubusercontent.com/slint-ui/slint/master/logo/MadeWithSlint-logo-light-whitebg.svg)](https://slint.dev)

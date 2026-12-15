@@ -1,0 +1,50 @@
+# Product
+
+<!-- impeccable:product-schema 1 -->
+
+## Platform
+
+desktop (the Windows launcher is a native Slint app; the Mac host's own UI is AppKit)
+
+## Users
+
+The developer, streaming from their own Mac to their Windows PC, often for hours of work at a time. Built to the standard of a public release: anyone who downloads it should be able to pair, connect and understand every state without help.
+
+## Product Purpose
+
+A free, simple replacement for Parsec between a Mac and a Windows PC. The goal is the fastest, highest-quality remote desktop between the two: the Mac's screen on the PC with keyboard, mouse and later sound, mic, clipboard and files, feeling as if the Mac were local.
+
+## Positioning
+
+A Rust host and a native Windows client speaking their own QUIC protocol, with no browser and no relay in the path. The Mac's pointer is drawn locally on the PC so the mouse never waits for the network, and every frame's latency is measured stage by stage, from the Mac's screen to the PC's.
+
+## Operating Context
+
+- The launcher lives in the Windows system tray, with a small window opened from it. It stays out of the way: during a session the stream window is the product.
+- The user keeps a list of Macs, picks one and connects. The list shows which hosts are online, checked by pinging them, so a dead host is visible before clicking.
+- Pairing a new Mac: the Mac shows a six-digit PIN under "Pair a Device" in its menu bar app; the user types its address and the PIN on the PC.
+- The session window is fullscreen raw Win32 and Direct3D, with Direct2D overlays (the stats overlay, Ctrl+Alt+Shift+S). The launcher never draws inside it.
+
+## Capabilities and Constraints
+
+- Today: pairing by PIN, a list of paired hosts, connecting, a stats overlay and a benchmark command. All of it is command line until the launcher exists.
+- Settings are few: starting with the stats overlay is the only per-session option so far. Quality (HEVC 4:4:4, bitrate, resolution) and speed (120 Hz) settings arrive with later milestones.
+- Undecided: whether the launcher can connect straight from the tray menu, and whether hosts are found automatically on the LAN or only added by address.
+- Later clients: a browser client (WebTransport and WebCodecs) and a Mac client. A Windows host follows. The launcher is Windows-only.
+
+## Brand Commitments
+
+- The name is macstream, written in lower case.
+- The user pointed to two references for the launcher's look: their own Plant Notice client (`~/projects/plant-notice/apps/client/DESIGN.md`, a graphite and chalk "instrument panel") "but in a small simple window", or the style of T3 Code.
+
+## Evidence on Hand
+
+- Measured latency from `macstream bench`: a full-screen video at 57.8 fps with a 5.5 ms median from the Mac's screen to the PC's, and a round trip of 0.8 ms on the LAN. These were taken with Parsec also running and are not yet a clean baseline.
+- No users, testimonials or comparisons with other products exist. None may be invented.
+
+## Product Principles
+
+- Speed is the product: nothing the launcher does may cost the stream a frame, and it gets out of the way the moment a session starts.
+- Say what is true: online, offline, pairing and failure states come from real checks, worded plainly.
+- Built as if public: every state a stranger could reach is designed, not left to a log line.
+- Small and quiet: one compact window and a tray icon, not a dashboard.

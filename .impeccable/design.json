@@ -1,0 +1,691 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-12-15T03:20:21+00:00",
+  "title": "Design System: macstream",
+  "extensions": {
+    "platform": "Native Windows desktop app in Slint 1.19 (software renderer, winit backend, system tray), not the web. Component snippets below are HTML/CSS approximations for preview only; launcher.slint is the source.",
+    "colorMeta": {
+      "bg": {
+        "role": "neutral",
+        "displayName": "Near-Black Ground",
+        "canonical": "#0a0a0a",
+        "tonalRamp": [
+          "#0a0a0a",
+          "#171717",
+          "#262626",
+          "#3a3a3a",
+          "#525252",
+          "#808080",
+          "#a3a3a3",
+          "#fafafa"
+        ],
+        "source": "Theme global in launcher.slint."
+      },
+      "field-surface": {
+        "role": "neutral",
+        "displayName": "Inset Well",
+        "canonical": "#121212",
+        "tonalRamp": [
+          "#0a0a0a",
+          "#171717",
+          "#262626",
+          "#3a3a3a",
+          "#525252",
+          "#808080",
+          "#a3a3a3",
+          "#fafafa"
+        ],
+        "source": "Written inline in its component in launcher.slint, not in the Theme global."
+      },
+      "card": {
+        "role": "neutral",
+        "displayName": "Graphite Card",
+        "canonical": "#171717",
+        "tonalRamp": [
+          "#0a0a0a",
+          "#171717",
+          "#262626",
+          "#3a3a3a",
+          "#525252",
+          "#808080",
+          "#a3a3a3",
+          "#fafafa"
+        ],
+        "source": "Theme global in launcher.slint."
+      },
+      "chip-neutral-surface": {
+        "role": "neutral",
+        "displayName": "Chip Slate Surface",
+        "canonical": "#1f1f1f",
+        "tonalRamp": [
+          "#0a0a0a",
+          "#171717",
+          "#262626",
+          "#3a3a3a",
+          "#525252",
+          "#808080",
+          "#a3a3a3",
+          "#fafafa"
+        ],
+        "source": "Written inline in its component in launcher.slint, not in the Theme global."
+      },
+      "muted": {
+        "role": "neutral",
+        "displayName": "Muted Graphite",
+        "canonical": "#262626",
+        "tonalRamp": [
+          "#0a0a0a",
+          "#171717",
+          "#262626",
+          "#3a3a3a",
+          "#525252",
+          "#808080",
+          "#a3a3a3",
+          "#fafafa"
+        ],
+        "source": "Theme global in launcher.slint."
+      },
+      "border": {
+        "role": "neutral",
+        "displayName": "Hairline",
+        "canonical": "#282828",
+        "tonalRamp": [
+          "#0a0a0a",
+          "#171717",
+          "#262626",
+          "#3a3a3a",
+          "#525252",
+          "#808080",
+          "#a3a3a3",
+          "#fafafa"
+        ],
+        "source": "Theme global in launcher.slint."
+      },
+      "chip-neutral-border": {
+        "role": "neutral",
+        "displayName": "Chip Slate Border",
+        "canonical": "#333333",
+        "tonalRamp": [
+          "#0a0a0a",
+          "#171717",
+          "#262626",
+          "#3a3a3a",
+          "#525252",
+          "#808080",
+          "#a3a3a3",
+          "#fafafa"
+        ],
+        "source": "Written inline in its component in launcher.slint, not in the Theme global."
+      },
+      "border-strong": {
+        "role": "neutral",
+        "displayName": "Strong Hairline",
+        "canonical": "#3a3a3a",
+        "tonalRamp": [
+          "#0a0a0a",
+          "#171717",
+          "#262626",
+          "#3a3a3a",
+          "#525252",
+          "#808080",
+          "#a3a3a3",
+          "#fafafa"
+        ],
+        "source": "Theme global in launcher.slint."
+      },
+      "selected-border": {
+        "role": "neutral",
+        "displayName": "Selected Hairline",
+        "canonical": "#525252",
+        "tonalRamp": [
+          "#0a0a0a",
+          "#171717",
+          "#262626",
+          "#3a3a3a",
+          "#525252",
+          "#808080",
+          "#a3a3a3",
+          "#fafafa"
+        ],
+        "source": "Theme global in launcher.slint."
+      },
+      "placeholder": {
+        "role": "neutral",
+        "displayName": "Placeholder Gray",
+        "canonical": "#808080",
+        "tonalRamp": [
+          "#0a0a0a",
+          "#171717",
+          "#262626",
+          "#3a3a3a",
+          "#525252",
+          "#808080",
+          "#a3a3a3",
+          "#fafafa"
+        ],
+        "source": "Written inline in its component in launcher.slint, not in the Theme global."
+      },
+      "chip-neutral-text": {
+        "role": "neutral",
+        "displayName": "Chip Slate Text",
+        "canonical": "#8a8a8a",
+        "tonalRamp": [
+          "#0a0a0a",
+          "#171717",
+          "#262626",
+          "#3a3a3a",
+          "#525252",
+          "#808080",
+          "#a3a3a3",
+          "#fafafa"
+        ],
+        "source": "Written inline in its component in launcher.slint, not in the Theme global."
+      },
+      "muted-fg": {
+        "role": "neutral",
+        "displayName": "Chalk Dust",
+        "canonical": "#a3a3a3",
+        "tonalRamp": [
+          "#0a0a0a",
+          "#171717",
+          "#262626",
+          "#3a3a3a",
+          "#525252",
+          "#808080",
+          "#a3a3a3",
+          "#fafafa"
+        ],
+        "source": "Theme global in launcher.slint."
+      },
+      "focus": {
+        "role": "neutral",
+        "displayName": "Focus Gray",
+        "canonical": "#a3a3a3",
+        "tonalRamp": [
+          "#0a0a0a",
+          "#171717",
+          "#262626",
+          "#3a3a3a",
+          "#525252",
+          "#808080",
+          "#a3a3a3",
+          "#fafafa"
+        ],
+        "source": "Theme global in launcher.slint."
+      },
+      "primary": {
+        "role": "primary",
+        "displayName": "Chalk Key",
+        "canonical": "#e5e5e5",
+        "tonalRamp": [
+          "#0a0a0a",
+          "#171717",
+          "#262626",
+          "#3a3a3a",
+          "#525252",
+          "#808080",
+          "#a3a3a3",
+          "#fafafa"
+        ],
+        "source": "Theme global in launcher.slint."
+      },
+      "fg": {
+        "role": "neutral",
+        "displayName": "Chalk White",
+        "canonical": "#fafafa",
+        "tonalRamp": [
+          "#0a0a0a",
+          "#171717",
+          "#262626",
+          "#3a3a3a",
+          "#525252",
+          "#808080",
+          "#a3a3a3",
+          "#fafafa"
+        ],
+        "source": "Theme global in launcher.slint."
+      },
+      "primary-fg": {
+        "role": "primary",
+        "displayName": "Graphite Ink",
+        "canonical": "#171717",
+        "tonalRamp": [
+          "#0a0a0a",
+          "#171717",
+          "#262626",
+          "#3a3a3a",
+          "#525252",
+          "#808080",
+          "#a3a3a3",
+          "#fafafa"
+        ],
+        "source": "Theme global in launcher.slint."
+      },
+      "ok": {
+        "role": "secondary",
+        "displayName": "Reading Green",
+        "canonical": "#4fbf86",
+        "tonalRamp": [
+          "#050e08",
+          "#162a1f",
+          "#1d4d34",
+          "#1f724b",
+          "#229964",
+          "#6db88e",
+          "#a7d6ba",
+          "#dff5e7"
+        ],
+        "oklch": "oklch(72.5% 0.133 158.2)",
+        "source": "Theme global in launcher.slint."
+      },
+      "ok-surface": {
+        "role": "secondary",
+        "displayName": "Reading Green Surface",
+        "canonical": "#0f2e1d",
+        "tonalRamp": [
+          "#050e08",
+          "#162a1f",
+          "#1d4d34",
+          "#1f724b",
+          "#229964",
+          "#6db88e",
+          "#a7d6ba",
+          "#dff5e7"
+        ],
+        "source": "Theme global in launcher.slint."
+      },
+      "ok-border": {
+        "role": "secondary",
+        "displayName": "Reading Green Border",
+        "canonical": "#1b4a31",
+        "tonalRamp": [
+          "#050e08",
+          "#162a1f",
+          "#1d4d34",
+          "#1f724b",
+          "#229964",
+          "#6db88e",
+          "#a7d6ba",
+          "#dff5e7"
+        ],
+        "source": "Theme global in launcher.slint."
+      },
+      "warn": {
+        "role": "tertiary",
+        "displayName": "Signal Amber",
+        "canonical": "#e8b54a",
+        "tonalRamp": [
+          "#0f0a03",
+          "#2d2411",
+          "#543e0f",
+          "#7d5b00",
+          "#a97900",
+          "#c39f59",
+          "#dec69a",
+          "#f8edd8"
+        ],
+        "oklch": "oklch(80.0% 0.135 82.9)",
+        "source": "Theme global in launcher.slint."
+      },
+      "warn-surface": {
+        "role": "tertiary",
+        "displayName": "Signal Amber Surface",
+        "canonical": "#33260a",
+        "tonalRamp": [
+          "#0f0a03",
+          "#2d2411",
+          "#543e0f",
+          "#7d5b00",
+          "#a97900",
+          "#c39f59",
+          "#dec69a",
+          "#f8edd8"
+        ],
+        "source": "Theme global in launcher.slint."
+      },
+      "warn-border": {
+        "role": "tertiary",
+        "displayName": "Signal Amber Border",
+        "canonical": "#5a4413",
+        "tonalRamp": [
+          "#0f0a03",
+          "#2d2411",
+          "#543e0f",
+          "#7d5b00",
+          "#a97900",
+          "#c39f59",
+          "#dec69a",
+          "#f8edd8"
+        ],
+        "source": "Theme global in launcher.slint."
+      },
+      "error": {
+        "role": "tertiary",
+        "displayName": "Refusal Coral",
+        "canonical": "#f0726b",
+        "tonalRamp": [
+          "#140706",
+          "#361d1b",
+          "#662f2c",
+          "#9a413d",
+          "#ce5651",
+          "#e48880",
+          "#f6b7b1",
+          "#ffe6e3"
+        ],
+        "oklch": "oklch(70.0% 0.157 25.1)",
+        "source": "Theme global in launcher.slint."
+      },
+      "error-surface": {
+        "role": "tertiary",
+        "displayName": "Refusal Coral Surface",
+        "canonical": "#2d0d0b",
+        "tonalRamp": [
+          "#140706",
+          "#361d1b",
+          "#662f2c",
+          "#9a413d",
+          "#ce5651",
+          "#e48880",
+          "#f6b7b1",
+          "#ffe6e3"
+        ],
+        "source": "Theme global in launcher.slint."
+      },
+      "error-border": {
+        "role": "tertiary",
+        "displayName": "Refusal Coral Border",
+        "canonical": "#6a1f1b",
+        "tonalRamp": [
+          "#140706",
+          "#361d1b",
+          "#662f2c",
+          "#9a413d",
+          "#ce5651",
+          "#e48880",
+          "#f6b7b1",
+          "#ffe6e3"
+        ],
+        "source": "Theme global in launcher.slint."
+      }
+    },
+    "typographyMeta": {
+      "headline": {
+        "displayName": "Headline",
+        "purpose": "Page titles in the header and the empty state's title."
+      },
+      "title": {
+        "displayName": "Title",
+        "purpose": "A Mac's name on its card."
+      },
+      "body": {
+        "displayName": "Body",
+        "purpose": "The window default: instructions, notices, empty-state text."
+      },
+      "label": {
+        "displayName": "Label",
+        "purpose": "Buttons, field labels and toggle labels."
+      },
+      "caption": {
+        "displayName": "Caption",
+        "purpose": "Detail lines, footnotes, confirmations, explanations, the footer count and the ms unit."
+      },
+      "status": {
+        "displayName": "Status",
+        "purpose": "Upper-case text inside status chips only."
+      },
+      "reading": {
+        "displayName": "Reading",
+        "purpose": "The round trip on a healthy card, right-aligned in a 46px minimum column."
+      },
+      "address": {
+        "displayName": "Address",
+        "purpose": "A Mac's address as its detail line."
+      },
+      "field-mono": {
+        "displayName": "Field Mono",
+        "purpose": "The Address and PIN fields and their placeholders."
+      }
+    },
+    "shadows": [],
+    "elevationNote": "Flat. No shadows, gradients, blur or glass; depth is tonal layering from bg to field-surface to card to chip-neutral-surface to muted, with 1px hairlines.",
+    "focus": [
+      {
+        "name": "button-ring",
+        "value": "2px solid {colors.focus}, 3px outside, radius 12px",
+        "purpose": "Buttons, after Tab only."
+      },
+      {
+        "name": "icon-button-ring",
+        "value": "2px solid {colors.focus}, 2px outside, radius 12px",
+        "purpose": "Icon buttons, after Tab only."
+      },
+      {
+        "name": "card-border",
+        "value": "1px border becomes {colors.focus}",
+        "purpose": "Host cards, after Tab only; Tab also selects the card."
+      },
+      {
+        "name": "field-border",
+        "value": "1px border becomes {colors.focus}",
+        "purpose": "Text fields, on any focus including a click."
+      },
+      {
+        "name": "toggle-track",
+        "value": "2px {colors.focus} border on the track",
+        "purpose": "Toggles, after Tab only."
+      }
+    ],
+    "motion": [
+      {
+        "name": "toggle-knob",
+        "value": "120ms ease-out on x",
+        "purpose": "The toggle knob slide; the only animation in the window. Hover and selection change instantly."
+      },
+      {
+        "name": "reading-cadence",
+        "value": "1 sample per second, 8 kept",
+        "purpose": "The round-trip reading and sparkline update as presence pings arrive; this is data, not animation."
+      }
+    ],
+    "window": {
+      "preferred": "420x600",
+      "minimum": "360x440",
+      "maximize": false,
+      "resizable": true,
+      "title": "macstream"
+    },
+    "breakpoints": [],
+    "copy": {
+      "statuses": {
+        "neutral": [
+          "CHECKING",
+          "CONNECTING",
+          "OFFLINE"
+        ],
+        "ok": [
+          "ONLINE"
+        ],
+        "warn": [
+          "IN USE",
+          "STREAMING",
+          "UPDATE"
+        ],
+        "error": [
+          "NOT PAIRED",
+          "PROBLEM"
+        ]
+      },
+      "actions": [
+        "Connect",
+        "Take over",
+        "Pair again",
+        "Forget",
+        "Cancel",
+        "Pair",
+        "Pairing…",
+        "Pair a Mac"
+      ],
+      "times": [
+        "just now",
+        "3 min ago",
+        "2 h ago",
+        "yesterday",
+        "4 days ago"
+      ],
+      "tray": [
+        "Open macstream",
+        "Connect to <name>",
+        "<name> (connected)",
+        "<name> (offline)",
+        "Quit"
+      ],
+      "source": "crates/launcher/src/rows.rs, crates/launcher/ui/launcher.slint, crates/launcher/ui/windows.slint"
+    }
+  },
+  "components": [
+    {
+      "name": "Primary Button",
+      "kind": "button",
+      "refersTo": "button-primary",
+      "description": "The one primary action per view: Connect, Take over, Pair again, Pair.",
+      "html": "<button class=\"ds-btn ds-btn-primary\">Connect</button> <button class=\"ds-btn ds-btn-primary\" disabled>Connect</button>",
+      "css": ".ds-btn { font-family: Inter, 'Segoe UI', sans-serif; font-size: 14px; font-weight: 500; height: 32px; padding: 0 14px; border-radius: 10px; border: 1px solid #3a3a3a; background: transparent; color: #fafafa; cursor: pointer; display: inline-flex; align-items: center; gap: 6px; } .ds-btn:focus-visible { outline: 2px solid #a3a3a3; outline-offset: 3px; } .ds-btn-primary { background: #e5e5e5; color: #171717; border-color: transparent; } .ds-btn-primary:hover { background: #fafafa; } .ds-btn-primary:disabled { background: #262626; color: #a3a3a3; cursor: default; }"
+    },
+    {
+      "name": "Secondary Button",
+      "kind": "button",
+      "refersTo": "button-secondary",
+      "description": "Outlined companion actions: Forget, Cancel, and the header's Pair a Mac with its drawn plus.",
+      "html": "<button class=\"ds-btn ds-btn-secondary ds-btn-plus\"><svg width=\"14\" height=\"14\" viewBox=\"0 0 14 14\" aria-hidden=\"true\"><path d=\"M7 2v10M2 7h10\" stroke=\"#fafafa\" stroke-width=\"1.5\" fill=\"none\"/></svg>Pair a Mac</button> <button class=\"ds-btn ds-btn-secondary\">Forget</button>",
+      "css": ".ds-btn { font-family: Inter, 'Segoe UI', sans-serif; font-size: 14px; font-weight: 500; height: 32px; padding: 0 14px; border-radius: 10px; border: 1px solid #3a3a3a; background: transparent; color: #fafafa; cursor: pointer; display: inline-flex; align-items: center; gap: 6px; } .ds-btn:focus-visible { outline: 2px solid #a3a3a3; outline-offset: 3px; } .ds-btn-secondary:hover { background: #262626; } .ds-btn-plus { padding-left: 10px; }"
+    },
+    {
+      "name": "Destructive Button",
+      "kind": "button",
+      "refersTo": "button-destructive",
+      "description": "Confirms Forget inside the card; coral outline and label, never a coral fill.",
+      "html": "<button class=\"ds-btn ds-btn-destructive\">Forget</button>",
+      "css": ".ds-btn { font-family: Inter, 'Segoe UI', sans-serif; font-size: 14px; font-weight: 500; height: 32px; padding: 0 14px; border-radius: 10px; border: 1px solid #3a3a3a; background: transparent; color: #fafafa; cursor: pointer; display: inline-flex; align-items: center; gap: 6px; } .ds-btn:focus-visible { outline: 2px solid #a3a3a3; outline-offset: 3px; } .ds-btn-destructive { border-color: #6a1f1b; color: #f0726b; } .ds-btn-destructive:hover { background: #262626; }"
+    },
+    {
+      "name": "Icon Button",
+      "kind": "button",
+      "refersTo": "icon-button",
+      "description": "Back, Dismiss and Settings: a 16px stroked path in a 32px square.",
+      "html": "<button class=\"ds-icon-btn\" aria-label=\"Settings\"><svg width=\"16\" height=\"16\" viewBox=\"0 0 16 16\" aria-hidden=\"true\"><path d=\"M8 5.8a2.2 2.2 0 1 0 0 4.4a2.2 2.2 0 1 0 0-4.4M8 1.5v2M8 12.5v2M1.5 8h2M12.5 8h2M3.4 3.4l1.4 1.4M11.2 11.2l1.4 1.4M3.4 12.6l1.4-1.4M11.2 4.8l1.4-1.4\" stroke=\"#a3a3a3\" stroke-width=\"1.4\" fill=\"none\"/></svg></button> <button class=\"ds-icon-btn\" aria-label=\"Back\"><svg width=\"16\" height=\"16\" viewBox=\"0 0 16 16\" aria-hidden=\"true\"><path d=\"M10 3L5 8l5 5\" stroke=\"#a3a3a3\" stroke-width=\"1.4\" fill=\"none\"/></svg></button>",
+      "css": ".ds-icon-btn { width: 32px; height: 32px; border: 0; border-radius: 10px; background: transparent; display: inline-grid; place-items: center; cursor: pointer; } .ds-icon-btn:hover { background: #262626; } .ds-icon-btn:focus-visible { outline: 2px solid #a3a3a3; outline-offset: 2px; }"
+    },
+    {
+      "name": "Status Chip",
+      "kind": "chip",
+      "refersTo": "chip-neutral",
+      "description": "Tracked capitals in an outlined chip, one tone per meaning; shown only when a card has no reading.",
+      "html": "<span class=\"ds-chip\">OFFLINE</span> <span class=\"ds-chip ds-chip-ok\">ONLINE</span> <span class=\"ds-chip ds-chip-warn\">IN USE</span> <span class=\"ds-chip ds-chip-error\">NOT PAIRED</span>",
+      "css": ".ds-chip { font-family: Inter, 'Segoe UI', sans-serif; display: inline-flex; align-items: center; height: 20px; padding: 0 8px; border-radius: 4px; border: 1px solid #333333; background: #1f1f1f; color: #8a8a8a; font-size: 11px; font-weight: 600; letter-spacing: 0.5px; } .ds-chip-ok { background: #0f2e1d; border-color: #1b4a31; color: #4fbf86; } .ds-chip-warn { background: #33260a; border-color: #5a4413; color: #e8b54a; } .ds-chip-error { background: #2d0d0b; border-color: #6a1f1b; color: #f0726b; }"
+    },
+    {
+      "name": "Host Card",
+      "kind": "card",
+      "refersTo": "host-card",
+      "description": "The instrument: name and address at left, an eight-sample sparkline and a mono round-trip reading at right; selection opens the second line.",
+      "html": "<div class=\"ds-card ds-card-selected\" tabindex=\"0\" role=\"listitem\" aria-selected=\"true\"><div class=\"ds-card-row\"><div class=\"ds-card-id\"><div class=\"ds-card-name\">Mac Studio</div><div class=\"ds-card-address\">192.168.1.31</div></div><svg class=\"ds-spark\" width=\"56\" height=\"20\" viewBox=\"0 0 56 20\" aria-hidden=\"true\"><path d=\"M0.0 11.3 L8.0 10.5 L16.0 12.1 L24.0 9.8 L32.0 11.0 L40.0 10.2 L48.0 10.9 L56.0 10.4\" stroke=\"#4fbf86\" stroke-width=\"1.5\" fill=\"none\"/></svg><span class=\"ds-reading\">1.2</span><span class=\"ds-unit\">ms</span></div><div class=\"ds-card-second\"><span class=\"ds-footnote\">Last used 3 min ago</span><button class=\"ds-card-btn\">Forget</button><button class=\"ds-card-btn ds-card-btn-primary\">Connect</button></div></div><div class=\"ds-card\" tabindex=\"0\" role=\"listitem\"><div class=\"ds-card-row\"><div class=\"ds-card-id\"><div class=\"ds-card-name\">Mac mini, office</div><div class=\"ds-card-detail\">Last seen 6 min ago</div></div><span class=\"ds-card-chip\">OFFLINE</span></div></div>",
+      "css": ".ds-card { font-family: Inter, 'Segoe UI', sans-serif; background: #171717; border: 1px solid #282828; border-radius: 14px; padding: 12px 14px; color: #fafafa; width: 372px; margin-bottom: 8px; cursor: pointer; } .ds-card:hover { border-color: #3a3a3a; } .ds-card-selected { border-color: #525252; } .ds-card:focus-visible { outline: none; border-color: #a3a3a3; } .ds-card-row { display: flex; align-items: center; gap: 10px; } .ds-card-id { flex: 1; min-width: 0; } .ds-card-name { font-size: 14px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; } .ds-card-address { font-family: 'JetBrains Mono', Consolas, monospace; font-size: 12px; color: #a3a3a3; } .ds-card-detail { font-size: 12px; color: #a3a3a3; } .ds-reading { font-family: 'JetBrains Mono', Consolas, monospace; font-size: 18px; font-weight: 600; min-width: 46px; text-align: right; } .ds-unit { font-size: 12px; color: #a3a3a3; margin-left: -6px; } .ds-card-second { display: flex; align-items: center; gap: 8px; margin-top: 10px; padding-top: 11px; border-top: 1px solid #282828; } .ds-footnote { flex: 1; font-size: 12px; color: #a3a3a3; } .ds-card-btn { font-family: Inter, 'Segoe UI', sans-serif; font-size: 14px; font-weight: 500; height: 32px; padding: 0 14px; border-radius: 10px; border: 1px solid #3a3a3a; background: transparent; color: #fafafa; cursor: pointer; } .ds-card-btn:hover { background: #262626; } .ds-card-btn:focus-visible { outline: 2px solid #a3a3a3; outline-offset: 3px; } .ds-card-btn-primary { background: #e5e5e5; color: #171717; border-color: transparent; } .ds-card-btn-primary:hover { background: #fafafa; } .ds-card-chip { display: inline-flex; align-items: center; height: 20px; padding: 0 8px; border-radius: 4px; border: 1px solid #333333; background: #1f1f1f; color: #8a8a8a; font-size: 11px; font-weight: 600; letter-spacing: 0.5px; }"
+    },
+    {
+      "name": "Field",
+      "kind": "input",
+      "refersTo": "field",
+      "description": "A labelled 36px inset field; Address and PIN use JetBrains Mono. Focus shows on any focus.",
+      "html": "<label class=\"ds-field\"><span class=\"ds-field-label\">Address</span><input class=\"ds-field-input\" placeholder=\"192.168.1.20 or macbook.local\"></label>",
+      "css": ".ds-field { font-family: Inter, 'Segoe UI', sans-serif; display: flex; flex-direction: column; gap: 6px; width: 372px; } .ds-field-label { font-size: 14px; font-weight: 500; color: #fafafa; } .ds-field-input { font-family: 'JetBrains Mono', Consolas, monospace; font-size: 14px; height: 36px; padding: 0 12px; border-radius: 10px; border: 1px solid #3a3a3a; background: #121212; color: #fafafa; outline: none; } .ds-field-input::placeholder { color: #808080; } .ds-field-input:focus { border-color: #a3a3a3; } .ds-field-input::selection { background: #404040; } .ds-field-input:disabled { color: #a3a3a3; }"
+    },
+    {
+      "name": "Notice",
+      "kind": "custom",
+      "refersTo": "notice",
+      "description": "A coral notice on its matched surface; the session notice above the list carries a Dismiss icon button.",
+      "html": "<div class=\"ds-notice\" role=\"status\"><span>The session with Mac Studio ended: the Mac stopped sharing its screen.</span><button class=\"ds-notice-x\" aria-label=\"Dismiss\"><svg width=\"16\" height=\"16\" viewBox=\"0 0 16 16\" aria-hidden=\"true\"><path d=\"M4 4l8 8M12 4l-8 8\" stroke=\"#a3a3a3\" stroke-width=\"1.4\" fill=\"none\"/></svg></button></div>",
+      "css": ".ds-notice { font-family: Inter, 'Segoe UI', sans-serif; display: flex; align-items: center; gap: 8px; width: 372px; padding: 10px 10px 10px 12px; border-radius: 10px; border: 1px solid #6a1f1b; background: #2d0d0b; color: #f0726b; font-size: 14px; } .ds-notice span { flex: 1; } .ds-notice-x { width: 32px; height: 32px; border: 0; border-radius: 10px; background: transparent; display: grid; place-items: center; cursor: pointer; } .ds-notice-x:hover { background: #262626; } .ds-notice-x:focus-visible { outline: 2px solid #a3a3a3; outline-offset: 2px; }"
+    },
+    {
+      "name": "Toggle",
+      "kind": "custom",
+      "refersTo": "toggle-on",
+      "description": "A settings row: label and explanation at left, a 36 by 20 pill at right; the knob slides in 120ms.",
+      "html": "<button class=\"ds-toggle\" role=\"switch\" aria-checked=\"true\"><span class=\"ds-toggle-text\"><span class=\"ds-toggle-label\">Show stats</span><span class=\"ds-toggle-why\">Start each session with latency and frame rate over the picture. Ctrl+Alt+Shift+S shows or hides them.</span></span><span class=\"ds-track\"><span class=\"ds-knob\"></span></span></button>",
+      "css": ".ds-toggle { font-family: Inter, 'Segoe UI', sans-serif; display: flex; align-items: center; gap: 16px; width: 388px; padding: 0; border: 0; background: transparent; text-align: left; cursor: pointer; } .ds-toggle-text { flex: 1; display: flex; flex-direction: column; gap: 2px; } .ds-toggle-label { font-size: 14px; font-weight: 500; color: #fafafa; } .ds-toggle-why { font-size: 12px; color: #a3a3a3; } .ds-track { position: relative; width: 36px; height: 20px; flex: none; border-radius: 10px; background: #262626; box-sizing: border-box; } .ds-knob { position: absolute; top: 3px; left: 3px; width: 14px; height: 14px; border-radius: 7px; background: #a3a3a3; transition: left 120ms ease-out; } .ds-toggle[aria-checked=true] .ds-track { background: #e5e5e5; } .ds-toggle[aria-checked=true] .ds-knob { left: 19px; background: #171717; } .ds-toggle:focus-visible { outline: none; } .ds-toggle:focus-visible .ds-track { outline: 2px solid #a3a3a3; outline-offset: -2px; }"
+    }
+  ],
+  "narrative": {
+    "northStar": "The Pocket Instrument Panel",
+    "overview": "**Creative North Star: \"The Pocket Instrument Panel\"**\n\nA paired Mac is a live instrument, not a contact. Each card leads with the Mac's current round trip as a reading in large mono figures beside an eight-sample sparkline, so the list answers \"which one is up, and how fast\" before anything is clicked. The world is graphite and chalk: a near-black ground, graphite cards drawn with one-pixel hairlines, chalk text in two strengths, and three signal colors that each mean one thing. It is the same instrument-panel language as the developer's Plant Notice client, scaled down to a 420 by 600 tray window.\n\nThe launcher is small and quiet. One window, one list, one footer; settings and pairing are pages that replace the list behind a back arrow rather than dialogs or tabs. Nothing moves except what reports a real change: the reading updates every second and the toggle knob slides. Everything else, including hover, changes instantly. Surfaces are flat; depth is a step in gray, never a shadow.\n\nThe system refuses the default device list: icon tiles, status dots and a Connect button on every row. Only the selected card opens its second line with Forget and the primary action, and only a reading or a status chip occupies the right side, never both.",
+    "keyCharacteristics": [
+      "Graphite and chalk on near-black, flat, with 1px hairlines doing all separation.",
+      "The round trip is the headline of every healthy card: JetBrains Mono, 18px, semibold, right-aligned in a fixed column.",
+      "Three signal hues, each with a matched surface, border and text: green for a healthy reading, amber for in use, streaming or update, coral for refusals and failures.",
+      "Statuses are small tracked capitals in outlined chips; everything else is sentence case.",
+      "Progressive disclosure inside the card: selection reveals the second line; Forget confirms inline.",
+      "Keyboard focus is shown after Tab only, never after a click, except in text fields."
+    ],
+    "rules": [
+      {
+        "name": "The One Meaning Rule",
+        "body": "Green means a healthy reading, amber means in use or attention, coral means refused or failed. A hue never decorates, and a state never borrows another state's hue.",
+        "section": "colors"
+      },
+      {
+        "name": "The Matched Triple Rule",
+        "body": "Every tone renders as a set of three: a dark surface, a border one step lighter, and text at full signal strength. Never put signal text on another tone's surface or signal color as a large fill.",
+        "section": "colors"
+      },
+      {
+        "name": "The Chalk Is The Accent Rule",
+        "body": "The primary action is the near-white Chalk Key, not a brand color. There is at most one primary button per view.",
+        "section": "colors"
+      },
+      {
+        "name": "The Mono Means Measured Rule",
+        "body": "JetBrains Mono is for numbers and addresses only: readings, host addresses, the address and PIN a person types. Names, statuses and sentences stay in Inter.",
+        "section": "typography"
+      },
+      {
+        "name": "The Capitals Are For Status Rule",
+        "body": "Tracked capitals appear only inside a status chip. Headings, buttons and labels are sentence case.",
+        "section": "typography"
+      },
+      {
+        "name": "The Replace, Don't Stack Rule",
+        "body": "Pairing and settings replace the list as full pages with a back arrow. The launcher has no dialogs, sheets or tabs.",
+        "section": "layout"
+      },
+      {
+        "name": "The Hairline Not Shadow Rule",
+        "body": "A surface separates from another by one step of gray and a 1px border. If something needs to stand out more, its border steps lighter (`border` to `border-strong` to `selected-border`); it never gains a shadow.",
+        "section": "elevation"
+      }
+    ],
+    "dos": [
+      "**Do** take colors from the `Theme` global and add a token there before using a new value. The neutral chip, field, placeholder and selection grays are still written inline in their components.",
+      "**Do** lead a healthy card with its reading (JetBrains Mono 600, 18px) and the eight-sample sparkline in Reading Green.",
+      "**Do** keep one primary (Chalk Key) button per view, and keep a disabled primary visible when it explains what the card would do.",
+      "**Do** show keyboard focus as a 2px Focus Gray ring (or border swap on cards and fields) and only after Tab, except in text fields, which show focus on any focus.",
+      "**Do** give every interactive element an accessible role and label, and Enter or Space activation.",
+      "**Do** write statuses as one or two upper-case words and every other label in sentence case; write \"macstream\" in lower case everywhere.",
+      "**Do** make every refusal say what to do next: \"Pair it again\", \"Update macstream on the Mac\", \"Check the six digits the Mac shows and try again\".",
+      "**Do** end full-sentence notices and failure reasons with a period, capitalizing a lower-case reason from the network layer when it stands alone.",
+      "**Do** say time as plain phrases (\"just now\", \"3 min ago\", \"2 h ago\", \"yesterday\", \"4 days ago\") and readings to a tenth of a millisecond below 100 ms.",
+      "**Do** call the machines \"the Mac\" and \"this PC\"."
+    ],
+    "donts": [
+      "**Don't** add shadows, gradients, blur or glass; separate surfaces with a gray step and a 1px hairline.",
+      "**Don't** show both a reading and a status chip on one card, or put a Connect button on every card; actions appear on the selected card only.",
+      "**Don't** use a signal hue for decoration or outside its meaning, and don't use status dots or icon tiles to show state.",
+      "**Don't** use JetBrains Mono for names or sentences, or tracked capitals outside a chip.",
+      "**Don't** open dialogs, sheets or tabs; pairing and settings are pages behind a back arrow.",
+      "**Don't** animate hover or selection; motion is reserved for the toggle knob and the live reading.",
+      "**Don't** use font glyphs for icons; draw them as stroked paths.",
+      "**Don't** invent states a real check did not report; every status in the card comes from the presence watch."
+    ]
+  }
+}

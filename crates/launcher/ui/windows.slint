@@ -1,0 +1,42 @@
+import { Launcher, HostRow, Tone, Page } from "launcher.slint";
+
+export { Launcher, HostRow, Tone, Page }
+
+export struct TrayHost {
+    title: string,
+    enabled: bool,
+}
+
+export component Tray inherits SystemTrayIcon {
+    in property <[TrayHost]> hosts;
+    // A session is running, and quitting would cut it off without telling the Mac.
+    in property <bool> busy;
+    callback open();
+    callback connect(int);
+    callback quit();
+    // The window shares it; only this build can decode images.
+    out property <image> app-icon: @image-url("icon.png");
+
+    icon: root.app-icon;
+    tooltip: "macstream";
+    clicked => { root.open(); }
+
+    Menu {
+        MenuItem {
+            title: "Open macstream";
+            activated => { root.open(); }
+        }
+        MenuSeparator { }
+        for host[index] in root.hosts: MenuItem {
+            title: host.title;
+            enabled: host.enabled;
+            activated => { root.connect(index); }
+        }
+        MenuSeparator { }
+        MenuItem {
+            title: root.busy ? "Quit (end the session first)" : "Quit";
+            enabled: !root.busy;
+            activated => { root.quit(); }
+        }
+    }
+}

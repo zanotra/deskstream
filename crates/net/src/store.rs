@@ -216,6 +216,17 @@ impl KnownHosts {
         hosts.push(host);
         replace(&self.path, &mut self.hosts, hosts)
     }
+
+    /// Forgets the host paired at `address`. Returns whether there was one.
+    pub fn remove(&mut self, address: &str) -> Result<bool, StoreError> {
+        let mut hosts = self.hosts.clone();
+        hosts.retain(|known| !known.address.eq_ignore_ascii_case(address));
+        if hosts.len() == self.hosts.len() {
+            return Ok(false);
+        }
+        replace(&self.path, &mut self.hosts, hosts)?;
+        Ok(true)
+    }
 }
 
 #[cfg(test)]
@@ -263,6 +274,7 @@ mod tests {
             .unwrap();
         assert!(hosts.find("10.0.0.5").is_ok());
         assert!(hosts.find("studio mac").is_ok());
+        assert!(!hosts.remove("10.0.0.9").unwrap());
         assert!(matches!(
             hosts.find("elsewhere"),
             Err(LookupError::NotFound(_))
@@ -282,6 +294,9 @@ mod tests {
             hosts.find("10.0.0.6").unwrap().fingerprint,
             Fingerprint([3; 32])
         );
+        assert!(hosts.remove("10.0.0.6").unwrap());
+        let reloaded = KnownHosts::load(dir.path().join("hosts.json")).unwrap();
+        assert!(reloaded.find("Studio Mac").is_ok(), "the other host stays");
     }
 
     #[cfg(unix)]
