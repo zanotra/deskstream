@@ -215,8 +215,9 @@ fn lost_packets_are_concealed_and_late_ones_dropped() {
     // With the queue at its margin a loss shows first as the device running dry. The sound made
     // up then stands in for the lost packet, so the queue does not grow with every loss.
     assert!(stats.underruns <= stats.concealed, "{stats:?}");
+    // A loss in the first window looks like a late packet there, so the start's headroom stays.
     let (_, worst) = latency_ms(&sim.playout);
-    assert!(worst < 40.0, "up to {worst} ms {stats:?}");
+    assert!(worst < 45.0, "up to {worst} ms {stats:?}");
 }
 
 #[test]
@@ -314,4 +315,67 @@ fn a_new_device_picks_up_the_stream_and_a_stop_silences_it_at_once() {
     let mut out = vec![1.0; 441];
     sim.playout.pull(&mut out, sim.now_us, sim.device_us);
     assert!(out.iter().all(|&sample| sample == 0.0), "nothing made up");
+}
+
+#[test]
+fn sound_starts_at_its_margin_wherever_packets_land_between_reads() {
+    let mut first_median = None;
+    for offset_us in (0..10_000).step_by(1_000) {
+        let mut sim = Sim::new(48_000, 2);
+        sim.next_pull_us = f64::from(offset_us);
+        sim.run(1.0);
+        let queued = sim.playout.stats().queued_us;
+        assert!(
+            (queued - MARGIN_US).abs() <= 500,
+            "offset {offset_us}: {queued} us queued"
+        );
+        sim.run(3.0);
+        // The first window plays with a packet of headroom, under 5% of the packets here.
+        let latency = sim.playout.latency();
+        let median = latency.value_at_quantile(0.5);
+        let spread_us = latency.value_at_quantile(0.95) - median;
+        assert!(
+            spread_us < 500,
+            "offset {offset_us}: p95 {spread_us} us over the median"
+        );
+        // Every start plays with the same latency, which the sound skipped must not shift.
+        let first = *first_median.get_or_insert(median);
+        assert!(
+            median.abs_diff(first) < 500,
+            "offset {offset_us}: median {median} us against {first}"
+        );
+        assert_eq!(sim.playout.stats().underruns, 0, "offset {offset_us}");
+    }
+}
+
+#[test]
+fn sound_starts_above_its_margin_when_packets_come_late() {
+    // The last runs have a packet overdue just as the first window ends.
+    let runs = (0..10_000)
+        .step_by(1_000)
+        .map(|offset| (offset, 12_345 + offset));
+    for (offset_us, seed) in runs.chain([(5_000, 17_362)]) {
+        let mut sim = Sim::new(48_000, 2);
+        sim.next_pull_us = f64::from(offset_us);
+        // As measured on the PC's link: packets come up to 4.6 ms after their 10 ms cadence.
+        let mut state: u32 = seed;
+        sim.delay_us = Box::new(move |_| {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            Some(2_000 + u64::from(state >> 16) % 4_600)
+        });
+        sim.run(1.0);
+        let stats = sim.playout.stats();
+        assert!(
+            (0..=MARGIN_US + 2_000).contains(&stats.queued_us),
+            "offset {offset_us}, seed {seed}: {stats:?}"
+        );
+        sim.run(4.0);
+        let latency = sim.playout.latency();
+        let spread_us = latency.value_at_quantile(0.95) - latency.value_at_quantile(0.5);
+        assert!(
+            spread_us < 1_000,
+            "offset {offset_us}: p95 {spread_us} us over the median"
+        );
+        assert_eq!(sim.playout.stats().underruns, 0, "offset {offset_us}");
+    }
 }

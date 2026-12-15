@@ -24,9 +24,6 @@ use rubato::{Adjustable, Async, Resampler};
 use crate::{AudioError, frames_us, opus_channels};
 
 const FRAME_US: u64 = 10_000;
-/// Sound queued before playing starts. The loop below then brings it down to what the jitter
-/// needs.
-const START_US: u64 = 20_000;
 /// What the queue should still hold at its lowest.
 const MARGIN_US: i64 = 3_000;
 /// Opus's look-ahead in restricted low-delay mode: each packet's first sample comes out of the
@@ -37,6 +34,8 @@ const CODEC_DELAY_SAMPLES: u64 = SAMPLE_RATE as u64 / 400;
 /// A window without arrivals changes nothing.
 const WINDOW_US: u64 = 500_000;
 const WINDOWS_REMEMBERED: usize = 4;
+/// The first window after playing starts, which finds where the queue's low point landed.
+const SETTLE_US: u64 = 100_000;
 /// The speed change closes the gap to the margin over about this long.
 const CORRECTION_US: f64 = 3_000_000.0;
 /// The most the speed changes: 0.3% is about five cents of pitch, and clocks differ by far
@@ -45,6 +44,8 @@ const MAX_SKEW: f64 = 0.003;
 /// Sound queued past the target by more than this is dropped instead of played faster, as after
 /// the network held packets back and then delivered them at once.
 const CATCH_UP_US: i64 = 80_000;
+/// How long a cut in the sound fades from what came before it to what comes after.
+const FADE_US: u64 = 2_000;
 /// Concealment in a row before playing stops, when the sender has stopped sending.
 const STALL_FRAMES: usize = 6;
 /// A packet this far ahead of the one due starts the stream again: the sender skipped sound,
@@ -99,6 +100,8 @@ pub struct Playout {
     /// The packet the device needs next, while there is a stream.
     next: Option<u64>,
     playing: bool,
+    /// Whether the first window since playing started has cut the queue to its target.
+    settled: bool,
     /// Concealed frames in a row with nothing queued.
     starved: usize,
     decoded: Vec<f32>,
@@ -110,6 +113,8 @@ pub struct Playout {
     read: u64,
     /// When the device last took sound.
     last_pull_us: Option<u64>,
+    /// When the last packet in order came.
+    arrived_us: u64,
     /// The device frame at which a packet's first sample plays, and when it was captured.
     marks: VecDeque<(u64, i64)>,
     window: Option<Window>,
@@ -146,6 +151,7 @@ impl Playout {
             anchor: None,
             next: None,
             playing: false,
+            settled: false,
             starved: 0,
             decoded: vec![0.0; FRAME_SAMPLES * channels],
             resampled,
@@ -153,6 +159,7 @@ impl Playout {
             written: 0,
             read: 0,
             last_pull_us: None,
+            arrived_us: 0,
             marks: VecDeque::new(),
             window: None,
             minima: VecDeque::new(),
@@ -174,6 +181,9 @@ impl Playout {
             .keys()
             .next_back()
             .is_none_or(|&last| seq > last);
+        if in_order {
+            self.arrived_us = now_us;
+        }
         if let (true, true, Some(pulled_us)) = (self.playing, in_order, self.last_pull_us) {
             let left = self.queued_us() as i64 - now_us.saturating_sub(pulled_us) as i64;
             let window = self.window(now_us);
@@ -210,12 +220,20 @@ impl Playout {
         let frames = out.len() / self.device_channels;
         self.last_pull_us = Some(now_us);
         if !self.playing {
-            // A restart already knows how far the picture holds sound back, and starts there
-            // rather than taking the slow way through the speed change. The queue's low point
-            // comes just before a packet lands, a packet below what a read finds queued.
-            let start_us = START_US.max((MARGIN_US + self.sync_extra()) as u64 + FRAME_US);
-            if self.next.is_some() && self.queued_packets_us() >= start_us {
+            // Playing starts once the queue's low point, just before the next packet lands, would
+            // be a packet over the target, and skips what it would be over that. The packet is
+            // headroom for a next packet that comes later than its cadence; the first window
+            // measures the low point and cuts what is left. Without that, where packets land
+            // between the device's reads would leave up to a packet more, for the speed change
+            // to take off over seconds. A restart already knows how far the picture holds sound
+            // back, and starts there the same way.
+            let low_us = self.low_ahead_us(now_us) - frames_us(frames, self.device_rate) as i64;
+            let start_us = MARGIN_US + self.sync_extra() + FRAME_US as i64;
+            if low_us >= start_us {
                 self.playing = true;
+                let excess_us = (low_us - start_us).unsigned_abs();
+                tracing::debug!(excess_us, "the playout started");
+                self.cut(excess_us);
             } else {
                 out.fill(0.0);
                 return;
@@ -416,7 +434,8 @@ impl Playout {
 
     /// Follows the lowest point of the queue, once a window, with the speed of play.
     fn steer(&mut self, now_us: u64) {
-        if self.window(now_us).started_us + WINDOW_US > now_us {
+        let length = if self.settled { WINDOW_US } else { SETTLE_US };
+        if self.window(now_us).started_us + length > now_us {
             return;
         }
         let Some(window) = self.window.take() else {
@@ -432,13 +451,24 @@ impl Playout {
             self.minima.pop_front();
         }
         self.minima.push_back(window_min);
-        let lowest = self.minima.iter().copied().min().unwrap_or(window_min);
+        let mut lowest = self.minima.iter().copied().min().unwrap_or(window_min);
         // Sound plays at least as late as the picture: the latency it would have with only the
         // margin left, raised to the picture's.
         if let Some(latency) = latency {
             self.at_margin_us = Some(latency as i64 - (lowest - MARGIN_US));
         }
         let target = MARGIN_US + self.sync_extra();
+        // A packet overdue right now leaves less queued than the window saw, so the cut waits
+        // for the next window.
+        if !self.settled && self.low_ahead_us(now_us) >= lowest {
+            self.settled = true;
+            if lowest > target {
+                tracing::debug!(excess_us = lowest - target, "the playout settled");
+                self.cut((lowest - target).unsigned_abs());
+                self.minima.clear();
+                lowest = target;
+            }
+        }
         if lowest > target + CATCH_UP_US {
             let excess = (lowest - target) as u64;
             let mut dropped = 0;
@@ -465,12 +495,47 @@ impl Playout {
         );
     }
 
+    /// What will be queued just before the next packet lands, expected a packet after the last
+    /// one, or a whole packet from now once it is overdue.
+    fn low_ahead_us(&self, now_us: u64) -> i64 {
+        let since_us = now_us.saturating_sub(self.arrived_us);
+        let until_next_us = if since_us < FRAME_US {
+            FRAME_US - since_us
+        } else {
+            FRAME_US
+        };
+        self.queued_us() as i64 - until_next_us as i64
+    }
+
     /// How much later than the margin alone needs sound plays, to meet the picture.
     fn sync_extra(&self) -> i64 {
         match (self.sync_to_us, self.at_margin_us) {
             (Some(sync_to), Some(at_margin)) => (sync_to as i64 - at_margin).clamp(0, MAX_SYNC_US),
             _ => 0,
         }
+    }
+
+    /// Plays `excess_us` less of what is queued, fading across the cut so it does not click.
+    fn cut(&mut self, excess_us: u64) {
+        let channels = self.device_channels;
+        let rate = u64::from(self.device_rate);
+        let mut skip = (excess_us * rate / 1_000_000) as usize;
+        let mut fade = (FADE_US * rate / 1_000_000) as usize;
+        while self.pcm.len() < (skip + fade) * channels && !self.packets.is_empty() {
+            self.produce();
+        }
+        let frames = self.pcm.len() / channels;
+        skip = skip.min(frames);
+        fade = fade.min(frames - skip);
+        // Backwards, so a cut shorter than the fade reads each sample before it is blended.
+        for index in (0..fade * channels).rev() {
+            let weight = (index / channels + 1) as f32 / (fade + 1) as f32;
+            let after = skip * channels + index;
+            self.pcm[after] = self.pcm[index] * (1.0 - weight) + self.pcm[after] * weight;
+        }
+        self.pcm.drain(..skip * channels);
+        // The device never takes the frames cut, so their marks pass unmeasured.
+        self.read += skip as u64;
     }
 
     fn drop_oldest(&mut self) {
@@ -486,6 +551,7 @@ impl Playout {
     /// start. For a pause the sender announced, such as a mute, so the last sound is not made up.
     pub fn stop(&mut self) {
         self.playing = false;
+        self.settled = false;
         self.starved = 0;
         self.next = None;
         self.packets.clear();

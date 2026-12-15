@@ -220,12 +220,17 @@ Either side can say it has no audio at all.
 - Mute: `ClientMessage::Sound` turns the Mac's sending off and on within a session. The PC
   stops what it has queued at once.
 - PC: a playout (`macstream_audio::Playout`) between the network and the default output device,
-  through WASAPI in shared mode. It starts playing once 20 ms is queued, then keeps the queue's
-  lowest point, over the last two seconds, at 3 ms by playing up to 0.3% faster or slower through
-  the resampler that also converts to the device's rate. That one loop absorbs jitter and follows
-  the Mac's sample clock, which drifts from the PC's. The lowest point is measured as each packet
-  arrives: what is queued, less the time since the device last took any. Lost packets are
-  concealed by Opus. A device that runs dry is fed concealment and the late packet keeps its
+  through WASAPI in shared mode. It starts once the queue's lowest point, predicted from when the
+  last packet came and how much the device's read takes, would be a packet (10 ms) over the 3 ms
+  target, and skips what is over that before any of it plays. The packet is headroom for a next
+  packet that comes later than its cadence, as they do by up to 4.6 ms on the PC's link. After
+  100 ms the playout measures where the lowest point landed and cuts what is over 3 ms, fading
+  across the cut over 2 ms; with a packet overdue at that moment it measures 100 ms more. Otherwise where packets happen to land between the device's reads
+  would leave up to a packet more, which the speed change would take seconds to remove. It then
+  keeps the queue's lowest point, over the last two seconds, at 3 ms by playing up to 0.3% faster
+  or slower through the resampler that also converts to the device's rate. That one loop absorbs jitter and follows the Mac's sample clock, which drifts
+  from the PC's. The lowest point is measured as each packet arrives: what is queued, less the
+  time since the device last took any. Lost packets are concealed by Opus. A device that runs dry is fed concealment and the late packet keeps its
   place, so the queue grows by what the jitter needed. When the network delivers a burst, sound
   more than 80 ms past the target is dropped. After 60 ms with nothing the playout goes silent,
   and a jump in sequence numbers, as after a mute, starts it again.
