@@ -18,13 +18,13 @@ through D3D11 (DXVA HEVC Main 4:4:4, Main 10 4:4:4). So text can stream at full 
 ## Roadmap
 
 1. Video plus keyboard and mouse: the whole path working, HEVC 4:2:0, Media Foundation decoding.
-2. Local cursor (this milestone): the host leaves the pointer out of the video and sends its shape
+2. Local cursor: the host leaves the pointer out of the video and sends its shape
    and hotspot when they change; the client shows it as the real Windows cursor, so the pointer
    moves at the PC's own speed instead of waiting a whole video round trip. Still to come: pointer
    moves the Mac makes itself, and hiding the pointer while typing, which macOS does not report to
    other apps.
-3. Measurement: clock sync over the control stream, per-stage timings in the frame header and the
-   client, a stats overlay, and a repeatable benchmark run.
+3. Measurement (this milestone): clock sync over the control stream, per-stage timings in the
+   frame header and the client, a stats overlay, and a repeatable benchmark run.
 4. Launcher: a Slint window on the PC for paired hosts, pairing and settings, so nothing needs a
    terminal. The session window stays raw Win32 and Direct3D, and overlays on it are drawn with
    Direct2D, because a UI toolkit in the video path costs a copy or a frame.
@@ -40,8 +40,10 @@ through D3D11 (DXVA HEVC Main 4:4:4, Main 10 4:4:4). So text can stream at full 
    service for the login and UAC screens) and a Mac client (VideoToolbox decoding, Metal). The
    protocol and `macstream-net` already run anywhere, so this is platform code only. Linux is
    left to the browser client.
-9. Audio, clipboard, file transfer, display choice, then remote use (bitrate adaptation,
-   reconnects).
+9. Audio both ways: the Mac's sound on the PC (ScreenCaptureKit audio, Opus, WASAPI), and the
+   PC's microphone as a microphone on the Mac, which needs a virtual audio device installed once
+   with an administrator's password. Then clipboard, file transfer, display choice, and remote use
+   (bitrate adaptation, reconnects).
 
 ## Crates
 
@@ -103,7 +105,7 @@ The host serves one person, so it bounds what strangers on the network can make 
    client's monitor, and replies `HostHello::Accepted` with the codec, size and frame rate it chose.
    One session runs at a time: a new one closes the old with `CloseCode::Replaced` and starts only
    once the old capture has stopped and its input is released.
-3. Video: each encoded frame goes on its own unidirectional stream: a 24-byte `FrameHeader`, then
+3. Video: each encoded frame goes on its own unidirectional stream: a 32-byte `FrameHeader`, then
    the frame as Annex B with parameter sets ahead of every keyframe. Streams make each frame
    reliable without making one late frame hold up the connection. The client puts finished frames
    back in order (`Sequencer`); a keyframe that finishes early makes older frames unnecessary.
@@ -132,6 +134,26 @@ The host serves one person, so it bounds what strangers on the network can make 
 - The encoder runs in real-time mode, no B-frames, and makes a keyframe only on request.
 - Keyframes go out at most one per 250 ms. A request inside that interval is served when it ends,
   never dropped, since the client may still be waiting.
+
+## Measurement
+
+Every frame carries the host's timings in its header: when it was sent, on the host's session
+clock; how long it waited to be sent; and how far behind the Mac's own screen its encoding
+finished. That last one is the encoder's output time less the capture's presentation time, when
+the Mac's screen shows the frame, both on the Mac's host time clock. It is negative when encoding
+finishes first; the capture+encode stage then shows 0, while the total still starts at the Mac's
+screen.
+
+The client stamps its first and last bytes, the start and end of decoding, and the present, on
+its own session clock. `Ping` and `Pong` on the control stream relate the two clocks: each pong
+gives the host's time at about the midpoint of its round trip, and the sample with the shortest
+round trip of the last 16 sets the offset, so a delayed reply never skews it. From those the
+client splits each frame's time into capture+encode, host queue, network, transfer, client queue,
+decode and draw+present. Decoding returns once the GPU has the work, so GPU decode time still
+running shows up in draw+present.
+
+The total runs from the Mac's screen showing the frame to `Present` returning on the PC: how far
+the PC's picture trails the Mac's, less the PC display's scan-out, up to one refresh more.
 
 ## Keys
 

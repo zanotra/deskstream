@@ -100,32 +100,32 @@ async fn record(
         stream.fps
     );
     let mut data = Vec::new();
-    let mut captures = Vec::new();
+    let mut sends = Vec::new();
     let mut keyframes = 0;
-    while captures.len() < count {
+    while sends.len() < count {
         let frame = frames
             .recv()
             .await
             .ok_or("the session ended before enough frames arrived")?;
-        if captures.is_empty() && !frame.keyframe {
+        if sends.is_empty() && !frame.keyframe {
             return Err("the first frame is not a keyframe".to_owned());
         }
         keyframes += usize::from(frame.keyframe);
-        captures.push(frame.capture_us);
+        sends.push(frame.timing.sent_us);
         data.extend_from_slice(&frame.data);
     }
     let elapsed = started.elapsed();
     session.close();
     std::fs::write(out, &data)
         .map_err(|error| format!("cannot write {}: {error}", out.display()))?;
-    let span = captures
+    let span = sends
         .last()
-        .zip(captures.first())
+        .zip(sends.first())
         .map_or(0, |(last, first)| last.saturating_sub(*first));
-    let interval_ms = span as f64 / 1000.0 / (captures.len().saturating_sub(1).max(1)) as f64;
+    let interval_ms = span as f64 / 1000.0 / (sends.len().saturating_sub(1).max(1)) as f64;
     println!(
-        "received {} frames ({} keyframes, {} bytes) in {:.2} s; mean capture interval {:.2} ms",
-        captures.len(),
+        "received {} frames ({} keyframes, {} bytes) in {:.2} s; mean send interval {:.2} ms",
+        sends.len(),
         keyframes,
         data.len(),
         elapsed.as_secs_f64(),

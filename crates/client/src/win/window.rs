@@ -40,10 +40,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows_core::{HSTRING, PCWSTR, w};
 
 use super::cursor::OwnedCursor;
-use super::render::{self, Shared, WindowHandle};
+use super::render::{self, Feed, Shared, WindowHandle};
 use crate::geometry::{Rect, letterbox, normalize};
 use crate::held::{Held, Shortcut};
 use crate::pointer;
+use crate::{Ended, View};
 
 /// Posted by other threads when the session ends without the user closing the window.
 const WM_SESSION_ENDED: u32 = WM_APP + 1;
@@ -98,15 +99,18 @@ fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
     STATE.with(|state| state.try_borrow_mut().ok()?.as_mut().map(f))
 }
 
-/// Shows the session until the user closes the window or the session ends, and returns why it
-/// ended when the user did not end it.
+/// Shows the session until the user closes the window or the session ends.
 pub fn run(
     runtime: &tokio::runtime::Runtime,
     session: &ClientSession,
     frames: mpsc::Receiver<VideoFrame>,
     stream: StreamInfo,
-) -> Result<Option<String>> {
+    view: View,
+) -> Result<Ended> {
     let shared = Arc::new(Shared::new((stream.width, stream.height)));
+    if view.stats {
+        shared.toggle_stats();
+    }
     let hwnd = create(&format!("{} (macstream)", session.host_name))?;
     let mut client = RECT::default();
     // SAFETY: valid window and out pointer.
@@ -166,13 +170,34 @@ pub fn run(
     let renderer = render::spawn(
         window,
         runtime.handle().clone(),
-        frames,
-        session.input.clone(),
-        stream,
+        Feed {
+            frames,
+            input: session.input.clone(),
+            clock: Arc::clone(&session.clock),
+            video_bytes: Arc::clone(&session.video_bytes),
+            stream,
+        },
         Arc::clone(&shared),
         end.clone(),
     )
     .context("could not start the render thread")?;
+    let timed_out = Arc::new(AtomicBool::new(false));
+    let timer = view.close_after.map(|after| {
+        let timed_out = Arc::clone(&timed_out);
+        runtime.spawn(async move {
+            tokio::time::sleep(after).await;
+            timed_out.store(true, Ordering::Release);
+            // SAFETY: posting to a window that may already be gone fails harmlessly.
+            let _ = unsafe {
+                PostMessageW(
+                    Some(HWND(window.0 as *mut _)),
+                    WM_CLOSE,
+                    WPARAM(0),
+                    LPARAM(0),
+                )
+            };
+        })
+    });
 
     // SAFETY: the hook procedure only runs on this thread, inside the message loop below.
     let hook = unsafe {
@@ -216,13 +241,20 @@ pub fn run(
     // goes on running, and this one is about to exit.
     let _ = unsafe { UnhookWindowsHookEx(hook) };
     pointer_changes.abort();
+    if let Some(timer) = timer {
+        timer.abort();
+    }
     // A panicked render thread already lost its frame; the session is over either way.
-    let _ = renderer.join();
+    let summary = renderer.join().ok();
     STATE.with(|state| state.borrow_mut().take());
-    Ok(reason
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .take())
+    Ok(Ended {
+        reason: reason
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take(),
+        summary,
+        timed_out: timed_out.load(Ordering::Acquire),
+    })
 }
 
 fn create(title: &str) -> Result<HWND> {
@@ -314,6 +346,9 @@ fn toggle_fullscreen(hwnd: HWND) {
 fn perform(shortcut: Shortcut, hwnd: HWND) {
     match shortcut {
         Shortcut::ToggleFullscreen => toggle_fullscreen(hwnd),
+        Shortcut::ToggleStats => {
+            with_state(|state| state.shared.toggle_stats());
+        }
         // SAFETY: posting to our own window.
         Shortcut::Disconnect => {
             let _ = unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };

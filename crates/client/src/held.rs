@@ -8,6 +8,7 @@ use macstream_proto::keys::{Modifier, modifier};
 
 const ENTER: u16 = 0x28;
 const Q: u16 = 0x14;
+const S: u16 = 0x16;
 
 /// Shortcuts the client keeps for itself instead of sending to the Mac.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -16,6 +17,8 @@ pub enum Shortcut {
     ToggleFullscreen,
     /// Ctrl+Alt+Shift+Q.
     Disconnect,
+    /// Ctrl+Alt+Shift+S.
+    ToggleStats,
 }
 
 #[derive(Debug, Default)]
@@ -34,6 +37,7 @@ impl Held {
             match usage {
                 ENTER if chord => return Some(Shortcut::ToggleFullscreen),
                 Q if chord => return Some(Shortcut::Disconnect),
+                S if chord => return Some(Shortcut::ToggleStats),
                 _ => {}
             }
             self.keys.insert(usage);
@@ -81,6 +85,7 @@ mod tests {
         held.key(SHIFT_RIGHT, true);
         assert_eq!(held.key(ENTER, true), Some(Shortcut::ToggleFullscreen));
         assert_eq!(held.key(Q, true), Some(Shortcut::Disconnect));
+        assert_eq!(held.key(S, true), Some(Shortcut::ToggleStats));
         held.key(ALT_LEFT, false);
         assert_eq!(held.key(Q, true), None);
     }

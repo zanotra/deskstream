@@ -4,7 +4,7 @@
 
 use crate::control::Codec;
 
-pub const HEADER_LEN: usize = 24;
+pub const HEADER_LEN: usize = 32;
 const MAGIC: [u8; 2] = *b"MV";
 const FLAG_KEYFRAME: u8 = 1;
 
@@ -16,8 +16,17 @@ pub struct FrameHeader {
     /// Counts every frame the host sends in a session, from 0, so the client can put frames
     /// that finish out of order back in sequence and notice one that never arrives.
     pub number: u64,
-    /// When the host captured the frame, in microseconds on the host's monotonic clock.
-    pub capture_us: u64,
+    /// When the host started sending the frame, in microseconds on the host's session clock,
+    /// which the client relates to its own with `Ping` and `Pong`.
+    pub sent_us: u64,
+    /// From the frame's presentation time, when the Mac's screen shows it, to the encoder handing
+    /// it over. Negative when encoding finished first.
+    pub encode_us: i32,
+    /// From the encoder handing the frame over to the host starting to send it.
+    pub queue_us: u32,
+    /// Frames the host has dropped so far in this session because the network fell behind or
+    /// the encoder failed one.
+    pub host_dropped: u32,
     pub codec: Codec,
     pub keyframe: bool,
 }
@@ -41,8 +50,11 @@ impl FrameHeader {
             Codec::Hevc => 2,
         };
         out[3] = if self.keyframe { FLAG_KEYFRAME } else { 0 };
+        out[4..8].copy_from_slice(&self.encode_us.to_le_bytes());
         out[8..16].copy_from_slice(&self.number.to_le_bytes());
-        out[16..24].copy_from_slice(&self.capture_us.to_le_bytes());
+        out[16..24].copy_from_slice(&self.sent_us.to_le_bytes());
+        out[24..28].copy_from_slice(&self.queue_us.to_le_bytes());
+        out[28..32].copy_from_slice(&self.host_dropped.to_le_bytes());
         out
     }
 
@@ -58,6 +70,11 @@ impl FrameHeader {
             2 => Codec::Hevc,
             other => return Err(HeaderError::UnknownCodec(other)),
         };
+        let u32_at = |at: usize| {
+            let mut word = [0u8; 4];
+            word.copy_from_slice(&bytes[at..at + 4]);
+            u32::from_le_bytes(word)
+        };
         let u64_at = |at: usize| {
             let mut word = [0u8; 8];
             word.copy_from_slice(&bytes[at..at + 8]);
@@ -65,7 +82,10 @@ impl FrameHeader {
         };
         Ok(Self {
             number: u64_at(8),
-            capture_us: u64_at(16),
+            sent_us: u64_at(16),
+            encode_us: u32_at(4) as i32,
+            queue_us: u32_at(24),
+            host_dropped: u32_at(28),
             codec,
             keyframe: bytes[3] & FLAG_KEYFRAME != 0,
         })
@@ -80,7 +100,10 @@ mod tests {
     fn header_round_trips() {
         let header = FrameHeader {
             number: 42,
-            capture_us: 123_456_789,
+            sent_us: 123_456_789,
+            encode_us: -1_500,
+            queue_us: 300,
+            host_dropped: 5,
             codec: Codec::Hevc,
             keyframe: true,
         };

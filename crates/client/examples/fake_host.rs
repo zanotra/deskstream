@@ -82,7 +82,9 @@ impl HostPlatform for FilePlatform {
                 sink.push(EncodedFrame {
                     data: data.clone(),
                     keyframe: *keyframe,
-                    capture_us: started.elapsed().as_micros() as u64,
+                    // A file takes no time to capture or encode.
+                    encode_us: 0,
+                    encoded_at: Instant::now(),
                 });
                 index = (index + 1) % units.len();
                 sent += 1;

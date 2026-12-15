@@ -1,14 +1,17 @@
 //! The decode and present thread: takes frames from the session as they arrive, decodes each on
-//! the GPU and presents it at once, so the only queue is the session's own few frames.
+//! the GPU and presents it at once, so the only queue is the session's own few frames. It also
+//! times each frame and draws the stats overlay.
 
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
-use macstream_net::VideoFrame;
 use macstream_net::client::InputSender;
+use macstream_net::{SessionClock, VideoFrame};
 use macstream_proto::control::StreamInfo;
 use tokio::sync::{Notify, mpsc};
-use tracing::warn;
+use tracing::{debug, warn};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::Graphics::Dxgi::Common::{
@@ -27,7 +30,12 @@ use windows_core::{BOOL, Interface};
 use super::convert::{Converter, texture_size};
 use super::d3d::Device;
 use super::decoder::{Decoder, Picture};
+use super::overlay::Overlay;
 use crate::geometry::letterbox;
+use crate::stats::{Shown, Stats, Summary};
+
+/// How often the overlay's numbers change, slow enough to read.
+const OVERLAY_REFRESH: Duration = Duration::from_millis(500);
 
 #[derive(Default)]
 struct Sizes {
@@ -40,6 +48,7 @@ struct Sizes {
 /// mapping the pointer, and a wake-up for anything but a new frame.
 pub struct Shared {
     sizes: Mutex<Sizes>,
+    stats_visible: AtomicBool,
     pub wake: Notify,
 }
 
@@ -50,8 +59,18 @@ impl Shared {
                 video,
                 ..Sizes::default()
             }),
+            stats_visible: AtomicBool::new(false),
             wake: Notify::new(),
         }
+    }
+
+    pub fn toggle_stats(&self) {
+        self.stats_visible.fetch_xor(true, Ordering::AcqRel);
+        self.wake.notify_one();
+    }
+
+    fn stats_visible(&self) -> bool {
+        self.stats_visible.load(Ordering::Acquire)
     }
 
     fn sizes(&self) -> std::sync::MutexGuard<'_, Sizes> {
@@ -84,21 +103,37 @@ impl Shared {
 #[derive(Clone, Copy)]
 pub struct WindowHandle(pub isize);
 
+/// What the render thread needs from the session.
+pub struct Feed {
+    pub frames: mpsc::Receiver<VideoFrame>,
+    pub input: InputSender,
+    pub clock: Arc<SessionClock>,
+    pub video_bytes: Arc<AtomicU64>,
+    pub stream: StreamInfo,
+}
+
+/// Starts the render thread, which ends with the session's timing summary.
 pub fn spawn(
     window: WindowHandle,
     runtime: tokio::runtime::Handle,
-    frames: mpsc::Receiver<VideoFrame>,
-    input: InputSender,
-    stream: StreamInfo,
+    feed: Feed,
     shared: Arc<Shared>,
     failed: impl FnOnce(String) + Send + 'static,
-) -> std::io::Result<std::thread::JoinHandle<()>> {
+) -> std::io::Result<std::thread::JoinHandle<Summary>> {
     std::thread::Builder::new()
         .name("macstream-render".into())
         .spawn(move || {
-            if let Err(error) = render(window, &runtime, frames, &input, stream, &shared) {
+            let clock = Arc::clone(&feed.clock);
+            let video_bytes = Arc::clone(&feed.video_bytes);
+            let mut stats = Stats::new(clock.now_us());
+            if let Err(error) = render(window, &runtime, feed, &shared, &mut stats) {
                 failed(format!("{error:#}"));
             }
+            stats.summary(
+                clock.now_us(),
+                video_bytes.load(Ordering::Relaxed),
+                clock.round_trip_us(),
+            )
         })
 }
 
@@ -110,16 +145,27 @@ enum Wake {
 fn render(
     window: WindowHandle,
     runtime: &tokio::runtime::Handle,
-    mut frames: mpsc::Receiver<VideoFrame>,
-    input: &InputSender,
-    stream: StreamInfo,
+    feed: Feed,
     shared: &Shared,
+    stats: &mut Stats,
 ) -> Result<()> {
+    let Feed {
+        mut frames,
+        input,
+        clock,
+        video_bytes,
+        stream,
+    } = feed;
     super::start_media(COINIT_MULTITHREADED)?;
     let device = Device::new()?;
     let mut screen = Screen::new(&device, window)?;
     let mut decoder = Decoder::new(&device.device, stream.codec, (stream.width, stream.height))?;
     let mut converter = Converter::new(&device.device, &device.context)?;
+    // Made when first shown, so it never delays the first picture.
+    let mut overlay = None;
+    let mut overlay_text = String::new();
+    let mut overlay_written = None;
+    let mut was_visible = false;
     let mut last: Option<Picture> = None;
     let mut waiting_for_keyframe = true;
     let mut presented = 0u64;
@@ -128,26 +174,38 @@ fn render(
             tokio::select! {
                 frame = frames.recv() => Wake::Frame(frame),
                 () = shared.wake.notified() => Wake::Poke,
+                // Keeps the overlay's numbers current while the picture stands still.
+                () = tokio::time::sleep(OVERLAY_REFRESH), if was_visible => Wake::Poke,
             }
         });
         if shared.sizes().quit {
             break;
         }
+        let mut timed = None;
         match wake {
             Wake::Frame(None) => break,
             Wake::Poke => {}
             Wake::Frame(Some(frame)) => {
+                let decode_start_us = clock.now_us();
+                stats.arrived(
+                    frame.number,
+                    &frame.timing,
+                    decode_start_us,
+                    video_bytes.load(Ordering::Relaxed),
+                );
                 if frame.codec != decoder.codec {
                     decoder = Decoder::new(&device.device, frame.codec, shared.video_size())?;
                     waiting_for_keyframe = true;
                 }
                 if waiting_for_keyframe && !frame.keyframe {
+                    debug!(number = frame.number, "not shown: waiting for a keyframe");
+                    stats.not_shown();
                     continue;
                 }
                 let mut newest = None;
                 let decoded = decoder.decode(
                     &frame.data,
-                    frame.capture_us,
+                    frame.timing.sent_us,
                     frame.keyframe,
                     &mut |picture| {
                         newest = Some(picture);
@@ -158,24 +216,70 @@ fn render(
                     decoder.flush();
                     input.request_keyframe();
                     waiting_for_keyframe = true;
+                    stats.not_shown();
                     continue;
                 }
                 waiting_for_keyframe = false;
-                if let Some(picture) = newest {
-                    let visible = picture.format.visible;
-                    shared.sizes().video = (
-                        (visible.right - visible.left) as u32,
-                        (visible.bottom - visible.top) as u32,
+                let Some(picture) = newest else {
+                    debug!(
+                        number = frame.number,
+                        "not shown: the decoder gave no picture"
                     );
-                    last = Some(picture);
-                }
+                    stats.not_shown();
+                    continue;
+                };
+                let visible = picture.format.visible;
+                shared.sizes().video = (
+                    (visible.right - visible.left) as u32,
+                    (visible.bottom - visible.top) as u32,
+                );
+                last = Some(picture);
+                timed = Some(Shown {
+                    timing: frame.timing,
+                    sent_us: clock.from_host(frame.timing.sent_us),
+                    keyframe: frame.keyframe,
+                    decode_start_us,
+                    decoded_us: clock.now_us(),
+                    presented_us: 0,
+                });
             }
         }
-        if screen.present(shared.window_size(), last.as_ref(), &mut converter)? {
+        let visible = shared.stats_visible();
+        if visible != was_visible {
+            was_visible = visible;
+            overlay_written = None;
+        }
+        let now = clock.now_us();
+        let stale = overlay_written
+            .is_none_or(|written: u64| now >= written + OVERLAY_REFRESH.as_micros() as u64);
+        if visible && stale {
+            overlay_text = stats.overlay(now, clock.round_trip_us());
+            overlay_written = Some(now);
+        }
+        if visible && overlay.is_none() {
+            overlay = Some(Overlay::new(&device)?);
+        }
+        let shown_overlay = overlay
+            .as_mut()
+            .filter(|_| visible)
+            .map(|overlay| (overlay, overlay_text.as_str()));
+        if screen.present(
+            shared.window_size(),
+            last.as_ref(),
+            &mut converter,
+            shown_overlay,
+        )? {
             presented += 1;
             if presented == 1 {
                 tracing::debug!("first picture presented");
             }
+            if let Some(mut shown) = timed {
+                shown.presented_us = clock.now_us();
+                stats.shown(&shown);
+            }
+        } else if timed.is_some() {
+            debug!("not shown: the window has no area");
+            stats.not_shown();
         }
     }
     tracing::debug!(presented, "render thread finished");
@@ -246,6 +350,7 @@ impl Screen {
         window: (u32, u32),
         picture: Option<&Picture>,
         converter: &mut Converter,
+        overlay: Option<(&mut Overlay, &str)>,
     ) -> Result<bool> {
         if window.0 == 0 || window.1 == 0 {
             return Ok(false);
@@ -284,6 +389,9 @@ impl Screen {
             );
             converter.draw(picture, &view, self.size, dest)?;
             drop(view);
+            if let Some((overlay, text)) = overlay {
+                overlay.draw(&back, self.size.1, text)?;
+            }
             let flags = if self.tearing {
                 DXGI_PRESENT_ALLOW_TEARING
             } else {

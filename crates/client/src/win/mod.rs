@@ -5,6 +5,7 @@ mod cursor;
 mod d3d;
 mod decoder;
 mod monitor;
+mod overlay;
 mod render;
 mod window;
 
@@ -27,6 +28,7 @@ use windows::Win32::System::Com::{
 
 use crate::data::Data;
 use crate::geometry::letterbox;
+use crate::{Ended, View};
 
 /// Joins this thread to COM and starts Media Foundation, which both need once per thread and
 /// process respectively; repeating them is harmless.
@@ -41,7 +43,12 @@ fn start_media(apartment: COINIT) -> Result<()> {
     Ok(())
 }
 
-pub fn connect(data: &Data, host: KnownHost, runtime: tokio::runtime::Runtime) -> Result<()> {
+pub fn connect(
+    data: &Data,
+    host: KnownHost,
+    runtime: tokio::runtime::Runtime,
+    view: View,
+) -> Result<Ended> {
     // The window thread is single-threaded COM, which clipboard and drag and drop will need.
     start_media(COINIT_APARTMENTTHREADED)?;
     let decoders = decoder::available_codecs();
@@ -70,13 +77,10 @@ pub fn connect(data: &Data, host: KnownHost, runtime: tokio::runtime::Runtime) -
         stream.height,
         stream.fps
     );
-    let outcome = window::run(&runtime, &session, frames, stream);
+    let outcome = window::run(&runtime, &session, frames, stream, view);
     session.close();
     runtime.shutdown_timeout(Duration::from_secs(1));
-    match outcome? {
-        Some(reason) => anyhow::bail!("the session ended: {reason}"),
-        None => Ok(()),
-    }
+    outcome
 }
 
 pub fn decode_test(file: &Path, codec: Codec, size: (u32, u32)) -> Result<()> {

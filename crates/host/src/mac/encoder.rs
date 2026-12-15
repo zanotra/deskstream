@@ -10,7 +10,7 @@ use macstream_net::{EncodedFrame, FrameSink};
 use macstream_proto::control::Codec;
 use objc2_core_foundation::{CFBoolean, CFNumber, CFRetained, CFString, CFType};
 use objc2_core_media::{
-    CMFormatDescription, CMSampleBuffer, CMTime,
+    CMClock, CMFormatDescription, CMSampleBuffer, CMTime,
     CMVideoFormatDescriptionGetH264ParameterSetAtIndex,
     CMVideoFormatDescriptionGetHEVCParameterSetAtIndex, kCMSampleAttachmentKey_NotSync,
     kCMTimeInvalid, kCMVideoCodecType_H264, kCMVideoCodecType_HEVC,
@@ -292,18 +292,24 @@ fn frame_from(codec: Codec, sample: &CMSampleBuffer) -> Result<EncodedFrame, Str
     let mut annex_b = Vec::new();
     bitstream::to_annex_b(&data, length_size, &sets, &mut annex_b)
         .map_err(|error| error.to_string())?;
-    // SAFETY: the sample is valid.
-    let presentation = unsafe { sample.presentation_time_stamp() };
-    // SAFETY: CMTimeGetSeconds is a pure conversion.
-    let seconds = unsafe { presentation.seconds() };
+    // Captured frames are stamped on the host time clock with when the Mac's screen shows them,
+    // so now on that clock less the stamp is how far encoding finished behind the Mac's own
+    // screen. A frame can be encoded before its display time, which makes this negative.
+    // SAFETY: the sample is valid; the clock calls and conversions are pure.
+    let age = unsafe {
+        CMClock::host_time_clock().time().seconds() - sample.presentation_time_stamp().seconds()
+    };
     Ok(EncodedFrame {
         data: Bytes::from(annex_b),
         keyframe,
-        capture_us: if seconds.is_finite() && seconds > 0.0 {
-            (seconds * 1e6) as u64
+        // A stamp that is missing or absurd reads as no time at all.
+        encode_us: if age.is_finite() {
+            // The cast saturates at i32's range.
+            (age * 1e6) as i32
         } else {
             0
         },
+        encoded_at: std::time::Instant::now(),
     })
 }
 
@@ -465,13 +471,6 @@ mod tests {
             if frame.keyframe {
                 assert!(types.iter().any(|kind| idr.contains(kind)), "{types:?}");
             }
-            // Seconds come back as a float, so the microseconds may round either way.
-            let expected = index as u64 * 1_000_000 / 60;
-            assert!(
-                frame.capture_us.abs_diff(expected) <= 1,
-                "frame {index}: {}",
-                frame.capture_us
-            );
         }
         if let Some(dir) = std::env::var_os("MACSTREAM_ENCODER_OUT") {
             let stream: Vec<u8> = frames

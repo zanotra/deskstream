@@ -506,8 +506,17 @@ impl Inner {
         self.status
             .send_modify(|status| status.session = Some(client.name.clone()));
 
-        let video = tokio::spawn(send_video(connection.clone(), frames, info.codec));
-        let pointer_shapes = tokio::spawn(send_cursor(send, cursor_updates));
+        // The host's clock for this session; the client relates frame times to it by pinging.
+        let epoch = std::time::Instant::now();
+        let (pongs, pongs_rx) = mpsc::channel(PONG_QUEUE);
+        let video = tokio::spawn(send_video(
+            connection.clone(),
+            frames,
+            info.codec,
+            sink.clone(),
+            epoch,
+        ));
+        let control_out = tokio::spawn(write_control(send, cursor_updates, pongs_rx));
         let order = Arc::new(PointerOrder::default());
         let pointer = tokio::spawn(read_datagrams(
             connection.clone(),
@@ -515,7 +524,7 @@ impl Inner {
             Arc::clone(&order),
         ));
         let (result, code) = tokio::select! {
-            result = read_control(&mut recv, &*platform, &sink, &order) => (result, CloseCode::Normal),
+            result = read_control(&mut recv, &*platform, &sink, &order, Pongs { tx: pongs, epoch }) => (result, CloseCode::Normal),
             () = sink.stopped() => {
                 warn!(client = %client.name, "the capture stopped");
                 let code = CloseCode::CaptureStopped;
@@ -524,7 +533,7 @@ impl Inner {
         };
 
         video.abort();
-        pointer_shapes.abort();
+        control_out.abort();
         pointer.abort();
         // The aborted tasks hold the platform session; once they are gone the registration holds
         // the last reference, so the capture stops on its blocking thread.
@@ -616,19 +625,26 @@ async fn send_video(
     connection: quinn::Connection,
     mut frames: mpsc::Receiver<EncodedFrame>,
     codec: Codec,
+    sink: FrameSink,
+    epoch: std::time::Instant,
 ) -> Result<()> {
     let mut number = 0u64;
     while let Some(frame) = frames.recv().await {
-        let header = FrameHeader {
-            number,
-            capture_us: frame.capture_us,
-            codec,
-            keyframe: frame.keyframe,
-        };
+        // Opened first, so waiting for stream credit counts as queueing, not network.
         let mut stream = connection
             .open_uni()
             .await
             .map_err(NetError::from_connection)?;
+        let now = std::time::Instant::now();
+        let header = FrameHeader {
+            number,
+            sent_us: micros(now - epoch),
+            encode_us: frame.encode_us,
+            queue_us: micros(now - frame.encoded_at) as u32,
+            host_dropped: sink.dropped(),
+            codec,
+            keyframe: frame.keyframe,
+        };
         stream.write_all(&header.encode()).await?;
         stream.write_chunk(frame.data).await?;
         // Finishing only fails on a stream already reset, which ends the session anyway.
@@ -677,14 +693,41 @@ impl PointerOrder {
     }
 }
 
-/// Sends each pointer shape the platform reports, skipping any it replaced before they went out.
-async fn send_cursor(
+fn micros(duration: Duration) -> u64 {
+    duration.as_micros() as u64
+}
+
+/// Answers to pings waiting to go out. A client sends one every half second.
+const PONG_QUEUE: usize = 4;
+
+struct Pongs {
+    tx: mpsc::Sender<HostMessage>,
+    epoch: std::time::Instant,
+}
+
+/// The host's side of the control stream: each pointer shape the platform reports, skipping any
+/// it replaced before they went out, and answers to pings.
+async fn write_control(
     mut send: quinn::SendStream,
-    mut updates: watch::Receiver<Option<CursorImage>>,
+    mut cursor: watch::Receiver<Option<CursorImage>>,
+    mut pongs: mpsc::Receiver<HostMessage>,
 ) {
-    while updates.changed().await.is_ok() {
-        let image = updates.borrow_and_update().clone();
-        if let Err(error) = framing::send(&mut send, &HostMessage::Cursor(image)).await {
+    let mut shapes = true;
+    loop {
+        let message = tokio::select! {
+            changed = cursor.changed(), if shapes => {
+                if changed.is_err() {
+                    shapes = false;
+                    continue;
+                }
+                HostMessage::Cursor(cursor.borrow_and_update().clone())
+            }
+            pong = pongs.recv() => match pong {
+                Some(pong) => pong,
+                None => return,
+            },
+        };
+        if let Err(error) = framing::send(&mut send, &message).await {
             debug!(%error, "control stream to the client closed");
             return;
         }
@@ -711,6 +754,7 @@ async fn read_control(
     platform: &dyn PlatformSession,
     sink: &FrameSink,
     order: &PointerOrder,
+    pongs: Pongs,
 ) -> Result<()> {
     let mut last_keyframe: Option<tokio::time::Instant> = None;
     let deferred = Arc::new(AtomicBool::new(false));
@@ -718,6 +762,11 @@ async fn read_control(
         match message {
             ClientMessage::Input { event, pointer_seq } => {
                 order.apply_event(&event, pointer_seq, || platform.input(event));
+            }
+            ClientMessage::Ping { client_us } => {
+                let host_us = micros(pongs.epoch.elapsed());
+                // A pong that cannot queue is one sample fewer; the next ping replaces it.
+                let _ = pongs.tx.try_send(HostMessage::Pong { client_us, host_us });
             }
             ClientMessage::RequestKeyframe => {
                 let now = tokio::time::Instant::now();

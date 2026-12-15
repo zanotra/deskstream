@@ -6,12 +6,17 @@ use macstream_proto::control::{
 };
 use macstream_proto::input::InputEvent;
 use macstream_proto::video::{FrameHeader, HEADER_LEN, MAX_FRAME_BYTES};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
 use macstream_proto::{CloseCode, PROTOCOL_VERSION};
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, warn};
 
+use crate::clock::SessionClock;
 use crate::error::{NetError, Result};
-use crate::frames::{Delivery, Sequencer, VideoFrame};
+use crate::frames::{Delivery, FrameTiming, Sequencer, VideoFrame};
 use crate::framing;
 use crate::identity::Identity;
 use crate::store::KnownHost;
@@ -20,6 +25,11 @@ use crate::transport;
 /// Frames decoded ahead of the screen. More only adds latency; when the decoder falls this far
 /// behind, the client skips to a keyframe instead.
 const DECODE_QUEUE: usize = 3;
+/// Pings that start a session, close together so the clocks relate within its first moments,
+/// and the pace after them.
+const FIRST_PINGS: usize = 5;
+const FIRST_PING_GAP: Duration = Duration::from_millis(50);
+const PING_INTERVAL: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Debug)]
 pub struct SessionOptions {
@@ -38,6 +48,10 @@ pub struct ClientSession {
     /// The host's pointer to draw over the video, or None to show none: either it is hidden,
     /// or the host draws it into the video itself and never sends one.
     pub cursor: watch::Receiver<Option<CursorImage>>,
+    /// The client's clock for this session, related to the host's.
+    pub clock: Arc<SessionClock>,
+    /// Bytes of video received so far, including frames later skipped.
+    pub video_bytes: Arc<AtomicU64>,
     pub input: InputSender,
     connection: quinn::Connection,
 }
@@ -58,6 +72,7 @@ enum Outgoing {
     Input(InputEvent),
     RequestKeyframe,
     PointerMove { x: u16, y: u16 },
+    Ping { client_us: u64 },
 }
 
 /// Sends input to the host. Callable from any thread without blocking.
@@ -124,21 +139,50 @@ pub async fn connect(
     let (input_tx, input_rx) = mpsc::unbounded_channel();
     let input = InputSender { tx: input_tx };
     let (frames_tx, frames_rx) = mpsc::channel(DECODE_QUEUE);
+    let clock = Arc::new(SessionClock::new());
+    let video_bytes = Arc::new(AtomicU64::new(0));
 
     tokio::spawn(write_control(connection.clone(), send, input_rx));
-    tokio::spawn(read_control(recv, stream_tx, cursor_tx));
-    tokio::spawn(receive_video(connection.clone(), frames_tx, input.clone()));
+    tokio::spawn(read_control(recv, stream_tx, cursor_tx, Arc::clone(&clock)));
+    tokio::spawn(receive_video(
+        connection.clone(),
+        frames_tx,
+        input.clone(),
+        Arc::clone(&clock),
+        Arc::clone(&video_bytes),
+    ));
+    tokio::spawn(ping(input.clone(), Arc::clone(&clock)));
 
     Ok((
         ClientSession {
             host_name,
             stream: stream_rx,
             cursor: cursor_rx,
+            clock,
+            video_bytes,
             input,
             connection,
         },
         frames_rx,
     ))
+}
+
+/// Keeps the clocks related for as long as the session runs.
+async fn ping(input: InputSender, clock: Arc<SessionClock>) {
+    for sent in 0.. {
+        let ping = Outgoing::Ping {
+            client_us: clock.now_us(),
+        };
+        if input.tx.send(ping).is_err() {
+            return;
+        }
+        let gap = if sent < FIRST_PINGS {
+            FIRST_PING_GAP
+        } else {
+            PING_INTERVAL
+        };
+        tokio::time::sleep(gap).await;
+    }
 }
 
 async fn write_control(
@@ -204,6 +248,7 @@ async fn send_one(
             pointer_seq: *seq,
         },
         Outgoing::RequestKeyframe => ClientMessage::RequestKeyframe,
+        Outgoing::Ping { client_us } => ClientMessage::Ping { client_us },
     };
     match framing::send(send, &message).await {
         Ok(()) => true,
@@ -218,6 +263,7 @@ async fn read_control(
     mut recv: quinn::RecvStream,
     stream: watch::Sender<StreamInfo>,
     cursor: watch::Sender<Option<CursorImage>>,
+    clock: Arc<SessionClock>,
 ) {
     loop {
         match framing::recv::<HostMessage>(&mut recv).await {
@@ -230,6 +276,9 @@ async fn read_control(
                     continue;
                 }
                 cursor.send_replace(image);
+            }
+            Ok(Some(HostMessage::Pong { client_us, host_us })) => {
+                clock.record(client_us, host_us, clock.now_us());
             }
             Ok(None) => return,
             Err(error) => {
@@ -250,6 +299,8 @@ async fn receive_video(
     connection: quinn::Connection,
     out: mpsc::Sender<VideoFrame>,
     input: InputSender,
+    clock: Arc<SessionClock>,
+    video_bytes: Arc<AtomicU64>,
 ) {
     let (finished_tx, mut finished_rx) = mpsc::channel::<Finished>(64);
     let accept = {
@@ -257,11 +308,21 @@ async fn receive_video(
         tokio::spawn(async move {
             while let Ok(mut stream) = connection.accept_uni().await {
                 let finished = finished_tx.clone();
+                let clock = Arc::clone(&clock);
+                let video_bytes = Arc::clone(&video_bytes);
+                let connection = connection.clone();
                 tokio::spawn(async move {
-                    let outcome = match read_frame(&mut stream).await {
-                        Ok(frame) => Finished::Frame(frame),
+                    let outcome = match read_frame(&mut stream, &clock).await {
+                        Ok(frame) => {
+                            let bytes = (HEADER_LEN + frame.data.len()) as u64;
+                            video_bytes.fetch_add(bytes, Ordering::Relaxed);
+                            Finished::Frame(frame)
+                        }
                         Err(error) => {
-                            warn!(%error, "lost a video frame");
+                            // A frame cut off by the session ending is no loss worth reporting.
+                            if connection.close_reason().is_none() {
+                                warn!(%error, "lost a video frame");
+                            }
                             Finished::Lost
                         }
                     };
@@ -287,20 +348,34 @@ async fn receive_video(
     accept.abort();
 }
 
-async fn read_frame(stream: &mut quinn::RecvStream) -> Result<VideoFrame> {
+async fn read_frame(stream: &mut quinn::RecvStream, clock: &SessionClock) -> Result<VideoFrame> {
+    let ended = || NetError::Protocol("video stream ended inside its header");
     let mut header = [0u8; HEADER_LEN];
-    stream
-        .read_exact(&mut header)
+    let first = stream
+        .read(&mut header)
         .await
-        .map_err(|_| NetError::Protocol("video stream ended inside its header"))?;
+        .map_err(|_| ended())?
+        .ok_or_else(ended)?;
+    let first_byte_us = clock.now_us();
+    stream
+        .read_exact(&mut header[first..])
+        .await
+        .map_err(|_| ended())?;
     let header = FrameHeader::decode(&header)
         .map_err(|_| NetError::Protocol("video stream has a malformed header"))?;
     let data = stream.read_to_end(MAX_FRAME_BYTES).await?;
     Ok(VideoFrame {
         number: header.number,
-        capture_us: header.capture_us,
         codec: header.codec,
         keyframe: header.keyframe,
         data: data.into(),
+        timing: FrameTiming {
+            sent_us: header.sent_us,
+            encode_us: header.encode_us,
+            queue_us: header.queue_us,
+            host_dropped: header.host_dropped,
+            first_byte_us,
+            received_us: clock.now_us(),
+        },
     })
 }

@@ -8,14 +8,36 @@ pub mod geometry;
 pub mod held;
 pub mod keymap;
 pub mod pointer;
+pub mod stats;
 #[cfg(windows)]
 mod win;
+
+use std::path::Path;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use macstream_net::store::{KnownHost, LookupError};
 
 use crate::cli::{Cli, Command};
 use crate::data::Data;
+use crate::stats::Summary;
+
+/// How to show a session.
+pub struct View {
+    /// Start with the stats overlay showing.
+    pub stats: bool,
+    /// End the session after this long, as a benchmark does.
+    pub close_after: Option<Duration>,
+}
+
+pub struct Ended {
+    /// Why the session ended, when the user did not end it.
+    pub reason: Option<String>,
+    /// Where the frames' time went; None when the render thread crashed.
+    pub summary: Option<Summary>,
+    /// The window closed because `View::close_after` ran out, not because someone closed it.
+    pub timed_out: bool,
+}
 
 pub fn run(cli: Cli) -> Result<()> {
     let data = Data::open(cli.data_dir)?;
@@ -36,15 +58,54 @@ pub fn run(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
-        Command::Connect { host } => {
-            let known = match data.known_hosts()?.find(&host) {
-                Ok(known) => known.clone(),
-                Err(error @ LookupError::NotFound(_)) => {
-                    anyhow::bail!("{error}; pair with: macstream pair {host} <pin>")
-                }
-                Err(error) => return Err(error.into()),
-            };
-            connect(&data, known)
+        Command::Connect { host, stats } => {
+            let known = known_host(&data, &host)?;
+            let ended = connect(
+                &data,
+                known,
+                View {
+                    stats,
+                    close_after: None,
+                },
+            )?;
+            if let Some(summary) = &ended.summary {
+                eprint!("{summary}");
+            }
+            match ended.reason {
+                Some(reason) => anyhow::bail!("the session ended: {reason}"),
+                None => Ok(()),
+            }
+        }
+        Command::Bench {
+            host,
+            seconds,
+            json,
+        } => {
+            let known = known_host(&data, &host)?;
+            let ended = connect(
+                &data,
+                known,
+                View {
+                    stats: false,
+                    close_after: Some(Duration::from_secs(seconds.into())),
+                },
+            )?;
+            let summary = ended
+                .summary
+                .context("the benchmark lost its timings when drawing failed")?;
+            print!("{summary}");
+            if let Some(reason) = ended.reason {
+                anyhow::bail!("the session ended early: {reason}");
+            }
+            // A report from a run someone cut short would not compare with full ones.
+            anyhow::ensure!(
+                ended.timed_out,
+                "the window was closed before the benchmark's {seconds} seconds were up"
+            );
+            if let Some(path) = json {
+                write_json(&path, &summary)?;
+            }
+            Ok(())
         }
         Command::DecodeTest { file, codec, size } => {
             let codec = match codec {
@@ -55,6 +116,21 @@ pub fn run(cli: Cli) -> Result<()> {
             decode_test(&file, codec, (size.width, size.height))
         }
     }
+}
+
+fn known_host(data: &Data, host: &str) -> Result<KnownHost> {
+    match data.known_hosts()?.find(host) {
+        Ok(known) => Ok(known.clone()),
+        Err(error @ LookupError::NotFound(_)) => {
+            anyhow::bail!("{error}; pair with: macstream pair {host} <pin>")
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn write_json(path: &Path, summary: &Summary) -> Result<()> {
+    let text = serde_json::to_string_pretty(summary).context("could not encode the report")?;
+    std::fs::write(path, text + "\n").with_context(|| format!("could not write {}", path.display()))
 }
 
 fn runtime() -> Result<tokio::runtime::Runtime> {
@@ -88,12 +164,12 @@ fn pair(data: &Data, address: &str, pin: &[String]) -> Result<()> {
 }
 
 #[cfg(windows)]
-fn connect(data: &Data, host: KnownHost) -> Result<()> {
-    win::connect(data, host, runtime()?)
+fn connect(data: &Data, host: KnownHost, view: View) -> Result<Ended> {
+    win::connect(data, host, runtime()?, view)
 }
 
 #[cfg(not(windows))]
-fn connect(_data: &Data, _host: KnownHost) -> Result<()> {
+fn connect(_data: &Data, _host: KnownHost, _view: View) -> Result<Ended> {
     anyhow::bail!("sessions run on Windows; this build can only pair and list hosts")
 }
 

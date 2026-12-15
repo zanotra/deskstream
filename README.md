@@ -50,9 +50,21 @@ In the session window:
 | --- | --- |
 | Ctrl+Alt+Shift+Enter | Toggle fullscreen |
 | Ctrl+Alt+Shift+Q | Disconnect |
+| Ctrl+Alt+Shift+S | Show or hide the stats overlay |
 
 The Windows key acts as Command and Alt as Option. While the window is in front it captures
 system shortcuts such as Alt+Tab, so they reach the Mac.
+
+## Measure latency
+
+The stats overlay shows the frame rate, bitrate, round trip and the median time each frame spends
+in every stage over the last second, from the Mac's screen showing a frame to the PC's screen.
+`macstream connect <mac> --stats` starts with it showing. When a session ends, the client prints
+the same stages for the whole session with their 95th and 99th percentiles.
+
+For numbers that compare between runs, play the same video full screen on the Mac, such as
+Big Buck Bunny at 60 fps, and run `macstream bench <mac> --seconds 30 --json report.json`. It opens
+the session, closes it after the time given, and prints and saves the report.
 
 ## Manage pairings
 

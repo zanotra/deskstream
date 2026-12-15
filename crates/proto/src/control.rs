@@ -70,6 +70,9 @@ pub enum ClientMessage {
     Input { event: InputEvent, pointer_seq: u32 },
     /// The decoder lost its place; the next frame should be a keyframe.
     RequestKeyframe,
+    /// Asks for the host's clock, so the client can relate the times in frame headers to its
+    /// own. `client_us` comes back unchanged in the `Pong`.
+    Ping { client_us: u64 },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -80,6 +83,8 @@ pub enum HostMessage {
     /// out of the video and the client draws it as its own, so it moves without waiting for a
     /// frame.
     Cursor(Option<CursorImage>),
+    /// Answers a `Ping` with the host's session clock when it was read.
+    Pong { client_us: u64, host_us: u64 },
 }
 
 /// Pointer images larger than this, in either direction, are refused.

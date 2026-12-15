@@ -29,6 +29,21 @@ pub enum Command {
     Connect {
         /// The address used to pair, or the host's name.
         host: String,
+        /// Start with the stats overlay showing; Ctrl+Alt+Shift+S toggles it.
+        #[arg(long)]
+        stats: bool,
+    },
+    /// Stream from a paired host for a while, then report where each frame's time went. Keep
+    /// the same thing moving on the Mac between runs, such as a video playing full screen, so
+    /// runs compare.
+    Bench {
+        /// The address used to pair, or the host's name.
+        host: String,
+        #[arg(long, default_value_t = 30)]
+        seconds: u32,
+        /// Also write the report as JSON here.
+        #[arg(long, value_name = "FILE")]
+        json: Option<PathBuf>,
     },
     /// List paired hosts.
     Hosts,
@@ -102,7 +117,7 @@ mod tests {
         assert!(Cli::try_parse_from(["macstream", "pair", "10.0.0.5"]).is_err());
         let cli = Cli::parse_from(["macstream", "--data-dir", "x", "connect", "Studio"]);
         assert_eq!(cli.data_dir, Some(PathBuf::from("x")));
-        assert!(matches!(cli.command, Command::Connect { host } if host == "Studio"));
+        assert!(matches!(cli.command, Command::Connect { host, stats: false } if host == "Studio"));
         let cli = Cli::parse_from(["macstream", "decode-test", "a.bin", "--codec", "h264"]);
         assert!(matches!(
             cli.command,

@@ -5,7 +5,8 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::time::Instant;
 
 use bytes::Bytes;
 use macstream_proto::control::Codec;
@@ -17,8 +18,11 @@ use tokio::sync::{Notify, mpsc};
 pub struct EncodedFrame {
     pub data: Bytes,
     pub keyframe: bool,
-    /// When the picture was captured, in microseconds on the host's monotonic clock.
-    pub capture_us: u64,
+    /// From the frame's presentation time to the encoder handing it over; negative when
+    /// encoding finished before it.
+    pub encode_us: i32,
+    /// When the encoder handed the frame over.
+    pub encoded_at: Instant,
 }
 
 /// Frames waiting to go out. Two is enough to cover one frame on the wire and one being encoded;
@@ -30,6 +34,7 @@ struct SinkState {
     /// A frame was dropped, so nothing but a keyframe can be decoded until one is sent.
     broken: AtomicBool,
     keyframe_wanted: AtomicBool,
+    dropped: AtomicU32,
     /// The capture stopped for good; holds its signal until the session waits for it.
     stopped: Notify,
 }
@@ -51,6 +56,7 @@ impl FrameSink {
         let state = Arc::new(SinkState {
             broken: AtomicBool::new(true),
             keyframe_wanted: AtomicBool::new(true),
+            dropped: AtomicU32::new(0),
             stopped: Notify::new(),
         });
         (Self { tx, state }, rx)
@@ -62,6 +68,7 @@ impl FrameSink {
         if frame.keyframe {
             self.state.broken.store(false, Ordering::Release);
         } else if self.state.broken.load(Ordering::Acquire) {
+            self.state.dropped.fetch_add(1, Ordering::Relaxed);
             return;
         }
         if let Err(mpsc::error::TrySendError::Full(_)) = self.tx.try_send(frame) {
@@ -72,6 +79,7 @@ impl FrameSink {
     /// Reports a frame the encoder failed to produce. The ones after it refer to it, so they are
     /// dropped until the keyframe this asks for.
     pub fn lost(&self) {
+        self.state.dropped.fetch_add(1, Ordering::Relaxed);
         self.state.broken.store(true, Ordering::Release);
         self.request_keyframe();
     }
@@ -94,6 +102,11 @@ impl FrameSink {
         self.state.stopped.notified().await;
     }
 
+    /// Frames dropped so far, whether the network fell behind or the encoder failed them.
+    pub(crate) fn dropped(&self) -> u32 {
+        self.state.dropped.load(Ordering::Relaxed)
+    }
+
     /// True once the session ended and nothing reads the frames any more.
     pub fn is_closed(&self) -> bool {
         self.tx.is_closed()
@@ -104,10 +117,28 @@ impl FrameSink {
 #[derive(Clone, Debug)]
 pub struct VideoFrame {
     pub number: u64,
-    pub capture_us: u64,
     pub codec: Codec,
     pub keyframe: bool,
     pub data: Bytes,
+    pub timing: FrameTiming,
+}
+
+/// When a frame passed each point on its way, for measuring where latency goes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FrameTiming {
+    /// When the host started sending it, on the host's session clock. `SessionClock` relates
+    /// it to the client's.
+    pub sent_us: u64,
+    /// From the frame's presentation time to the encoder handing it over, on the host;
+    /// negative when encoding finished first.
+    pub encode_us: i32,
+    /// From the encoder to the host starting to send it.
+    pub queue_us: u32,
+    /// Frames the host had dropped so far in the session.
+    pub host_dropped: u32,
+    /// When its first and last bytes arrived, on the client's `SessionClock`.
+    pub first_byte_us: u64,
+    pub received_us: u64,
 }
 
 /// Puts frames back in order and hands them to the decoder. Frames travel on separate streams,
@@ -192,17 +223,18 @@ mod tests {
         EncodedFrame {
             data: Bytes::new(),
             keyframe,
-            capture_us: 0,
+            encode_us: 0,
+            encoded_at: Instant::now(),
         }
     }
 
     fn frame(number: u64, keyframe: bool) -> VideoFrame {
         VideoFrame {
             number,
-            capture_us: 0,
             codec: Codec::Hevc,
             keyframe,
             data: Bytes::new(),
+            timing: FrameTiming::default(),
         }
     }
 
@@ -237,6 +269,11 @@ mod tests {
         sink.push(encoded(false));
         assert_eq!(rx.try_recv().map(|f| f.keyframe).ok(), Some(true));
         assert_eq!(rx.try_recv().map(|f| f.keyframe).ok(), Some(false));
+        assert_eq!(
+            sink.dropped(),
+            3,
+            "one before the keyframe, one too many, one broken"
+        );
     }
 
     #[test]

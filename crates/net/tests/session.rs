@@ -89,7 +89,8 @@ impl HostPlatform for FakePlatform {
                 sink.push(EncodedFrame {
                     data: Bytes::from(index.to_le_bytes().to_vec()),
                     keyframe,
-                    capture_us: index,
+                    encode_us: 1_000,
+                    encoded_at: std::time::Instant::now(),
                 });
                 index += 1;
                 std::thread::sleep(Duration::from_millis(5));
@@ -536,4 +537,38 @@ async fn the_hosts_pointer_shape_reaches_the_client() {
         .await
         .expect("hiding in time")
         .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn frames_carry_their_timing_and_the_clocks_relate() {
+    let fixture = start_host(FakePlatform::default());
+    let (client, known) = paired(&fixture).await;
+    let (session, mut frames) = client::connect(&client, &known, options()).await.unwrap();
+    let first = next_frame(&mut frames).await;
+    let second = next_frame(&mut frames).await;
+    for frame in [&first, &second] {
+        let timing = frame.timing;
+        assert_eq!(timing.encode_us, 1_000, "the platform's encode time");
+        assert!(timing.first_byte_us <= timing.received_us);
+    }
+    assert!(second.timing.sent_us > first.timing.sent_us);
+
+    let sent = tokio::time::timeout(WAIT, async {
+        loop {
+            if let Some(sent) = session.clock.from_host(second.timing.sent_us) {
+                return sent;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("a pong in time");
+    // On loopback the frame arrives within moments of being sent. The offset estimate's own
+    // accuracy is the clock tests' business; this only checks the clocks are related at all.
+    let arrived = second.timing.first_byte_us as i64;
+    assert!(
+        (arrived - sent).abs() < 100_000,
+        "sent {sent} µs, arrived {arrived} µs on the client's clock"
+    );
+    assert!(session.clock.round_trip_us().is_some());
 }
