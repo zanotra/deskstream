@@ -140,6 +140,14 @@ jobs:
         uses: zanotra/ci/actions/rust-toolchain@d3d9726467c1c3551d2f923ead07046b071f4efc # main
       - name: Keep a compile cache
         uses: zanotra/ci/actions/compile-cache@d3d9726467c1c3551d2f923ead07046b071f4efc # main
+      # libopus builds with CMake, which the runners have only inside Visual Studio's C++ tools.
+      - name: Put Visual Studio's CMake on the path
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
+          $cmake = Join-Path $vs 'Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin'
+          if (-not (Test-Path (Join-Path $cmake 'cmake.exe'))) { throw "Visual Studio at '$vs' has no CMake" }
+          $cmake >> $env:GITHUB_PATH
       - name: Test
         run: cargo test --locked --workspace
 

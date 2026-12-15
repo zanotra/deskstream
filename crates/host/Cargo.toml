@@ -1,6 +1,6 @@
 [package]
 name = "macstream-host"
-description = "The macstream host: captures a Mac's screen and injects the client's input"
+description = "The macstream host: captures a Mac's screen and sound and injects the client's input"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -22,8 +22,10 @@ tracing.workspace = true
 block2 = "0.6.2"
 directories.workspace = true
 dispatch2 = "0.3.1"
+macstream-audio.workspace = true
 objc2 = "0.6.5"
 objc2-app-kit = "0.3.2"
+objc2-core-audio-types = "0.3.2"
 objc2-core-foundation = "0.3.2"
 objc2-core-graphics = "0.3.2"
 objc2-core-media = "0.3.2"

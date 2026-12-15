@@ -1,22 +1,27 @@
 //! A stand-in host for testing the client without a Mac: streams the pictures of an Annex B file
-//! at a fixed rate, in a loop, and prints the input it receives.
+//! at a fixed rate, in a loop, with a 440 Hz tone as its sound, and prints the input it receives
+//! and how much microphone arrives.
 //!
 //! cargo run -p macstream-client --example fake_host -- <file> <width>x<height> [listen address]
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use bytes::Bytes;
+use macstream_audio::{Encoder, FRAME_SAMPLES, SAMPLE_RATE, SOUND_BITRATE, SOUND_CHANNELS};
 use macstream_client::annexb;
 use macstream_client::cli::codec_from_extension;
 use macstream_net::host::{Host, HostPlatform, PlatformSession, StreamRequest};
 use macstream_net::identity::Identity;
 use macstream_net::store::PairedClients;
-use macstream_net::{CursorSink, EncodedFrame, FrameSink, transport};
+use macstream_net::{
+    AudioSink, CursorSink, EncodedAudio, EncodedFrame, FrameSink, MicrophonePacket, transport,
+};
+use macstream_proto::audio::HostAudio;
 use macstream_proto::control::{Codec, Machine, StreamInfo};
 use macstream_proto::input::InputEvent;
 
@@ -30,7 +35,9 @@ struct FilePlatform {
 
 struct FileSession {
     info: StreamInfo,
+    audio: HostAudio,
     stop: Arc<AtomicBool>,
+    microphone: AtomicU64,
 }
 
 impl PlatformSession for FileSession {
@@ -38,8 +45,22 @@ impl PlatformSession for FileSession {
         self.info
     }
 
+    fn audio(&self) -> HostAudio {
+        self.audio
+    }
+
     fn input(&self, event: InputEvent) {
         println!("input: {event:?}");
+    }
+
+    fn microphone(&self, packet: MicrophonePacket) {
+        let count = self.microphone.fetch_add(1, Ordering::Relaxed) + 1;
+        if count.is_multiple_of(500) {
+            println!(
+                "microphone: {count} packets, the last {} bytes",
+                packet.data.len()
+            );
+        }
     }
 }
 
@@ -56,6 +77,7 @@ impl HostPlatform for FilePlatform {
         sink: FrameSink,
         // The file's video has no pointer; the client shows none.
         _cursor: CursorSink,
+        sound: AudioSink,
     ) -> Result<Box<dyn PlatformSession>, String> {
         if !request.decoders.contains(&self.codec) {
             return Err(format!("the client cannot decode {}", self.codec.name()));
@@ -65,6 +87,9 @@ impl HostPlatform for FilePlatform {
             request.max_width, request.max_height, request.max_fps
         );
         let stop = Arc::new(AtomicBool::new(false));
+        if request.audio.sound {
+            play_tone(sound, Arc::clone(&stop))?;
+        }
         let stopped = Arc::clone(&stop);
         let units = Arc::clone(&self.units);
         std::thread::spawn(move || {
@@ -100,9 +125,49 @@ impl HostPlatform for FilePlatform {
                 height: self.size.1,
                 fps: FPS,
             },
+            audio: HostAudio {
+                sound: request.audio.sound,
+                microphone: request.audio.microphone,
+            },
             stop,
+            microphone: AtomicU64::new(0),
         }))
     }
+}
+
+/// Sends a 440 Hz tone, a packet at a time on the packet's own schedule, as a capture would.
+fn play_tone(sink: AudioSink, stop: Arc<AtomicBool>) -> Result<(), String> {
+    let mut encoder =
+        Encoder::new(SOUND_CHANNELS, SOUND_BITRATE).map_err(|error| error.to_string())?;
+    std::thread::spawn(move || {
+        let started = Instant::now();
+        let mut phase = 0.0f64;
+        let mut block = Vec::with_capacity(FRAME_SAMPLES * SOUND_CHANNELS);
+        let mut sent = 0u64;
+        while !stop.load(Ordering::Acquire) && !sink.is_closed() {
+            block.clear();
+            for _ in 0..FRAME_SAMPLES {
+                let value = (phase * std::f64::consts::TAU).sin() as f32 * 0.25;
+                block.extend_from_slice(&[value; SOUND_CHANNELS]);
+                phase = (phase + 440.0 / f64::from(SAMPLE_RATE)).fract();
+            }
+            let captured_at = Instant::now();
+            let encoded = encoder.push(&block, captured_at, |data, captured_at| {
+                sink.push(EncodedAudio {
+                    data: Bytes::copy_from_slice(data),
+                    captured_at,
+                });
+            });
+            if let Err(error) = encoded {
+                println!("tone stopped: {error}");
+                return;
+            }
+            sent += 1;
+            let due = started + Duration::from_millis(sent * 10);
+            std::thread::sleep(due.saturating_duration_since(Instant::now()));
+        }
+    });
+    Ok(())
 }
 
 #[tokio::main]

@@ -1,11 +1,12 @@
 use std::sync::{Arc, Mutex};
 
 use macstream_net::host::{HostPlatform, PlatformSession, StreamRequest};
-use macstream_net::{CursorSink, FrameSink};
+use macstream_net::{AudioSink, CursorSink, FrameSink, MicrophonePacket};
+use macstream_proto::audio::HostAudio;
 use macstream_proto::control::{Codec, StreamInfo};
 use macstream_proto::input::InputEvent;
 use objc2_core_graphics::CGDisplayBounds;
-use tracing::info;
+use tracing::{info, warn};
 
 use super::capture::{self, Capture};
 use super::cursor::CursorMonitor;
@@ -13,6 +14,7 @@ use super::display;
 use super::encoder::{Encoder, EncoderConfig};
 use super::input::Injector;
 use super::permissions;
+use super::sound::SoundEncoder;
 use crate::sizing;
 
 pub struct MacPlatform {
@@ -28,6 +30,7 @@ impl MacPlatform {
 
 struct MacSession {
     info: StreamInfo,
+    audio: HostAudio,
     _cursor: Option<CursorMonitor>,
     /// Only ever taken in `drop`; the mutex makes the session shareable without claiming that
     /// SCStream is safe to use from two threads at once.
@@ -41,9 +44,16 @@ impl PlatformSession for MacSession {
         self.info
     }
 
+    fn audio(&self) -> HostAudio {
+        self.audio
+    }
+
     fn input(&self, event: InputEvent) {
         self.injector.handle(event);
     }
+
+    /// Never called: the session takes no microphone.
+    fn microphone(&self, _packet: MicrophonePacket) {}
 }
 
 impl Drop for MacSession {
@@ -64,6 +74,7 @@ impl HostPlatform for MacPlatform {
         request: &StreamRequest,
         sink: FrameSink,
         cursor: CursorSink,
+        sound: AudioSink,
     ) -> Result<Box<dyn PlatformSession>, String> {
         if !permissions::screen_recording_allowed() {
             return Err("Screen Recording is not allowed for macstream Host on the Mac".to_owned());
@@ -115,6 +126,16 @@ impl HostPlatform for MacPlatform {
         if monitor.is_none() {
             info!("macOS does not share the pointer's shape, so the video carries the pointer");
         }
+        // Sound that cannot start leaves the screen and input working.
+        let sound = request
+            .audio
+            .sound
+            .then(|| SoundEncoder::new(sound))
+            .transpose()
+            .unwrap_or_else(|error| {
+                warn!(%error, "streaming without sound");
+                None
+            });
         let capture = capture::start(
             screen.id,
             capture::Format {
@@ -122,10 +143,15 @@ impl HostPlatform for MacPlatform {
                 height,
                 fps,
                 shows_cursor: monitor.is_none(),
+                sound,
             },
             Arc::clone(&encoder),
             sink,
         )?;
+        let audio = HostAudio {
+            sound: capture.captures_sound(),
+            microphone: false,
+        };
         Ok(Box::new(MacSession {
             info: StreamInfo {
                 codec,
@@ -133,6 +159,7 @@ impl HostPlatform for MacPlatform {
                 height,
                 fps,
             },
+            audio,
             _cursor: monitor,
             capture: Mutex::new(Some(capture)),
             _encoder: encoder,

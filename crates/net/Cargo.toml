@@ -24,6 +24,7 @@ tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+macstream-audio.workspace = true
 tempfile = "3"
 tokio = { workspace = true, features = ["test-util"] }
 

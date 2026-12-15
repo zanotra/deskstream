@@ -1,4 +1,5 @@
-//! Everything that needs Windows: decoding, presenting, the window and input capture.
+//! Everything that needs Windows: decoding, presenting, playing sound, the window and input
+//! capture.
 
 mod convert;
 mod cursor;
@@ -7,14 +8,17 @@ mod decoder;
 mod monitor;
 mod overlay;
 mod render;
+mod sound;
 mod window;
 
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use macstream_net::client::SessionOptions;
 use macstream_net::store::KnownHost;
+use macstream_proto::audio::ClientAudio;
 use macstream_proto::control::Codec;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_RENDER_TARGET, D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
@@ -72,12 +76,18 @@ pub fn connect(
     window::enable_dpi_awareness();
     let screen = monitor::primary()?;
     let identity = data.identity()?;
+    let wants_sound = data.audio()?.sound;
     eprintln!("Connecting to {} at {}...", host.name, host.address);
-    let (session, frames) = runtime.block_on(async {
+    let (session, incoming, has_output) = runtime.block_on(async {
         let connected = macstream_net::client::connect(&identity, &host)
             .await
             .with_context(|| format!("could not connect to {}", host.name))?;
         startup.handshake_ms = startup.at(Instant::now());
+        // Finding the speaker takes milliseconds, which listing the decoders outlasts.
+        let has_output = wants_sound && sound::has_output();
+        if wants_sound && !has_output {
+            eprintln!("Windows has no sound output device, so this session has no sound.");
+        }
         let (decoders, listed) = codecs_rx.await.context("listing the decoders crashed")??;
         startup.codecs_ms = startup.at(listed);
         anyhow::ensure!(
@@ -89,11 +99,16 @@ pub fn connect(
             max_width: screen.width,
             max_height: screen.height,
             max_fps: screen.refresh,
+            audio: ClientAudio {
+                sound: has_output,
+                microphone: false,
+            },
         };
-        connected
+        let (session, incoming) = connected
             .start(options)
             .await
-            .with_context(|| format!("could not start a session with {}", host.name))
+            .with_context(|| format!("could not start a session with {}", host.name))?;
+        anyhow::Ok((session, incoming, has_output))
     })?;
     startup.accepted_ms = startup.at(Instant::now());
     let (device, made) = device
@@ -112,7 +127,32 @@ pub fn connect(
         stream.height,
         stream.fps
     );
-    let outcome = window::run(&runtime, &session, device, frames, stream, view, startup);
+    if has_output && !session.audio.sound {
+        eprintln!("{} sends no sound.", session.host_name);
+    }
+    let speaker = session
+        .audio
+        .sound
+        .then(|| {
+            sound::Speaker::start(
+                runtime.handle(),
+                incoming.sound,
+                Arc::clone(&session.clock),
+                session.input.clone(),
+            )
+        })
+        .transpose()?;
+    let feed = render::Feed {
+        frames: incoming.frames,
+        input: session.input.clone(),
+        clock: Arc::clone(&session.clock),
+        video_bytes: Arc::clone(&session.video_bytes),
+        stream,
+        startup,
+        sound: speaker.as_ref().map(|speaker| speaker.sound().clone()),
+    };
+    let outcome = window::run(&runtime, &session, device, feed, view);
+    drop(speaker);
     session.close();
     runtime.shutdown_timeout(Duration::from_secs(1));
     outcome

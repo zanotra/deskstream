@@ -15,6 +15,7 @@ anyhow.workspace = true
 clap.workspace = true
 directories.workspace = true
 hdrhistogram.workspace = true
+macstream-audio.workspace = true
 macstream-net.workspace = true
 macstream-proto.workspace = true
 serde.workspace = true
@@ -44,9 +45,12 @@ windows = { version = "0.101", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 windows-core = "0.101"
+# Real-time scheduling for the playback thread through MMCSS, so a busy PC does not starve it.
+cpal = { version = "0.18", features = ["realtime"] }
 
 [lints]
 workspace = true
 
 [dev-dependencies]
 bytes.workspace = true
+tempfile = "3"

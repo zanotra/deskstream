@@ -35,6 +35,11 @@ impl SessionClock {
         self.epoch.elapsed().as_micros() as u64
     }
 
+    /// `at` on this clock; 0 for a time before the session started.
+    pub fn us_at(&self, at: Instant) -> u64 {
+        at.saturating_duration_since(self.epoch).as_micros() as u64
+    }
+
     /// Records a ping sent at `sent_us` and answered at `received_us`, both on this clock, that
     /// the host stamped with `host_us`.
     pub(crate) fn record(&self, sent_us: u64, host_us: u64, received_us: u64) {
@@ -54,12 +59,21 @@ impl SessionClock {
 
     /// Converts a time on the host's session clock to this one, once a ping has been answered.
     pub fn from_host(&self, host_us: u64) -> Option<i64> {
-        let best = self
-            .samples()
+        Some(host_us as i64 - self.best()?.host_minus_client_us)
+    }
+
+    /// The sample with the shortest round trip, which bounds the offset most tightly.
+    fn best(&self) -> Option<Sample> {
+        self.samples()
             .iter()
             .min_by_key(|sample| sample.round_trip_us)
-            .copied()?;
-        Some(host_us as i64 - best.host_minus_client_us)
+            .copied()
+    }
+
+    /// Converts a time on this clock to the host's, once a ping has been answered; None too
+    /// for a time before the host's clock started.
+    pub fn to_host(&self, client_us: u64) -> Option<u64> {
+        u64::try_from(client_us as i64 + self.best()?.host_minus_client_us).ok()
     }
 
     /// The latest ping's round trip.
@@ -92,7 +106,18 @@ mod tests {
         clock.record(2_000, 3_000 + 50, 2_100);
         clock.record(5_000, 6_000 + 900, 6_000);
         assert_eq!(clock.from_host(6_000), Some(5_000));
+        assert_eq!(clock.to_host(5_000), Some(6_000));
         assert_eq!(clock.round_trip_us(), Some(1_000), "the latest round trip");
+    }
+
+    #[test]
+    fn a_time_before_the_hosts_clock_started_has_no_place_on_it() {
+        let clock = SessionClock::new();
+        assert_eq!(clock.to_host(5_000), None, "nothing before the first pong");
+        // The host's clock started 3000 µs after this one.
+        clock.record(4_000, 1_050, 4_100);
+        assert_eq!(clock.to_host(3_000), Some(0));
+        assert_eq!(clock.to_host(2_999), None);
     }
 
     #[test]

@@ -48,7 +48,8 @@ fn tempfile_in(dir: &Path, target: &Path) -> io::Result<(PathBuf, std::fs::File)
     Ok((temp.clone(), options.open(&temp)?))
 }
 
-fn load<T: DeserializeOwned + Default>(path: &Path) -> Result<T, StoreError> {
+/// Reads a JSON file, or the default when there is none yet.
+pub fn load<T: DeserializeOwned + Default>(path: &Path) -> Result<T, StoreError> {
     match std::fs::read(path) {
         Ok(bytes) => serde_json::from_slice(&bytes).map_err(|source| StoreError::Corrupt {
             path: path.to_owned(),
@@ -62,7 +63,8 @@ fn load<T: DeserializeOwned + Default>(path: &Path) -> Result<T, StoreError> {
     }
 }
 
-fn save<T: Serialize>(path: &Path, value: &T) -> Result<(), StoreError> {
+/// Writes a JSON file that only the current user can read, creating its directory.
+pub fn save<T: Serialize>(path: &Path, value: &T) -> Result<(), StoreError> {
     let io_error = |source| StoreError::Io {
         path: path.to_owned(),
         source,

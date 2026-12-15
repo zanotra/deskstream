@@ -5,6 +5,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::MAX_CONTROL_MESSAGE;
+use crate::audio::{AudioPacket, ClientAudio, HostAudio};
 use crate::input::InputEvent;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -78,6 +79,7 @@ pub struct ClientHello {
     pub max_height: u32,
     /// The client monitor's refresh rate; the host captures no faster.
     pub max_fps: u32,
+    pub audio: ClientAudio,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,6 +96,7 @@ pub enum HostHello {
         protocol: u32,
         host_name: String,
         stream: StreamInfo,
+        audio: HostAudio,
     },
     Refused {
         protocol: u32,
@@ -112,6 +115,9 @@ pub enum ClientMessage {
     /// Asks for the host's clock, so the client can relate the times in frame headers to its
     /// own. `client_us` comes back unchanged in the `Pong`.
     Ping { client_us: u64 },
+    /// Turns the host's sound on or off for the rest of the session, as the client's mute does.
+    /// It starts on when the host accepted sound.
+    Sound { on: bool },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -153,11 +159,14 @@ impl CursorImage {
     }
 }
 
-/// Pointer motion travels as unreliable datagrams: a lost move is superseded by the next one.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// What travels as unreliable datagrams: pointer motion, where a lost move is superseded by the
+/// next one, and audio, where a lost packet is concealed rather than waited for.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Datagram {
     /// `seq` increases with every move so the host can drop one that arrives after a newer one.
     PointerMove { seq: u32, x: u16, y: u16 },
+    /// The host's sound to the client, or the client's microphone to the host.
+    Audio(AudioPacket),
 }
 
 /// Pairing proves both ends know the PIN the host shows, with SPAKE2 so a wrong guess teaches an
@@ -247,7 +256,7 @@ pub fn decode_body<T: DeserializeOwned>(body: &[u8]) -> Result<T, FrameError> {
 }
 
 pub fn encode_datagram(datagram: &Datagram) -> Vec<u8> {
-    // A two-field enum of integers always serializes.
+    // Integers and bytes always serialize.
     postcard::to_stdvec(datagram).unwrap_or_default()
 }
 
@@ -321,10 +330,22 @@ mod tests {
 
     #[test]
     fn datagrams_round_trip() {
-        let datagram = Datagram::PointerMove { seq: 7, x: 1, y: 2 };
-        assert_eq!(
-            decode_datagram(&encode_datagram(&datagram)).unwrap(),
-            datagram
+        let audio = Datagram::Audio(AudioPacket {
+            seq: u32::MAX,
+            captured_us: 1 << 40,
+            data: vec![7; crate::audio::MAX_PACKET_BYTES],
+        });
+        let encoded = encode_datagram(&audio);
+        assert!(
+            encoded.len() <= crate::audio::MAX_PACKET_BYTES + 32,
+            "the largest audio packet leaves its header {} bytes",
+            encoded.len() - crate::audio::MAX_PACKET_BYTES
         );
+        for datagram in [Datagram::PointerMove { seq: 7, x: 1, y: 2 }, audio] {
+            assert_eq!(
+                decode_datagram(&encode_datagram(&datagram)).unwrap(),
+                datagram
+            );
+        }
     }
 }

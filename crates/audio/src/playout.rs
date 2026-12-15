@@ -1,0 +1,528 @@
+//! Opus packets from the network back to samples for a device that runs on its own clock.
+//!
+//! Packets arrive with jitter, sometimes out of order or not at all, and the sender's sample clock
+//! drifts from the device's by tens of parts per million. The playout keeps just enough sound
+//! queued that the device never runs dry, and steers that amount towards a small margin by
+//! playing a fraction of a percent faster or slower through the resampler that also converts to
+//! the device's rate. That one loop absorbs jitter and follows the sender's clock. A packet that
+//! never comes is concealed by Opus; a device that runs dry gets concealment too and keeps the
+//! packet's place, so the queue grows by what the network's jitter needed.
+//!
+//! What the loop watches is the sound queued as each packet arrives, less the time since the
+//! device last took any: the device plays continuously, so that is how much is left at the
+//! queue's lowest point, just before the packet lands. Sampled at the device's reads instead, the
+//! level would jump by a packet whenever the clocks' drift carried arrivals past a read, and a
+//! loop chasing it would run the device dry once each time.
+
+use std::collections::{BTreeMap, VecDeque};
+
+use hdrhistogram::Histogram;
+use macstream_proto::audio::{FRAME_SAMPLES, SAMPLE_RATE};
+use rubato::audioadapter_buffers::direct::InterleavedSlice;
+use rubato::{
+    Adjustable, Async, FixedAsync, Resampler, SincInterpolationParameters, SincInterpolationType,
+    WindowFunction,
+};
+
+use crate::{AudioError, frames_us, opus_channels};
+
+const FRAME_US: u64 = 10_000;
+/// Sound queued before playing starts. The loop below then brings it down to what the jitter
+/// needs.
+const START_US: u64 = 20_000;
+/// What the queue should still hold at its lowest.
+const MARGIN_US: i64 = 3_000;
+/// Opus's look-ahead in restricted low-delay mode: each packet's first sample comes out of the
+/// decoder this many samples into its sound.
+const CODEC_DELAY_SAMPLES: u64 = SAMPLE_RATE as u64 / 400;
+/// How long the lowest point is remembered, as windows of [`WINDOW_US`]. A late packet every few
+/// seconds is remembered between them, rather than the queue shrinking until it underruns again.
+/// A window without arrivals changes nothing.
+const WINDOW_US: u64 = 500_000;
+const WINDOWS_REMEMBERED: usize = 4;
+/// The speed change closes the gap to the margin over about this long.
+const CORRECTION_US: f64 = 3_000_000.0;
+/// The most the speed changes: 0.3% is about five cents of pitch, and clocks differ by far
+/// less.
+const MAX_SKEW: f64 = 0.003;
+/// Sound queued past the target by more than this is dropped instead of played faster, as after
+/// the network held packets back and then delivered them at once.
+const CATCH_UP_US: i64 = 80_000;
+/// Concealment in a row before playing stops, when the sender has stopped sending.
+const STALL_FRAMES: usize = 6;
+/// A packet this far ahead of the one due starts the stream again: the sender skipped sound,
+/// as it does while muted.
+const RESTART_AHEAD: u64 = 50;
+/// How far sound may be delayed to match the video.
+const MAX_SYNC_US: i64 = 150_000;
+
+struct Queued {
+    data: Vec<u8>,
+    captured_us: Option<i64>,
+}
+
+/// What a playout has done, for the stats overlay and the session summary.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PlayoutStats {
+    /// From capture on the sender to the device playing the sound, over the last window.
+    pub latency_us: Option<u64>,
+    /// The least sound left queued over the remembered windows; negative when packets came
+    /// after the device needed them.
+    pub queued_us: i64,
+    /// The speed change following the sender's clock, in parts per million; positive plays
+    /// slower.
+    pub skew_ppm: f64,
+    pub received: u64,
+    /// Packets that never came in time and were made up by the decoder.
+    pub concealed: u64,
+    /// Packets that came after their sound had been made up, and duplicates.
+    pub late: u64,
+    /// Times the device ran dry.
+    pub underruns: u64,
+    /// Packets dropped to catch up after a burst.
+    pub dropped: u64,
+}
+
+struct Window {
+    started_us: u64,
+    min_queued_us: Option<i64>,
+    latency_sum_us: i64,
+    latency_count: i64,
+}
+
+pub struct Playout {
+    decoder: opus::Decoder,
+    channels: usize,
+    device_rate: u32,
+    device_channels: usize,
+    resampler: Async<f32>,
+    packets: BTreeMap<u64, Queued>,
+    /// The sequence number unwrapped packets are counted from.
+    anchor: Option<u64>,
+    /// The packet the device needs next, while there is a stream.
+    next: Option<u64>,
+    playing: bool,
+    /// Concealed frames in a row with nothing queued.
+    starved: usize,
+    decoded: Vec<f32>,
+    resampled: Vec<f32>,
+    /// Sound at the device's rate and channels, interleaved, ready for the device.
+    pcm: VecDeque<f32>,
+    /// Device frames ever put in `pcm` and taken from it.
+    written: u64,
+    read: u64,
+    /// When the device last took sound.
+    last_pull_us: Option<u64>,
+    /// The device frame at which a packet's first sample plays, and when it was captured.
+    marks: VecDeque<(u64, i64)>,
+    window: Option<Window>,
+    minima: VecDeque<i64>,
+    /// The latency to hold sound back to, so it plays with the picture.
+    sync_to_us: Option<u64>,
+    /// The latency sound would have with only the margin queued, as last measured.
+    at_margin_us: Option<i64>,
+    stats: PlayoutStats,
+    latency: Histogram<u64>,
+}
+
+impl Playout {
+    /// A playout for a stream of `channels` at [`SAMPLE_RATE`], to a device at `device_rate`
+    /// with `device_channels`.
+    pub fn new(
+        channels: usize,
+        device_rate: u32,
+        device_channels: usize,
+    ) -> Result<Self, AudioError> {
+        if device_channels == 0 {
+            return Err(AudioError::Channels(0));
+        }
+        let decoder = opus::Decoder::new(SAMPLE_RATE, opus_channels(channels)?)?;
+        let resampler = resampler(channels, device_rate)?;
+        let resampled = vec![0.0; resampler.output_frames_max() * channels];
+        Ok(Self {
+            decoder,
+            channels,
+            device_rate,
+            device_channels,
+            resampler,
+            packets: BTreeMap::new(),
+            anchor: None,
+            next: None,
+            playing: false,
+            starved: 0,
+            decoded: vec![0.0; FRAME_SAMPLES * channels],
+            resampled,
+            pcm: VecDeque::new(),
+            written: 0,
+            read: 0,
+            last_pull_us: None,
+            marks: VecDeque::new(),
+            window: None,
+            minima: VecDeque::new(),
+            sync_to_us: None,
+            at_margin_us: None,
+            stats: PlayoutStats::default(),
+            latency: Histogram::new_with_bounds(1, 10_000_000, 3)
+                .unwrap_or_else(|error| unreachable!("constant bounds are valid: {error}")),
+        })
+    }
+
+    /// Takes a packet arriving at `now_us`. `captured_us` is when its first sample was
+    /// captured, when the sender's clock is related to this one.
+    pub fn push(&mut self, seq: u32, data: &[u8], captured_us: Option<i64>, now_us: u64) {
+        self.stats.received += 1;
+        let seq = self.unwrap(seq);
+        let in_order = self
+            .packets
+            .keys()
+            .next_back()
+            .is_none_or(|&last| seq > last);
+        if let (true, true, Some(pulled_us)) = (self.playing, in_order, self.last_pull_us) {
+            let left = self.queued_us() as i64 - now_us.saturating_sub(pulled_us) as i64;
+            let window = self.window(now_us);
+            window.min_queued_us = Some(window.min_queued_us.map_or(left, |min| min.min(left)));
+        }
+        if let Some(next) = self.next {
+            if seq < next {
+                self.stats.late += 1;
+                return;
+            }
+            if seq >= next + RESTART_AHEAD {
+                self.stop();
+            }
+        }
+        if self.packets.contains_key(&seq) {
+            self.stats.late += 1;
+            return;
+        }
+        self.packets.insert(
+            seq,
+            Queued {
+                data: data.to_vec(),
+                captured_us,
+            },
+        );
+        if self.next.is_none() {
+            self.next = self.packets.keys().next().copied();
+        }
+    }
+
+    /// Fills `out`, interleaved for the device, as the device takes it at `now_us`, to play
+    /// `delay_us` later.
+    pub fn pull(&mut self, out: &mut [f32], now_us: u64, delay_us: u64) {
+        let frames = out.len() / self.device_channels;
+        self.last_pull_us = Some(now_us);
+        if !self.playing {
+            // A restart already knows how far the picture holds sound back, and starts there
+            // rather than taking the slow way through the speed change. The queue's low point
+            // comes just before a packet lands, a packet below what a read finds queued.
+            let start_us = START_US.max((MARGIN_US + self.sync_extra()) as u64 + FRAME_US);
+            if self.next.is_some() && self.queued_packets_us() >= start_us {
+                self.playing = true;
+            } else {
+                out.fill(0.0);
+                return;
+            }
+        }
+        while self.pcm.len() < frames * self.device_channels && self.playing {
+            self.produce();
+        }
+        let available = (self.pcm.len() / self.device_channels).min(frames);
+        for (slot, sample) in out
+            .iter_mut()
+            .zip(self.pcm.drain(..available * self.device_channels))
+        {
+            *slot = sample;
+        }
+        out[available * self.device_channels..].fill(0.0);
+        self.measure(now_us, delay_us, available);
+        self.read += available as u64;
+        if self.playing {
+            self.steer(now_us);
+        }
+    }
+
+    /// Plays to a different device from now on, starting again as [`Playout::stop`] does.
+    pub fn set_device(
+        &mut self,
+        device_rate: u32,
+        device_channels: usize,
+    ) -> Result<(), AudioError> {
+        if device_channels == 0 {
+            return Err(AudioError::Channels(0));
+        }
+        if (device_rate, device_channels) == (self.device_rate, self.device_channels) {
+            self.stop();
+            return Ok(());
+        }
+        let resampler = resampler(self.channels, device_rate)?;
+        self.stop();
+        self.resampled = vec![0.0; resampler.output_frames_max() * self.channels];
+        self.resampler = resampler;
+        self.device_rate = device_rate;
+        self.device_channels = device_channels;
+        Ok(())
+    }
+
+    /// Holds the sound back until it trails its capture by `latency_us`, so it plays with a
+    /// picture that takes that long; None plays it as early as the network allows. Sound never
+    /// plays earlier than that for the picture's sake.
+    pub fn sync_to(&mut self, latency_us: Option<u64>) {
+        self.sync_to_us = latency_us;
+    }
+
+    pub fn stats(&self) -> PlayoutStats {
+        self.stats
+    }
+
+    /// The latency of every packet played so far, for a session summary.
+    pub fn latency(&self) -> &Histogram<u64> {
+        &self.latency
+    }
+
+    /// Sequence numbers wrap; the playout counts them on from the first it saw.
+    fn unwrap(&mut self, seq: u32) -> u64 {
+        let anchor = *self.anchor.get_or_insert((1 << 32) + u64::from(seq));
+        let delta = i64::from(seq.wrapping_sub(anchor as u32) as i32);
+        let unwrapped = anchor.saturating_add_signed(delta);
+        if unwrapped > anchor {
+            self.anchor = Some(unwrapped);
+        }
+        unwrapped
+    }
+
+    fn queued_packets_us(&self) -> u64 {
+        match (self.next, self.packets.keys().next_back()) {
+            (Some(next), Some(&last)) if last >= next => (last - next + 1) * FRAME_US,
+            _ => 0,
+        }
+    }
+
+    fn queued_us(&self) -> u64 {
+        let pcm = frames_us(self.pcm.len() / self.device_channels, self.device_rate);
+        pcm + self.queued_packets_us()
+    }
+
+    /// Decodes the next packet, or makes up its sound, into `pcm`.
+    fn produce(&mut self) {
+        let Some(next) = self.next else {
+            self.stop();
+            return;
+        };
+        let codec_delay =
+            CODEC_DELAY_SAMPLES * u64::from(self.device_rate) / u64::from(SAMPLE_RATE);
+        let mark = self.written + self.resampler.output_delay() as u64 + codec_delay;
+        let decoded = match self.packets.remove(&next) {
+            Some(packet) => {
+                self.starved = 0;
+                self.next = Some(next + 1);
+                if let Some(captured_us) = packet.captured_us {
+                    self.marks.push_back((mark, captured_us));
+                }
+                self.decoder
+                    .decode_float(&packet.data, &mut self.decoded, false)
+                    .ok()
+            }
+            None if self.packets.is_empty() => {
+                // Nothing to play yet: make sound up and keep the packet's place, so the queue
+                // grows by however late it turns out to be.
+                if self.starved == 0 {
+                    self.stats.underruns += 1;
+                }
+                self.starved += 1;
+                if self.starved > STALL_FRAMES {
+                    self.stop();
+                    return;
+                }
+                None
+            }
+            None => {
+                // Later packets are here, so this one is lost or too late to wait for.
+                self.stats.concealed += 1;
+                self.next = Some(next + 1);
+                if self.starved > 0 {
+                    // A frame made up while waiting already stands in for it.
+                    self.starved -= 1;
+                    return;
+                }
+                None
+            }
+        };
+        if decoded.is_none() {
+            // An empty packet asks Opus to conceal one frame.
+            if self
+                .decoder
+                .decode_float(&[], &mut self.decoded, false)
+                .is_err()
+            {
+                self.decoded.fill(0.0);
+            }
+        }
+        self.resample();
+    }
+
+    fn resample(&mut self) {
+        let frames_out = self.resampled.len() / self.channels;
+        let produced = match (
+            InterleavedSlice::new(&self.decoded[..], self.channels, FRAME_SAMPLES),
+            InterleavedSlice::new_mut(&mut self.resampled[..], self.channels, frames_out),
+        ) {
+            (Ok(input), Ok(mut output)) => self
+                .resampler
+                .process_into_buffer(&input, &mut output, None)
+                .map_or(0, |(_, produced)| produced),
+            _ => 0,
+        };
+        for frame in self.resampled[..produced * self.channels].chunks_exact(self.channels) {
+            push_frame(&mut self.pcm, frame, self.device_channels);
+        }
+        self.written += produced as u64;
+    }
+
+    /// Records the latency of each packet whose first sample is among the `frames` the device
+    /// took at `now_us` to play `delay_us` later.
+    fn measure(&mut self, now_us: u64, delay_us: u64, frames: usize) {
+        let plays_at_us = now_us + delay_us;
+        let end = self.read + frames as u64;
+        while let Some(&(frame, captured_us)) = self.marks.front() {
+            if frame >= end {
+                break;
+            }
+            self.marks.pop_front();
+            if frame < self.read {
+                continue;
+            }
+            let plays_us = plays_at_us + frames_us((frame - self.read) as usize, self.device_rate);
+            let latency = plays_us as i64 - captured_us;
+            if latency > 0 {
+                self.latency.saturating_record(latency as u64);
+                let window = self.window(now_us);
+                window.latency_sum_us += latency;
+                window.latency_count += 1;
+            }
+        }
+    }
+
+    fn window(&mut self, now_us: u64) -> &mut Window {
+        self.window.get_or_insert(Window {
+            started_us: now_us,
+            min_queued_us: None,
+            latency_sum_us: 0,
+            latency_count: 0,
+        })
+    }
+
+    /// Follows the lowest point of the queue, once a window, with the speed of play.
+    fn steer(&mut self, now_us: u64) {
+        if self.window(now_us).started_us + WINDOW_US > now_us {
+            return;
+        }
+        let Some(window) = self.window.take() else {
+            return;
+        };
+        let latency = (window.latency_count > 0)
+            .then(|| (window.latency_sum_us / window.latency_count) as u64);
+        self.stats.latency_us = latency.or(self.stats.latency_us);
+        let Some(window_min) = window.min_queued_us else {
+            return;
+        };
+        if self.minima.len() == WINDOWS_REMEMBERED {
+            self.minima.pop_front();
+        }
+        self.minima.push_back(window_min);
+        let lowest = self.minima.iter().copied().min().unwrap_or(window_min);
+        // Sound plays at least as late as the picture: the latency it would have with only the
+        // margin left, raised to the picture's.
+        if let Some(latency) = latency {
+            self.at_margin_us = Some(latency as i64 - (lowest - MARGIN_US));
+        }
+        let target = MARGIN_US + self.sync_extra();
+        if lowest > target + CATCH_UP_US {
+            let excess = (lowest - target) as u64;
+            let mut dropped = 0;
+            while dropped + FRAME_US <= excess && !self.packets.is_empty() {
+                self.drop_oldest();
+                dropped += FRAME_US;
+            }
+            self.minima.clear();
+        }
+        let error = (lowest - target) as f64;
+        let skew = (-error / CORRECTION_US).clamp(-MAX_SKEW, MAX_SKEW);
+        // The ratio is within the bounds the resampler was made with.
+        let _ = self.resampler.set_resample_ratio_relative(1.0 + skew, true);
+        self.stats.skew_ppm = skew * 1e6;
+        self.stats.queued_us = lowest;
+    }
+
+    /// How much later than the margin alone needs sound plays, to meet the picture.
+    fn sync_extra(&self) -> i64 {
+        match (self.sync_to_us, self.at_margin_us) {
+            (Some(sync_to), Some(at_margin)) => (sync_to as i64 - at_margin).clamp(0, MAX_SYNC_US),
+            _ => 0,
+        }
+    }
+
+    fn drop_oldest(&mut self) {
+        if let Some((seq, _)) = self.packets.pop_first() {
+            self.stats.dropped += 1;
+            if self.next.is_some_and(|next| next <= seq) {
+                self.next = Some(seq + 1);
+            }
+        }
+    }
+
+    /// Forgets what is queued and plays silence until enough packets queue again, as at the
+    /// start. For a pause the sender announced, such as a mute, so the last sound is not made up.
+    pub fn stop(&mut self) {
+        self.playing = false;
+        self.starved = 0;
+        self.next = None;
+        self.packets.clear();
+        self.marks.clear();
+        self.window = None;
+        self.minima.clear();
+        self.last_pull_us = None;
+        self.read += (self.pcm.len() / self.device_channels) as u64;
+        self.pcm.clear();
+        // Concealment fades out on its own; the next stream starts clean.
+        let _ = self.decoder.reset_state();
+        self.resampler.reset();
+        self.stats.skew_ppm = 0.0;
+    }
+}
+
+/// Converts from the stream's rate to the device's, a fraction of a percent faster or slower
+/// as the playout steers.
+fn resampler(channels: usize, device_rate: u32) -> Result<Async<f32>, AudioError> {
+    let parameters = SincInterpolationParameters::new(64, WindowFunction::BlackmanHarris2)
+        .interpolation(SincInterpolationType::Linear);
+    Ok(Async::<f32>::new_sinc(
+        f64::from(device_rate) / f64::from(SAMPLE_RATE),
+        1.0 + MAX_SKEW * 2.0,
+        &parameters,
+        FRAME_SAMPLES,
+        channels,
+        FixedAsync::Input,
+    )?)
+}
+
+/// Appends one frame of the stream to the device's channels: stereo folds to mono, and a stream
+/// fills the first channels of a device with more.
+fn push_frame(pcm: &mut VecDeque<f32>, frame: &[f32], device_channels: usize) {
+    match (frame, device_channels) {
+        ([left, right], 1) => pcm.push_back((left + right) / 2.0),
+        ([mono], _) => {
+            for channel in 0..device_channels {
+                pcm.push_back(if channel < 2 { *mono } else { 0.0 });
+            }
+        }
+        (frame, _) => {
+            for channel in 0..device_channels {
+                pcm.push_back(frame.get(channel).copied().unwrap_or(0.0));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

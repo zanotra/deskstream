@@ -8,7 +8,8 @@ How it works, and where it is going: [architecture](docs/architecture.md).
 
 ## Install the host on the Mac
 
-Needs Rust (`rustup`) and the Xcode command line tools. In Terminal, from a checkout:
+Needs Rust (`rustup`), the Xcode command line tools and CMake (`brew install cmake`), which builds
+the Opus codec. In Terminal, from a checkout:
 
 ```sh
 tools/install-host.sh
@@ -67,16 +68,29 @@ In the session window:
 | Ctrl+Alt+Shift+Enter | Toggle fullscreen |
 | Ctrl+Alt+Shift+Q | Disconnect |
 | Ctrl+Alt+Shift+S | Show or hide the stats overlay |
+| Ctrl+Alt+Shift+M | Mute or unmute the Mac's sound |
 
 The Windows key acts as Command and Alt as Option. While the window is in front it captures
 system shortcuts such as Alt+Tab, so they reach the Mac.
+
+## Sound
+
+Sessions play the Mac's sound on the PC's default output device, and follow Windows when it
+switches devices. The Mac's own sound keeps playing too; turn the Mac's volume down if it is in
+the same room. The host needs no extra permission: Screen & System Audio Recording covers it.
+
+`macstream sound off` turns sound off for the sessions after it, and `macstream sound on` turns
+it back on; `macstream sound` says which it is. Ctrl+Alt+Shift+M mutes only the open session, and
+the Mac stops sending while it is muted.
 
 ## Measure latency
 
 The stats overlay shows the frame rate, bitrate, round trip and the median time each frame spends
 in every stage over the last second, from the Mac's screen showing a frame to the PC's screen.
-`macstream connect <mac> --stats` starts with it showing. When a session ends, the client prints
-the same stages for the whole session with their 95th and 99th percentiles.
+`macstream connect <mac> --stats` starts with it showing. Its last line is the sound: how long it
+takes from the Mac capturing it to the PC's speaker, how much is queued at the lowest point, how
+many packets were lost and how often the speaker ran dry. When a session ends, the client prints the same stages for
+the whole session with their 95th and 99th percentiles, sound included.
 
 For numbers that compare between runs, play the same video full screen on the Mac, such as
 Big Buck Bunny at 60 fps, and run `macstream bench <mac> --seconds 30 --json report.json`. It opens
@@ -105,5 +119,8 @@ Its icons are drawn from [Lucide](https://lucide.dev): Copyright (c) 2026 Lucide
 Contributors, under the ISC License, with the icons Lucide derived from Feather Copyright (c)
 2013-present Cole Bemis, under the MIT License. Both notices are in full in
 `crates/launcher/ui/Lucide-LICENSE.txt`.
+
+Both apps include [libopus](https://opus-codec.org) for sound, under the BSD 3-Clause license in
+[`crates/audio/LICENSE-opus`](crates/audio/LICENSE-opus).
 
 [![Made with Slint](https://raw.githubusercontent.com/slint-ui/slint/master/logo/MadeWithSlint-logo-light-whitebg.svg)](https://slint.dev)

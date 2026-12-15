@@ -1,21 +1,27 @@
 //! A headless client for checking a host by hand: pair with it, then record what it streams.
 //!
 //!     cargo run -p macstream-net --example probe -- --dir <dir> pair <address> <pin>
-//!     cargo run -p macstream-net --example probe -- --dir <dir> record <address> <frames> <out> [--h264]
+//!     cargo run -p macstream-net --example probe -- --dir <dir> record <address> <frames> <out> [--h264] [--sound <wav>]
 //!
 //! The identity and known hosts live in `--dir`, so the probe never touches a real client's data.
-//! `record` writes the Annex B stream as received, ready for ffprobe or a decoder test.
+//! `record` writes the Annex B stream as received, ready for ffprobe or a decoder test. With
+//! `--sound` it also takes the host's sound through the client's own playout, read by a stand-in
+//! device every 10 ms, writes what that device played as a WAV file and reports how long sound
+//! took from the Mac's capture to the device.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::Instant;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
+use macstream_audio::{Playout, SAMPLE_RATE, SOUND_CHANNELS};
 use macstream_net::client::{self, SessionOptions};
 use macstream_net::identity::Identity;
 use macstream_net::store::KnownHosts;
+use macstream_proto::audio::ClientAudio;
 use macstream_proto::control::Codec;
 
-const USAGE: &str = "usage: probe --dir <dir> pair <address> <pin>\n       probe --dir <dir> record <address> <frames> <out> [--h264]";
+const USAGE: &str = "usage: probe --dir <dir> pair <address> <pin>\n       probe --dir <dir> record <address> <frames> <out> [--h264] [--sound <wav>]";
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -30,6 +36,7 @@ async fn main() -> ExitCode {
 
 async fn run(mut args: Vec<String>) -> Result<(), String> {
     let h264 = take_flag(&mut args, "--h264");
+    let sound = take_option(&mut args, "--sound").map(PathBuf::from);
     let dir = take_option(&mut args, "--dir").ok_or(USAGE)?;
     let dir = PathBuf::from(dir);
     let identity = Identity::load_or_create(&dir).map_err(|error| error.to_string())?;
@@ -50,7 +57,7 @@ async fn run(mut args: Vec<String>) -> Result<(), String> {
                 .find(address)
                 .map_err(|error| error.to_string())?
                 .clone();
-            record(&identity, &host, frames, &PathBuf::from(out), h264).await
+            record(&identity, &host, frames, &PathBuf::from(out), h264, sound).await
         }
         _ => Err(USAGE.to_owned()),
     }
@@ -75,6 +82,7 @@ async fn record(
     count: usize,
     out: &PathBuf,
     h264: bool,
+    sound: Option<PathBuf>,
 ) -> Result<(), String> {
     let options = SessionOptions {
         decoders: if h264 {
@@ -85,14 +93,25 @@ async fn record(
         max_width: 3840,
         max_height: 2160,
         max_fps: 120,
+        audio: ClientAudio {
+            sound: sound.is_some(),
+            microphone: false,
+        },
     };
     let started = Instant::now();
-    let (session, mut frames) = client::connect(identity, host)
+    let (session, incoming) = client::connect(identity, host)
         .await
         .map_err(|error| error.to_string())?
         .start(options)
         .await
         .map_err(|error| error.to_string())?;
+    let mut frames = incoming.frames;
+    if sound.is_some() && !session.audio.sound {
+        return Err("the host sends no sound".to_owned());
+    }
+    let listening = sound
+        .as_ref()
+        .map(|_| listen(incoming.sound, Arc::clone(&session.clock)));
     let stream = *session.stream.borrow();
     println!(
         "session with {}: {} {}x{} at {} fps",
@@ -119,6 +138,11 @@ async fn record(
     }
     let elapsed = started.elapsed();
     session.close();
+    if let (Some((listener, played)), Some(path)) = (listening, &sound) {
+        listener.abort();
+        let played = played.lock().map_err(|_| "the listener panicked")?;
+        report_sound(&played, path)?;
+    }
     std::fs::write(out, &data)
         .map_err(|error| format!("cannot write {}: {error}", out.display()))?;
     let span = sends
@@ -135,4 +159,93 @@ async fn record(
         interval_ms
     );
     Ok(())
+}
+
+/// What the stand-in device played, and the playout that fed it.
+struct Played {
+    playout: Playout,
+    samples: Vec<f32>,
+}
+
+const DEVICE_PERIOD: Duration = Duration::from_millis(10);
+
+/// Feeds the host's sound to a playout as it arrives, and reads it out every 10 ms as a device
+/// would.
+fn listen(
+    mut sound: tokio::sync::mpsc::Receiver<macstream_net::SoundPacket>,
+    clock: Arc<macstream_net::SessionClock>,
+) -> (tokio::task::JoinHandle<()>, Arc<Mutex<Played>>) {
+    let playout = Playout::new(SOUND_CHANNELS, SAMPLE_RATE, SOUND_CHANNELS)
+        .unwrap_or_else(|error| panic!("a playout at the stream's own rate: {error}"));
+    let played = Arc::new(Mutex::new(Played {
+        playout,
+        samples: Vec::new(),
+    }));
+    let shared = Arc::clone(&played);
+    let task = tokio::spawn(async move {
+        let mut device = tokio::time::interval(DEVICE_PERIOD);
+        let period = SAMPLE_RATE as usize / 100 * SOUND_CHANNELS;
+        loop {
+            tokio::select! {
+                packet = sound.recv() => {
+                    let Some(packet) = packet else { return };
+                    let mut played = shared.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    played.playout.push(packet.seq, &packet.data, packet.captured_us, clock.now_us());
+                }
+                _ = device.tick() => {
+                    let mut played = shared.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let mut out = vec![0.0; period];
+                    played.playout.pull(&mut out, clock.now_us(), 0);
+                    played.samples.extend_from_slice(&out);
+                }
+            }
+        }
+    });
+    (task, played)
+}
+
+fn report_sound(played: &Played, path: &Path) -> Result<(), String> {
+    let stats = played.playout.stats();
+    let latency = played.playout.latency();
+    let ms = |quantile: f64| latency.value_at_quantile(quantile) as f64 / 1e3;
+    println!(
+        "sound: {} packets, {} concealed, {} late, {} underruns, {} dropped; {:.0} ppm",
+        stats.received, stats.concealed, stats.late, stats.underruns, stats.dropped, stats.skew_ppm
+    );
+    if latency.is_empty() {
+        println!("sound: no latency measured; the clocks were never related");
+    } else {
+        println!(
+            "sound from the Mac's capture to a device read: median {:.1} ms, p95 {:.1} ms, p99 {:.1} ms, max {:.1} ms",
+            ms(0.5),
+            ms(0.95),
+            ms(0.99),
+            latency.max() as f64 / 1e3
+        );
+    }
+    write_wav(path, &played.samples)
+}
+
+/// A 32-bit float WAV of the stream's channels and rate.
+fn write_wav(path: &Path, samples: &[f32]) -> Result<(), String> {
+    let data_len = (samples.len() * 4) as u32;
+    let channels = SOUND_CHANNELS as u16;
+    let mut bytes = Vec::with_capacity(44 + samples.len() * 4);
+    bytes.extend_from_slice(b"RIFF");
+    bytes.extend_from_slice(&(36 + data_len).to_le_bytes());
+    bytes.extend_from_slice(b"WAVEfmt ");
+    bytes.extend_from_slice(&16u32.to_le_bytes());
+    // IEEE float.
+    bytes.extend_from_slice(&3u16.to_le_bytes());
+    bytes.extend_from_slice(&channels.to_le_bytes());
+    bytes.extend_from_slice(&SAMPLE_RATE.to_le_bytes());
+    bytes.extend_from_slice(&(SAMPLE_RATE * u32::from(channels) * 4).to_le_bytes());
+    bytes.extend_from_slice(&(channels * 4).to_le_bytes());
+    bytes.extend_from_slice(&32u16.to_le_bytes());
+    bytes.extend_from_slice(b"data");
+    bytes.extend_from_slice(&data_len.to_le_bytes());
+    for sample in samples {
+        bytes.extend_from_slice(&sample.to_le_bytes());
+    }
+    std::fs::write(path, bytes).map_err(|error| format!("cannot write {}: {error}", path.display()))
 }

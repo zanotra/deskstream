@@ -61,6 +61,22 @@ pub fn run(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
+        Command::Sound { state } => {
+            let mut settings = data.audio()?;
+            if let Some(state) = state {
+                settings.sound = state == cli::OnOff::On;
+                data.set_audio(&settings)?;
+            }
+            println!(
+                "Sessions {} the Mac's sound.",
+                if settings.sound {
+                    "play"
+                } else {
+                    "do not play"
+                }
+            );
+            Ok(())
+        }
         Command::Connect { host, stats } => {
             let known = known_host(&data, &host)?;
             let ended = session(

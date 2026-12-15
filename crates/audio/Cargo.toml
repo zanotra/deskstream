@@ -1,0 +1,17 @@
+[package]
+name = "macstream-audio"
+description = "Opus coding and the jitter buffer of macstream's audio, independent of platform"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+hdrhistogram.workspace = true
+macstream-proto.workspace = true
+opus = "0.4"
+rubato = "5.1"
+thiserror.workspace = true
+
+[lints]
+workspace = true

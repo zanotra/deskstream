@@ -1,4 +1,5 @@
-//! Everything that needs macOS: capture, encoding, input injection, permissions and the menu bar.
+//! Everything that needs macOS: capture of the screen and sound, encoding, input injection,
+//! permissions and the menu bar.
 
 pub mod app;
 mod capture;
@@ -10,6 +11,7 @@ mod input;
 mod machine;
 pub mod permissions;
 mod platform;
+mod sound;
 
 pub use machine::machine;
 pub use platform::MacPlatform;

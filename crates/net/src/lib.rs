@@ -2,6 +2,7 @@
 //! accept loop and session, and the client's session. The host and client apps plug capture,
 //! encoding, decoding and input into it.
 
+mod audio;
 mod clock;
 mod cursor;
 mod error;
@@ -19,6 +20,7 @@ pub mod presence;
 pub mod store;
 pub mod transport;
 
+pub use audio::{AudioSink, EncodedAudio, MicrophonePacket, MicrophoneSender, SoundPacket};
 pub use clock::SessionClock;
 pub use cursor::CursorSink;
 pub use error::{NetError, Result};

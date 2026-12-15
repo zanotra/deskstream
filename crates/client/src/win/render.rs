@@ -1,6 +1,6 @@
 //! The decode and present thread: takes frames from the session as they arrive, decodes each on
 //! the GPU and presents it at once, so the only queue is the session's own few frames. It also
-//! times each frame and draws the stats overlay.
+//! times each frame, draws the stats overlay and tells the sound how late the picture is.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -33,8 +33,9 @@ use super::convert::{Converter, texture_size};
 use super::d3d::Device;
 use super::decoder::{Decoder, Picture};
 use super::overlay::Overlay;
+use super::sound::Sound;
 use crate::geometry::letterbox;
-use crate::stats::{Shown, Startup, Stats, Summary};
+use crate::stats::{Shown, SoundState, Startup, Stats, Summary};
 
 /// How often the overlay's numbers change, slow enough to read.
 const OVERLAY_REFRESH: Duration = Duration::from_millis(500);
@@ -114,6 +115,7 @@ pub struct Feed {
     pub stream: StreamInfo,
     /// The connect steps so far, which this thread completes.
     pub startup: Startup,
+    pub sound: Option<Sound>,
 }
 
 /// Starts the render thread, which ends with the session's timing summary.
@@ -162,6 +164,7 @@ fn render(
         video_bytes,
         stream,
         startup: _,
+        sound,
     } = feed;
     super::start_media(COINIT_MULTITHREADED)?;
     let mut screen = Screen::new(&device, window)?;
@@ -177,6 +180,7 @@ fn render(
     let mut waiting_for_keyframe = true;
     let mut presented = 0u64;
     let mut display_times = DisplayTimes::new()?;
+    let mut synced_us = 0;
     loop {
         let wake = runtime.block_on(async {
             tokio::select! {
@@ -275,7 +279,8 @@ fn render(
         let stale = overlay_written
             .is_none_or(|written: u64| now >= written + OVERLAY_REFRESH.as_micros() as u64);
         if visible && stale {
-            overlay_text = stats.overlay(now, clock.round_trip_us());
+            let sound = sound.as_ref().map_or(SoundState::Off, Sound::state);
+            overlay_text = stats.overlay(now, clock.round_trip_us(), sound);
             overlay_written = Some(now);
         }
         if visible && overlay.is_none() {
@@ -300,6 +305,15 @@ fn render(
                 shown.presented_us = clock.now_us();
                 stats.shown(&shown);
                 display_times.presented(&screen.swap_chain, shown);
+                // A picture standing still keeps the last delay rather than none, which would
+                // move the sound for nothing.
+                if let Some(sound) = &sound
+                    && shown.presented_us >= synced_us + OVERLAY_REFRESH.as_micros() as u64
+                    && let Some(total_us) = stats.recent_total_us(shown.presented_us)
+                {
+                    sound.sync_to(total_us);
+                    synced_us = shown.presented_us;
+                }
             }
         } else if timed.is_some() {
             debug!("not shown: the window has no area");

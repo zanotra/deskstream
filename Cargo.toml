@@ -9,6 +9,7 @@ rust-version = "1.100"
 publish = false
 
 [workspace.dependencies]
+macstream-audio = { path = "crates/audio" }
 macstream-net = { path = "crates/net" }
 macstream-proto = { path = "crates/proto" }
 
@@ -41,6 +42,10 @@ unused_must_use = "deny"
 dbg_macro = "warn"
 todo = "warn"
 unwrap_used = "warn"
+
+# Tests and debug builds resample in real time.
+[profile.dev.package.rubato]
+opt-level = 3
 
 [profile.release]
 debug = "line-tables-only"

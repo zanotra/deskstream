@@ -47,6 +47,9 @@ pub enum Command {
     },
     /// List paired hosts.
     Hosts,
+    /// Show whether sessions play the Mac's sound, or turn it on or off for the sessions after
+    /// this. Ctrl+Alt+Shift+M mutes the session that is open.
+    Sound { state: Option<OnOff> },
     /// Decode an Annex B file through the session's decoder without a window.
     #[command(hide = true)]
     DecodeTest {
@@ -58,6 +61,12 @@ pub enum Command {
         #[arg(long, default_value = "1920x1080")]
         size: Size,
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum OnOff {
+    On,
+    Off,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -138,6 +147,15 @@ mod tests {
             }
         ));
         assert!(Cli::try_parse_from(["macstream", "decode-test", "a", "--size", "0x5"]).is_err());
+        let cli = Cli::parse_from(["macstream", "sound", "off"]);
+        assert!(matches!(
+            cli.command,
+            Command::Sound {
+                state: Some(OnOff::Off)
+            }
+        ));
+        let cli = Cli::parse_from(["macstream", "sound"]);
+        assert!(matches!(cli.command, Command::Sound { state: None }));
     }
 
     #[test]

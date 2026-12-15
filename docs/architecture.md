@@ -46,17 +46,19 @@ through D3D11 (DXVA HEVC Main 4:4:4, Main 10 4:4:4). So text can stream at full 
    left to the browser client.
 9. Audio both ways: the Mac's sound on the PC (ScreenCaptureKit audio, Opus, WASAPI), and the
    PC's microphone as a microphone on the Mac, which needs a virtual audio device installed once
-   with an administrator's password. Then clipboard, file transfer, display choice, and remote use
+   with an administrator's password ([Audio](#audio): the protocol carries both, the sound plays,
+   the microphone is next). Then clipboard, file transfer, display choice, and remote use
    (bitrate adaptation, reconnects).
 
 ## Crates
 
 | Crate | Runs on | Owns |
 | --- | --- | --- |
-| `macstream-proto` | anywhere | Wire types: control messages, the video frame header, input events, key tables. No I/O. |
+| `macstream-proto` | anywhere | Wire types: control messages, the video frame header, audio packets, input events, key tables. No I/O. |
 | `macstream-net` | anywhere | QUIC endpoints, identities, pairing, the paired-peer stores, and both sides of a session. Platform work plugs in through `HostPlatform` and its per-client `PlatformSession` on the host, and the frame channel and `InputSender` on the client. |
-| `macstream-host` | macOS | The host app: ScreenCaptureKit capture, VideoToolbox encoding, CGEvent input, the menu bar item and the local control socket. |
-| `macstream-client` | Windows | The client app: Media Foundation decoding on D3D11, presentation, keyboard and mouse capture. |
+| `macstream-audio` | anywhere | Opus encoding, and the playout that turns packets back into sound for a device on its own clock. |
+| `macstream-host` | macOS | The host app: ScreenCaptureKit capture of the screen and sound, VideoToolbox encoding, CGEvent input, the menu bar item and the local control socket. |
+| `macstream-client` | Windows | The client app: Media Foundation decoding on D3D11, presentation, sound through WASAPI, keyboard and mouse capture. |
 | `macstream-launcher` | Windows | The launcher: a tray icon and Slint window listing paired Macs with their presence and round trip, pairing and settings. Sessions run in its process through `macstream-client`, one at a time, each on its own thread. |
 
 `macstream-net` is where protocol behaviour lives and is tested, on loopback with a fake platform
@@ -128,11 +130,13 @@ The host serves one person, so it bounds what strangers on the network can make 
 
 ## Session
 
-1. Client sends `ClientHello`: protocol version, hardware decoders in preference order, and its
-   monitor's size and refresh rate. The client lists its decoders and makes its GPU device while
-   the handshake runs, and keeps making the device while the host starts its capture.
+1. Client sends `ClientHello`: protocol version, hardware decoders in preference order, its
+   monitor's size and refresh rate, and which [audio](#audio) it takes and offers. The client lists
+   its decoders and makes its GPU device while the handshake runs, and keeps making the device
+   while the host starts its capture.
 2. Host starts capture and encoding through `HostPlatform::start_session`, sized to fit the
-   client's monitor, and replies `HostHello::Accepted` with the codec, size and frame rate it chose.
+   client's monitor, and replies `HostHello::Accepted` with the codec, size and frame rate it chose
+   and the audio it will send and take.
    One session runs at a time: a new one closes the old with `CloseCode::Replaced` and starts only
    once the old capture has stopped and its input is released.
 3. Video: each encoded frame goes on its own unidirectional stream: a 32-byte `FrameHeader`, then
@@ -170,6 +174,61 @@ The host serves one person, so it bounds what strangers on the network can make 
 - Keyframes go out at most one per 250 ms. A request inside that interval is served when it ends,
   never dropped, since the client may still be waiting.
 
+## Audio
+
+Sound goes from the Mac to the PC, and the PC's microphone will go to the Mac. Each side says what
+it can do: `ClientHello.audio` asks for the Mac's sound and offers the microphone, and
+`HostHello::Accepted.audio` answers with what the host does, which is never more than was asked:
+sound only when it can capture it, the microphone only when the Mac has a device to put it on.
+Either side can say it has no audio at all.
+
+- Coding: Opus at 48 kHz in 10 ms packets, in its restricted low-delay mode (CELT only, 2.5 ms
+  look-ahead). The Mac's sound is stereo at 128 kb/s, where Opus is transparent for music.
+- Transport: each packet is one QUIC datagram, `Datagram::Audio` with a sequence number and the
+  capture time on the host's session clock, at most 1000 bytes. The client relates its own clock
+  to the host's before it sends its microphone. A lost packet is concealed
+  rather than sent again: on any network a resend arrives a round trip late, after the sound it
+  carried was due, and the playout would have to wait for it or make it up anyway. A stream per
+  packet adds that wait to every loss, and one long stream holds every later packet behind a lost
+  one. Datagrams never hold up video or input: quinn writes queued datagrams into each packet
+  ahead of stream data, sound is about 20 kB/s, and a 16 KiB send buffer makes a stalled path drop
+  the oldest sound instead of queueing it. They still count against congestion control, like
+  everything on the connection.
+- Mac: ScreenCaptureKit captures the whole Mac's sound in the session's capture, leaving out the
+  host's own, at 48 kHz stereo on a queue of its own so it never waits behind the screen. The
+  host stamps each packet with when its first sample was captured, and holds at most eight
+  packets for the network; past that it drops the newest and the PC makes them up.
+- Mute: `ClientMessage::Sound` turns the Mac's sending off and on within a session. The PC
+  stops what it has queued at once.
+- PC: a playout (`macstream_audio::Playout`) between the network and the default output device,
+  through WASAPI in shared mode. It starts playing once 20 ms is queued, then keeps the queue's
+  lowest point, over the last two seconds, at 3 ms by playing up to 0.3% faster or slower through
+  the resampler that also converts to the device's rate. That one loop absorbs jitter and follows
+  the Mac's sample clock, which drifts from the PC's. The lowest point is measured as each packet
+  arrives: what is queued, less the time since the device last took any. Lost packets are
+  concealed by Opus. A device that runs dry is fed concealment and the late packet keeps its
+  place, so the queue grows by what the jitter needed. When the network delivers a burst, sound
+  more than 80 ms past the target is dropped. After 60 ms with nothing the playout goes silent,
+  and a jump in sequence numbers, as after a mute, starts it again.
+- Sync: the picture usually trails the Mac by more than its sound, so each half second the
+  client holds the sound back to the median time a frame takes from the Mac's screen to the PC's,
+  up to 150 ms later than the sound alone needs. Sound is never delayed past the picture. After a
+  mute or a new device, sound starts again already that far behind.
+- The device: when Windows switches the default output or the device goes away, the client
+  opens the new default, and the playout starts again at the new rate.
+
+### Microphone
+
+The PC's microphone is to reach the Mac as an input device that any app can choose. Only an
+Audio Server plug-in can add one, installed in `/Library/Audio/Plug-Ins/HAL` with an
+administrator's password. macstream uses [BlackHole 2ch](https://existential.audio/blackhole/)
+rather than a plug-in of its own: it is a small, maintained loopback device with a signed,
+notarized installer, while a plug-in of our own needs a Developer ID, notarization and an
+installer for very little gain. BlackHole is GPL-3.0 and installed separately; the host only plays
+into it through Core Audio. The host offers the microphone when it finds the device, plays what
+the PC sends into its output through the same playout, and apps record its input. The client
+captures the default microphone through WASAPI, mono at 48 kHz.
+
 ## Measurement
 
 Every frame carries the host's timings in its header: when it was sent, on the host's session
@@ -197,6 +256,11 @@ The report also says when each step of connecting finished, from the start: the 
 Foundation's decoder list, the host accepting (after its capture starts), the GPU device, the
 renderer (swap chain and decoder), the first frame's last byte and the first picture presented.
 The host logs QUIC's round trip, congestion window and losses when each session ends.
+
+Sound's latency runs from the capture time ScreenCaptureKit gives a packet's first sample to when
+WASAPI says that sample reaches the speaker, from the same related clocks. The overlay shows its
+average over the last half second; the summary gives its percentiles. `probe record --sound` takes
+the same sound on Linux without a device and measures to the moment its samples are taken.
 
 ## Keys
 

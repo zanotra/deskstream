@@ -8,11 +8,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
-use macstream_net::Frames;
 use macstream_net::client::{ClientSession, InputSender};
-use macstream_proto::control::{CursorImage, StreamInfo};
+use macstream_proto::control::CursorImage;
 use macstream_proto::input::{InputEvent, MouseButton};
 use tokio::sync::watch;
+use tracing::debug;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromWindow, ScreenToClient,
@@ -42,10 +42,10 @@ use windows_core::{HSTRING, PCWSTR, w};
 use super::cursor::OwnedCursor;
 use super::d3d::Device;
 use super::render::{self, Feed, Shared, WindowHandle};
+use super::sound::Sound;
 use crate::geometry::{Rect, letterbox, normalize};
-use crate::held::{Held, Shortcut};
+use crate::held::{Held, KeyUse, Shortcut};
 use crate::pointer;
-use crate::stats::Startup;
 use crate::{Ended, View};
 
 /// Posted by other threads when the session ends without the user closing the window.
@@ -69,6 +69,7 @@ struct State {
     /// The Mac's pointer at `pointer_scale` window pixels per video pixel.
     shown_pointer: HostPointer,
     pointer_scale: f64,
+    sound: Option<Sound>,
 }
 
 enum HostPointer {
@@ -106,12 +107,11 @@ pub fn run(
     runtime: &tokio::runtime::Runtime,
     session: &ClientSession,
     device: Device,
-    frames: Frames,
-    stream: StreamInfo,
+    feed: Feed,
     view: View,
-    startup: Startup,
 ) -> Result<Ended> {
-    let shared = Arc::new(Shared::new((stream.width, stream.height)));
+    let shared = Arc::new(Shared::new((feed.stream.width, feed.stream.height)));
+    let sound = feed.sound.clone();
     if view.stats {
         shared.toggle_stats();
     }
@@ -132,6 +132,7 @@ pub fn run(
             host_pointer: session.cursor.clone(),
             shown_pointer: HostPointer::Hidden,
             pointer_scale: 0.0,
+            sound: sound.clone(),
         })
     });
     let pointer_changes = {
@@ -175,14 +176,7 @@ pub fn run(
         window,
         device,
         runtime.handle().clone(),
-        Feed {
-            frames,
-            input: session.input.clone(),
-            clock: Arc::clone(&session.clock),
-            video_bytes: Arc::clone(&session.video_bytes),
-            stream,
-            startup,
-        },
+        feed,
         Arc::clone(&shared),
         end.clone(),
     )
@@ -251,7 +245,10 @@ pub fn run(
         timer.abort();
     }
     // A panicked render thread already lost its frame; the session is over either way.
-    let summary = renderer.join().ok();
+    let summary = renderer.join().ok().map(|mut summary| {
+        summary.sound = sound.as_ref().and_then(Sound::summary);
+        summary
+    });
     STATE.with(|state| state.borrow_mut().take());
     Ok(Ended {
         reason: reason
@@ -356,6 +353,15 @@ fn perform(shortcut: Shortcut, hwnd: HWND) {
         Shortcut::ToggleStats => {
             with_state(|state| state.shared.toggle_stats());
         }
+        Shortcut::ToggleMute => {
+            with_state(|state| match &state.sound {
+                Some(sound) => {
+                    let muted = sound.toggle_mute();
+                    debug!(muted, "sound toggled");
+                }
+                None => debug!("no sound to mute"),
+            });
+        }
         // SAFETY: posting to our own window.
         Shortcut::Disconnect => {
             let _ = unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
@@ -443,8 +449,10 @@ impl State {
         let Some(usage) = crate::keymap::usage(event.scanCode, extended, fallback) else {
             return KeyAction::Pass;
         };
-        if let Some(shortcut) = self.held.key(usage, down) {
-            return KeyAction::Shortcut(shortcut);
+        match self.held.key(usage, down) {
+            KeyUse::Mac => {}
+            KeyUse::Shortcut(shortcut) => return KeyAction::Shortcut(shortcut),
+            KeyUse::Ignore => return KeyAction::Consume,
         }
         self.input.send(InputEvent::Key { usage, down });
         KeyAction::Consume

@@ -1,0 +1,317 @@
+#![allow(clippy::unwrap_used)]
+
+use std::time::{Duration, Instant};
+
+use super::*;
+use crate::Encoder;
+
+/// A sender and a device on their own clocks, run on a virtual one in microseconds.
+struct Sim {
+    encoder: Encoder,
+    playout: Playout,
+    device_rate: u32,
+    device_channels: usize,
+    /// The sender's clock runs this much fast, in parts per million of the device's.
+    sender_ppm: f64,
+    /// The network's delay for each packet, by sequence number.
+    delay_us: Box<dyn FnMut(u32) -> Option<u64>>,
+    /// How far ahead of a pull its sound plays: the device's own buffer.
+    device_us: u64,
+    period_frames: usize,
+    epoch: Instant,
+    now_us: u64,
+    sent: u32,
+    phase: f64,
+    next_send_us: f64,
+    next_pull_us: f64,
+    in_flight: Vec<(u64, u32, Vec<u8>, i64)>,
+    /// Every sample the device played, interleaved.
+    played: Vec<f32>,
+}
+
+const TONE_HZ: f64 = 440.0;
+
+impl Sim {
+    fn new(device_rate: u32, device_channels: usize) -> Self {
+        Self {
+            encoder: Encoder::new(2, 128_000).unwrap(),
+            playout: Playout::new(2, device_rate, device_channels).unwrap(),
+            device_rate,
+            device_channels,
+            sender_ppm: 0.0,
+            delay_us: Box::new(|_| Some(2_000)),
+            device_us: 10_000,
+            period_frames: device_rate as usize / 100,
+            epoch: Instant::now(),
+            now_us: 0,
+            sent: 0,
+            phase: 0.0,
+            next_send_us: 0.0,
+            next_pull_us: 5_000.0,
+            in_flight: Vec::new(),
+            played: Vec::new(),
+        }
+    }
+
+    fn run(&mut self, seconds: f64) {
+        let end = self.now_us + (seconds * 1e6) as u64;
+        let send_interval = FRAME_US as f64 / (1.0 + self.sender_ppm / 1e6);
+        let pull_interval = self.period_frames as f64 * 1e6 / f64::from(self.device_rate);
+        while self.now_us < end {
+            let arrival = self.in_flight.iter().map(|packet| packet.0).min();
+            let next = [
+                Some(self.next_send_us as u64),
+                Some(self.next_pull_us as u64),
+                arrival,
+            ]
+            .into_iter()
+            .flatten()
+            .min()
+            .unwrap();
+            self.now_us = next;
+            if self.next_send_us as u64 == next {
+                self.send();
+                self.next_send_us += send_interval;
+            }
+            if let Some(index) = self.in_flight.iter().position(|packet| packet.0 == next) {
+                let (_, seq, data, captured) = self.in_flight.swap_remove(index);
+                self.playout.push(seq, &data, Some(captured), next);
+            }
+            if self.next_pull_us as u64 == next {
+                let mut out = vec![0.0; self.period_frames * self.device_channels];
+                self.playout.pull(&mut out, next, self.device_us);
+                self.played.extend_from_slice(&out);
+                self.next_pull_us += pull_interval;
+            }
+        }
+    }
+
+    fn send(&mut self) {
+        let mut samples = Vec::with_capacity(FRAME_SAMPLES * 2);
+        for _ in 0..FRAME_SAMPLES {
+            let value = (self.phase * std::f64::consts::TAU).sin() as f32 * 0.5;
+            samples.extend_from_slice(&[value, value]);
+            self.phase = (self.phase + TONE_HZ / f64::from(SAMPLE_RATE)).fract();
+        }
+        let captured = self.now_us;
+        let at = self.epoch + Duration::from_micros(captured);
+        let mut packets = Vec::new();
+        self.encoder
+            .push(&samples, at, |data, _| packets.push(data.to_vec()))
+            .unwrap();
+        for data in packets {
+            let seq = self.sent;
+            self.sent = self.sent.wrapping_add(1);
+            if let Some(delay) = (self.delay_us)(seq) {
+                self.in_flight
+                    .push((self.now_us + delay, seq, data, captured as i64));
+            }
+        }
+    }
+
+    /// Sign changes per second in the first channel of the last `seconds` played.
+    fn crossings_per_second(&self, seconds: f64) -> f64 {
+        let frames = (seconds * f64::from(self.device_rate)) as usize;
+        let left: Vec<f32> = self
+            .played
+            .chunks_exact(self.device_channels)
+            .map(|frame| frame[0])
+            .collect();
+        let tail = &left[left.len() - frames..];
+        let crossings = tail
+            .windows(2)
+            .filter(|pair| (pair[0] < 0.0) != (pair[1] < 0.0))
+            .count();
+        crossings as f64 / seconds
+    }
+}
+
+/// The latency every packet played with, in milliseconds: median and highest.
+fn latency_ms(playout: &Playout) -> (f64, f64) {
+    let latency = playout.latency();
+    (
+        latency.value_at_quantile(0.5) as f64 / 1e3,
+        latency.max() as f64 / 1e3,
+    )
+}
+
+#[test]
+fn a_steady_stream_plays_whole_with_little_queued() {
+    let mut sim = Sim::new(48_000, 2);
+    sim.run(5.0);
+    let stats = sim.playout.stats();
+    assert_eq!(stats.concealed, 0);
+    assert_eq!(stats.late, 0);
+    assert!(stats.queued_us <= 8_000, "{stats:?}");
+    assert!(stats.skew_ppm.abs() < 200.0, "{stats:?}");
+    let latency = stats.latency_us.unwrap();
+    // 2 ms of network and 10 ms in the device; the rest is the queue and the resampler.
+    assert!((12_000..30_000).contains(&latency), "{stats:?}");
+    let crossings = sim.crossings_per_second(1.0);
+    assert!((crossings - 2.0 * TONE_HZ).abs() < 4.0, "{crossings}");
+}
+
+#[test]
+fn the_playout_follows_a_sender_clock_that_runs_fast_or_slow() {
+    for ppm in [1_000.0, -1_000.0] {
+        let mut sim = Sim::new(48_000, 2);
+        sim.sender_ppm = ppm;
+        // A thousandth fast or slow moves 30 ms in 30 s, which the queue must not take up.
+        sim.run(5.0);
+        let settled = sim.playout.stats();
+        sim.run(25.0);
+        let stats = sim.playout.stats();
+        assert_eq!(stats.underruns, settled.underruns, "{ppm} ppm: {stats:?}");
+        assert_eq!(stats.dropped, settled.dropped, "{ppm} ppm: {stats:?}");
+        let (_, worst) = latency_ms(&sim.playout);
+        assert!(worst < 40.0, "{ppm} ppm: up to {worst} ms");
+        // Over the run the device plays the sender's sound at the sender's speed: the tone
+        // comes out a thousandth sharp or flat.
+        let crossings = sim.crossings_per_second(20.0);
+        let expected = 2.0 * TONE_HZ * (1.0 + ppm / 1e6);
+        assert!(
+            (crossings - expected).abs() < 0.3,
+            "{ppm} ppm: {crossings} crossings a second, expected {expected}"
+        );
+    }
+}
+
+#[test]
+fn jitter_grows_the_queue_until_it_stops_running_dry() {
+    let mut sim = Sim::new(48_000, 2);
+    // Up to 15 ms late, from a fixed sequence so the test repeats.
+    let mut state = 12_345u32;
+    sim.delay_us = Box::new(move |_| {
+        state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        Some(1_000 + u64::from(state >> 16) % 15_000)
+    });
+    sim.run(10.0);
+    let settled = sim.playout.stats();
+    sim.run(20.0);
+    let stats = sim.playout.stats();
+    assert!(
+        stats.underruns - settled.underruns <= 2,
+        "{settled:?} then {stats:?}"
+    );
+    let (median, _) = latency_ms(&sim.playout);
+    assert!(median < 50.0, "{median} ms {stats:?}");
+}
+
+#[test]
+fn lost_packets_are_concealed_and_late_ones_dropped() {
+    let mut sim = Sim::new(48_000, 2);
+    sim.delay_us = Box::new(|seq| match seq % 50 {
+        // Lost, alone and two in a row.
+        10 | 20 | 21 => None,
+        // So late its sound has long been made up.
+        30 => Some(200_000),
+        _ => Some(2_000),
+    });
+    sim.run(5.0);
+    let stats = sim.playout.stats();
+    // Thirty lost and ten late in 500 packets, less the last late one still on its way.
+    assert!((39..=40).contains(&stats.concealed), "{stats:?}");
+    assert!((9..=10).contains(&stats.late), "{stats:?}");
+    // With the queue at its margin a loss shows first as the device running dry. The sound made
+    // up then stands in for the lost packet, so the queue does not grow with every loss.
+    assert!(stats.underruns <= stats.concealed, "{stats:?}");
+    let (_, worst) = latency_ms(&sim.playout);
+    assert!(worst < 40.0, "up to {worst} ms {stats:?}");
+}
+
+#[test]
+fn a_device_at_another_rate_and_layout_gets_the_same_sound() {
+    for (rate, channels) in [(44_100, 2), (96_000, 6), (48_000, 1)] {
+        let mut sim = Sim::new(rate, channels);
+        sim.run(3.0);
+        let crossings = sim.crossings_per_second(1.0);
+        assert!(
+            (crossings - 2.0 * TONE_HZ).abs() < 4.0,
+            "{rate} Hz × {channels}: {crossings}"
+        );
+        if channels == 6 {
+            let rear = sim
+                .played
+                .as_chunks::<6>()
+                .0
+                .iter()
+                .map(|frame| frame[4].abs())
+                .sum::<f32>();
+            assert_eq!(rear, 0.0, "stereo fills the front channels only");
+        }
+    }
+}
+
+#[test]
+fn a_sender_that_stops_and_skips_ahead_starts_again() {
+    let mut sim = Sim::new(48_000, 2);
+    sim.run(2.0);
+    // Muted for half a second: the sender keeps counting but sends nothing.
+    sim.delay_us = Box::new(|_| None);
+    sim.run(0.5);
+    let tail = &sim.played[sim.played.len() - 4_800..];
+    assert!(
+        tail.iter().all(|&sample| sample == 0.0),
+        "silence once stalled"
+    );
+    sim.delay_us = Box::new(|_| Some(2_000));
+    sim.run(2.0);
+    let crossings = sim.crossings_per_second(1.0);
+    assert!((crossings - 2.0 * TONE_HZ).abs() < 4.0, "{crossings}");
+    let latency = sim.playout.stats().latency_us.unwrap();
+    assert!(latency < 30_000, "{latency}");
+}
+
+#[test]
+fn sound_waits_for_a_slower_picture_but_never_runs_ahead_of_it() {
+    let mut sim = Sim::new(48_000, 2);
+    sim.playout.sync_to(Some(70_000));
+    sim.run(15.0);
+    let latency = sim.playout.stats().latency_us.unwrap();
+    assert!((65_000..75_000).contains(&latency), "{latency}");
+
+    // After a mute the sound starts again in step, not 0.3% at a time, even with a picture
+    // that got slower meanwhile.
+    sim.playout.stop();
+    sim.playout.sync_to(Some(130_000));
+    sim.run(2.0);
+    let latency = sim.playout.stats().latency_us.unwrap();
+    assert!(
+        (125_000..135_000).contains(&latency),
+        "after a stop: {latency}"
+    );
+
+    // A picture faster than the sound can be leaves the sound as early as it can be.
+    sim.playout.sync_to(Some(1_000));
+    sim.run(20.0);
+    let latency = sim.playout.stats().latency_us.unwrap();
+    assert!(latency < 30_000, "{latency}");
+    assert_eq!(sim.playout.stats().concealed, 0);
+}
+
+#[test]
+fn sequence_numbers_wrap() {
+    let mut sim = Sim::new(48_000, 2);
+    sim.sent = u32::MAX - 100;
+    sim.run(3.0);
+    let stats = sim.playout.stats();
+    assert_eq!((stats.concealed, stats.late, stats.underruns), (0, 0, 0));
+}
+
+#[test]
+fn a_new_device_picks_up_the_stream_and_a_stop_silences_it_at_once() {
+    let mut sim = Sim::new(48_000, 2);
+    sim.run(2.0);
+    sim.playout.set_device(44_100, 1).unwrap();
+    (sim.device_rate, sim.device_channels, sim.period_frames) = (44_100, 1, 441);
+    sim.played.clear();
+    sim.run(3.0);
+    let crossings = sim.crossings_per_second(1.0);
+    assert!((crossings - 2.0 * TONE_HZ).abs() < 4.0, "{crossings}");
+    assert!(sim.playout.stats().received > 400, "counts carry over");
+
+    sim.playout.stop();
+    let mut out = vec![1.0; 441];
+    sim.playout.pull(&mut out, sim.now_us, sim.device_us);
+    assert!(out.iter().all(|&sample| sample == 0.0), "nothing made up");
+}

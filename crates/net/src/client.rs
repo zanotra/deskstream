@@ -1,5 +1,7 @@
-//! The client's side of a session: receiving video in order and sending input.
+//! The client's side of a session: receiving video in order and sound as it comes, and sending
+//! input and the microphone.
 
+use macstream_proto::audio::{ClientAudio, HostAudio, MAX_PACKET_BYTES};
 use macstream_proto::control::{
     ClientHello, ClientMessage, ClientOpening, Codec, CursorImage, Datagram, HostHello,
     HostMessage, StreamInfo, encode_datagram,
@@ -14,6 +16,7 @@ use macstream_proto::{CloseCode, PROTOCOL_VERSION};
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, warn};
 
+use crate::audio::{CLIENT_AUDIO_QUEUE, MicrophoneSender, SoundPacket};
 use crate::clock::SessionClock;
 use crate::error::{NetError, Result};
 use crate::frames::{
@@ -37,6 +40,7 @@ pub struct SessionOptions {
     pub max_width: u32,
     pub max_height: u32,
     pub max_fps: u32,
+    pub audio: ClientAudio,
 }
 
 /// A running session. Dropping it leaves the session running until [`ClientSession::close`] or
@@ -52,7 +56,20 @@ pub struct ClientSession {
     /// Bytes of video received so far, including frames later skipped.
     pub video_bytes: Arc<AtomicU64>,
     pub input: InputSender,
+    /// What the host agreed to do with sound.
+    pub audio: HostAudio,
+    /// Where the microphone goes, when the host takes it.
+    pub microphone: Option<MicrophoneSender>,
     connection: quinn::Connection,
+}
+
+/// What the host sends a session.
+pub struct Incoming {
+    /// Video frames in order, starting with a keyframe.
+    pub frames: Frames,
+    /// The host's sound as it arrives, in any order. Nothing comes when the host sends no sound,
+    /// and a player that falls behind loses packets rather than delaying the ones after them.
+    pub sound: mpsc::Receiver<SoundPacket>,
 }
 
 impl ClientSession {
@@ -72,6 +89,7 @@ enum Outgoing {
     RequestKeyframe,
     PointerMove { x: u16, y: u16 },
     Ping { client_us: u64 },
+    Sound { on: bool },
 }
 
 /// Sends input to the host. Callable from any thread without blocking.
@@ -94,6 +112,11 @@ impl InputSender {
     pub fn request_keyframe(&self) {
         let _ = self.tx.send(Outgoing::RequestKeyframe);
     }
+
+    /// Asks the host to stop or resume sending its sound.
+    pub fn set_sound(&self, on: bool) {
+        let _ = self.tx.send(Outgoing::Sound { on });
+    }
 }
 
 /// A connection to a paired host, before any session starts on it.
@@ -109,8 +132,8 @@ pub async fn connect(identity: &Identity, host: &KnownHost) -> Result<Connected>
 }
 
 impl Connected {
-    /// Starts a session. Frames arrive in order, starting with a keyframe.
-    pub async fn start(self, options: SessionOptions) -> Result<(ClientSession, Frames)> {
+    /// Starts a session.
+    pub async fn start(self, options: SessionOptions) -> Result<(ClientSession, Incoming)> {
         let connection = self.connection;
         let (mut send, mut recv) = connection
             .open_bi()
@@ -122,6 +145,7 @@ impl Connected {
             max_width: options.max_width,
             max_height: options.max_height,
             max_fps: options.max_fps,
+            audio: options.audio,
         };
         framing::send(&mut send, &ClientOpening::Session(hello)).await?;
         let reply = match framing::recv::<HostHello>(&mut recv).await {
@@ -134,18 +158,23 @@ impl Connected {
             // A host that refuses an unpaired client closes the connection with the reason.
             Err(error) => return Err(error),
         };
-        let (host_name, stream) = match reply {
+        let (host_name, stream, audio) = match reply {
             HostHello::Accepted {
-                host_name, stream, ..
-            } => (crate::names::clean_name(&host_name), stream),
+                host_name,
+                stream,
+                audio,
+                ..
+            } => (crate::names::clean_name(&host_name), stream, audio),
             HostHello::Refused { reason, .. } => return Err(NetError::SessionRefused(reason)),
         };
+        let audio = audio.within(options.audio);
 
         let (stream_tx, stream_rx) = watch::channel(stream);
         let (cursor_tx, cursor_rx) = watch::channel(None);
         let (input_tx, input_rx) = mpsc::unbounded_channel();
         let input = InputSender { tx: input_tx };
         let (frames_tx, frames_rx) = decode_queue();
+        let (sound_tx, sound_rx) = mpsc::channel(CLIENT_AUDIO_QUEUE);
         let clock = Arc::new(SessionClock::new());
         let video_bytes = Arc::new(AtomicU64::new(0));
 
@@ -159,6 +188,16 @@ impl Connected {
             Arc::clone(&video_bytes),
         ));
         tokio::spawn(ping(input.clone(), Arc::clone(&clock)));
+        if audio.sound {
+            tokio::spawn(receive_sound(
+                connection.clone(),
+                sound_tx,
+                Arc::clone(&clock),
+            ));
+        }
+        let microphone = audio
+            .microphone
+            .then(|| MicrophoneSender::new(connection.clone(), Arc::clone(&clock)));
 
         Ok((
             ClientSession {
@@ -168,10 +207,41 @@ impl Connected {
                 clock,
                 video_bytes,
                 input,
+                audio,
+                microphone,
                 connection,
             },
-            frames_rx,
+            Incoming {
+                frames: frames_rx,
+                sound: sound_rx,
+            },
         ))
+    }
+}
+
+/// Hands the host's sound on as it arrives, stamped on the client's clock.
+async fn receive_sound(
+    connection: quinn::Connection,
+    out: mpsc::Sender<SoundPacket>,
+    clock: Arc<SessionClock>,
+) {
+    while let Ok(bytes) = connection.read_datagram().await {
+        // Anything else from the host is ignored: a datagram can be lost anyway.
+        let Ok(Datagram::Audio(packet)) = macstream_proto::control::decode_datagram(&bytes) else {
+            continue;
+        };
+        if packet.data.len() > MAX_PACKET_BYTES {
+            continue;
+        }
+        let sound = SoundPacket {
+            seq: packet.seq,
+            captured_us: clock.from_host(packet.captured_us),
+            data: packet.data.into(),
+        };
+        match out.try_send(sound) {
+            Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
+            Err(mpsc::error::TrySendError::Closed(_)) => return,
+        }
     }
 }
 
@@ -257,6 +327,7 @@ async fn send_one(
         },
         Outgoing::RequestKeyframe => ClientMessage::RequestKeyframe,
         Outgoing::Ping { client_us } => ClientMessage::Ping { client_us },
+        Outgoing::Sound { on } => ClientMessage::Sound { on },
     };
     match framing::send(send, &message).await {
         Ok(()) => true,

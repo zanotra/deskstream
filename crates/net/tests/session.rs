@@ -16,18 +16,26 @@ use macstream_net::host::{Host, HostPlatform, PlatformSession, StreamRequest};
 use macstream_net::identity::{Fingerprint, Identity};
 use macstream_net::presence::PresenceWatch;
 use macstream_net::store::{KnownHost, PairedClients};
-use macstream_net::{EncodedFrame, FrameSink, Frames, NetError, VideoFrame, pair, transport};
+use macstream_net::{
+    AudioSink, EncodedAudio, EncodedFrame, FrameSink, Frames, MicrophonePacket, NetError,
+    SoundPacket, VideoFrame, pair, transport,
+};
 use macstream_proto::CloseCode;
+use macstream_proto::audio::{ClientAudio, HostAudio};
 use macstream_proto::control::{Codec, CursorImage, Machine, PairRefusal, StreamInfo, Streaming};
 use macstream_proto::input::{InputEvent, MouseButton};
+use tokio::sync::mpsc;
 
 const WAIT: Duration = Duration::from_secs(5);
 
-#[derive(Default)]
 struct FakePlatform {
     inputs: Arc<Mutex<Vec<InputEvent>>>,
     requests: Mutex<Vec<StreamRequest>>,
     refuse: Option<String>,
+    /// What the platform could do with sound, before the client's request narrows it.
+    audio: HostAudio,
+    sounds: Mutex<Vec<AudioSink>>,
+    microphone: Arc<Mutex<Vec<MicrophonePacket>>>,
     /// Sessions running now, and whether a session ever started while another still ran.
     running: Arc<AtomicUsize>,
     overlapped: AtomicBool,
@@ -35,10 +43,32 @@ struct FakePlatform {
     cursors: Mutex<Vec<CursorSink>>,
 }
 
+impl Default for FakePlatform {
+    fn default() -> Self {
+        Self {
+            inputs: Arc::default(),
+            requests: Mutex::default(),
+            refuse: None,
+            audio: HostAudio {
+                sound: true,
+                microphone: true,
+            },
+            sounds: Mutex::default(),
+            microphone: Arc::default(),
+            running: Arc::default(),
+            overlapped: AtomicBool::default(),
+            sinks: Mutex::default(),
+            cursors: Mutex::default(),
+        }
+    }
+}
+
 /// Stands in for a capture: a thread pushing numbered frames until the session drops.
 struct FakeSession {
     info: StreamInfo,
+    audio: HostAudio,
     inputs: Arc<Mutex<Vec<InputEvent>>>,
+    microphone: Arc<Mutex<Vec<MicrophonePacket>>>,
     running: Arc<AtomicUsize>,
     stop: Arc<AtomicBool>,
 }
@@ -48,8 +78,16 @@ impl PlatformSession for FakeSession {
         self.info
     }
 
+    fn audio(&self) -> HostAudio {
+        self.audio
+    }
+
     fn input(&self, event: InputEvent) {
         self.inputs.lock().unwrap().push(event);
+    }
+
+    fn microphone(&self, packet: MicrophonePacket) {
+        self.microphone.lock().unwrap().push(packet);
     }
 }
 
@@ -70,9 +108,11 @@ impl HostPlatform for FakePlatform {
         request: &StreamRequest,
         sink: FrameSink,
         cursor: CursorSink,
+        sound: AudioSink,
     ) -> Result<Box<dyn PlatformSession>, String> {
         self.requests.lock().unwrap().push(request.clone());
         self.cursors.lock().unwrap().push(cursor);
+        self.sounds.lock().unwrap().push(sound);
         if let Some(reason) = &self.refuse {
             return Err(reason.clone());
         }
@@ -103,7 +143,10 @@ impl HostPlatform for FakePlatform {
                 height: 360,
                 fps: 60,
             },
+            // Claims everything it can, as a careless platform might; the host narrows it.
+            audio: self.audio,
             inputs: Arc::clone(&self.inputs),
+            microphone: Arc::clone(&self.microphone),
             running: Arc::clone(&self.running),
             stop,
         }))
@@ -150,6 +193,10 @@ fn options() -> SessionOptions {
         max_width: 2560,
         max_height: 1440,
         max_fps: 120,
+        audio: ClientAudio {
+            sound: true,
+            microphone: true,
+        },
     }
 }
 
@@ -165,8 +212,9 @@ async fn paired(fixture: &Fixture) -> (Identity, KnownHost) {
 async fn open_session(
     client: &Identity,
     known: &KnownHost,
-) -> macstream_net::Result<(client::ClientSession, Frames)> {
-    client::connect(client, known).await?.start(options()).await
+    options: client::SessionOptions,
+) -> macstream_net::Result<(client::ClientSession, client::Incoming)> {
+    client::connect(client, known).await?.start(options).await
 }
 
 async fn next_frame(frames: &mut Frames) -> VideoFrame {
@@ -278,7 +326,10 @@ async fn unpaired_clients_get_no_session() {
         address: fixture.address.clone(),
         fingerprint: fixture.host_identity.fingerprint(),
     };
-    let error = open_session(&stranger, &known).await.err().unwrap();
+    let error = open_session(&stranger, &known, options())
+        .await
+        .err()
+        .unwrap();
     assert!(
         matches!(error, NetError::Closed(CloseCode::NotPaired)),
         "{error}"
@@ -294,7 +345,10 @@ async fn client_refuses_a_host_with_another_certificate() {
     let fixture = start_host(FakePlatform::default());
     let (client, mut known) = paired(&fixture).await;
     known.fingerprint = Fingerprint([9; 32]);
-    let error = open_session(&client, &known).await.err().unwrap();
+    let error = open_session(&client, &known, options())
+        .await
+        .err()
+        .unwrap();
     assert!(matches!(error, NetError::Connection(_)), "{error}");
 }
 
@@ -302,7 +356,8 @@ async fn client_refuses_a_host_with_another_certificate() {
 async fn session_streams_frames_in_order_and_carries_input() {
     let fixture = start_host(FakePlatform::default());
     let (client, known) = paired(&fixture).await;
-    let (session, mut frames) = open_session(&client, &known).await.unwrap();
+    let (session, incoming) = open_session(&client, &known, options()).await.unwrap();
+    let mut frames = incoming.frames;
     assert_eq!(session.host_name, "Test Mac");
     assert_eq!(session.stream.borrow().codec, Codec::Hevc);
     let request = fixture.platform.requests.lock().unwrap()[0].clone();
@@ -367,9 +422,11 @@ async fn session_streams_frames_in_order_and_carries_input() {
 async fn a_new_session_replaces_the_current_one() {
     let fixture = start_host(FakePlatform::default());
     let (client, known) = paired(&fixture).await;
-    let (first, mut first_frames) = open_session(&client, &known).await.unwrap();
+    let (first, incoming) = open_session(&client, &known, options()).await.unwrap();
+    let mut first_frames = incoming.frames;
     next_frame(&mut first_frames).await;
-    let (_second, mut second_frames) = open_session(&client, &known).await.unwrap();
+    let (_second, incoming) = open_session(&client, &known, options()).await.unwrap();
+    let mut second_frames = incoming.frames;
     next_frame(&mut second_frames).await;
     let reason = tokio::time::timeout(WAIT, first.closed()).await.unwrap();
     assert!(
@@ -401,7 +458,10 @@ async fn capture_failure_reaches_the_client() {
     };
     let fixture = start_host(platform);
     let (client, known) = paired(&fixture).await;
-    let error = open_session(&client, &known).await.err().unwrap();
+    let error = open_session(&client, &known, options())
+        .await
+        .err()
+        .unwrap();
     assert!(
         matches!(&error, NetError::SessionRefused(reason) if reason == "screen recording is not allowed"),
         "{error}"
@@ -413,7 +473,8 @@ async fn capture_failure_reaches_the_client() {
 async fn unpairing_ends_the_clients_session() {
     let fixture = start_host(FakePlatform::default());
     let (client, known) = paired(&fixture).await;
-    let (session, mut frames) = open_session(&client, &known).await.unwrap();
+    let (session, incoming) = open_session(&client, &known, options()).await.unwrap();
+    let mut frames = incoming.frames;
     next_frame(&mut frames).await;
     assert!(fixture.host.unpair(client.fingerprint()).unwrap());
     let reason = tokio::time::timeout(WAIT, session.closed()).await.unwrap();
@@ -421,7 +482,10 @@ async fn unpairing_ends_the_clients_session() {
         matches!(reason, NetError::Closed(CloseCode::NotPaired)),
         "{reason}"
     );
-    let error = open_session(&client, &known).await.err().unwrap();
+    let error = open_session(&client, &known, options())
+        .await
+        .err()
+        .unwrap();
     assert!(
         matches!(error, NetError::Closed(CloseCode::NotPaired)),
         "{error}"
@@ -454,7 +518,8 @@ async fn strangers_cannot_crowd_out_a_paired_client() {
         matches!(&closed, quinn::ConnectionError::ApplicationClosed(close) if close.error_code == busy),
         "{closed}"
     );
-    let (_session, mut frames) = open_session(&client, &known).await.unwrap();
+    let (_session, incoming) = open_session(&client, &known, options()).await.unwrap();
+    let mut frames = incoming.frames;
     assert!(next_frame(&mut frames).await.keyframe);
     drop(idle);
 }
@@ -474,7 +539,8 @@ async fn names_from_the_network_are_cleaned_where_they_arrive() {
 async fn video_recovers_when_the_decoder_stays_behind_through_a_keyframe() {
     let fixture = start_host(FakePlatform::default());
     let (client, known) = paired(&fixture).await;
-    let (_session, mut frames) = open_session(&client, &known).await.unwrap();
+    let (_session, incoming) = open_session(&client, &known, options()).await.unwrap();
+    let mut frames = incoming.frames;
     next_frame(&mut frames).await;
     while frames.newer_waiting() {
         next_frame(&mut frames).await;
@@ -497,7 +563,8 @@ async fn video_recovers_when_the_decoder_stays_behind_through_a_keyframe() {
 async fn a_capture_that_stops_ends_the_session() {
     let fixture = start_host(FakePlatform::default());
     let (client, known) = paired(&fixture).await;
-    let (session, mut frames) = open_session(&client, &known).await.unwrap();
+    let (session, incoming) = open_session(&client, &known, options()).await.unwrap();
+    let mut frames = incoming.frames;
     next_frame(&mut frames).await;
     fixture.platform.sinks.lock().unwrap()[0].capture_stopped();
     let reason = tokio::time::timeout(WAIT, session.closed()).await.unwrap();
@@ -516,7 +583,8 @@ async fn a_capture_that_stops_ends_the_session() {
 async fn the_hosts_pointer_shape_reaches_the_client() {
     let fixture = start_host(FakePlatform::default());
     let (client, known) = paired(&fixture).await;
-    let (session, mut frames) = open_session(&client, &known).await.unwrap();
+    let (session, incoming) = open_session(&client, &known, options()).await.unwrap();
+    let mut frames = incoming.frames;
     next_frame(&mut frames).await;
     let mut cursor = session.cursor.clone();
     assert_eq!(
@@ -553,7 +621,8 @@ async fn the_hosts_pointer_shape_reaches_the_client() {
 async fn frames_carry_their_timing_and_the_clocks_relate() {
     let fixture = start_host(FakePlatform::default());
     let (client, known) = paired(&fixture).await;
-    let (session, mut frames) = open_session(&client, &known).await.unwrap();
+    let (session, incoming) = open_session(&client, &known, options()).await.unwrap();
+    let mut frames = incoming.frames;
     let first = next_frame(&mut frames).await;
     let second = next_frame(&mut frames).await;
     for frame in [&first, &second] {
@@ -601,7 +670,8 @@ async fn presence_follows_the_session_and_measures_the_round_trip() {
     assert_eq!(presence.machine, Some(Machine::Laptop));
     assert!(watch.round_trip().get() > Duration::ZERO);
 
-    let (session, mut frames) = open_session(&client, &known).await.unwrap();
+    let (session, incoming) = open_session(&client, &known, options()).await.unwrap();
+    let mut frames = incoming.frames;
     next_frame(&mut frames).await;
     assert_eq!(next_streaming(&mut watch).await, Streaming::You);
     assert_eq!(
@@ -649,4 +719,219 @@ async fn presence_reports_an_unanswered_address() {
     };
     let error = PresenceWatch::open(&client, &known).await.err().unwrap();
     assert!(error.is_unanswered(), "{error}");
+}
+
+/// Pushes a packet into `sink` every 5 ms, each captured 5 ms before it is pushed, until the
+/// returned flag is set.
+fn play_sound(sink: AudioSink) -> Arc<AtomicBool> {
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopped = Arc::clone(&stop);
+    std::thread::spawn(move || {
+        while !stopped.load(Ordering::Acquire) && !sink.is_closed() {
+            sink.push(EncodedAudio {
+                data: Bytes::from_static(&[1, 2, 3]),
+                captured_at: std::time::Instant::now() - Duration::from_millis(5),
+            });
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    });
+    stop
+}
+
+async fn next_sound(sound: &mut mpsc::Receiver<SoundPacket>) -> SoundPacket {
+    tokio::time::timeout(WAIT, sound.recv())
+        .await
+        .expect("sound in time")
+        .expect("sound in the session")
+}
+
+/// Whether any sound arrives within a while.
+async fn silent(sound: &mut mpsc::Receiver<SoundPacket>) -> bool {
+    tokio::time::timeout(Duration::from_millis(300), sound.recv())
+        .await
+        .is_err()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_hosts_sound_reaches_the_client_until_it_mutes() {
+    let fixture = start_host(FakePlatform::default());
+    let (client, known) = paired(&fixture).await;
+    let (session, incoming) = open_session(&client, &known, options()).await.unwrap();
+    let mut sound = incoming.sound;
+    assert!(session.audio.sound);
+    assert!(fixture.platform.requests.lock().unwrap()[0].audio.sound);
+    let sink = fixture.platform.sounds.lock().unwrap()[0].clone();
+    let stop = play_sound(sink);
+
+    let first = next_sound(&mut sound).await;
+    let mut last = first.seq;
+    for _ in 0..10 {
+        let packet = next_sound(&mut sound).await;
+        assert!(packet.seq > last, "loopback keeps packets in order");
+        assert_eq!(&packet.data[..], [1, 2, 3]);
+        last = packet.seq;
+    }
+    // Once a pong relates the clocks, each packet says when it was captured on the client's.
+    let packet = tokio::time::timeout(WAIT, async {
+        loop {
+            let packet = next_sound(&mut sound).await;
+            if packet.captured_us.is_some() {
+                return packet;
+            }
+        }
+    })
+    .await
+    .expect("related clocks in time");
+    let age = session.clock.now_us() as i64 - packet.captured_us.unwrap();
+    assert!(
+        (0..100_000).contains(&age),
+        "captured {age} µs before it arrived"
+    );
+
+    session.input.set_sound(false);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut last = packet.seq;
+    while let Ok(packet) = sound.try_recv() {
+        last = packet.seq;
+    }
+    assert!(silent(&mut sound).await, "no sound while muted");
+
+    session.input.set_sound(true);
+    let resumed = next_sound(&mut sound).await;
+    // The fake makes a packet every 5 ms, so the 300 ms of silence held dozens.
+    assert!(
+        resumed.seq > last + 20,
+        "sound made while muted is skipped, not queued: {last} then {}",
+        resumed.seq
+    );
+    stop.store(true, Ordering::Release);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_that_takes_no_sound_gets_none() {
+    let fixture = start_host(FakePlatform::default());
+    let (client, known) = paired(&fixture).await;
+    let mut options = options();
+    options.audio.sound = false;
+    let (session, incoming) = open_session(&client, &known, options).await.unwrap();
+    let mut sound = incoming.sound;
+    assert!(!session.audio.sound);
+    assert!(
+        !fixture.platform.requests.lock().unwrap()[0].audio.sound,
+        "the platform is told not to capture"
+    );
+    let sink = fixture.platform.sounds.lock().unwrap()[0].clone();
+    assert!(sink.is_closed(), "nothing would send it");
+    // Unmuting cannot start what the session never had.
+    session.input.set_sound(true);
+    assert!(
+        tokio::time::timeout(WAIT, sound.recv())
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_that_cannot_capture_sound_says_so() {
+    let platform = FakePlatform {
+        audio: HostAudio {
+            sound: false,
+            microphone: false,
+        },
+        ..FakePlatform::default()
+    };
+    let fixture = start_host(platform);
+    let (client, known) = paired(&fixture).await;
+    let (session, mut incoming) = open_session(&client, &known, options()).await.unwrap();
+    assert_eq!(session.audio, HostAudio::default());
+    assert!(session.microphone.is_none());
+    next_frame(&mut incoming.frames).await;
+    assert!(
+        tokio::time::timeout(WAIT, incoming.sound.recv())
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_microphone_reaches_a_host_that_takes_it() {
+    let fixture = start_host(FakePlatform::default());
+    let (client, known) = paired(&fixture).await;
+    let (session, _incoming) = open_session(&client, &known, options()).await.unwrap();
+    assert!(session.audio.microphone);
+    let microphone = session.microphone.clone().expect("the host takes it");
+    // Packets go once a ping relates the clocks. The first may wait on the host's start, and
+    // only a quick one bounds the offset tightly enough to check below.
+    tokio::time::timeout(WAIT, async {
+        while session.clock.round_trip_us().is_none_or(|us| us > 2_000) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the clocks related in time");
+    let captured_at = std::time::Instant::now();
+    for _ in 0..5 {
+        microphone.send(&[9; 40], captured_at);
+    }
+    let received = Arc::clone(&fixture.platform.microphone);
+    tokio::time::timeout(WAIT, async {
+        while received.lock().unwrap().len() < 5 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the microphone in time");
+    let mut seqs: Vec<u32> = received.lock().unwrap().iter().map(|p| p.seq).collect();
+    seqs.sort_unstable();
+    assert_eq!(seqs, [0, 1, 2, 3, 4]);
+    for packet in received.lock().unwrap().iter() {
+        assert_eq!(packet.data, [9; 40][..]);
+        // Both ends share this machine's clock, so the host places the capture where the client
+        // made it, within the uncertainty of relating the clocks.
+        let off = if packet.captured_at > captured_at {
+            packet.captured_at - captured_at
+        } else {
+            captured_at - packet.captured_at
+        };
+        assert!(off < Duration::from_millis(10), "off by {off:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_microphone_needs_both_sides() {
+    // A client that offers none sends none, even to a host that could take it.
+    let fixture = start_host(FakePlatform::default());
+    let (client, known) = paired(&fixture).await;
+    let mut without = options();
+    without.audio.microphone = false;
+    let (session, _incoming) = open_session(&client, &known, without).await.unwrap();
+    assert!(!session.audio.microphone);
+    assert!(session.microphone.is_none());
+    assert!(
+        !fixture.platform.requests.lock().unwrap()[0]
+            .audio
+            .microphone
+    );
+
+    // A host with nowhere to play it takes none.
+    let platform = FakePlatform {
+        audio: HostAudio {
+            sound: true,
+            microphone: false,
+        },
+        ..FakePlatform::default()
+    };
+    let fixture = start_host(platform);
+    let (client, known) = paired(&fixture).await;
+    let (session, _incoming) = open_session(&client, &known, options()).await.unwrap();
+    assert_eq!(
+        session.audio,
+        HostAudio {
+            sound: true,
+            microphone: false
+        }
+    );
+    assert!(session.microphone.is_none());
 }

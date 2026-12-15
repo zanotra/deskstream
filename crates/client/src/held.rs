@@ -7,6 +7,7 @@ use macstream_proto::input::MouseButton;
 use macstream_proto::keys::{Modifier, modifier};
 
 const ENTER: u16 = 0x28;
+const M: u16 = 0x10;
 const Q: u16 = 0x14;
 const S: u16 = 0x16;
 
@@ -19,32 +20,62 @@ pub enum Shortcut {
     Disconnect,
     /// Ctrl+Alt+Shift+S.
     ToggleStats,
+    /// Ctrl+Alt+Shift+M.
+    ToggleMute,
+}
+
+/// What a key event is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyUse {
+    /// The Mac's: send it.
+    Mac,
+    /// One of the client's shortcuts, just pressed.
+    Shortcut(Shortcut),
+    /// A shortcut's key repeating or let go, which is the client's too.
+    Ignore,
 }
 
 #[derive(Debug, Default)]
 pub struct Held {
     keys: BTreeSet<u16>,
+    /// Keys down that pressed a shortcut. Windows repeats a held key, which must not toggle
+    /// the shortcut again.
+    shortcut_keys: BTreeSet<u16>,
     buttons: HashSet<MouseButton>,
 }
 
 impl Held {
-    /// Records a key event and says whether it is one of the client's own shortcuts, which is
-    /// then not recorded or sent.
-    pub fn key(&mut self, usage: u16, down: bool) -> Option<Shortcut> {
-        if down {
-            let held = |wanted| self.keys.iter().any(|&key| modifier(key) == Some(wanted));
-            let chord = held(Modifier::Control) && held(Modifier::Option) && held(Modifier::Shift);
-            match usage {
-                ENTER if chord => return Some(Shortcut::ToggleFullscreen),
-                Q if chord => return Some(Shortcut::Disconnect),
-                S if chord => return Some(Shortcut::ToggleStats),
-                _ => {}
+    /// Records a key event and says whether it goes to the Mac or belongs to one of the
+    /// client's own shortcuts, which is then not recorded or sent.
+    pub fn key(&mut self, usage: u16, down: bool) -> KeyUse {
+        if !down {
+            if self.shortcut_keys.remove(&usage) {
+                return KeyUse::Ignore;
             }
-            self.keys.insert(usage);
-        } else {
             self.keys.remove(&usage);
+            return KeyUse::Mac;
         }
-        None
+        if self.shortcut_keys.contains(&usage) {
+            return KeyUse::Ignore;
+        }
+        // A repeat of a key the Mac already has stays the Mac's, or its release would be lost.
+        if self.keys.contains(&usage) {
+            return KeyUse::Mac;
+        }
+        let held = |wanted| self.keys.iter().any(|&key| modifier(key) == Some(wanted));
+        let chord = held(Modifier::Control) && held(Modifier::Option) && held(Modifier::Shift);
+        let shortcut = match usage {
+            ENTER if chord => Shortcut::ToggleFullscreen,
+            Q if chord => Shortcut::Disconnect,
+            S if chord => Shortcut::ToggleStats,
+            M if chord => Shortcut::ToggleMute,
+            _ => {
+                self.keys.insert(usage);
+                return KeyUse::Mac;
+            }
+        };
+        self.shortcut_keys.insert(usage);
+        KeyUse::Shortcut(shortcut)
     }
 
     /// Records a button event and says whether any button is still down, which decides mouse
@@ -61,6 +92,7 @@ impl Held {
     /// Forgets everything held, after the Mac was told to release it.
     pub fn clear(&mut self) {
         self.keys.clear();
+        self.shortcut_keys.clear();
         self.buttons.clear();
     }
 }
@@ -78,16 +110,49 @@ mod tests {
         held.key(ALT_LEFT, true);
         assert_eq!(
             held.key(ENTER, true),
-            None,
+            KeyUse::Mac,
             "Ctrl+Alt+Enter goes to the Mac"
         );
         held.key(ENTER, false);
         held.key(SHIFT_RIGHT, true);
-        assert_eq!(held.key(ENTER, true), Some(Shortcut::ToggleFullscreen));
-        assert_eq!(held.key(Q, true), Some(Shortcut::Disconnect));
-        assert_eq!(held.key(S, true), Some(Shortcut::ToggleStats));
+        assert_eq!(
+            held.key(ENTER, true),
+            KeyUse::Shortcut(Shortcut::ToggleFullscreen)
+        );
+        assert_eq!(held.key(Q, true), KeyUse::Shortcut(Shortcut::Disconnect));
+        assert_eq!(held.key(S, true), KeyUse::Shortcut(Shortcut::ToggleStats));
+        assert_eq!(held.key(M, true), KeyUse::Shortcut(Shortcut::ToggleMute));
         held.key(ALT_LEFT, false);
-        assert_eq!(held.key(Q, true), None);
+        held.key(Q, false);
+        assert_eq!(held.key(Q, true), KeyUse::Mac);
+    }
+
+    #[test]
+    fn a_held_shortcut_acts_once() {
+        let mut held = Held::default();
+        for key in [CONTROL_LEFT, ALT_LEFT, SHIFT_LEFT] {
+            held.key(key, true);
+        }
+        assert_eq!(held.key(M, true), KeyUse::Shortcut(Shortcut::ToggleMute));
+        assert_eq!(held.key(M, true), KeyUse::Ignore, "a repeat");
+        assert_eq!(
+            held.key(M, false),
+            KeyUse::Ignore,
+            "the Mac never saw it pressed"
+        );
+        assert_eq!(held.key(M, true), KeyUse::Shortcut(Shortcut::ToggleMute));
+
+        let mut held = Held::default();
+        held.key(M, true);
+        for key in [CONTROL_LEFT, ALT_LEFT, SHIFT_LEFT] {
+            held.key(key, true);
+        }
+        assert_eq!(
+            held.key(M, true),
+            KeyUse::Mac,
+            "a repeat of a key the Mac has"
+        );
+        assert_eq!(held.key(M, false), KeyUse::Mac);
     }
 
     #[test]
@@ -106,6 +171,6 @@ mod tests {
         held.key(ALT_LEFT, true);
         held.key(SHIFT_LEFT, true);
         held.clear();
-        assert_eq!(held.key(ENTER, true), None);
+        assert_eq!(held.key(ENTER, true), KeyUse::Mac);
     }
 }

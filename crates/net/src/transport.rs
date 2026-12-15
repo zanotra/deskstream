@@ -22,10 +22,15 @@ fn common_config() -> quinn::TransportConfig {
     config.keep_alive_interval(Some(Duration::from_secs(1)));
     // Milliseconds.
     config.max_idle_timeout(Some(quinn::VarInt::from_u32(8_000).into()));
+    // Datagrams carry pointer moves and sound, both worthless once late. When congestion holds
+    // them back, quinn drops the oldest past this much, about 100 ms of sound, instead of
+    // queueing the default megabyte.
+    config.datagram_send_buffer_size(16 << 10);
     config
 }
 
-/// What the host lets a client send: one control stream and pointer datagrams. Small windows, so a
+/// What the host lets a client send: one control stream, and datagrams with pointer moves and the
+/// microphone. Small windows, so a
 /// stranger that has not proven anything yet cannot make the host buffer much.
 fn host_transport() -> quinn::TransportConfig {
     let mut config = common_config();
@@ -40,15 +45,16 @@ fn host_transport() -> quinn::TransportConfig {
 }
 
 /// What the client lets the host send: video, one stream per frame, and a keyframe can be
-/// several megabytes.
+/// several megabytes, and sound as datagrams.
 fn client_transport() -> quinn::TransportConfig {
     let mut config = common_config();
     config.max_concurrent_bidi_streams(quinn::VarInt::from_u32(0));
     config.max_concurrent_uni_streams(quinn::VarInt::from_u32(256));
     config.stream_receive_window(quinn::VarInt::from_u32(16 << 20));
     config.receive_window(quinn::VarInt::from_u32(64 << 20));
-    // The host sends no datagrams, but quinn refuses to send any with this disabled.
-    config.datagram_receive_buffer_size(Some(4 << 10));
+    // Sound arrives about every 10 ms and the player takes it at once; this covers a stall of
+    // the network task.
+    config.datagram_receive_buffer_size(Some(64 << 10));
     config
 }
 

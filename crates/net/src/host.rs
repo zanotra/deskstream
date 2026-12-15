@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use macstream_proto::audio::{AudioPacket, ClientAudio, HostAudio, MAX_PACKET_BYTES};
 use macstream_proto::control::{
     ClientHello, ClientMessage, ClientOpening, Codec, CursorImage, Datagram, HostHello,
     HostMessage, Machine, PairRefusal, Presence, StreamInfo, Streaming,
@@ -18,6 +19,7 @@ use tokio::runtime::Handle;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tracing::{debug, info, warn};
 
+use crate::audio::{AudioSink, EncodedAudio, MicrophonePacket, send_audio};
 use crate::cursor::CursorSink;
 use crate::error::{NetError, Result};
 use crate::frames::{EncodedFrame, FrameSink, HOST_QUEUE};
@@ -51,6 +53,7 @@ pub struct StreamRequest {
     pub max_width: u32,
     pub max_height: u32,
     pub max_fps: u32,
+    pub audio: ClientAudio,
 }
 
 /// One client's session on the host machine: capture and encoding running, and input applied to
@@ -59,7 +62,16 @@ pub struct StreamRequest {
 pub trait PlatformSession: Send + Sync + 'static {
     fn info(&self) -> StreamInfo;
 
+    /// What the session does with sound. It may only claim what the request asked for; the
+    /// host holds it to that either way.
+    fn audio(&self) -> HostAudio;
+
     fn input(&self, event: InputEvent);
+
+    /// One packet of the client's microphone, in the order it arrived, which may not be the
+    /// order it was sent in. Only called when [`PlatformSession::audio`] takes the microphone.
+    /// Called on the network's thread, so it must not block.
+    fn microphone(&self, packet: MicrophonePacket);
 }
 
 /// Capture, encoding and input injection on the host machine.
@@ -73,11 +85,15 @@ pub trait HostPlatform: Send + Sync + 'static {
     ///
     /// A platform that can leave the pointer out of the video reports its shape to `cursor`, and
     /// the client draws it locally. One that cannot draws it into the video and never reports.
+    ///
+    /// When the client asked for sound and the platform can capture it, it encodes the sound
+    /// into `sound`.
     fn start_session(
         &self,
         request: &StreamRequest,
         sink: FrameSink,
         cursor: CursorSink,
+        sound: AudioSink,
     ) -> Result<Box<dyn PlatformSession>, String>;
 }
 
@@ -561,16 +577,20 @@ impl Inner {
 
         let (sink, frames) = FrameSink::new(HOST_QUEUE);
         let (cursor, cursor_updates) = CursorSink::new();
+        let (sound, sound_packets) = AudioSink::new();
         let request = StreamRequest {
             decoders: hello.decoders,
             max_width: hello.max_width,
             max_height: hello.max_height,
             max_fps: hello.max_fps,
+            audio: hello.audio,
         };
         let inner = Arc::clone(&self);
         let starting = sink.clone();
         let started = tokio::task::spawn_blocking(move || {
-            inner.platform.start_session(&request, starting, cursor)
+            inner
+                .platform
+                .start_session(&request, starting, cursor, sound)
         })
         .await;
         let platform: Arc<dyn PlatformSession> = match started {
@@ -583,16 +603,21 @@ impl Inner {
         };
         registration.platform = Some(Arc::clone(&platform));
         let info = platform.info();
+        let audio = platform.audio().within(hello.audio);
+        // Without sound the packets are dropped before the client hears, which closes the
+        // platform's sink.
+        let sound_packets = audio.sound.then_some(sound_packets);
         framing::send(
             &mut send,
             &HostHello::Accepted {
                 protocol: PROTOCOL_VERSION,
                 host_name: self.name.clone(),
                 stream: info,
+                audio,
             },
         )
         .await?;
-        info!(client = %client.name, codec = info.codec.name(), width = info.width, height = info.height, fps = info.fps, "session started");
+        info!(client = %client.name, codec = info.codec.name(), width = info.width, height = info.height, fps = info.fps, sound = audio.sound, microphone = audio.microphone, "session started");
         self.status.send_modify(|status| {
             status.session = Some(SessionClient {
                 name: client.name.clone(),
@@ -612,13 +637,25 @@ impl Inner {
         ));
         let control_out = tokio::spawn(write_control(send, cursor_updates, pongs_rx));
         let order = Arc::new(PointerOrder::default());
-        let pointer = tokio::spawn(read_datagrams(
+        let datagrams = tokio::spawn(read_datagrams(
             connection.clone(),
             Arc::clone(&platform),
             Arc::clone(&order),
+            audio.microphone.then_some(epoch),
         ));
+        let (sound_on, sound_on_rx) = watch::channel(audio.sound);
+        let sound = sound_packets.map(|packets| {
+            tokio::spawn(send_sound(connection.clone(), packets, sound_on_rx, epoch))
+        });
+        let control = Control {
+            platform: &*platform,
+            sink: &sink,
+            order: &order,
+            pongs: Pongs { tx: pongs, epoch },
+            sound_on,
+        };
         let (result, code) = tokio::select! {
-            result = read_control(&mut recv, &*platform, &sink, &order, Pongs { tx: pongs, epoch }) => (result, CloseCode::Normal),
+            result = read_control(&mut recv, control) => (result, CloseCode::Normal),
             () = sink.stopped() => {
                 warn!(client = %client.name, "the capture stopped");
                 let code = CloseCode::CaptureStopped;
@@ -628,10 +665,13 @@ impl Inner {
 
         video.abort();
         control_out.abort();
-        pointer.abort();
+        datagrams.abort();
+        if let Some(sound) = sound {
+            sound.abort();
+        }
         // The aborted tasks hold the platform session; once they are gone the registration holds
         // the last reference, so the capture stops on its blocking thread.
-        let _ = pointer.await;
+        let _ = datagrams.await;
         drop(platform);
         drop(registration);
         close(&connection, code);
@@ -760,6 +800,29 @@ async fn send_video(
     Ok(())
 }
 
+/// Sends the platform's sound while the client has it on. Packets made while it is off are
+/// dropped, so turning it back on resumes with current sound.
+async fn send_sound(
+    connection: quinn::Connection,
+    mut packets: mpsc::Receiver<(u32, EncodedAudio)>,
+    on: watch::Receiver<bool>,
+    epoch: std::time::Instant,
+) {
+    while let Some((seq, packet)) = packets.recv().await {
+        if !*on.borrow() {
+            continue;
+        }
+        let packet = AudioPacket {
+            seq,
+            captured_us: micros(packet.captured_at.saturating_duration_since(epoch)),
+            data: packet.data.to_vec(),
+        };
+        if !send_audio(&connection, packet) {
+            return;
+        }
+    }
+}
+
 /// The newest pointer move the host knows the client sent, from a datagram or from the fence a
 /// control-stream event carries. Moves arrive out of order, and none older than this applies.
 #[derive(Default)]
@@ -840,28 +903,47 @@ async fn write_control(
     }
 }
 
+/// Pointer moves, and microphone packets when the session takes them, which carry times on the
+/// session's clock from `microphone`. Anything else, or a microphone the host did not accept, is
+/// ignored: a datagram can be lost anyway, so dropping one is never a protocol error.
 async fn read_datagrams(
     connection: quinn::Connection,
     platform: Arc<dyn PlatformSession>,
     order: Arc<PointerOrder>,
+    microphone: Option<std::time::Instant>,
 ) {
     while let Ok(bytes) = connection.read_datagram().await {
-        let Ok(Datagram::PointerMove { seq, x, y }) =
-            macstream_proto::control::decode_datagram(&bytes)
-        else {
-            continue;
-        };
-        order.apply_move(seq, || platform.input(InputEvent::PointerMove { x, y }));
+        match macstream_proto::control::decode_datagram(&bytes) {
+            Ok(Datagram::PointerMove { seq, x, y }) => {
+                order.apply_move(seq, || platform.input(InputEvent::PointerMove { x, y }));
+            }
+            Ok(Datagram::Audio(packet)) if packet.data.len() <= MAX_PACKET_BYTES => {
+                if let Some(epoch) = microphone {
+                    platform.microphone(MicrophonePacket::new(packet, epoch));
+                }
+            }
+            Ok(Datagram::Audio(_)) | Err(_) => {}
+        }
     }
 }
 
-async fn read_control(
-    recv: &mut quinn::RecvStream,
-    platform: &dyn PlatformSession,
-    sink: &FrameSink,
-    order: &PointerOrder,
+/// What the control stream from the client acts on.
+struct Control<'a> {
+    platform: &'a dyn PlatformSession,
+    sink: &'a FrameSink,
+    order: &'a PointerOrder,
     pongs: Pongs,
-) -> Result<()> {
+    sound_on: watch::Sender<bool>,
+}
+
+async fn read_control(recv: &mut quinn::RecvStream, control: Control<'_>) -> Result<()> {
+    let Control {
+        platform,
+        sink,
+        order,
+        pongs,
+        sound_on,
+    } = control;
     let mut last_keyframe: Option<tokio::time::Instant> = None;
     let deferred = Arc::new(AtomicBool::new(false));
     while let Some(message) = framing::recv::<ClientMessage>(recv).await? {
@@ -873,6 +955,10 @@ async fn read_control(
                 let host_us = micros(pongs.epoch.elapsed());
                 // A pong that cannot queue is one sample fewer; the next ping replaces it.
                 let _ = pongs.tx.try_send(HostMessage::Pong { client_us, host_us });
+            }
+            ClientMessage::Sound { on } => {
+                // Without sound in the session nothing watches this.
+                sound_on.send_replace(on);
             }
             ClientMessage::RequestKeyframe => {
                 let now = tokio::time::Instant::now();

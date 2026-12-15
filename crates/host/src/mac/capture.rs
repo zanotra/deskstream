@@ -1,9 +1,9 @@
 //! Display capture with ScreenCaptureKit, feeding each complete frame straight to the encoder on
-//! the capture's own queue.
+//! the capture's own queue, and the Mac's sound to its encoder on a queue of its own.
 
 use std::ptr;
-use std::sync::Arc;
 use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use block2::RcBlock;
@@ -24,6 +24,7 @@ use tracing::{info, warn};
 
 use super::cf::{SendBox, sample_attachment};
 use super::encoder::Encoder;
+use super::sound::SoundEncoder;
 
 /// NV12 with video-range luma, the format VideoToolbox encodes without converting.
 const PIXEL_FORMAT_420V: u32 = u32::from_be_bytes(*b"420v");
@@ -33,6 +34,8 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(2);
 pub struct OutputIvars {
     encoder: Arc<Encoder>,
     sink: FrameSink,
+    /// Only its own serial queue calls it; the mutex makes that visible to the type system.
+    sound: Option<Mutex<SoundEncoder>>,
 }
 
 define_class!(
@@ -52,6 +55,15 @@ define_class!(
             sample: &CMSampleBuffer,
             kind: SCStreamOutputType,
         ) {
+            if kind == SCStreamOutputType::Audio {
+                if let Some(sound) = &self.ivars().sound {
+                    sound
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .encode(sample);
+                }
+                return;
+            }
             if kind != SCStreamOutputType::Screen || !frame_complete(sample) {
                 return;
             }
@@ -76,8 +88,12 @@ define_class!(
 );
 
 impl CaptureOutput {
-    fn new(encoder: Arc<Encoder>, sink: FrameSink) -> Retained<Self> {
-        let this = Self::alloc().set_ivars(OutputIvars { encoder, sink });
+    fn new(encoder: Arc<Encoder>, sink: FrameSink, sound: Option<SoundEncoder>) -> Retained<Self> {
+        let this = Self::alloc().set_ivars(OutputIvars {
+            encoder,
+            sink,
+            sound: sound.map(Mutex::new),
+        });
         // SAFETY: plain NSObject initialisation.
         unsafe { msg_send![super(this), init] }
     }
@@ -98,6 +114,14 @@ pub struct Capture {
     stream: Retained<SCStream>,
     _output: Retained<CaptureOutput>,
     _queue: DispatchRetained<DispatchQueue>,
+    /// Present while the Mac's sound is captured.
+    sound_queue: Option<DispatchRetained<DispatchQueue>>,
+}
+
+impl Capture {
+    pub fn captures_sound(&self) -> bool {
+        self.sound_queue.is_some()
+    }
 }
 
 // SAFETY: SCStream may be stopped from any thread; the guard only stops and releases it.
@@ -152,6 +176,8 @@ pub struct Format {
     pub fps: u32,
     /// Draw the pointer into the video, for when the client cannot draw it itself.
     pub shows_cursor: bool,
+    /// Where the Mac's sound goes, when the client takes it.
+    pub sound: Option<SoundEncoder>,
 }
 
 /// Starts capturing `display` into `encoder`, telling `sink` if the capture stops on its own.
@@ -166,7 +192,9 @@ pub fn start(
         height,
         fps,
         shows_cursor,
+        sound,
     } = format;
+    let captures_sound = sound.is_some();
     let content =
         shareable_content().map_err(|error| format!("could not list the displays: {error}"))?;
     // SAFETY: plain property access on the returned content.
@@ -190,9 +218,15 @@ pub fn start(
         // Few buffers: a frame waiting in a queue is latency.
         config.setQueueDepth(3);
         config.setShowsCursor(shows_cursor);
-        config.setCapturesAudio(false);
+        config.setCapturesAudio(captures_sound);
+        if captures_sound {
+            config.setSampleRate(macstream_audio::SAMPLE_RATE as isize);
+            config.setChannelCount(macstream_audio::SOUND_CHANNELS as isize);
+            // The host makes no sound of its own, but the client's microphone may play here.
+            config.setExcludesCurrentProcessAudio(true);
+        }
 
-        let output = CaptureOutput::new(encoder, sink);
+        let output = CaptureOutput::new(encoder, sink, sound);
         // `Capture` keeps `output` alive for as long as the stream can call it.
         let stream = SCStream::initWithFilter_configuration_delegate(
             SCStream::alloc(),
@@ -213,16 +247,43 @@ pub fn start(
                     error.localizedDescription()
                 )
             })?;
+        // Sound has its own queue, so it never waits behind a frame being encoded. Without it
+        // the session goes on with the screen alone.
+        let sound_queue = if captures_sound {
+            let queue =
+                DispatchQueue::new("com.zanotra.macstream.sound", DispatchQueueAttr::SERIAL);
+            match stream.addStreamOutput_type_sampleHandlerQueue_error(
+                ProtocolObject::from_ref(&*output),
+                SCStreamOutputType::Audio,
+                Some(&queue),
+            ) {
+                Ok(()) => Some(queue),
+                Err(error) => {
+                    warn!(
+                        error = %error.localizedDescription(),
+                        "streaming without sound: could not attach to the Mac's sound"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
         wait_for(
             |block| stream.startCaptureWithCompletionHandler(Some(block)),
             START_TIMEOUT,
         )
         .map_err(|error| format!("could not start capturing the display: {error}"))?;
-        info!(width, height, fps, shows_cursor, "capture started");
+        let captures_sound = sound_queue.is_some();
+        info!(
+            width,
+            height, fps, shows_cursor, captures_sound, "capture started"
+        );
         Ok(Capture {
             stream,
             _output: output,
             _queue: queue,
+            sound_queue,
         })
     }
 }

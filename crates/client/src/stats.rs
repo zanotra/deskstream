@@ -1,11 +1,12 @@
-//! Where each frame's time goes, from capture on the Mac to the picture on the PC's screen, for
-//! the stats overlay and the summary a session ends with.
+//! Where each frame's time goes, from capture on the Mac to the picture on the PC's screen, and
+//! how the Mac's sound plays, for the stats overlay and the summary a session ends with.
 
 use std::collections::VecDeque;
 use std::fmt;
 use std::time::Instant;
 
 use hdrhistogram::Histogram;
+use macstream_audio::PlayoutStats;
 use macstream_net::FrameTiming;
 use serde::Serialize;
 
@@ -269,15 +270,26 @@ impl Stats {
         }
     }
 
-    /// The overlay's text: rates and the median of each stage over the last second.
-    pub fn overlay(&self, now_us: u64, round_trip_us: Option<u64>) -> String {
-        let within = |at_us: u64| at_us + RECENT_US >= now_us;
-        let recent: Vec<&Stages> = self
-            .recent
+    /// The median time from the Mac's screen to the PC's over the last second, which sound
+    /// waits for so it plays with the picture. The display's own delay counts once DXGI reports
+    /// it; before then, or on a display that never does, the time to presenting is the nearest.
+    pub fn recent_total_us(&self, now_us: u64) -> Option<u64> {
+        let recent = self.recent_stages(now_us);
+        median(&recent, Stage::Glass as usize).or_else(|| median(&recent, Stage::Total as usize))
+    }
+
+    fn recent_stages(&self, now_us: u64) -> Vec<&Stages> {
+        self.recent
             .iter()
-            .filter(|(at_us, _)| within(*at_us))
+            .filter(|(at_us, _)| at_us + RECENT_US >= now_us)
             .map(|(_, stages)| stages)
-            .collect();
+            .collect()
+    }
+
+    /// The overlay's text: rates and the median of each stage over the last second, then sound.
+    pub fn overlay(&self, now_us: u64, round_trip_us: Option<u64>, sound: SoundState) -> String {
+        let within = |at_us: u64| at_us + RECENT_US >= now_us;
+        let recent = self.recent_stages(now_us);
         // Bytes received in the last second, idle time included: everything after the last
         // arrival before it, or after the session started.
         let received = self.recent_arrivals.back().map_or(0, |(_, bytes)| *bytes);
@@ -295,18 +307,30 @@ impl Stats {
             round_trip_us.map_or("-".to_owned(), |us| format!("{:.1} ms", ms(us)))
         );
         for (index, stage) in Stage::ALL.iter().enumerate() {
-            let mut values: Vec<u64> = recent.iter().filter_map(|stages| stages[index]).collect();
-            values.sort_unstable();
-            let median = values
-                .get(values.len() / 2)
-                .map_or("-".to_owned(), |&us| format!("{:5.1} ms", ms(us)));
+            let median =
+                median(&recent, index).map_or("-".to_owned(), |us| format!("{:5.1} ms", ms(us)));
             text.push_str(&format!("{:<15}{median}\n", stage.name()));
         }
         text.push_str(&format!(
-            "dropped  Mac {}  PC {}",
+            "dropped  Mac {}  PC {}\n",
             self.host_dropped,
             self.dropped_by_client()
         ));
+        text.push_str(&match sound {
+            SoundState::Off => "sound off".to_owned(),
+            SoundState::Muted => "sound muted".to_owned(),
+            SoundState::NoDevice => "sound waiting for an output device".to_owned(),
+            SoundState::Playing(stats) => format!(
+                "{:<15}{}  queued {:.1} ms  lost {}  ran dry {}",
+                "sound",
+                stats
+                    .latency_us
+                    .map_or("-".to_owned(), |us| format!("{:5.1} ms", ms(us))),
+                stats.queued_us as f64 / 1000.0,
+                stats.concealed,
+                stats.underruns
+            ),
+        });
         text
     }
 
@@ -332,15 +356,9 @@ impl Stats {
             stages: Stage::ALL
                 .iter()
                 .zip(&self.histograms)
-                .map(|(stage, histogram)| StageSummary {
-                    stage: stage.name(),
-                    samples: histogram.len(),
-                    p50_ms: ms(histogram.value_at_quantile(0.5)),
-                    p95_ms: ms(histogram.value_at_quantile(0.95)),
-                    p99_ms: ms(histogram.value_at_quantile(0.99)),
-                    max_ms: ms(histogram.max()),
-                })
+                .map(|(stage, histogram)| StageSummary::new(stage.name(), histogram))
                 .collect(),
+            sound: None,
         }
     }
 
@@ -348,6 +366,22 @@ impl Stats {
     fn dropped_by_client(&self) -> u64 {
         self.skipped + self.not_shown
     }
+}
+
+fn median(stages: &[&Stages], index: usize) -> Option<u64> {
+    let mut values: Vec<u64> = stages.iter().filter_map(|stages| stages[index]).collect();
+    values.sort_unstable();
+    values.get(values.len() / 2).copied()
+}
+
+/// What the session's sound is doing, for the overlay.
+#[derive(Clone, Copy, Debug)]
+pub enum SoundState {
+    /// The session has no sound: it is turned off on this PC, or the Mac sends none.
+    Off,
+    Muted,
+    NoDevice,
+    Playing(PlayoutStats),
 }
 
 /// Drops entries older than a second before `now_us`; they arrive in order.
@@ -384,6 +418,8 @@ pub struct Summary {
     pub startup: Startup,
     pub display_hz: Option<f64>,
     pub stages: Vec<StageSummary>,
+    /// None when the session had no sound.
+    pub sound: Option<SoundSummary>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -394,6 +430,66 @@ pub struct StageSummary {
     pub p95_ms: f64,
     pub p99_ms: f64,
     pub max_ms: f64,
+}
+
+impl StageSummary {
+    fn new(stage: &'static str, histogram: &Histogram<u64>) -> Self {
+        Self {
+            stage,
+            samples: histogram.len(),
+            p50_ms: ms(histogram.value_at_quantile(0.5)),
+            p95_ms: ms(histogram.value_at_quantile(0.95)),
+            p99_ms: ms(histogram.value_at_quantile(0.99)),
+            max_ms: ms(histogram.max()),
+        }
+    }
+
+    fn row(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.samples == 0 {
+            return writeln!(f, "{:<15}{:>9}", self.stage, "-");
+        }
+        writeln!(
+            f,
+            "{:<15}{:>9.2}{:>9.2}{:>9.2}{:>9.2}",
+            self.stage, self.p50_ms, self.p95_ms, self.p99_ms, self.max_ms
+        )
+    }
+}
+
+/// How the Mac's sound played over a session.
+#[derive(Clone, Debug, Serialize)]
+pub struct SoundSummary {
+    pub received: u64,
+    /// Packets lost or too late, made up by the decoder.
+    pub concealed: u64,
+    pub late: u64,
+    /// Times the device ran dry and sound was made up until packets came.
+    pub underruns: u64,
+    /// Packets dropped to catch up after the network held them back.
+    pub dropped: u64,
+    /// From capture on the Mac to the PC's speaker.
+    pub latency: StageSummary,
+    /// From the device taking sound to the speaker playing it, as WASAPI last said; part of
+    /// the latency.
+    pub device_delay_ms: Option<f64>,
+}
+
+impl SoundSummary {
+    pub fn new(
+        stats: &PlayoutStats,
+        latency: &Histogram<u64>,
+        device_delay_us: Option<u64>,
+    ) -> Self {
+        Self {
+            received: stats.received,
+            concealed: stats.concealed,
+            late: stats.late,
+            underruns: stats.underruns,
+            dropped: stats.dropped,
+            latency: StageSummary::new("sound", latency),
+            device_delay_ms: device_delay_us.map(ms),
+        }
+    }
 }
 
 impl fmt::Display for Summary {
@@ -438,15 +534,21 @@ impl fmt::Display for Summary {
             "ms", "median", "p95", "p99", "max"
         )?;
         for stage in &self.stages {
-            if stage.samples == 0 {
-                writeln!(f, "{:<15}{:>9}", stage.stage, "-")?;
-                continue;
-            }
+            stage.row(f)?;
+        }
+        if let Some(sound) = &self.sound {
+            sound.latency.row(f)?;
             writeln!(
                 f,
-                "{:<15}{:>9.2}{:>9.2}{:>9.2}{:>9.2}",
-                stage.stage, stage.p50_ms, stage.p95_ms, stage.p99_ms, stage.max_ms
+                "sound: {} packets, {} made up, {} late, {} times the speaker ran dry, {} dropped to catch up",
+                sound.received, sound.concealed, sound.late, sound.underruns, sound.dropped
             )?;
+            if let Some(delay) = sound.device_delay_ms {
+                writeln!(
+                    f,
+                    "the speaker plays sound {delay:.1} ms after the device takes it"
+                )?;
+            }
         }
         Ok(())
     }
@@ -573,7 +675,7 @@ mod tests {
         assert_eq!((display.stage, display.samples), ("display", 1));
         assert!((display.p50_ms - 0.9).abs() < 0.005, "{display:?}");
         assert!((glass.p50_ms - 11.5).abs() < 0.05, "{glass:?}");
-        let text = stats.overlay(frame.presented_us, None);
+        let text = stats.overlay(frame.presented_us, None, SoundState::Off);
         assert!(text.contains("display          0.9 ms"), "{text}");
     }
 
@@ -597,27 +699,28 @@ mod tests {
         stats.arrived(1, false, &timing, 2_020_000, 100_000);
         assert!(
             stats
-                .overlay(2_500_000, None)
+                .overlay(2_500_000, None, SoundState::Off)
                 .starts_with("0 fps  0.8 Mb/s")
         );
         assert!(
             stats
-                .overlay(3_500_000, None)
+                .overlay(3_500_000, None, SoundState::Off)
                 .starts_with("0 fps  0.0 Mb/s")
         );
         stats.arrived(2, false, &timing, 3_600_000, 150_000);
         assert!(
             stats
-                .overlay(3_700_000, None)
+                .overlay(3_700_000, None, SoundState::Off)
                 .starts_with("0 fps  0.4 Mb/s"),
             "{}",
-            stats.overlay(3_700_000, None)
+            stats.overlay(3_700_000, None, SoundState::Off)
         );
     }
 
     #[test]
     fn the_overlay_reads_the_last_second() {
         let mut stats = Stats::new(Startup::new(Instant::now()));
+        let mut frames = Vec::new();
         for number in 0..120 {
             let (number, frame) = shown(number, Some(0));
             stats.arrived(
@@ -628,13 +731,61 @@ mod tests {
                 (number + 1) * 50_000,
             );
             stats.shown(&frame);
+            frames.push(frame);
         }
         let now = 119 * 16_667 + 3_400;
-        let text = stats.overlay(now, Some(600));
+        let text = stats.overlay(now, Some(600), SoundState::Muted);
         assert!(
             text.starts_with("60 fps  24.0 Mb/s  round trip 0.6 ms"),
             "{text}"
         );
         assert!(text.contains("total           10.6 ms"), "{text}");
+        assert!(text.ends_with("\nsound muted"), "{text}");
+        assert_eq!(stats.recent_total_us(now), Some(10_600));
+        assert_eq!(stats.recent_total_us(now + 2 * RECENT_US), None);
+        // Once the display reports, sound waits for the screen rather than for presenting.
+        for frame in &frames {
+            stats.displayed(frame, frame.presented_us + 5_000);
+        }
+        assert_eq!(stats.recent_total_us(now), Some(15_600));
+
+        let playing = PlayoutStats {
+            latency_us: Some(31_250),
+            queued_us: 3_400,
+            concealed: 2,
+            underruns: 1,
+            ..PlayoutStats::default()
+        };
+        let text = stats.overlay(now, Some(600), SoundState::Playing(playing));
+        assert!(
+            text.ends_with("\nsound           31.2 ms  queued 3.4 ms  lost 2  ran dry 1"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn the_summary_reports_sound_when_there_was_some() {
+        let mut latency = Histogram::new_with_bounds(1, LONGEST_US, 3).unwrap();
+        for us in [30_000, 32_000, 34_000] {
+            latency.record(us).unwrap();
+        }
+        let played = PlayoutStats {
+            received: 3,
+            late: 1,
+            ..PlayoutStats::default()
+        };
+        let mut summary = Stats::new(Startup::new(Instant::now())).summary(1_000_000, 0, None);
+        assert!(!summary.to_string().contains("sound"));
+        summary.sound = Some(SoundSummary::new(&played, &latency, Some(9_500)));
+        let text = summary.to_string();
+        assert!(text.contains("\nsound              32.02"), "{text}");
+        assert!(
+            text.contains("sound: 3 packets, 0 made up, 1 late"),
+            "{text}"
+        );
+        assert!(
+            text.ends_with("the speaker plays sound 9.5 ms after the device takes it\n"),
+            "{text}"
+        );
     }
 }
