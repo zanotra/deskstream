@@ -233,6 +233,20 @@ Either side can say it has no audio at all.
   client holds the sound back to the median time a frame takes from the Mac's screen to the PC's,
   up to 150 ms later than the sound alone needs. Sound is never delayed past the picture. After a
   mute or a new device, sound starts again already that far behind.
+- WASAPI: the client opens each default device in shared mode, in the engine's own format, at
+  the shortest period that device's engine offers (IAudioClient3, through the `wasapi` crate). On
+  devices that support it, that is 2 to 3 ms instead of the default 10 ms. While the stream runs,
+  the device's engine uses that period for every app. Output keeps two periods queued there
+  rather than the whole buffer. A device that offers no shorter period, or no IAudioClient3,
+  opens at its default period and keeps its whole buffer full, as other apps do. Before any
+  sound plays, a device's first open at the shortest period moves silence for 200 ms and opens
+  at the default period instead if that went more than 5% off its rate: SteelSeries Sonar's
+  virtual devices take a seventh to a fifth more than their rate there, which ran the playout
+  dry many times a second, while keeping their rate at the default period. The client keeps
+  each device's verdict in `periods.json` and probes it again after 30 days, so a driver update
+  is noticed. When the default output has no verdict, its probe starts when the client begins
+  connecting, alongside the handshake and the GPU's setup, and a stream that opens before it
+  finishes waits for it. Each stream runs on a thread of its own in MMCSS's "Pro Audio" class.
 - The device: when Windows switches the default output or the device goes away, the client
   opens the new default, and the playout starts again at the new rate. A device that will not
   open is tried again every second (`macstream_audio::KeepOpen`, which every device here uses).
@@ -251,9 +265,10 @@ into it through Core Audio.
   since it sends what the room says) and Windows has an input device. The host takes it only when
   it finds a device whose name starts with BlackHole, looked up as each session starts, so
   installing BlackHole needs no restart.
-- PC: the client captures the default input device through WASAPI in shared mode. Each block the
-  device hands over is mixed to mono, resampled to 48 kHz (`macstream_audio::Capture`), encoded
-  and sent from the device's own callback, so the voice waits on no other thread. Each packet
+- PC: the client captures the default input device through WASAPI in shared mode, at its
+  shortest period as for sound. Each block the device hands over is mixed to mono, resampled to
+  48 kHz (`macstream_audio::Capture`), encoded and sent from the stream's own thread, so the voice
+  waits on no other thread. Each packet
   carries its capture time on the host's clock, so the client sends nothing until the first ping
   has related the clocks, a round trip into the session. Muting (Ctrl+Alt+Shift+N) stops sending
   on the PC alone.
@@ -342,7 +357,8 @@ they have fewer samples. The same statistics give the display's refresh rate.
 
 The report also says when each step of connecting finished, from the start: the handshake, Media
 Foundation's decoder list, the host accepting (after its capture starts), the GPU device, the
-renderer (swap chain and decoder), the first frame's last byte and the first picture presented.
+renderer (swap chain and decoder), the first frame's last byte, the first picture presented and
+the first of the Mac's sound reaching the speaker.
 The host logs QUIC's round trip, congestion window and losses when each session ends.
 
 Sound's latency runs from the capture time the tap gives a packet's first sample to when

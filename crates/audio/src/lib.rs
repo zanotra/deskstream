@@ -6,14 +6,12 @@
 mod capture;
 mod device;
 mod encoder;
-#[cfg(feature = "cpal")]
 mod output;
 mod playout;
 
 pub use capture::{Capture, MICROPHONE_BITRATE, MICROPHONE_CHANNELS};
 pub use device::{Failed, KeepOpen};
 pub use encoder::Encoder;
-#[cfg(feature = "cpal")]
 pub use output::DevicePlayout;
 pub use playout::{Playout, PlayoutStats};
 

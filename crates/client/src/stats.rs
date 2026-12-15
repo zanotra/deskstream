@@ -160,6 +160,8 @@ pub struct Startup {
     pub first_frame_ms: Option<f64>,
     /// The first picture presented.
     pub first_picture_ms: Option<f64>,
+    /// The first of the Mac's sound reaching the speaker, when WASAPI said it would.
+    pub first_sound_ms: Option<f64>,
 }
 
 impl Startup {
@@ -173,6 +175,7 @@ impl Startup {
             renderer_ms: None,
             first_frame_ms: None,
             first_picture_ms: None,
+            first_sound_ms: None,
         }
     }
 
@@ -544,6 +547,7 @@ impl fmt::Display for Summary {
             ("renderer", startup.renderer_ms),
             ("first frame", startup.first_frame_ms),
             ("first picture", startup.first_picture_ms),
+            ("first sound", startup.first_sound_ms),
         ];
         let steps: Vec<String> = steps
             .iter()

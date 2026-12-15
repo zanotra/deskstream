@@ -11,6 +11,7 @@ mod monitor;
 mod overlay;
 mod render;
 mod sound;
+mod wasapi;
 mod window;
 
 use std::path::Path;
@@ -76,6 +77,11 @@ pub fn connect(
     let screen = monitor::primary()?;
     let identity = data.identity()?;
     let settings = data.audio()?;
+    let verdicts = wasapi::Verdicts::load(data);
+    if settings.sound {
+        // Alongside the handshake and the GPU's setup.
+        sound::prepare(&verdicts);
+    }
     let size = (screen.width, screen.height);
     // The hello says what the GPU decodes, which takes making the GPU device to find out, and
     // that outlasts the handshake. What was measured last time on this GPU, driver and screen
@@ -222,13 +228,14 @@ pub fn connect(
                 incoming.sound,
                 Arc::clone(&session.clock),
                 session.input.clone(),
+                verdicts.clone(),
             )
         })
         .transpose()?;
     let microphone = session
         .microphone
         .clone()
-        .map(microphone::MicrophoneCapture::start)
+        .map(|sender| microphone::MicrophoneCapture::start(sender, verdicts))
         .transpose()?;
     let feed = render::Feed {
         frames: incoming.frames,

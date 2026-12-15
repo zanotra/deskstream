@@ -9,6 +9,7 @@ use macstream_net::store::{self, KnownHosts};
 use serde::{Deserialize, Serialize};
 
 use crate::decoding::Decoding;
+use crate::periods::Periods;
 
 #[derive(Clone)]
 pub struct Data {
@@ -58,10 +59,20 @@ impl Data {
     pub fn set_decoding(&self, decoding: &Decoding) -> Result<()> {
         Ok(store::save(&self.dir.join(DECODING_FILE), decoding)?)
     }
+
+    /// Which sound devices kept their rate at their shortest period, as last probed.
+    pub fn periods(&self) -> Result<Periods> {
+        Ok(store::load(&self.dir.join(PERIODS_FILE))?)
+    }
+
+    pub fn set_periods(&self, periods: &Periods) -> Result<()> {
+        Ok(store::save(&self.dir.join(PERIODS_FILE), periods)?)
+    }
 }
 
 const AUDIO_FILE: &str = "audio.json";
 const DECODING_FILE: &str = "decoding.json";
+const PERIODS_FILE: &str = "periods.json";
 
 /// What sessions do with sound. A session reads it as it starts; muting during a session changes
 /// only that session.
@@ -142,5 +153,17 @@ mod tests {
         data.set_decoding(&decoding).unwrap();
         let reopened = Data::open(Some(dir.path().join("data"))).unwrap();
         assert_eq!(reopened.decoding().unwrap(), decoding);
+    }
+
+    #[test]
+    fn periods_survive_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = Data::open(Some(dir.path().join("data"))).unwrap();
+        assert_eq!(data.periods().unwrap(), Periods::default());
+        let mut periods = Periods::default();
+        periods.record("sonar", false, std::time::SystemTime::now());
+        data.set_periods(&periods).unwrap();
+        let reopened = Data::open(Some(dir.path().join("data"))).unwrap();
+        assert_eq!(reopened.periods().unwrap(), periods);
     }
 }

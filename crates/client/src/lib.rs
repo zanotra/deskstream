@@ -9,6 +9,7 @@ pub mod fidelity;
 pub mod geometry;
 pub mod held;
 pub mod keymap;
+pub mod periods;
 pub mod pointer;
 pub mod stats;
 #[cfg(windows)]

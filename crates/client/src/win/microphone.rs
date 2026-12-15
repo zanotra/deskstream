@@ -7,17 +7,16 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 use anyhow::{Context, Result};
-use cpal::InputCallbackInfo;
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use macstream_audio::{Capture, Failed, KeepOpen, MICROPHONE_BITRATE, MICROPHONE_CHANNELS};
 use macstream_net::MicrophoneSender;
 use tracing::{debug, warn};
 
+use super::wasapi::{self, Format};
 use crate::stats::MicrophoneState;
 
 /// Whether Windows has a microphone, so a session offers one only then.
 pub fn has_input() -> bool {
-    cpal::default_host().default_input_device().is_some()
+    wasapi::has_default(::wasapi::Direction::Capture)
 }
 
 struct Shared {
@@ -73,7 +72,7 @@ pub struct MicrophoneCapture {
 }
 
 impl MicrophoneCapture {
-    pub fn start(sender: MicrophoneSender) -> Result<Self> {
+    pub fn start(sender: MicrophoneSender, verdicts: wasapi::Verdicts) -> Result<Self> {
         let microphone = Microphone(Arc::new(Shared {
             sender,
             open: AtomicBool::new(false),
@@ -85,7 +84,7 @@ impl MicrophoneCapture {
             KeepOpen::start(
                 "macstream-microphone",
                 "microphone",
-                move |failed| open(&shared, failed),
+                move |failed| open(&shared, verdicts.clone(), failed),
                 move |open| opened.open.store(open, Ordering::Release),
             )
             .context("could not start the microphone thread")?
@@ -101,69 +100,53 @@ impl MicrophoneCapture {
     }
 }
 
-fn open(shared: &Arc<Shared>, failed: Failed) -> Result<cpal::Stream> {
-    let device = cpal::default_host()
-        .default_input_device()
-        .context("Windows has no microphone")?;
-    let config = device
-        .default_input_config()
-        .context("could not read the microphone's format")?
-        .config();
-    let (rate, channels) = (config.sample_rate, usize::from(config.channels));
-    let mut capture = Capture::new(rate, channels, MICROPHONE_CHANNELS, MICROPHONE_BITRATE)?;
+fn open(
+    shared: &Arc<Shared>,
+    verdicts: wasapi::Verdicts,
+    failed: Failed,
+) -> Result<wasapi::Stream> {
     let feed = Arc::clone(shared);
-    let mut warned = false;
-    // The unmute this stream last started from.
-    let mut resumed_us = 0;
-    // Shared mode hands over float samples, whatever the device's own format.
-    let stream = device
-        .build_input_stream(
-            config,
-            move |samples: &[f32], info: &InputCallbackInfo| {
-                let unmuted_us = feed.unmuted_us.load(Ordering::Acquire);
-                if unmuted_us == MUTED {
-                    return;
+    let start = move |Format { rate, channels }| {
+        let mut capture = Capture::new(rate, channels, MICROPHONE_CHANNELS, MICROPHONE_BITRATE)?;
+        debug!(
+            rate,
+            channels, "the microphone captures from the default device"
+        );
+        let mut warned = false;
+        // The unmute this stream last started from.
+        let mut resumed_us = 0;
+        Ok(move |samples: &[f32], captured_at: Instant| {
+            let unmuted_us = feed.unmuted_us.load(Ordering::Acquire);
+            if unmuted_us == MUTED {
+                return;
+            }
+            let captured_us = captured_at
+                .saturating_duration_since(feed.epoch)
+                .as_micros();
+            let mut send = || {
+                // What was pending from before a mute is stale.
+                if resumed_us != unmuted_us {
+                    resumed_us = unmuted_us;
+                    capture.reset()?;
                 }
-                let timestamp = info.timestamp();
-                let age = timestamp.callback.duration_since(timestamp.capture);
-                let now = Instant::now();
-                let captured_at = now.checked_sub(age).unwrap_or(now);
-                let captured_us = captured_at
-                    .saturating_duration_since(feed.epoch)
-                    .as_micros();
-                let mut send = || {
-                    // What was pending from before a mute is stale.
-                    if resumed_us != unmuted_us {
-                        resumed_us = unmuted_us;
-                        capture.reset()?;
-                    }
-                    // Blocks still queued from during the mute began before it ended.
-                    if captured_us < u128::from(unmuted_us) {
-                        return Ok(());
-                    }
-                    capture.push(samples, captured_at, |packet, at| {
-                        feed.sender.send(packet, at);
-                    })
-                };
-                let sent = send();
-                match sent {
-                    Ok(()) => {}
-                    // Said once: a failing encoder fails every block.
-                    Err(error) if !warned => {
-                        warn!(%error, "could not encode the microphone");
-                        warned = true;
-                    }
-                    Err(error) => debug!(%error, "could not encode the microphone"),
+                // Blocks still queued from during the mute began before it ended.
+                if captured_us < u128::from(unmuted_us) {
+                    return Ok(());
                 }
-            },
-            move |error| failed.cpal("microphone", &error),
-            None,
-        )
-        .context("could not open the microphone")?;
-    stream.play().context("could not start the microphone")?;
-    debug!(
-        rate,
-        channels, "the microphone captures from the default device"
-    );
-    Ok(stream)
+                capture.push(samples, captured_at, |packet, at| {
+                    feed.sender.send(packet, at);
+                })
+            };
+            match send() {
+                Ok(()) => {}
+                // Said once: a failing encoder fails every block.
+                Err(error) if !warned => {
+                    warn!(%error, "could not encode the microphone");
+                    warned = true;
+                }
+                Err(error) => debug!(%error, "could not encode the microphone"),
+            }
+        })
+    };
+    wasapi::capture(start, verdicts, failed, "microphone").context("could not open the microphone")
 }

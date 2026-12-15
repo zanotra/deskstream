@@ -45,9 +45,7 @@ windows = { version = "0.101", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 windows-core = "0.101"
-# Real-time scheduling for the sound threads through MMCSS, so a busy PC does not starve them.
-cpal = { workspace = true, features = ["realtime"] }
-macstream-audio = { workspace = true, features = ["cpal"] }
+wasapi = "0.28"
 
 [lints]
 workspace = true

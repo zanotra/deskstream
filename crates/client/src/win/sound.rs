@@ -6,17 +6,23 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result};
-use cpal::traits::HostTrait;
-use macstream_audio::{DevicePlayout, Failed, KeepOpen, SOUND_CHANNELS};
+use macstream_audio::{DevicePlayout, KeepOpen, SOUND_CHANNELS};
 use macstream_net::client::InputSender;
 use macstream_net::{SessionClock, SoundPacket};
 use tokio::sync::mpsc;
 
+use super::wasapi;
 use crate::stats::{SoundState, SoundSummary};
 
 /// Whether Windows has a device to play sound on, so a session asks for sound only then.
 pub fn has_output() -> bool {
-    cpal::default_host().default_output_device().is_some()
+    wasapi::has_default(::wasapi::Direction::Render)
+}
+
+/// Starts probing the default output device, unless its verdict is known, so the session's
+/// stream need not once connected.
+pub fn prepare(verdicts: &wasapi::Verdicts) {
+    verdicts.warm(::wasapi::Direction::Render);
 }
 
 struct Shared {
@@ -63,6 +69,11 @@ impl Sound {
         }
     }
 
+    /// When the first of the Mac's sound reached the speaker.
+    pub fn first_heard(&self) -> Option<std::time::Instant> {
+        self.0.playout.first_heard()
+    }
+
     pub fn summary(&self) -> Option<SoundSummary> {
         let playout = self.0.playout.lock();
         let playout = playout.as_ref()?;
@@ -87,6 +98,7 @@ impl Speaker {
         mut packets: mpsc::Receiver<SoundPacket>,
         clock: Arc<SessionClock>,
         input: InputSender,
+        verdicts: wasapi::Verdicts,
     ) -> Result<Self> {
         let sound = Sound(Arc::new(Shared {
             playout: DevicePlayout::new(SOUND_CHANNELS, move || clock.now_us()),
@@ -99,7 +111,10 @@ impl Speaker {
             KeepOpen::start(
                 "macstream-sound",
                 "sound",
-                move |failed| open(&playout, failed),
+                move |failed| {
+                    wasapi::render(Arc::clone(&playout), verdicts.clone(), failed, "sound")
+                        .context("could not play on the output device")
+                },
                 move |open| opened.open.store(open, Ordering::Release),
             )
             .context("could not start the sound thread")?
@@ -137,13 +152,4 @@ impl Drop for Speaker {
     fn drop(&mut self) {
         self.feeder.abort();
     }
-}
-
-fn open(playout: &Arc<DevicePlayout>, failed: Failed) -> Result<cpal::Stream> {
-    let device = cpal::default_host()
-        .default_output_device()
-        .context("Windows has no sound output device")?;
-    playout
-        .play_on(&device, failed, "sound")
-        .context("could not play on the output device")
 }

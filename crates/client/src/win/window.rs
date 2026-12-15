@@ -251,6 +251,10 @@ pub fn run(
     // A panicked render thread already lost its frame; the session is over either way.
     let summary = renderer.join().ok().map(|mut summary| {
         summary.sound = sound.as_ref().and_then(Sound::summary);
+        summary.startup.first_sound_ms = sound
+            .as_ref()
+            .and_then(Sound::first_heard)
+            .and_then(|heard| summary.startup.at(heard));
         summary
     });
     STATE.with(|state| state.borrow_mut().take());

@@ -239,6 +239,11 @@ impl Playout {
         }
     }
 
+    /// Whether sound is playing, rather than silence while enough queues to start.
+    pub fn playing(&self) -> bool {
+        self.playing
+    }
+
     /// Plays to a different device from now on, starting again as [`Playout::stop`] does.
     pub fn set_device(
         &mut self,
@@ -449,6 +454,15 @@ impl Playout {
         let _ = self.resampler.set_resample_ratio_relative(1.0 + skew, true);
         self.stats.skew_ppm = skew * 1e6;
         self.stats.queued_us = lowest;
+        tracing::debug!(
+            latency_us = latency,
+            window_min_us = window_min,
+            lowest_us = lowest,
+            skew_ppm = self.stats.skew_ppm,
+            underruns = self.stats.underruns,
+            concealed = self.stats.concealed,
+            "playout window"
+        );
     }
 
     /// How much later than the margin alone needs sound plays, to meet the picture.

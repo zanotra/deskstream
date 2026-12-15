@@ -1,14 +1,11 @@
-//! A playout that the network fills and a cpal output stream drains, carried from device to
-//! device so its numbers cover a whole session.
+//! A playout that the network fills and a device's output stream drains, carried from device
+//! to device so its numbers cover a whole session.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
 
-use cpal::OutputCallbackInfo;
-use cpal::traits::{DeviceTrait, StreamTrait};
-use tracing::debug;
-
-use crate::{AudioError, Failed, Playout};
+use crate::{AudioError, Playout};
 
 pub struct DevicePlayout {
     channels: usize,
@@ -18,6 +15,8 @@ pub struct DevicePlayout {
     delay_us: AtomicU64,
     /// The clock packets' capture times are on.
     now_us: Box<dyn Fn() -> u64 + Send + Sync>,
+    /// When the first sound reached the speaker, as the device said it would.
+    first_heard: OnceLock<Instant>,
 }
 
 impl DevicePlayout {
@@ -28,6 +27,7 @@ impl DevicePlayout {
             playout: Mutex::new(None),
             delay_us: AtomicU64::new(0),
             now_us: Box::new(now_us),
+            first_heard: OnceLock::new(),
         })
     }
 
@@ -51,31 +51,65 @@ impl DevicePlayout {
         }
     }
 
+    /// When the first sound reached the speaker.
+    pub fn first_heard(&self) -> Option<Instant> {
+        self.first_heard.get().copied()
+    }
+
     /// How long after taking sound the device plays it, as it last said.
     pub fn device_delay_us(&self) -> Option<u64> {
         Some(self.delay_us.load(Ordering::Relaxed)).filter(|&delay| delay > 0)
     }
 
+    /// Starts the playout again for a device at `rate` with `channels`, before it plays there.
+    pub fn start(&self, rate: u32, channels: usize) -> Result<(), AudioError> {
+        let mut playout = self.lock();
+        match playout.as_mut() {
+            Some(playout) => playout.set_device(rate, channels),
+            None => {
+                *playout = Some(Playout::new(self.channels, rate, channels)?);
+                Ok(())
+            }
+        }
+    }
+
+    /// Fills `out`, interleaved at the device's format, for a device that plays it `delay_us`
+    /// after taking it. For the device's callback.
+    pub fn fill(&self, out: &mut [f32], delay_us: u64) {
+        self.delay_us.store(delay_us, Ordering::Relaxed);
+        let now_us = self.now_us();
+        match self.lock().as_mut() {
+            Some(playout) => {
+                playout.pull(out, now_us, delay_us);
+                if playout.playing() && self.first_heard.get().is_none() {
+                    let _ = self
+                        .first_heard
+                        .set(Instant::now() + Duration::from_micros(delay_us));
+                }
+            }
+            None => out.fill(0.0),
+        }
+    }
+}
+
+#[cfg(feature = "cpal")]
+impl DevicePlayout {
     /// Plays on `device` from now on, starting the playout again at the device's format.
     /// Errors that end the stream go to `failed`, logged as `what`.
     pub fn play_on(
         self: &Arc<Self>,
         device: &cpal::Device,
-        failed: Failed,
+        failed: crate::Failed,
         what: &'static str,
     ) -> Result<cpal::Stream, AudioError> {
+        use cpal::OutputCallbackInfo;
+        use cpal::traits::{DeviceTrait, StreamTrait};
+
         let config = device.default_output_config()?.config();
         let (rate, channels) = (config.sample_rate, usize::from(config.channels));
-        {
-            let mut playout = self.lock();
-            match playout.as_mut() {
-                Some(playout) => playout.set_device(rate, channels)?,
-                None => *playout = Some(Playout::new(self.channels, rate, channels)?),
-            }
-        }
+        self.start(rate, channels)?;
         let feed = Arc::clone(self);
-        // WASAPI shared mode and Core Audio both convert float samples to the device's format,
-        // so the stream always takes f32.
+        // Core Audio converts float samples to the device's format, so the stream takes f32.
         let stream = device.build_output_stream(
             config,
             move |out: &mut [f32], info: &OutputCallbackInfo| {
@@ -84,18 +118,13 @@ impl DevicePlayout {
                     .playback
                     .duration_since(timestamp.callback)
                     .as_micros() as u64;
-                feed.delay_us.store(delay_us, Ordering::Relaxed);
-                let now_us = feed.now_us();
-                match feed.lock().as_mut() {
-                    Some(playout) => playout.pull(out, now_us, delay_us),
-                    None => out.fill(0.0),
-                }
+                feed.fill(out, delay_us);
             },
             move |error| failed.cpal(what, &error),
             None,
         )?;
         stream.play()?;
-        debug!(rate, channels, "{what} plays on {device}");
+        tracing::debug!(rate, channels, "{what} plays on {device}");
         Ok(stream)
     }
 }
