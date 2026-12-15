@@ -1,0 +1,22 @@
+# Worktree setup for Orca (https://github.com/stablyai/orca); other tools ignore this file.
+#
+# `scripts.setup` runs once in each new worktree, from its root. The agent starts beside setup
+# rather than after it, so setup records where it stands in a file in the worktree's own git
+# directory (git status never sees it): `running`, then `ready` or `failed`. AGENTS.md tells
+# agents to read it before building or testing.
+
+scripts:
+  setup: |
+    state="$(git rev-parse --absolute-git-dir)/worktree-setup"
+    echo running > "$state"
+    # Without this a closed terminal would leave the file saying `running` for ever.
+    trap 'echo failed > "$state"; exit 1' HUP INT TERM
+    if bash tools/prepare-checkout.sh; then
+      echo ready > "$state"
+    else
+      echo failed > "$state"
+      echo "setup: this worktree is not prepared. Fix what the line above names, then run 'bash tools/prepare-checkout.sh'." >&2
+      exit 1
+    fi
+
+setupAgentStartupPolicy: start-immediately
