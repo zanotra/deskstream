@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use bytes::Bytes;
@@ -141,6 +141,96 @@ pub struct FrameTiming {
     pub received_us: u64,
 }
 
+/// Frames waiting for the decoder once it runs. More only adds latency; when the decoder falls
+/// this far behind, the client skips to a keyframe instead.
+pub(crate) const DECODE_QUEUE: usize = 3;
+/// Frames that may wait while the decoder starts. The host streams from the moment the session
+/// opens, often before the client's GPU is ready, and skipping those frames would cost a keyframe,
+/// which the host sends at most every 250 ms. Decoding the backlog takes far less.
+pub(crate) const STARTUP_QUEUE: usize = 120;
+/// Bytes the queue may hold, so a host cannot fill the client's memory with large frames while
+/// its decoder starts. A startup backlog is a few megabytes.
+const QUEUE_BYTES: usize = 64 << 20;
+
+/// The decoder's queue: the sending half and the [`Frames`] the decoder reads.
+pub(crate) fn decode_queue() -> (FrameQueue, Frames) {
+    let (tx, rx) = mpsc::channel(STARTUP_QUEUE);
+    let shared = Arc::new(Queued::default());
+    (
+        FrameQueue {
+            tx,
+            shared: Arc::clone(&shared),
+        },
+        Frames { rx, shared },
+    )
+}
+
+#[derive(Default)]
+struct Queued {
+    /// The decoder has emptied the queue once, so it is running and the short limit applies.
+    caught_up: AtomicBool,
+    bytes: AtomicUsize,
+}
+
+pub(crate) struct FrameQueue {
+    tx: mpsc::Sender<VideoFrame>,
+    shared: Arc<Queued>,
+}
+
+impl FrameQueue {
+    /// Queues a frame; false when the decoder is too far behind to take it, or gone.
+    fn push(&self, frame: VideoFrame) -> bool {
+        let limit = if self.shared.caught_up.load(Ordering::Acquire) {
+            DECODE_QUEUE
+        } else {
+            STARTUP_QUEUE
+        };
+        let queued = self.tx.max_capacity() - self.tx.capacity();
+        let bytes = frame.data.len();
+        if queued >= limit || self.shared.bytes.load(Ordering::Acquire) + bytes > QUEUE_BYTES {
+            return false;
+        }
+        // Counted before sending, so the decoder never takes away bytes not yet added.
+        self.shared.bytes.fetch_add(bytes, Ordering::AcqRel);
+        if self.tx.try_send(frame).is_err() {
+            self.shared.bytes.fetch_sub(bytes, Ordering::AcqRel);
+            return false;
+        }
+        true
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.tx.is_closed()
+    }
+}
+
+/// A session's frames, in order and starting with a keyframe.
+pub struct Frames {
+    rx: mpsc::Receiver<VideoFrame>,
+    shared: Arc<Queued>,
+}
+
+impl Frames {
+    /// The next frame, or None once the session is over.
+    pub async fn recv(&mut self) -> Option<VideoFrame> {
+        let frame = self.rx.recv().await;
+        if let Some(frame) = &frame {
+            self.shared
+                .bytes
+                .fetch_sub(frame.data.len(), Ordering::AcqRel);
+        }
+        if self.rx.is_empty() {
+            self.shared.caught_up.store(true, Ordering::Release);
+        }
+        frame
+    }
+
+    /// Whether a later frame is already waiting, so showing the current one would only delay it.
+    pub fn newer_waiting(&self) -> bool {
+        !self.rx.is_empty()
+    }
+}
+
 /// Puts frames back in order and hands them to the decoder. Frames travel on separate streams,
 /// so a large keyframe can finish after the small frame that follows it.
 pub(crate) struct Sequencer {
@@ -174,7 +264,7 @@ impl Sequencer {
     }
 
     /// Accepts a finished frame and forwards every frame now in sequence.
-    pub fn accept(&mut self, frame: VideoFrame, out: &mpsc::Sender<VideoFrame>) -> Delivery {
+    pub fn accept(&mut self, frame: VideoFrame, out: &FrameQueue) -> Delivery {
         if frame.number < self.next {
             return Delivery::Delivered;
         }
@@ -195,7 +285,7 @@ impl Sequencer {
             } else if self.skipping {
                 continue;
             }
-            if let Err(mpsc::error::TrySendError::Full(_)) = out.try_send(frame) {
+            if !out.push(frame) {
                 self.skipping = true;
                 result = Delivery::NeedKeyframe;
             }
@@ -238,9 +328,10 @@ mod tests {
         }
     }
 
-    fn numbers(rx: &mut mpsc::Receiver<VideoFrame>) -> Vec<u64> {
+    /// Takes what the decoder would, without counting as the decoder catching up.
+    fn numbers(frames: &mut Frames) -> Vec<u64> {
         let mut out = Vec::new();
-        while let Ok(frame) = rx.try_recv() {
+        while let Ok(frame) = frames.rx.try_recv() {
             out.push(frame.number);
         }
         out
@@ -294,7 +385,7 @@ mod tests {
 
     #[test]
     fn sequencer_reorders_frames() {
-        let (tx, mut rx) = mpsc::channel(8);
+        let (tx, mut rx) = decode_queue();
         let mut sequencer = Sequencer::new();
         sequencer.accept(frame(1, false), &tx);
         assert!(numbers(&mut rx).is_empty());
@@ -305,7 +396,7 @@ mod tests {
 
     #[test]
     fn keyframe_skips_frames_still_in_flight() {
-        let (tx, mut rx) = mpsc::channel(8);
+        let (tx, mut rx) = decode_queue();
         let mut sequencer = Sequencer::new();
         sequencer.accept(frame(0, true), &tx);
         sequencer.accept(frame(2, false), &tx);
@@ -317,23 +408,82 @@ mod tests {
 
     #[test]
     fn overflowing_decoder_skips_to_the_next_keyframe() {
-        let (tx, mut rx) = mpsc::channel(2);
+        let (tx, mut rx) = decode_queue();
+        rx.shared.caught_up.store(true, Ordering::Release);
         let mut sequencer = Sequencer::new();
-        sequencer.accept(frame(0, true), &tx);
-        sequencer.accept(frame(1, false), &tx);
+        for number in 0..DECODE_QUEUE as u64 {
+            sequencer.accept(frame(number, number == 0), &tx);
+        }
+        let next = DECODE_QUEUE as u64;
         assert!(matches!(
-            sequencer.accept(frame(2, false), &tx),
+            sequencer.accept(frame(next, false), &tx),
             Delivery::NeedKeyframe
         ));
-        assert_eq!(numbers(&mut rx), [0, 1]);
-        sequencer.accept(frame(3, false), &tx);
-        sequencer.accept(frame(4, true), &tx);
-        assert_eq!(numbers(&mut rx), [4]);
+        assert_eq!(numbers(&mut rx), [0, 1, 2]);
+        sequencer.accept(frame(next + 1, false), &tx);
+        sequencer.accept(frame(next + 2, true), &tx);
+        assert_eq!(numbers(&mut rx), [next + 2]);
+    }
+
+    #[tokio::test]
+    async fn frames_wait_for_a_decoder_that_is_still_starting() {
+        let (tx, mut rx) = decode_queue();
+        let mut sequencer = Sequencer::new();
+        let backlog = DECODE_QUEUE as u64 * 4;
+        for number in 0..backlog {
+            assert_eq!(
+                sequencer.accept(frame(number, number == 0), &tx),
+                Delivery::Delivered
+            );
+        }
+        // The decoder starts and works through the backlog, knowing newer frames wait.
+        for number in 0..backlog {
+            assert_eq!(rx.recv().await.map(|frame| frame.number), Some(number));
+            assert_eq!(rx.newer_waiting(), number + 1 < backlog);
+        }
+        // Caught up, so a decoder falling behind now skips to a keyframe.
+        for number in backlog..backlog + DECODE_QUEUE as u64 {
+            sequencer.accept(frame(number, false), &tx);
+        }
+        assert_eq!(
+            sequencer.accept(frame(backlog + 3, false), &tx),
+            Delivery::NeedKeyframe
+        );
+    }
+
+    #[test]
+    fn a_decoder_that_never_starts_still_bounds_the_queue() {
+        let (tx, mut rx) = decode_queue();
+        let mut sequencer = Sequencer::new();
+        let mut asked = false;
+        for number in 0..=STARTUP_QUEUE as u64 {
+            asked |= sequencer.accept(frame(number, number == 0), &tx) == Delivery::NeedKeyframe;
+        }
+        assert!(asked);
+        assert_eq!(numbers(&mut rx).len(), STARTUP_QUEUE);
+    }
+
+    #[tokio::test]
+    async fn large_frames_are_bounded_by_bytes_while_the_decoder_starts() {
+        let (tx, mut rx) = decode_queue();
+        let mut sequencer = Sequencer::new();
+        let quarter = Bytes::from(vec![0; QUEUE_BYTES / 4]);
+        let sized = |number: u64| VideoFrame {
+            data: quarter.clone(),
+            ..frame(number, number == 0)
+        };
+        for number in 0..4 {
+            assert_eq!(sequencer.accept(sized(number), &tx), Delivery::Delivered);
+        }
+        assert_eq!(sequencer.accept(sized(4), &tx), Delivery::NeedKeyframe);
+        // Taking a frame frees its bytes.
+        assert_eq!(rx.recv().await.map(|frame| frame.number), Some(0));
+        assert_eq!(rx.shared.bytes.load(Ordering::Acquire), 3 * QUEUE_BYTES / 4);
     }
 
     #[test]
     fn a_frame_that_never_comes_skips_to_the_next_keyframe() {
-        let (tx, mut rx) = mpsc::channel(64);
+        let (tx, mut rx) = decode_queue();
         let mut sequencer = Sequencer::new();
         sequencer.accept(frame(0, true), &tx);
         // Frame 1 is lost: everything after it waits, up to the limit.
@@ -351,7 +501,7 @@ mod tests {
 
     #[test]
     fn a_failed_stream_skips_to_the_next_keyframe() {
-        let (tx, mut rx) = mpsc::channel(8);
+        let (tx, mut rx) = decode_queue();
         let mut sequencer = Sequencer::new();
         sequencer.accept(frame(0, true), &tx);
         assert_eq!(sequencer.lost(), Delivery::NeedKeyframe);

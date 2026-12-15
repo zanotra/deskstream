@@ -16,11 +16,10 @@ use macstream_net::host::{Host, HostPlatform, PlatformSession, StreamRequest};
 use macstream_net::identity::{Fingerprint, Identity};
 use macstream_net::presence::PresenceWatch;
 use macstream_net::store::{KnownHost, PairedClients};
-use macstream_net::{EncodedFrame, FrameSink, NetError, VideoFrame, pair, transport};
+use macstream_net::{EncodedFrame, FrameSink, Frames, NetError, VideoFrame, pair, transport};
 use macstream_proto::CloseCode;
 use macstream_proto::control::{Codec, CursorImage, Machine, PairRefusal, StreamInfo, Streaming};
 use macstream_proto::input::{InputEvent, MouseButton};
-use tokio::sync::mpsc;
 
 const WAIT: Duration = Duration::from_secs(5);
 
@@ -163,7 +162,14 @@ async fn paired(fixture: &Fixture) -> (Identity, KnownHost) {
     (client, known)
 }
 
-async fn next_frame(frames: &mut mpsc::Receiver<VideoFrame>) -> VideoFrame {
+async fn open_session(
+    client: &Identity,
+    known: &KnownHost,
+) -> macstream_net::Result<(client::ClientSession, Frames)> {
+    client::connect(client, known).await?.start(options()).await
+}
+
+async fn next_frame(frames: &mut Frames) -> VideoFrame {
     tokio::time::timeout(WAIT, frames.recv())
         .await
         .expect("a frame in time")
@@ -272,10 +278,7 @@ async fn unpaired_clients_get_no_session() {
         address: fixture.address.clone(),
         fingerprint: fixture.host_identity.fingerprint(),
     };
-    let error = client::connect(&stranger, &known, options())
-        .await
-        .err()
-        .unwrap();
+    let error = open_session(&stranger, &known).await.err().unwrap();
     assert!(
         matches!(error, NetError::Closed(CloseCode::NotPaired)),
         "{error}"
@@ -291,10 +294,7 @@ async fn client_refuses_a_host_with_another_certificate() {
     let fixture = start_host(FakePlatform::default());
     let (client, mut known) = paired(&fixture).await;
     known.fingerprint = Fingerprint([9; 32]);
-    let error = client::connect(&client, &known, options())
-        .await
-        .err()
-        .unwrap();
+    let error = open_session(&client, &known).await.err().unwrap();
     assert!(matches!(error, NetError::Connection(_)), "{error}");
 }
 
@@ -302,7 +302,7 @@ async fn client_refuses_a_host_with_another_certificate() {
 async fn session_streams_frames_in_order_and_carries_input() {
     let fixture = start_host(FakePlatform::default());
     let (client, known) = paired(&fixture).await;
-    let (session, mut frames) = client::connect(&client, &known, options()).await.unwrap();
+    let (session, mut frames) = open_session(&client, &known).await.unwrap();
     assert_eq!(session.host_name, "Test Mac");
     assert_eq!(session.stream.borrow().codec, Codec::Hevc);
     let request = fixture.platform.requests.lock().unwrap()[0].clone();
@@ -367,9 +367,9 @@ async fn session_streams_frames_in_order_and_carries_input() {
 async fn a_new_session_replaces_the_current_one() {
     let fixture = start_host(FakePlatform::default());
     let (client, known) = paired(&fixture).await;
-    let (first, mut first_frames) = client::connect(&client, &known, options()).await.unwrap();
+    let (first, mut first_frames) = open_session(&client, &known).await.unwrap();
     next_frame(&mut first_frames).await;
-    let (_second, mut second_frames) = client::connect(&client, &known, options()).await.unwrap();
+    let (_second, mut second_frames) = open_session(&client, &known).await.unwrap();
     next_frame(&mut second_frames).await;
     let reason = tokio::time::timeout(WAIT, first.closed()).await.unwrap();
     assert!(
@@ -401,10 +401,7 @@ async fn capture_failure_reaches_the_client() {
     };
     let fixture = start_host(platform);
     let (client, known) = paired(&fixture).await;
-    let error = client::connect(&client, &known, options())
-        .await
-        .err()
-        .unwrap();
+    let error = open_session(&client, &known).await.err().unwrap();
     assert!(
         matches!(&error, NetError::SessionRefused(reason) if reason == "screen recording is not allowed"),
         "{error}"
@@ -416,7 +413,7 @@ async fn capture_failure_reaches_the_client() {
 async fn unpairing_ends_the_clients_session() {
     let fixture = start_host(FakePlatform::default());
     let (client, known) = paired(&fixture).await;
-    let (session, mut frames) = client::connect(&client, &known, options()).await.unwrap();
+    let (session, mut frames) = open_session(&client, &known).await.unwrap();
     next_frame(&mut frames).await;
     assert!(fixture.host.unpair(client.fingerprint()).unwrap());
     let reason = tokio::time::timeout(WAIT, session.closed()).await.unwrap();
@@ -424,10 +421,7 @@ async fn unpairing_ends_the_clients_session() {
         matches!(reason, NetError::Closed(CloseCode::NotPaired)),
         "{reason}"
     );
-    let error = client::connect(&client, &known, options())
-        .await
-        .err()
-        .unwrap();
+    let error = open_session(&client, &known).await.err().unwrap();
     assert!(
         matches!(error, NetError::Closed(CloseCode::NotPaired)),
         "{error}"
@@ -460,7 +454,7 @@ async fn strangers_cannot_crowd_out_a_paired_client() {
         matches!(&closed, quinn::ConnectionError::ApplicationClosed(close) if close.error_code == busy),
         "{closed}"
     );
-    let (_session, mut frames) = client::connect(&client, &known, options()).await.unwrap();
+    let (_session, mut frames) = open_session(&client, &known).await.unwrap();
     assert!(next_frame(&mut frames).await.keyframe);
     drop(idle);
 }
@@ -480,14 +474,22 @@ async fn names_from_the_network_are_cleaned_where_they_arrive() {
 async fn video_recovers_when_the_decoder_stays_behind_through_a_keyframe() {
     let fixture = start_host(FakePlatform::default());
     let (client, known) = paired(&fixture).await;
-    let (_session, mut frames) = client::connect(&client, &known, options()).await.unwrap();
+    let (_session, mut frames) = open_session(&client, &known).await.unwrap();
     next_frame(&mut frames).await;
+    while frames.newer_waiting() {
+        next_frame(&mut frames).await;
+    }
     // Not decoding lets the queue fill: frames are skipped, a keyframe is asked for, and it
     // arrives while the queue is still full, so the client has to ask again within the host's
     // keyframe interval.
     tokio::time::sleep(Duration::from_millis(150)).await;
-    while frames.try_recv().is_ok() {}
-    let frame = next_frame(&mut frames).await;
+    let mut frame = next_frame(&mut frames).await;
+    while frames.newer_waiting() {
+        frame = next_frame(&mut frames).await;
+    }
+    if !frame.keyframe {
+        frame = next_frame(&mut frames).await;
+    }
     assert!(frame.keyframe, "decoding resumes at a keyframe");
 }
 
@@ -495,7 +497,7 @@ async fn video_recovers_when_the_decoder_stays_behind_through_a_keyframe() {
 async fn a_capture_that_stops_ends_the_session() {
     let fixture = start_host(FakePlatform::default());
     let (client, known) = paired(&fixture).await;
-    let (session, mut frames) = client::connect(&client, &known, options()).await.unwrap();
+    let (session, mut frames) = open_session(&client, &known).await.unwrap();
     next_frame(&mut frames).await;
     fixture.platform.sinks.lock().unwrap()[0].capture_stopped();
     let reason = tokio::time::timeout(WAIT, session.closed()).await.unwrap();
@@ -514,7 +516,7 @@ async fn a_capture_that_stops_ends_the_session() {
 async fn the_hosts_pointer_shape_reaches_the_client() {
     let fixture = start_host(FakePlatform::default());
     let (client, known) = paired(&fixture).await;
-    let (session, mut frames) = client::connect(&client, &known, options()).await.unwrap();
+    let (session, mut frames) = open_session(&client, &known).await.unwrap();
     next_frame(&mut frames).await;
     let mut cursor = session.cursor.clone();
     assert_eq!(
@@ -551,7 +553,7 @@ async fn the_hosts_pointer_shape_reaches_the_client() {
 async fn frames_carry_their_timing_and_the_clocks_relate() {
     let fixture = start_host(FakePlatform::default());
     let (client, known) = paired(&fixture).await;
-    let (session, mut frames) = client::connect(&client, &known, options()).await.unwrap();
+    let (session, mut frames) = open_session(&client, &known).await.unwrap();
     let first = next_frame(&mut frames).await;
     let second = next_frame(&mut frames).await;
     for frame in [&first, &second] {
@@ -599,7 +601,7 @@ async fn presence_follows_the_session_and_measures_the_round_trip() {
     assert_eq!(presence.machine, Some(Machine::Laptop));
     assert!(watch.round_trip().get() > Duration::ZERO);
 
-    let (session, mut frames) = client::connect(&client, &known, options()).await.unwrap();
+    let (session, mut frames) = open_session(&client, &known).await.unwrap();
     next_frame(&mut frames).await;
     assert_eq!(next_streaming(&mut watch).await, Streaming::You);
     assert_eq!(

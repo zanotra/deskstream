@@ -28,6 +28,7 @@ use windows::Win32::System::Com::{
 
 use crate::data::Data;
 use crate::geometry::letterbox;
+use crate::stats::Startup;
 use crate::{Ended, View};
 
 /// Joins this thread to COM and starts Media Foundation, which both need once per thread and
@@ -49,28 +50,59 @@ pub fn connect(
     runtime: tokio::runtime::Runtime,
     view: View,
 ) -> Result<Ended> {
-    // The window thread is single-threaded COM, which clipboard and drag and drop will need.
-    start_media(COINIT_APARTMENTTHREADED)?;
-    let decoders = decoder::available_codecs();
-    if decoders.is_empty() {
-        anyhow::bail!("this PC has no hardware H.264 or HEVC decoder");
-    }
+    let mut startup = Startup::new(Instant::now());
+    // Media Foundation with the decoder list the session's hello needs, and the GPU device, each
+    // take longer than the handshake, so they run beside it and each other. The device is needed
+    // only once the host has started its capture; frames that arrive before the renderer is
+    // ready wait in the session's startup queue.
+    let (codecs_tx, codecs_rx) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("macstream-codecs".into())
+        .spawn(move || {
+            let codecs = start_media(COINIT_MULTITHREADED)
+                .map(|()| (decoder::available_codecs(), Instant::now()));
+            // Fails only once connecting already failed.
+            let _ = codecs_tx.send(codecs);
+        })
+        .context("could not start listing the decoders")?;
+    let device = std::thread::Builder::new()
+        .name("macstream-device".into())
+        .spawn(|| (d3d::Device::new(), Instant::now()))
+        .context("could not start making the GPU device")?;
     window::enable_dpi_awareness();
     let screen = monitor::primary()?;
     let identity = data.identity()?;
-    let options = SessionOptions {
-        decoders,
-        max_width: screen.width,
-        max_height: screen.height,
-        max_fps: screen.refresh,
-    };
-    // The host streams from the moment the session opens, and frames that arrive while a device
-    // is still being made (tens of milliseconds) would overflow the decode queue.
-    let device = d3d::Device::new()?;
     eprintln!("Connecting to {} at {}...", host.name, host.address);
-    let (session, frames) = runtime
-        .block_on(macstream_net::client::connect(&identity, &host, options))
-        .with_context(|| format!("could not connect to {}", host.name))?;
+    let (session, frames) = runtime.block_on(async {
+        let connected = macstream_net::client::connect(&identity, &host)
+            .await
+            .with_context(|| format!("could not connect to {}", host.name))?;
+        startup.handshake_ms = startup.at(Instant::now());
+        let (decoders, listed) = codecs_rx.await.context("listing the decoders crashed")??;
+        startup.codecs_ms = startup.at(listed);
+        anyhow::ensure!(
+            !decoders.is_empty(),
+            "this PC has no hardware H.264 or HEVC decoder"
+        );
+        let options = SessionOptions {
+            decoders,
+            max_width: screen.width,
+            max_height: screen.height,
+            max_fps: screen.refresh,
+        };
+        connected
+            .start(options)
+            .await
+            .with_context(|| format!("could not start a session with {}", host.name))
+    })?;
+    startup.accepted_ms = startup.at(Instant::now());
+    let (device, made) = device
+        .join()
+        .map_err(|_| anyhow::anyhow!("making the GPU device crashed"))?;
+    let device = device?;
+    startup.device_ms = startup.at(made);
+    // The window thread is single-threaded COM, which clipboard and drag and drop will need.
+    start_media(COINIT_APARTMENTTHREADED)?;
     let stream = *session.stream.borrow();
     eprintln!(
         "Connected to {}: {} {}x{} at {} fps.",
@@ -80,7 +112,7 @@ pub fn connect(
         stream.height,
         stream.fps
     );
-    let outcome = window::run(&runtime, &session, device, frames, stream, view);
+    let outcome = window::run(&runtime, &session, device, frames, stream, view, startup);
     session.close();
     runtime.shutdown_timeout(Duration::from_secs(1));
     outcome

@@ -2,15 +2,16 @@
 //! the GPU and presents it at once, so the only queue is the session's own few frames. It also
 //! times each frame and draws the stats overlay.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use macstream_net::client::InputSender;
-use macstream_net::{SessionClock, VideoFrame};
+use macstream_net::{Frames, SessionClock, VideoFrame};
 use macstream_proto::control::StreamInfo;
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::Notify;
 use tracing::{debug, warn};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
@@ -18,13 +19,14 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_UNSPECIFIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    DXGI_FEATURE_PRESENT_ALLOW_TEARING, DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT,
-    DXGI_PRESENT_ALLOW_TEARING, DXGI_SCALING_NONE, DXGI_SWAP_CHAIN_DESC1,
-    DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING, DXGI_SWAP_EFFECT_FLIP_DISCARD,
-    DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice, IDXGIDevice1, IDXGIFactory2, IDXGIFactory5,
-    IDXGISwapChain1,
+    DXGI_ERROR_FRAME_STATISTICS_DISJOINT, DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+    DXGI_FRAME_STATISTICS, DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT, DXGI_PRESENT_ALLOW_TEARING,
+    DXGI_SCALING_NONE, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING,
+    DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice, IDXGIDevice1,
+    IDXGIFactory2, IDXGIFactory5, IDXGISwapChain1,
 };
 use windows::Win32::System::Com::COINIT_MULTITHREADED;
+use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows_core::{BOOL, Interface};
 
 use super::convert::{Converter, texture_size};
@@ -32,7 +34,7 @@ use super::d3d::Device;
 use super::decoder::{Decoder, Picture};
 use super::overlay::Overlay;
 use crate::geometry::letterbox;
-use crate::stats::{Shown, Stats, Summary};
+use crate::stats::{Shown, Startup, Stats, Summary};
 
 /// How often the overlay's numbers change, slow enough to read.
 const OVERLAY_REFRESH: Duration = Duration::from_millis(500);
@@ -105,11 +107,13 @@ pub struct WindowHandle(pub isize);
 
 /// What the render thread needs from the session.
 pub struct Feed {
-    pub frames: mpsc::Receiver<VideoFrame>,
+    pub frames: Frames,
     pub input: InputSender,
     pub clock: Arc<SessionClock>,
     pub video_bytes: Arc<AtomicU64>,
     pub stream: StreamInfo,
+    /// The connect steps so far, which this thread completes.
+    pub startup: Startup,
 }
 
 /// Starts the render thread, which ends with the session's timing summary.
@@ -126,7 +130,7 @@ pub fn spawn(
         .spawn(move || {
             let clock = Arc::clone(&feed.clock);
             let video_bytes = Arc::clone(&feed.video_bytes);
-            let mut stats = Stats::new(clock.now_us());
+            let mut stats = Stats::new(feed.startup);
             if let Err(error) = render(window, device, &runtime, feed, &shared, &mut stats) {
                 failed(format!("{error:#}"));
             }
@@ -157,11 +161,13 @@ fn render(
         clock,
         video_bytes,
         stream,
+        startup: _,
     } = feed;
     super::start_media(COINIT_MULTITHREADED)?;
     let mut screen = Screen::new(&device, window)?;
     let mut decoder = Decoder::new(&device.device, stream.codec, (stream.width, stream.height))?;
     let mut converter = Converter::new(&device.device, &device.context)?;
+    stats.startup.renderer_ms = stats.startup.at(Instant::now());
     // Made when first shown, so it never delays the first picture.
     let mut overlay = None;
     let mut overlay_text = String::new();
@@ -170,6 +176,7 @@ fn render(
     let mut last: Option<Picture> = None;
     let mut waiting_for_keyframe = true;
     let mut presented = 0u64;
+    let mut display_times = DisplayTimes::new()?;
     loop {
         let wake = runtime.block_on(async {
             tokio::select! {
@@ -188,8 +195,15 @@ fn render(
             Wake::Poke => {}
             Wake::Frame(Some(frame)) => {
                 let decode_start_us = clock.now_us();
+                if stats.startup.first_frame_ms.is_none() {
+                    let waited = Duration::from_micros(
+                        decode_start_us.saturating_sub(frame.timing.received_us),
+                    );
+                    stats.startup.first_frame_ms = stats.startup.at(Instant::now() - waited);
+                }
                 stats.arrived(
                     frame.number,
+                    frame.keyframe,
                     &frame.timing,
                     decode_start_us,
                     video_bytes.load(Ordering::Relaxed),
@@ -221,6 +235,13 @@ fn render(
                     continue;
                 }
                 waiting_for_keyframe = false;
+                // Catching up, after a stall or while the renderer started: decode every frame
+                // but show only the newest.
+                if frames.newer_waiting() {
+                    debug!(number = frame.number, "not shown: a newer frame waits");
+                    stats.not_shown();
+                    continue;
+                }
                 let Some(picture) = newest else {
                     debug!(
                         number = frame.number,
@@ -238,13 +259,13 @@ fn render(
                 timed = Some(Shown {
                     timing: frame.timing,
                     sent_us: clock.from_host(frame.timing.sent_us),
-                    keyframe: frame.keyframe,
                     decode_start_us,
                     decoded_us: clock.now_us(),
                     presented_us: 0,
                 });
             }
         }
+        display_times.collect(&screen.swap_chain, &clock, stats);
         let visible = shared.stats_visible();
         if visible != was_visible {
             was_visible = visible;
@@ -272,17 +293,20 @@ fn render(
         )? {
             presented += 1;
             if presented == 1 {
+                stats.startup.first_picture_ms = stats.startup.at(Instant::now());
                 tracing::debug!("first picture presented");
             }
             if let Some(mut shown) = timed {
                 shown.presented_us = clock.now_us();
                 stats.shown(&shown);
+                display_times.presented(&screen.swap_chain, shown);
             }
         } else if timed.is_some() {
             debug!("not shown: the window has no area");
             stats.not_shown();
         }
     }
+    stats.display_hz = display_times.refresh_hz();
     tracing::debug!(presented, "render thread finished");
     Ok(())
 }
@@ -404,5 +428,117 @@ impl Screen {
                 .context("could not present")?;
             Ok(true)
         }
+    }
+}
+
+/// When presented frames reach the screen, from DXGI's frame statistics, and the display's
+/// refresh rate. DXGI reports only the latest present it showed, so presents replaced on screen
+/// before a report get no time.
+struct DisplayTimes {
+    /// Presents not reported yet, by present count.
+    on_the_way: VecDeque<(u32, Shown)>,
+    /// Performance counter ticks per second, which the statistics count in.
+    ticks_per_second: i64,
+    /// The first vblank reported and the latest, as (refresh count, ticks).
+    vblanks: Option<((u32, i64), (u32, i64))>,
+}
+
+impl DisplayTimes {
+    /// A handful covers any delay the display adds.
+    const KEPT: usize = 8;
+
+    fn new() -> Result<Self> {
+        let mut ticks_per_second = 0;
+        // SAFETY: writes one integer.
+        unsafe { QueryPerformanceFrequency(&mut ticks_per_second) }?;
+        Ok(Self {
+            on_the_way: VecDeque::with_capacity(Self::KEPT),
+            ticks_per_second: ticks_per_second.max(1),
+            vblanks: None,
+        })
+    }
+
+    /// Notes the frame `swap_chain` just presented.
+    fn presented(&mut self, swap_chain: &IDXGISwapChain1, shown: Shown) {
+        // SAFETY: COM call on a live swap chain.
+        let Ok(count) = (unsafe { swap_chain.GetLastPresentCount() }) else {
+            return;
+        };
+        if self.on_the_way.len() == Self::KEPT {
+            self.on_the_way.pop_front();
+        }
+        self.on_the_way.push_back((count, shown));
+    }
+
+    /// Gives `stats` the screen time of the latest present shown, when it is one still waiting.
+    /// DXGI may never have statistics for a window it composes; then nothing is recorded.
+    fn collect(&mut self, swap_chain: &IDXGISwapChain1, clock: &SessionClock, stats: &mut Stats) {
+        let mut frame = DXGI_FRAME_STATISTICS::default();
+        // SAFETY: COM call on a live swap chain, into a local.
+        match unsafe { swap_chain.GetFrameStatistics(&mut frame) } {
+            Ok(()) => {}
+            // The counters restarted, after a mode change for example: older samples no longer
+            // relate to new ones.
+            Err(error) if error.code() == DXGI_ERROR_FRAME_STATISTICS_DISJOINT => {
+                self.vblanks = None;
+                self.on_the_way.clear();
+                return;
+            }
+            Err(_) => return,
+        }
+        // Zero until the first present reaches the screen.
+        if frame.PresentCount == 0 || frame.SyncQPCTime == 0 {
+            return;
+        }
+        let mut now_ticks = 0;
+        // SAFETY: writes one integer.
+        if unsafe { QueryPerformanceCounter(&mut now_ticks) }.is_err() {
+            return;
+        }
+        let now_us = clock.now_us();
+        let vblank = (frame.SyncRefreshCount, frame.SyncQPCTime);
+        self.vblanks = Some(
+            self.vblanks
+                .map_or((vblank, vblank), |(first, _)| (first, vblank)),
+        );
+        // SyncQPCTime times the vblank SyncRefreshCount counts; the present appeared at
+        // PresentRefreshCount, which can be an earlier or later one.
+        let refreshes = frame
+            .PresentRefreshCount
+            .wrapping_sub(frame.SyncRefreshCount) as i32;
+        let shown_ticks = match refreshes {
+            0 => Some(frame.SyncQPCTime as f64),
+            _ => self
+                .refresh_ticks()
+                .map(|period| frame.SyncQPCTime as f64 + f64::from(refreshes) * period),
+        };
+        let displayed_us = shown_ticks.map(|ticks| {
+            let ago_us = (now_ticks as f64 - ticks).max(0.0) * 1e6 / self.ticks_per_second as f64;
+            now_us.saturating_sub(ago_us as u64)
+        });
+        while let Some((count, shown)) = self.on_the_way.front() {
+            if count.wrapping_sub(frame.PresentCount) as i32 > 0 {
+                break;
+            }
+            if let Some(displayed_us) = displayed_us.filter(|_| *count == frame.PresentCount) {
+                stats.displayed(shown, displayed_us);
+            }
+            self.on_the_way.pop_front();
+        }
+    }
+
+    /// Ticks between vblanks, once vblanks were reported a while apart.
+    fn refresh_ticks(&self) -> Option<f64> {
+        let ((first_count, first_ticks), (last_count, last_ticks)) = self.vblanks?;
+        let refreshes = last_count.wrapping_sub(first_count);
+        let span = last_ticks - first_ticks;
+        (refreshes > 0 && span > self.ticks_per_second / 10)
+            .then(|| span as f64 / f64::from(refreshes))
+    }
+
+    /// The display's refresh rate.
+    fn refresh_hz(&self) -> Option<f64> {
+        self.refresh_ticks()
+            .map(|period| self.ticks_per_second as f64 / period)
     }
 }

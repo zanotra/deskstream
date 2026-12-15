@@ -87,7 +87,10 @@ async fn record(
         max_fps: 120,
     };
     let started = Instant::now();
-    let (session, mut frames) = client::connect(identity, host, options)
+    let (session, mut frames) = client::connect(identity, host)
+        .await
+        .map_err(|error| error.to_string())?
+        .start(options)
         .await
         .map_err(|error| error.to_string())?;
     let stream = *session.stream.borrow();

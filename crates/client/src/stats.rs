@@ -3,6 +3,7 @@
 
 use std::collections::VecDeque;
 use std::fmt;
+use std::time::Instant;
 
 use hdrhistogram::Histogram;
 use macstream_net::FrameTiming;
@@ -29,10 +30,14 @@ pub enum Stage {
     Present,
     /// From the Mac's screen showing the frame to the PC presenting it.
     Total,
+    /// From presenting to the PC's display starting to show the picture, as DXGI reports it.
+    Display,
+    /// From the Mac's screen showing the frame to the PC's screen showing it.
+    Glass,
 }
 
 impl Stage {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 10] = [
         Self::Encode,
         Self::Queue,
         Self::Network,
@@ -41,6 +46,8 @@ impl Stage {
         Self::Decode,
         Self::Present,
         Self::Total,
+        Self::Display,
+        Self::Glass,
     ];
 
     pub fn name(self) -> &'static str {
@@ -53,6 +60,8 @@ impl Stage {
             Self::Decode => "decode",
             Self::Present => "draw+present",
             Self::Total => "total",
+            Self::Display => "display",
+            Self::Glass => "glass to glass",
         }
     }
 }
@@ -65,21 +74,29 @@ pub struct Shown {
     pub timing: FrameTiming,
     /// When the host sent it, on this clock, once the clocks are related.
     pub sent_us: Option<i64>,
-    pub keyframe: bool,
     pub decode_start_us: u64,
     pub decoded_us: u64,
     pub presented_us: u64,
 }
 
+/// Times on one clock only move forward; across the two clocks, the offset estimate can be off
+/// by a fraction of a round trip, which may put an arrival before its send.
+fn after(later: i64, earlier: i64) -> Option<u64> {
+    Some(later.saturating_sub(earlier).max(0) as u64)
+}
+
 impl Shown {
+    /// When the Mac's screen showed the frame, on this clock.
+    fn captured_us(&self) -> Option<i64> {
+        let timing = &self.timing;
+        self.sent_us
+            .map(|sent| sent - i64::from(timing.queue_us) - i64::from(timing.encode_us))
+    }
+
+    /// Every stage but the display's, which is known only later.
     fn stages(&self) -> Stages {
         let timing = &self.timing;
-        // Times on one clock only move forward; across the two clocks, the offset estimate can
-        // be off by a fraction of a round trip, which may put an arrival before its send.
-        let after = |later: i64, earlier: i64| Some(later.saturating_sub(earlier).max(0) as u64);
-        let captured = self
-            .sent_us
-            .map(|sent| sent - i64::from(timing.queue_us) - i64::from(timing.encode_us));
+        let captured = self.captured_us();
         [
             Some(timing.encode_us.max(0) as u64),
             Some(u64::from(timing.queue_us)),
@@ -90,6 +107,8 @@ impl Shown {
             after(self.decoded_us as i64, self.decode_start_us as i64),
             after(self.presented_us as i64, self.decoded_us as i64),
             captured.and_then(|captured| after(self.presented_us as i64, captured)),
+            None,
+            None,
         ]
     }
 }
@@ -99,7 +118,8 @@ const RECENT_US: u64 = 1_000_000;
 /// The longest time a stage records; anything longer counts as this.
 const LONGEST_US: u64 = 60_000_000;
 
-/// Times on the client's session clock, in microseconds.
+/// Times on the client's session clock, in microseconds. Rates count from its origin, so the
+/// video that arrived while the GPU was starting counts too.
 pub struct Stats {
     histograms: Vec<Histogram<u64>>,
     /// Shown frames in the last second, with their stages.
@@ -107,7 +127,6 @@ pub struct Stats {
     /// When frames reached the decoder in the last second, with the video bytes received by
     /// then, and the last arrival before that second as the baseline its bytes count from.
     recent_arrivals: VecDeque<(u64, u64)>,
-    started_us: u64,
     shown: u64,
     keyframes: u64,
     /// Frame numbers that never reached the decoder.
@@ -116,10 +135,54 @@ pub struct Stats {
     not_shown: u64,
     next_number: u64,
     host_dropped: u32,
+    pub startup: Startup,
+    /// The PC display's measured refresh rate.
+    pub display_hz: Option<f64>,
+}
+
+/// When each step of opening a session finished, in milliseconds from the start of connecting.
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct Startup {
+    #[serde(skip)]
+    started: Instant,
+    /// The QUIC handshake with the host.
+    pub handshake_ms: Option<f64>,
+    /// Media Foundation started and the hardware decoders listed, for the session's hello.
+    pub codecs_ms: Option<f64>,
+    /// The GPU device that decodes and draws.
+    pub device_ms: Option<f64>,
+    /// The host accepting the session, once its capture started.
+    pub accepted_ms: Option<f64>,
+    /// The window's swap chain and the decoder, ready for the first frame.
+    pub renderer_ms: Option<f64>,
+    /// The first frame's last byte arriving.
+    pub first_frame_ms: Option<f64>,
+    /// The first picture presented.
+    pub first_picture_ms: Option<f64>,
+}
+
+impl Startup {
+    pub fn new(started: Instant) -> Self {
+        Self {
+            started,
+            handshake_ms: None,
+            codecs_ms: None,
+            device_ms: None,
+            accepted_ms: None,
+            renderer_ms: None,
+            first_frame_ms: None,
+            first_picture_ms: None,
+        }
+    }
+
+    /// Milliseconds from the start of connecting to `at`.
+    pub fn at(&self, at: Instant) -> Option<f64> {
+        Some(at.saturating_duration_since(self.started).as_secs_f64() * 1e3)
+    }
 }
 
 impl Stats {
-    pub fn new(started_us: u64) -> Self {
+    pub fn new(startup: Startup) -> Self {
         let histogram = || {
             Histogram::new_with_bounds(1, LONGEST_US, 3)
                 .unwrap_or_else(|error| unreachable!("constant bounds are valid: {error}"))
@@ -128,19 +191,28 @@ impl Stats {
             histograms: Stage::ALL.iter().map(|_| histogram()).collect(),
             recent: VecDeque::new(),
             recent_arrivals: VecDeque::new(),
-            started_us,
             shown: 0,
             keyframes: 0,
             skipped: 0,
             not_shown: 0,
             next_number: 0,
             host_dropped: 0,
+            startup,
+            display_hz: None,
         }
     }
 
     /// Counts a frame reaching the decoder at `at_us`, when `video_bytes` had been received in
     /// all, and any frames skipped before it.
-    pub fn arrived(&mut self, number: u64, timing: &FrameTiming, at_us: u64, video_bytes: u64) {
+    pub fn arrived(
+        &mut self,
+        number: u64,
+        keyframe: bool,
+        timing: &FrameTiming,
+        at_us: u64,
+        video_bytes: u64,
+    ) {
+        self.keyframes += u64::from(keyframe);
         let skipped = number.saturating_sub(self.next_number);
         if skipped > 0 {
             tracing::debug!(number, skipped, "frames skipped before this one");
@@ -172,9 +244,29 @@ impl Stats {
             }
         }
         self.shown += 1;
-        self.keyframes += u64::from(frame.keyframe);
         self.recent.push_back((frame.presented_us, stages));
         forget_before(&mut self.recent, frame.presented_us);
+    }
+
+    /// Records when the PC's display began showing a frame already counted by [`Self::shown`].
+    pub fn displayed(&mut self, frame: &Shown, displayed_us: u64) {
+        let display = after(displayed_us as i64, frame.presented_us as i64);
+        let glass = frame
+            .captured_us()
+            .and_then(|captured| after(displayed_us as i64, captured));
+        for (stage, value) in [(Stage::Display, display), (Stage::Glass, glass)] {
+            if let Some(value) = value {
+                self.histograms[stage as usize].saturating_record(value.clamp(1, LONGEST_US));
+            }
+            if let Some((_, stages)) = self
+                .recent
+                .iter_mut()
+                .rev()
+                .find(|(at_us, _)| *at_us == frame.presented_us)
+            {
+                stages[stage as usize] = value;
+            }
+        }
     }
 
     /// The overlay's text: rates and the median of each stage over the last second.
@@ -195,7 +287,7 @@ impl Stats {
             .rev()
             .find(|(at_us, _)| !within(*at_us))
             .map_or(0, |(_, bytes)| *bytes);
-        let span = now_us.saturating_sub(self.started_us).min(RECENT_US);
+        let span = now_us.min(RECENT_US);
         let mut text = format!(
             "{} fps  {:.1} Mb/s  round trip {}\n",
             recent.len(),
@@ -221,8 +313,7 @@ impl Stats {
     /// The whole session's numbers, for a session that ended at `ended_us` having received
     /// `video_bytes`.
     pub fn summary(&self, ended_us: u64, video_bytes: u64, round_trip_us: Option<u64>) -> Summary {
-        let span = ended_us.saturating_sub(self.started_us);
-        let seconds = span as f64 / 1e6;
+        let seconds = ended_us as f64 / 1e6;
         Summary {
             seconds,
             frames_shown: self.shown,
@@ -231,11 +322,13 @@ impl Stats {
             } else {
                 0.0
             },
-            megabits_per_second: megabits(video_bytes, span),
+            megabits_per_second: megabits(video_bytes, ended_us),
             keyframes: self.keyframes,
             dropped_by_host: self.host_dropped,
             dropped_by_client: self.dropped_by_client(),
             round_trip_ms: round_trip_us.map(ms),
+            startup: self.startup,
+            display_hz: self.display_hz,
             stages: Stage::ALL
                 .iter()
                 .zip(&self.histograms)
@@ -288,6 +381,8 @@ pub struct Summary {
     pub dropped_by_host: u32,
     pub dropped_by_client: u64,
     pub round_trip_ms: Option<f64>,
+    pub startup: Startup,
+    pub display_hz: Option<f64>,
     pub stages: Vec<StageSummary>,
 }
 
@@ -316,6 +411,26 @@ impl fmt::Display for Summary {
         )?;
         if let Some(round_trip) = self.round_trip_ms {
             writeln!(f, "round trip {round_trip:.2} ms")?;
+        }
+        if let Some(hz) = self.display_hz {
+            writeln!(f, "PC display {hz:.1} Hz")?;
+        }
+        let startup = &self.startup;
+        let steps = [
+            ("handshake", startup.handshake_ms),
+            ("decoders listed", startup.codecs_ms),
+            ("accepted", startup.accepted_ms),
+            ("device", startup.device_ms),
+            ("renderer", startup.renderer_ms),
+            ("first frame", startup.first_frame_ms),
+            ("first picture", startup.first_picture_ms),
+        ];
+        let steps: Vec<String> = steps
+            .iter()
+            .filter_map(|(name, at)| at.map(|at| format!("{name} {at:.1}")))
+            .collect();
+        if !steps.is_empty() {
+            writeln!(f, "connect, ms from the start: {}", steps.join(", "))?;
         }
         writeln!(
             f,
@@ -354,7 +469,6 @@ mod tests {
         let frame = Shown {
             timing,
             sent_us: sent_us.map(|_| base as i64),
-            keyframe: number == 0,
             decode_start_us: base + 1_600,
             decoded_us: base + 2_400,
             presented_us: base + 3_400,
@@ -376,7 +490,9 @@ mod tests {
                 Some(100),
                 Some(800),
                 Some(1_000),
-                Some(7_200 + 3_400)
+                Some(7_200 + 3_400),
+                None,
+                None
             ]
         );
         let (_, unrelated) = shown(1, None);
@@ -406,11 +522,12 @@ mod tests {
 
     #[test]
     fn a_session_summary_counts_frames_drops_and_percentiles() {
-        let mut stats = Stats::new(0);
+        let mut stats = Stats::new(Startup::new(Instant::now()));
         for number in [1, 2, 5, 6] {
             let (number, frame) = shown(number, Some(0));
             stats.arrived(
                 number,
+                number == 6,
                 &frame.timing,
                 frame.timing.received_us,
                 number * 50_000,
@@ -436,7 +553,7 @@ mod tests {
             summary.megabits_per_second, 5.6,
             "every byte received counts"
         );
-        assert_eq!(summary.keyframes, 0);
+        assert_eq!(summary.keyframes, 1, "counted even when not shown");
         assert_eq!(summary.round_trip_ms, Some(0.6));
         let total = &summary.stages[7];
         assert_eq!((total.stage, total.samples), ("total", 3));
@@ -445,11 +562,39 @@ mod tests {
     }
 
     #[test]
+    fn the_display_stages_count_from_present_and_from_the_macs_screen() {
+        let mut stats = Stats::new(Startup::new(Instant::now()));
+        let (_, frame) = shown(1, Some(0));
+        stats.shown(&frame);
+        stats.displayed(&frame, frame.presented_us + 900);
+        let summary = stats.summary(1_000_000, 0, None);
+        let display = &summary.stages[Stage::Display as usize];
+        let glass = &summary.stages[Stage::Glass as usize];
+        assert_eq!((display.stage, display.samples), ("display", 1));
+        assert!((display.p50_ms - 0.9).abs() < 0.005, "{display:?}");
+        assert!((glass.p50_ms - 11.5).abs() < 0.05, "{glass:?}");
+        let text = stats.overlay(frame.presented_us, None);
+        assert!(text.contains("display          0.9 ms"), "{text}");
+    }
+
+    #[test]
+    fn the_summary_lists_the_connect_steps_it_has() {
+        let mut stats = Stats::new(Startup::new(Instant::now()));
+        stats.startup.accepted_ms = Some(108.25);
+        stats.startup.first_picture_ms = Some(130.0);
+        let text = stats.summary(1, 0, None).to_string();
+        assert!(
+            text.contains("connect, ms from the start: accepted 108.2, first picture 130.0\n"),
+            "{text}"
+        );
+    }
+
+    #[test]
     fn idle_time_counts_in_the_overlay_bitrate() {
-        let mut stats = Stats::new(0);
+        let mut stats = Stats::new(Startup::new(Instant::now()));
         let timing = FrameTiming::default();
-        stats.arrived(0, &timing, 2_000_000, 50_000);
-        stats.arrived(1, &timing, 2_020_000, 100_000);
+        stats.arrived(0, false, &timing, 2_000_000, 50_000);
+        stats.arrived(1, false, &timing, 2_020_000, 100_000);
         assert!(
             stats
                 .overlay(2_500_000, None)
@@ -460,7 +605,7 @@ mod tests {
                 .overlay(3_500_000, None)
                 .starts_with("0 fps  0.0 Mb/s")
         );
-        stats.arrived(2, &timing, 3_600_000, 150_000);
+        stats.arrived(2, false, &timing, 3_600_000, 150_000);
         assert!(
             stats
                 .overlay(3_700_000, None)
@@ -472,11 +617,12 @@ mod tests {
 
     #[test]
     fn the_overlay_reads_the_last_second() {
-        let mut stats = Stats::new(0);
+        let mut stats = Stats::new(Startup::new(Instant::now()));
         for number in 0..120 {
             let (number, frame) = shown(number, Some(0));
             stats.arrived(
                 number,
+                number == 0,
                 &frame.timing,
                 frame.timing.received_us,
                 (number + 1) * 50_000,

@@ -635,7 +635,19 @@ impl Inner {
         drop(platform);
         drop(registration);
         close(&connection, code);
-        info!(client = %client.name, "session ended");
+        let path = connection.stats().path;
+        // What the congestion controller made of the network, for tuning it.
+        info!(
+            client = %client.name,
+            rtt_us = path.rtt.as_micros() as u64,
+            min_rtt_us = path.min_rtt.as_micros() as u64,
+            cwnd = path.cwnd,
+            congestion_events = path.congestion_events,
+            lost_packets = path.lost_packets,
+            sent_packets = path.sent_packets,
+            mtu = path.current_mtu,
+            "session ended"
+        );
         result
     }
 

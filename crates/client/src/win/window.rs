@@ -8,11 +8,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
-use macstream_net::VideoFrame;
+use macstream_net::Frames;
 use macstream_net::client::{ClientSession, InputSender};
 use macstream_proto::control::{CursorImage, StreamInfo};
 use macstream_proto::input::{InputEvent, MouseButton};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::watch;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromWindow, ScreenToClient,
@@ -45,6 +45,7 @@ use super::render::{self, Feed, Shared, WindowHandle};
 use crate::geometry::{Rect, letterbox, normalize};
 use crate::held::{Held, Shortcut};
 use crate::pointer;
+use crate::stats::Startup;
 use crate::{Ended, View};
 
 /// Posted by other threads when the session ends without the user closing the window.
@@ -105,9 +106,10 @@ pub fn run(
     runtime: &tokio::runtime::Runtime,
     session: &ClientSession,
     device: Device,
-    frames: mpsc::Receiver<VideoFrame>,
+    frames: Frames,
     stream: StreamInfo,
     view: View,
+    startup: Startup,
 ) -> Result<Ended> {
     let shared = Arc::new(Shared::new((stream.width, stream.height)));
     if view.stats {
@@ -179,6 +181,7 @@ pub fn run(
             clock: Arc::clone(&session.clock),
             video_bytes: Arc::clone(&session.video_bytes),
             stream,
+            startup,
         },
         Arc::clone(&shared),
         end.clone(),

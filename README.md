@@ -80,7 +80,9 @@ the same stages for the whole session with their 95th and 99th percentiles.
 
 For numbers that compare between runs, play the same video full screen on the Mac, such as
 Big Buck Bunny at 60 fps, and run `macstream bench <mac> --seconds 30 --json report.json`. It opens
-the session, closes it after the time given, and prints and saves the report.
+the session, closes it after the time given, and prints and saves the report: the stages, the time
+from the PC presenting a frame to its display showing it, the display's refresh rate, and how long
+each step of connecting took.
 
 ## Manage pairings
 

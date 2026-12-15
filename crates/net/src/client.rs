@@ -16,15 +16,14 @@ use tracing::{debug, warn};
 
 use crate::clock::SessionClock;
 use crate::error::{NetError, Result};
-use crate::frames::{Delivery, FrameTiming, Sequencer, VideoFrame};
+use crate::frames::{
+    Delivery, FrameQueue, FrameTiming, Frames, Sequencer, VideoFrame, decode_queue,
+};
 use crate::framing;
 use crate::identity::Identity;
 use crate::store::KnownHost;
 use crate::transport;
 
-/// Frames decoded ahead of the screen. More only adds latency; when the decoder falls this far
-/// behind, the client skips to a keyframe instead.
-const DECODE_QUEUE: usize = 3;
 /// Pings that start a session, close together so the clocks relate within its first moments,
 /// and the pace after them.
 const FIRST_PINGS: usize = 5;
@@ -97,74 +96,83 @@ impl InputSender {
     }
 }
 
-/// Starts a session with a paired host. Frames arrive on the returned receiver in order, starting
-/// with a keyframe.
-pub async fn connect(
-    identity: &Identity,
-    host: &KnownHost,
-    options: SessionOptions,
-) -> Result<(ClientSession, mpsc::Receiver<VideoFrame>)> {
+/// A connection to a paired host, before any session starts on it.
+pub struct Connected {
+    connection: quinn::Connection,
+}
+
+/// Connects to a paired host. Splitting this from [`Connected::start`] lets the client get its
+/// decoders ready while the handshake runs.
+pub async fn connect(identity: &Identity, host: &KnownHost) -> Result<Connected> {
     let connection = transport::connect(identity, &host.address, Some(host.fingerprint)).await?;
-    let (mut send, mut recv) = connection
-        .open_bi()
-        .await
-        .map_err(NetError::from_connection)?;
-    let hello = ClientHello {
-        protocol: PROTOCOL_VERSION,
-        decoders: options.decoders,
-        max_width: options.max_width,
-        max_height: options.max_height,
-        max_fps: options.max_fps,
-    };
-    framing::send(&mut send, &ClientOpening::Session(hello)).await?;
-    let reply = match framing::recv::<HostHello>(&mut recv).await {
-        Ok(Some(reply)) => reply,
-        Ok(None) => {
-            return Err(NetError::Protocol(
-                "host ended the session before accepting it",
-            ));
-        }
-        // A host that refuses an unpaired client closes the connection with the reason.
-        Err(error) => return Err(error),
-    };
-    let (host_name, stream) = match reply {
-        HostHello::Accepted {
-            host_name, stream, ..
-        } => (crate::names::clean_name(&host_name), stream),
-        HostHello::Refused { reason, .. } => return Err(NetError::SessionRefused(reason)),
-    };
+    Ok(Connected { connection })
+}
 
-    let (stream_tx, stream_rx) = watch::channel(stream);
-    let (cursor_tx, cursor_rx) = watch::channel(None);
-    let (input_tx, input_rx) = mpsc::unbounded_channel();
-    let input = InputSender { tx: input_tx };
-    let (frames_tx, frames_rx) = mpsc::channel(DECODE_QUEUE);
-    let clock = Arc::new(SessionClock::new());
-    let video_bytes = Arc::new(AtomicU64::new(0));
+impl Connected {
+    /// Starts a session. Frames arrive in order, starting with a keyframe.
+    pub async fn start(self, options: SessionOptions) -> Result<(ClientSession, Frames)> {
+        let connection = self.connection;
+        let (mut send, mut recv) = connection
+            .open_bi()
+            .await
+            .map_err(NetError::from_connection)?;
+        let hello = ClientHello {
+            protocol: PROTOCOL_VERSION,
+            decoders: options.decoders,
+            max_width: options.max_width,
+            max_height: options.max_height,
+            max_fps: options.max_fps,
+        };
+        framing::send(&mut send, &ClientOpening::Session(hello)).await?;
+        let reply = match framing::recv::<HostHello>(&mut recv).await {
+            Ok(Some(reply)) => reply,
+            Ok(None) => {
+                return Err(NetError::Protocol(
+                    "host ended the session before accepting it",
+                ));
+            }
+            // A host that refuses an unpaired client closes the connection with the reason.
+            Err(error) => return Err(error),
+        };
+        let (host_name, stream) = match reply {
+            HostHello::Accepted {
+                host_name, stream, ..
+            } => (crate::names::clean_name(&host_name), stream),
+            HostHello::Refused { reason, .. } => return Err(NetError::SessionRefused(reason)),
+        };
 
-    tokio::spawn(write_control(connection.clone(), send, input_rx));
-    tokio::spawn(read_control(recv, stream_tx, cursor_tx, Arc::clone(&clock)));
-    tokio::spawn(receive_video(
-        connection.clone(),
-        frames_tx,
-        input.clone(),
-        Arc::clone(&clock),
-        Arc::clone(&video_bytes),
-    ));
-    tokio::spawn(ping(input.clone(), Arc::clone(&clock)));
+        let (stream_tx, stream_rx) = watch::channel(stream);
+        let (cursor_tx, cursor_rx) = watch::channel(None);
+        let (input_tx, input_rx) = mpsc::unbounded_channel();
+        let input = InputSender { tx: input_tx };
+        let (frames_tx, frames_rx) = decode_queue();
+        let clock = Arc::new(SessionClock::new());
+        let video_bytes = Arc::new(AtomicU64::new(0));
 
-    Ok((
-        ClientSession {
-            host_name,
-            stream: stream_rx,
-            cursor: cursor_rx,
-            clock,
-            video_bytes,
-            input,
-            connection,
-        },
-        frames_rx,
-    ))
+        tokio::spawn(write_control(connection.clone(), send, input_rx));
+        tokio::spawn(read_control(recv, stream_tx, cursor_tx, Arc::clone(&clock)));
+        tokio::spawn(receive_video(
+            connection.clone(),
+            frames_tx,
+            input.clone(),
+            Arc::clone(&clock),
+            Arc::clone(&video_bytes),
+        ));
+        tokio::spawn(ping(input.clone(), Arc::clone(&clock)));
+
+        Ok((
+            ClientSession {
+                host_name,
+                stream: stream_rx,
+                cursor: cursor_rx,
+                clock,
+                video_bytes,
+                input,
+                connection,
+            },
+            frames_rx,
+        ))
+    }
 }
 
 /// Keeps the clocks related for as long as the session runs.
@@ -297,7 +305,7 @@ enum Finished {
 
 async fn receive_video(
     connection: quinn::Connection,
-    out: mpsc::Sender<VideoFrame>,
+    out: FrameQueue,
     input: InputSender,
     clock: Arc<SessionClock>,
     video_bytes: Arc<AtomicU64>,

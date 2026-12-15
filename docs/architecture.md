@@ -34,8 +34,12 @@ through D3D11 (DXVA HEVC Main 4:4:4, Main 10 4:4:4). So text can stream at full 
 6. Quality: HEVC 4:4:4 (8- and 10-bit) end to end. Media Foundation's HEVC decoder handles only
    Main and Main 10, so decoding moves to FFmpeg's HEVC decoder on D3D11VA, which drives the
    4:4:4 DXVA profiles and outputs D3D11 textures without copies. Bitrate and resolution chosen for the LAN, up to native 5K.
-7. Speed: frame pacing against the client's display, a 120 Hz virtual display on the Mac,
-   congestion control and pacing tuned by measurement.
+7. Speed: the client connects while its GPU starts, so the first picture shows in about 140 ms
+   instead of 400. Measured and left out because they gained nothing: presenting on vblank
+   through a waitable swap chain (the display stage stayed about 5.7 ms in every present mode,
+   which points at Windows composition) and other congestion controllers or initial windows (on
+   the LAN the window is tens of megabytes and nothing is lost). Next: a 120 Hz virtual display
+   on the Mac, and the 3.5 ms a frame takes to transfer.
 8. The other direction: a Windows host (Windows.Graphics.Capture, NVENC, SendInput, with a small
    service for the login and UAC screens) and a Mac client (VideoToolbox decoding, Metal). The
    protocol and `macstream-net` already run anywhere, so this is platform code only. Linux is
@@ -125,7 +129,8 @@ The host serves one person, so it bounds what strangers on the network can make 
 ## Session
 
 1. Client sends `ClientHello`: protocol version, hardware decoders in preference order, and its
-   monitor's size and refresh rate.
+   monitor's size and refresh rate. The client lists its decoders and makes its GPU device while
+   the handshake runs, and keeps making the device while the host starts its capture.
 2. Host starts capture and encoding through `HostPlatform::start_session`, sized to fit the
    client's monitor, and replies `HostHello::Accepted` with the codec, size and frame rate it chose.
    One session runs at a time: a new one closes the old with `CloseCode::Replaced` and starts only
@@ -155,7 +160,12 @@ The host serves one person, so it bounds what strangers on the network can make 
   because P-frames after a gap cannot be decoded. A frame the encoder fails to produce counts as
   dropped.
 - The client queues at most three frames for the decoder; past that it skips to the next keyframe
-  and asks for one.
+  and asks for one. Until the decoder has first emptied the queue, while the PC's GPU is still
+  starting, up to 120 frames wait instead: the host streams from the moment the session opens,
+  and decoding a short backlog is far quicker than the keyframe a skip would cost. The queue
+  never holds more than 64 MiB, so a host cannot fill the client's memory meanwhile.
+- The renderer decodes every frame but presents only when no newer one waits, so a backlog clears
+  in one present.
 - The encoder runs in real-time mode, no B-frames, and makes a keyframe only on request.
 - Keyframes go out at most one per 250 ms. A request inside that interval is served when it ends,
   never dropped, since the client may still be waiting.
@@ -177,8 +187,16 @@ client splits each frame's time into capture+encode, host queue, network, transf
 decode and draw+present. Decoding returns once the GPU has the work, so GPU decode time still
 running shows up in draw+present.
 
-The total runs from the Mac's screen showing the frame to `Present` returning on the PC: how far
-the PC's picture trails the Mac's, less the PC display's scan-out, up to one refresh more.
+The total runs from the Mac's screen showing the frame to `Present` returning on the PC. DXGI's
+frame statistics then say when the PC's display started showing each present: the display stage
+runs from `Present` returning to that vblank, and glass to glass from the Mac's screen to the PC's.
+Only presents that were still the newest on screen when the client next asked get those two, so
+they have fewer samples. The same statistics give the display's refresh rate.
+
+The report also says when each step of connecting finished, from the start: the handshake, Media
+Foundation's decoder list, the host accepting (after its capture starts), the GPU device, the
+renderer (swap chain and decoder), the first frame's last byte and the first picture presented.
+The host logs QUIC's round trip, congestion window and losses when each session ends.
 
 ## Keys
 
