@@ -1,0 +1,2 @@
+# Tests unwrap freely: a panic there is the failure report.
+allow-unwrap-in-tests = true

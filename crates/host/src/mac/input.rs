@@ -1,0 +1,162 @@
+//! Posts the client's input as HID-level events, as if a keyboard and mouse were attached.
+
+use std::sync::Mutex;
+use std::time::Instant;
+
+use macstream_proto::input::{InputEvent, MouseButton, POINTER_MAX};
+use objc2_core_foundation::{CFRetained, CGPoint};
+use objc2_core_graphics::{
+    CGDirectDisplayID, CGDisplayBounds, CGEvent, CGEventField, CGEventFlags, CGEventSource,
+    CGEventSourceStateID, CGEventTapLocation, CGEventType, CGMouseButton, CGScrollEventUnit,
+};
+use tracing::warn;
+
+use crate::input_state::{Action, Flags, InputState, MouseKind};
+
+struct State {
+    input: InputState,
+    display: CGDirectDisplayID,
+    source: Option<CFRetained<CGEventSource>>,
+}
+
+/// One session's keyboard and mouse, with the keys and buttons it holds down.
+pub struct Injector {
+    state: Mutex<State>,
+}
+
+// SAFETY: the event source is only touched under the mutex.
+unsafe impl Send for Injector {}
+unsafe impl Sync for Injector {}
+
+impl Injector {
+    /// Pointer coordinates map onto `display`.
+    pub fn new(display: CGDirectDisplayID) -> Self {
+        let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState);
+        Self {
+            state: Mutex::new(State {
+                input: InputState::default(),
+                display,
+                source,
+            }),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn handle(&self, event: InputEvent) {
+        let mut state = self.lock();
+        let actions = state.input.apply(event, Instant::now());
+        for action in actions {
+            if post(&state, action).is_none() {
+                // The kind only: keys and positions are what the person typed and pointed at.
+                warn!(kind = action.kind(), "could not create an input event");
+            }
+        }
+    }
+}
+
+fn point(display: CGDirectDisplayID, x: u16, y: u16) -> CGPoint {
+    let bounds = CGDisplayBounds(display);
+    let scale = |value: u16, extent: f64| f64::from(value) / f64::from(POINTER_MAX) * extent;
+    CGPoint {
+        x: bounds.origin.x + scale(x, bounds.size.width - 1.0),
+        y: bounds.origin.y + scale(y, bounds.size.height - 1.0),
+    }
+}
+
+fn mouse_type(kind: MouseKind, button: MouseButton) -> (CGEventType, CGMouseButton) {
+    let cg_button = match button {
+        MouseButton::Left => CGMouseButton::Left,
+        MouseButton::Right => CGMouseButton::Right,
+        MouseButton::Middle | MouseButton::Back | MouseButton::Forward => CGMouseButton::Center,
+    };
+    let kind = match (kind, cg_button) {
+        (MouseKind::Move, _) => CGEventType::MouseMoved,
+        (MouseKind::Down, CGMouseButton::Left) => CGEventType::LeftMouseDown,
+        (MouseKind::Down, CGMouseButton::Right) => CGEventType::RightMouseDown,
+        (MouseKind::Down, _) => CGEventType::OtherMouseDown,
+        (MouseKind::Up, CGMouseButton::Left) => CGEventType::LeftMouseUp,
+        (MouseKind::Up, CGMouseButton::Right) => CGEventType::RightMouseUp,
+        (MouseKind::Up, _) => CGEventType::OtherMouseUp,
+        (MouseKind::Drag, CGMouseButton::Left) => CGEventType::LeftMouseDragged,
+        (MouseKind::Drag, CGMouseButton::Right) => CGEventType::RightMouseDragged,
+        (MouseKind::Drag, _) => CGEventType::OtherMouseDragged,
+    };
+    (kind, cg_button)
+}
+
+/// macOS numbers the buttons beyond the first two from 2.
+fn button_number(button: MouseButton) -> i64 {
+    match button {
+        MouseButton::Left => 0,
+        MouseButton::Right => 1,
+        MouseButton::Middle => 2,
+        MouseButton::Back => 3,
+        MouseButton::Forward => 4,
+    }
+}
+
+fn post(state: &State, action: Action) -> Option<()> {
+    let source = state.source.as_deref();
+    let (event, flags) = match action {
+        Action::Key {
+            keycode,
+            down,
+            flags,
+        } => (CGEvent::new_keyboard_event(source, keycode, down)?, flags),
+        Action::Modifier { keycode, flags } => {
+            let event = CGEvent::new_keyboard_event(source, keycode, true)?;
+            CGEvent::set_type(Some(&event), CGEventType::FlagsChanged);
+            (event, flags)
+        }
+        Action::Mouse {
+            kind,
+            button,
+            x,
+            y,
+            clicks,
+            flags,
+        } => {
+            let (event_type, cg_button) = mouse_type(kind, button);
+            let event = CGEvent::new_mouse_event(
+                source,
+                event_type,
+                point(state.display, x, y),
+                cg_button,
+            )?;
+            CGEvent::set_integer_value_field(
+                Some(&event),
+                CGEventField::MouseEventButtonNumber,
+                button_number(button),
+            );
+            if matches!(kind, MouseKind::Down | MouseKind::Up) {
+                CGEvent::set_integer_value_field(
+                    Some(&event),
+                    CGEventField::MouseEventClickState,
+                    clicks,
+                );
+            }
+            (event, flags)
+        }
+        Action::Scroll { dx, dy, flags } => {
+            // The second wheel scrolls content left for positive values.
+            let event =
+                CGEvent::new_scroll_wheel_event2(source, CGScrollEventUnit::Pixel, 2, dy, -dx, 0)?;
+            (event, flags)
+        }
+    };
+    CGEvent::set_flags(Some(&event), CGEventFlags(flags.0));
+    CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&event));
+    Some(())
+}
+
+// The pure input module mirrors these bit values.
+const _: () = assert!(Flags::SHIFT == CGEventFlags::MaskShift.bits());
+const _: () = assert!(Flags::CONTROL == CGEventFlags::MaskControl.bits());
+const _: () = assert!(Flags::OPTION == CGEventFlags::MaskAlternate.bits());
+const _: () = assert!(Flags::COMMAND == CGEventFlags::MaskCommand.bits());
+const _: () = assert!(Flags::CAPS_LOCK == CGEventFlags::MaskAlphaShift.bits());

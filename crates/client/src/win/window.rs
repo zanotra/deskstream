@@ -1,0 +1,457 @@
+//! The session window: a Win32 window on the main thread showing the Mac's screen, with the
+//! keyboard captured through a low-level hook while it has focus so system shortcuts reach the
+//! Mac, and the mouse taken from the window's own messages.
+
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use anyhow::{Context, Result};
+use macstream_net::VideoFrame;
+use macstream_net::client::{ClientSession, InputSender};
+use macstream_proto::control::StreamInfo;
+use macstream_proto::input::{InputEvent, MouseButton};
+use tokio::sync::mpsc;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromWindow, ScreenToClient,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    MAPVK_VK_TO_VSC_EX, MapVirtualKeyW, ReleaseCapture, SetCapture,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CW_USEDEFAULT, CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow,
+    DispatchMessageW, GWL_STYLE, GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW,
+    GetWindowLongW, GetWindowPlacement, HC_ACTION, HTCLIENT, HWND_TOP, IDC_ARROW, KBDLLHOOKSTRUCT,
+    LLKHF_EXTENDED, LLKHF_UP, LoadCursorW, MSG, PostMessageW, PostQuitMessage, RegisterClassExW,
+    SW_SHOW, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SetCursor,
+    SetWindowLongW, SetWindowPlacement, SetWindowPos, SetWindowsHookExW, ShowWindow,
+    TranslateMessage, UnhookWindowsHookEx, WA_INACTIVE, WH_KEYBOARD_LL, WINDOWPLACEMENT,
+    WM_ACTIVATE, WM_APP, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW,
+    WS_OVERLAPPEDWINDOW, XBUTTON1,
+};
+use windows_core::{HSTRING, PCWSTR, w};
+
+use super::render::{self, Shared, WindowHandle};
+use crate::geometry::{Rect, letterbox, normalize};
+use crate::held::{Held, Shortcut};
+
+/// Posted by other threads when the session ends without the user closing the window.
+const WM_SESSION_ENDED: u32 = WM_APP + 1;
+
+pub fn enable_dpi_awareness() {
+    // SAFETY: plain call. It fails only when awareness was already set, which is fine.
+    let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+}
+
+struct State {
+    hwnd: HWND,
+    input: InputSender,
+    shared: Arc<Shared>,
+    held: Held,
+    last_pointer: Option<(u16, u16)>,
+    windowed: Option<WINDOWPLACEMENT>,
+}
+
+thread_local! {
+    static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
+}
+
+/// Runs `f` on the window state. Win32 calls that send messages re-enter the window procedure,
+/// so `f` must not make them; a re-entrant call finds the state busy and does nothing.
+fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
+    STATE.with(|state| state.try_borrow_mut().ok()?.as_mut().map(f))
+}
+
+/// Shows the session until the user closes the window or the session ends, and returns why it
+/// ended when the user did not end it.
+pub fn run(
+    runtime: &tokio::runtime::Runtime,
+    session: &ClientSession,
+    frames: mpsc::Receiver<VideoFrame>,
+    stream: StreamInfo,
+) -> Result<Option<String>> {
+    let shared = Arc::new(Shared::new((stream.width, stream.height)));
+    let hwnd = create(&format!("{} (macstream)", session.host_name))?;
+    let mut client = RECT::default();
+    // SAFETY: valid window and out pointer.
+    unsafe { GetClientRect(hwnd, &mut client) }.context("could not size the window")?;
+    shared.set_window_size((client.right as u32, client.bottom as u32));
+    STATE.with(|state| {
+        *state.borrow_mut() = Some(State {
+            hwnd,
+            input: session.input.clone(),
+            shared: Arc::clone(&shared),
+            held: Held::default(),
+            last_pointer: None,
+            windowed: None,
+        })
+    });
+
+    let reason = Arc::new(Mutex::new(None::<String>));
+    let user_quit = Arc::new(AtomicBool::new(false));
+    let window = WindowHandle(hwnd.0 as isize);
+    let end = {
+        let reason = Arc::clone(&reason);
+        move |why: String| {
+            reason
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get_or_insert(why);
+            // SAFETY: posting to a window that may already be gone fails harmlessly.
+            let _ = unsafe {
+                PostMessageW(
+                    Some(HWND(window.0 as *mut _)),
+                    WM_SESSION_ENDED,
+                    WPARAM(0),
+                    LPARAM(0),
+                )
+            };
+        }
+    };
+    let renderer = render::spawn(
+        window,
+        runtime.handle().clone(),
+        frames,
+        session.input.clone(),
+        stream,
+        Arc::clone(&shared),
+        end.clone(),
+    )
+    .context("could not start the render thread")?;
+
+    // SAFETY: the hook procedure only runs on this thread, inside the message loop below.
+    let hook = unsafe {
+        SetWindowsHookExW(
+            WH_KEYBOARD_LL,
+            Some(keyboard_hook),
+            Some(GetModuleHandleW(None)?.into()),
+            0,
+        )
+    }
+    .context("could not capture the keyboard")?;
+
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let error = runtime.block_on(session.closed());
+            if !user_quit.load(Ordering::Acquire) {
+                end(error.to_string());
+            }
+        });
+        toggle_fullscreen(hwnd);
+        // SAFETY: standard message loop on the thread that owns the window.
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let mut message = MSG::default();
+            while GetMessageW(&mut message, None, 0, 0).0 > 0 {
+                let _ = TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+        }
+        if reason
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_none()
+        {
+            user_quit.store(true, Ordering::Release);
+        }
+        session.close();
+        shared.quit();
+    });
+    // SAFETY: the hook was installed above. Failing to remove it only matters to a process that
+    // goes on running, and this one is about to exit.
+    let _ = unsafe { UnhookWindowsHookEx(hook) };
+    // A panicked render thread already lost its frame; the session is over either way.
+    let _ = renderer.join();
+    STATE.with(|state| state.borrow_mut().take());
+    Ok(reason
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take())
+}
+
+fn create(title: &str) -> Result<HWND> {
+    // SAFETY: the class and window are created on this thread with valid, static arguments.
+    unsafe {
+        let instance = GetModuleHandleW(None)?;
+        let class = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(window_proc),
+            hInstance: instance.into(),
+            lpszClassName: w!("macstream.session"),
+            ..Default::default()
+        };
+        // Registering twice in one process fails harmlessly; the first registration stays.
+        RegisterClassExW(&class);
+        CreateWindowExW(
+            Default::default(),
+            PCWSTR(w!("macstream.session").as_ptr()),
+            &HSTRING::from(title),
+            WS_OVERLAPPEDWINDOW,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            1280,
+            720,
+            None,
+            None,
+            Some(instance.into()),
+            None,
+        )
+        .context("could not create the session window")
+    }
+}
+
+/// Switches between a normal window and borderless fullscreen on its monitor.
+fn toggle_fullscreen(hwnd: HWND) {
+    let saved = with_state(|state| state.windowed.take()).flatten();
+    // SAFETY: Win32 calls on our own window with valid structures.
+    unsafe {
+        let style = GetWindowLongW(hwnd, GWL_STYLE);
+        match saved {
+            Some(placement) => {
+                SetWindowLongW(hwnd, GWL_STYLE, style | WS_OVERLAPPEDWINDOW.0 as i32);
+                let _ = SetWindowPlacement(hwnd, &placement);
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
+                );
+            }
+            None => {
+                let mut placement = WINDOWPLACEMENT {
+                    length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+                    ..Default::default()
+                };
+                let mut monitor = MONITORINFO {
+                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                if GetWindowPlacement(hwnd, &mut placement).is_err()
+                    || !GetMonitorInfoW(
+                        MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY),
+                        &mut monitor,
+                    )
+                    .as_bool()
+                {
+                    return;
+                }
+                SetWindowLongW(hwnd, GWL_STYLE, style & !(WS_OVERLAPPEDWINDOW.0 as i32));
+                let area = monitor.rcMonitor;
+                let _ = SetWindowPos(
+                    hwnd,
+                    Some(HWND_TOP),
+                    area.left,
+                    area.top,
+                    area.right - area.left,
+                    area.bottom - area.top,
+                    SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
+                );
+                with_state(|state| state.windowed = Some(placement));
+            }
+        }
+    }
+}
+
+fn perform(shortcut: Shortcut, hwnd: HWND) {
+    match shortcut {
+        Shortcut::ToggleFullscreen => toggle_fullscreen(hwnd),
+        // SAFETY: posting to our own window.
+        Shortcut::Disconnect => {
+            let _ = unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+        }
+    }
+}
+
+impl State {
+    fn video_rect(&self) -> Rect {
+        let (window, video) = (self.shared.window_size(), self.shared.video_size());
+        letterbox(window.0, window.1, video.0, video.1)
+    }
+
+    fn pointer(&mut self, lparam: LPARAM) -> (u16, u16) {
+        let (x, y) = (
+            lparam.0 as u16 as i16 as i32,
+            (lparam.0 >> 16) as u16 as i16 as i32,
+        );
+        normalize(self.video_rect(), x, y)
+    }
+
+    fn release_all(&mut self) {
+        self.input.send(InputEvent::ReleaseAll);
+        self.held.clear();
+    }
+
+    fn key(&mut self, event: &KBDLLHOOKSTRUCT) -> KeyAction {
+        // SAFETY: plain query.
+        if unsafe { GetForegroundWindow() } != self.hwnd {
+            return KeyAction::Pass;
+        }
+        let extended = event.flags.0 & LLKHF_EXTENDED.0 != 0;
+        let down = event.flags.0 & LLKHF_UP.0 == 0;
+        // SAFETY: plain conversion call.
+        let fallback = || unsafe { MapVirtualKeyW(event.vkCode, MAPVK_VK_TO_VSC_EX) };
+        // Keys the Mac has no use for, such as media keys, keep working on the PC.
+        let Some(usage) = crate::keymap::usage(event.scanCode, extended, fallback) else {
+            return KeyAction::Pass;
+        };
+        if let Some(shortcut) = self.held.key(usage, down) {
+            return KeyAction::Shortcut(shortcut);
+        }
+        self.input.send(InputEvent::Key { usage, down });
+        KeyAction::Consume
+    }
+}
+
+enum KeyAction {
+    Pass,
+    Consume,
+    Shortcut(Shortcut),
+}
+
+unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 {
+        // SAFETY: for HC_ACTION, lparam points at the event for the duration of the call.
+        let event = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
+        match with_state(|state| (state.key(event), state.hwnd)) {
+            Some((KeyAction::Consume, _)) => return LRESULT(1),
+            Some((KeyAction::Shortcut(shortcut), hwnd)) => {
+                perform(shortcut, hwnd);
+                return LRESULT(1);
+            }
+            _ => {}
+        }
+    }
+    // SAFETY: passes the event on unchanged.
+    unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
+
+fn button(message: u32, wparam: WPARAM) -> Option<(MouseButton, bool)> {
+    Some(match message {
+        WM_LBUTTONDOWN => (MouseButton::Left, true),
+        WM_LBUTTONUP => (MouseButton::Left, false),
+        WM_RBUTTONDOWN => (MouseButton::Right, true),
+        WM_RBUTTONUP => (MouseButton::Right, false),
+        WM_MBUTTONDOWN => (MouseButton::Middle, true),
+        WM_MBUTTONUP => (MouseButton::Middle, false),
+        WM_XBUTTONDOWN | WM_XBUTTONUP => {
+            let which = if (wparam.0 >> 16) as u16 == XBUTTON1 {
+                MouseButton::Back
+            } else {
+                MouseButton::Forward
+            };
+            (which, message == WM_XBUTTONDOWN)
+        }
+        _ => return None,
+    })
+}
+
+unsafe extern "system" fn window_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if let Some((which, down)) = button(message, wparam) {
+        let any_down = with_state(|state| {
+            let (x, y) = state.pointer(lparam);
+            state.input.send(InputEvent::Button {
+                button: which,
+                down,
+                x,
+                y,
+            });
+            state.held.button(which, down)
+        });
+        // SAFETY: capture keeps a drag going outside the window; both calls are on our window.
+        unsafe {
+            match any_down {
+                Some(true) => {
+                    SetCapture(hwnd);
+                }
+                Some(false) => {
+                    let _ = ReleaseCapture();
+                }
+                None => {}
+            }
+        }
+        // X buttons report having handled the message by returning TRUE.
+        return LRESULT(i32::from(matches!(message, WM_XBUTTONDOWN | WM_XBUTTONUP)) as isize);
+    }
+    match message {
+        WM_MOUSEMOVE => {
+            with_state(|state| {
+                let position = state.pointer(lparam);
+                if state.last_pointer != Some(position) {
+                    state.last_pointer = Some(position);
+                    state.input.send(InputEvent::PointerMove {
+                        x: position.0,
+                        y: position.1,
+                    });
+                }
+            });
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+            let delta = i32::from((wparam.0 >> 16) as u16 as i16);
+            let (dx, dy) = if message == WM_MOUSEWHEEL {
+                (0, delta)
+            } else {
+                (delta, 0)
+            };
+            with_state(|state| state.input.send(InputEvent::Scroll { dx, dy }));
+            LRESULT(0)
+        }
+        WM_SETCURSOR if (lparam.0 & 0xffff) as u32 == HTCLIENT => {
+            let mut point = POINT::default();
+            // SAFETY: Win32 calls on our window with valid out pointers.
+            unsafe {
+                let inside = GetCursorPos(&mut point).is_ok()
+                    && ScreenToClient(hwnd, &mut point).as_bool()
+                    && with_state(|state| state.video_rect().contains(point.x, point.y))
+                        .unwrap_or(false);
+                // The stream draws the Mac's own pointer; a local one over it would be a second.
+                if inside {
+                    SetCursor(None);
+                } else {
+                    SetCursor(LoadCursorW(None, IDC_ARROW).ok());
+                }
+            }
+            LRESULT(1)
+        }
+        WM_SIZE => {
+            let (width, height) = (lparam.0 as u16 as u32, (lparam.0 >> 16) as u16 as u32);
+            with_state(|state| state.shared.set_window_size((width, height)));
+            LRESULT(0)
+        }
+        WM_ACTIVATE => {
+            if wparam.0 as u16 as u32 == WA_INACTIVE {
+                with_state(State::release_all);
+            }
+            LRESULT(0)
+        }
+        WM_ERASEBKGND => LRESULT(1),
+        WM_SESSION_ENDED | WM_CLOSE => {
+            // SAFETY: destroying our own window.
+            let _ = unsafe { DestroyWindow(hwnd) };
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            with_state(State::release_all);
+            // SAFETY: plain call ending the message loop.
+            unsafe { PostQuitMessage(0) };
+            LRESULT(0)
+        }
+        // SAFETY: default handling for everything else.
+        _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
+    }
+}

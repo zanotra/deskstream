@@ -1,0 +1,804 @@
+//! The host's side of the protocol: accepting connections, pairing, and running one session at a
+//! time against whatever captures, encodes and injects input on this machine.
+
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use macstream_proto::control::{
+    ClientHello, ClientMessage, ClientOpening, Codec, Datagram, HostHello, PairRefusal, StreamInfo,
+};
+use macstream_proto::input::InputEvent;
+use macstream_proto::video::FrameHeader;
+use macstream_proto::{CloseCode, PROTOCOL_VERSION};
+use tokio::runtime::Handle;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
+use tracing::{debug, info, warn};
+
+use crate::error::{NetError, Result};
+use crate::frames::{EncodedFrame, FrameSink, HOST_QUEUE};
+use crate::framing;
+use crate::identity::Fingerprint;
+use crate::pairing::{self, PAIRING_WINDOW, PairedPeer, PairingGate, PairingSlot, Ticket};
+use crate::pin::Pin;
+use crate::store::{PairedClient, PairedClients};
+use crate::tls::peer_fingerprint;
+
+/// How long a connection has to finish its TLS handshake.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a client has from the handshake to its session starting, or to the end of pairing.
+const OPENING_TIMEOUT: Duration = Duration::from_secs(10);
+/// TLS handshakes in progress, in all and from one address. Nobody is known before a handshake
+/// finishes, so these bound what a flood costs, and address validation means an attacker needs
+/// many real addresses, not spoofed ones, to fill the pool a paired client also needs.
+const MAX_HANDSHAKES: usize = 32;
+const MAX_HANDSHAKES_PER_ADDRESS: usize = 4;
+/// Unpaired peers handled at once. They can only pair, so a stranger filling these delays pairing
+/// but never a paired client, which needs no slot.
+const MAX_UNPAIRED: usize = 4;
+/// Keyframes are large; a client asking repeatedly gets at most one per interval.
+const KEYFRAME_INTERVAL: Duration = Duration::from_millis(250);
+
+/// What a client asked to see.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StreamRequest {
+    /// Codecs the client decodes, most preferred first.
+    pub decoders: Vec<Codec>,
+    pub max_width: u32,
+    pub max_height: u32,
+    pub max_fps: u32,
+}
+
+/// One client's session on the host machine: capture and encoding running, and input applied to
+/// the display being captured. Dropping it stops the capture and releases every key and button
+/// this session still holds. The drop runs on a blocking thread, so it may wait on the OS.
+pub trait PlatformSession: Send + Sync + 'static {
+    fn info(&self) -> StreamInfo;
+
+    fn input(&self, event: InputEvent);
+}
+
+/// Capture, encoding and input injection on the host machine.
+pub trait HostPlatform: Send + Sync + 'static {
+    /// Starts capturing and encoding into `sink`. Called on a blocking thread, so it may wait for
+    /// the capture to start, and never while another session is still running. The encoder must
+    /// check [`FrameSink::take_keyframe_request`] before every frame and report a frame it failed
+    /// to produce with [`FrameSink::lost`], and a capture that stopped with
+    /// [`FrameSink::capture_stopped`]. The error is a lower-case reason shown to the client
+    /// after a colon.
+    fn start_session(
+        &self,
+        request: &StreamRequest,
+        sink: FrameSink,
+    ) -> Result<Box<dyn PlatformSession>, String>;
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HostStatus {
+    /// The name of the client in session.
+    pub session: Option<String>,
+    /// The PIN while pairing is open.
+    pub pairing_pin: Option<Pin>,
+    /// The client that paired most recently.
+    pub last_paired: Option<String>,
+}
+
+struct Active {
+    id: u64,
+    fingerprint: Fingerprint,
+    connection: quinn::Connection,
+    /// Closes once the session has torn down: `changed()` then returns an error.
+    ended: watch::Receiver<()>,
+}
+
+/// A session's place as the host's one active session. Dropping it tears down in order on a
+/// blocking thread: the platform session, then the active entry, then the signal a replacing
+/// session waits on. Every way out of a session, early or not, goes through here.
+struct Registration {
+    inner: Arc<Inner>,
+    id: u64,
+    platform: Option<Arc<dyn PlatformSession>>,
+    ended: Option<watch::Sender<()>>,
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        let platform = self.platform.take();
+        let ended = self.ended.take();
+        let inner = Arc::clone(&self.inner);
+        let id = self.id;
+        let teardown = move || {
+            drop(platform);
+            inner.end_session(id);
+            drop(ended);
+        };
+        match Handle::try_current() {
+            Ok(runtime) => drop(runtime.spawn_blocking(teardown)),
+            Err(_) => teardown(),
+        }
+    }
+}
+
+struct Inner {
+    name: String,
+    clients: Mutex<PairedClients>,
+    pairing: Mutex<PairingSlot>,
+    platform: Arc<dyn HostPlatform>,
+    active: Mutex<Option<Active>>,
+    next_session: AtomicU64,
+    status: watch::Sender<HostStatus>,
+    runtime: Handle,
+}
+
+#[derive(Clone)]
+pub struct Host {
+    inner: Arc<Inner>,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    // A panic while holding one of these locks leaves plain data behind, still usable.
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn close(connection: &quinn::Connection, code: CloseCode) {
+    connection.close(quinn::VarInt::from_u32(code as u32), b"");
+}
+
+impl Host {
+    /// `runtime` runs the timer that closes pairing windows.
+    pub fn new(
+        name: String,
+        clients: PairedClients,
+        platform: Arc<dyn HostPlatform>,
+        runtime: Handle,
+    ) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                name,
+                clients: Mutex::new(clients),
+                pairing: Mutex::new(PairingSlot::default()),
+                platform,
+                active: Mutex::new(None),
+                next_session: AtomicU64::new(0),
+                status: watch::Sender::new(HostStatus::default()),
+                runtime,
+            }),
+        }
+    }
+
+    pub fn status(&self) -> watch::Receiver<HostStatus> {
+        self.inner.status.subscribe()
+    }
+
+    pub fn paired_clients(&self) -> Vec<PairedClient> {
+        lock(&self.inner.clients).list().to_vec()
+    }
+
+    /// Forgets a client and ends its session if it has one.
+    pub fn unpair(&self, fingerprint: Fingerprint) -> Result<bool> {
+        let removed = lock(&self.inner.clients).remove(fingerprint)?;
+        if let Some(active) = lock(&self.inner.active).as_ref()
+            && active.fingerprint == fingerprint
+        {
+            close(&active.connection, CloseCode::NotPaired);
+        }
+        Ok(removed)
+    }
+
+    /// Opens pairing for [`PAIRING_WINDOW`] and returns the PIN to show. Opening again replaces
+    /// the PIN.
+    pub fn open_pairing(&self) -> Pin {
+        let (id, pin) = {
+            let mut slot = lock(&self.inner.pairing);
+            let opened = slot.open();
+            self.inner.publish_pin(&mut slot);
+            opened
+        };
+        let inner = Arc::clone(&self.inner);
+        self.inner.runtime.spawn(async move {
+            tokio::time::sleep(PAIRING_WINDOW).await;
+            let mut slot = lock(&inner.pairing);
+            slot.close_if(id);
+            inner.publish_pin(&mut slot);
+        });
+        pin
+    }
+
+    pub fn close_pairing(&self) {
+        let mut slot = lock(&self.inner.pairing);
+        slot.close();
+        self.inner.publish_pin(&mut slot);
+    }
+
+    /// Accepts connections until the endpoint closes.
+    pub async fn serve(&self, endpoint: quinn::Endpoint) {
+        let handshakes = Arc::new(HandshakeLimiter::default());
+        let unpaired = Arc::new(Semaphore::new(MAX_UNPAIRED));
+        while let Some(incoming) = endpoint.accept().await {
+            // A retry round trip proves the client owns its source address before the host does
+            // any handshake work for it.
+            if !incoming.remote_address_validated() {
+                // Fails only for an address already validated, which this branch excludes.
+                let _ = incoming.retry();
+                continue;
+            }
+            let Some(handshake) = handshakes.try_acquire(source(incoming.remote_address().ip()))
+            else {
+                debug!(remote = %incoming.remote_address(), "refused: too many handshakes");
+                incoming.refuse();
+                continue;
+            };
+            let inner = Arc::clone(&self.inner);
+            let unpaired = Arc::clone(&unpaired);
+            tokio::spawn(async move {
+                let remote = incoming.remote_address();
+                if let Err(error) = inner.handle(incoming, handshake, unpaired).await {
+                    debug!(%remote, %error, "connection ended");
+                }
+            });
+        }
+    }
+}
+
+/// The source a handshake counts against: an IPv4 address, or an IPv6 /64, since one machine can
+/// hold any number of addresses in its /64.
+fn source(address: IpAddr) -> IpAddr {
+    match address.to_canonical() {
+        IpAddr::V6(v6) => {
+            let mut segments = v6.segments();
+            segments[4..].fill(0);
+            IpAddr::from(segments)
+        }
+        v4 => v4,
+    }
+}
+
+#[derive(Default)]
+struct HandshakeLimiter {
+    in_progress: Mutex<HashMap<IpAddr, usize>>,
+}
+
+/// One handshake's place in the limiter, given back when dropped.
+struct HandshakeSlot {
+    limiter: Arc<HandshakeLimiter>,
+    address: IpAddr,
+}
+
+impl HandshakeLimiter {
+    fn try_acquire(self: &Arc<Self>, address: IpAddr) -> Option<HandshakeSlot> {
+        let mut in_progress = lock(&self.in_progress);
+        let total: usize = in_progress.values().sum();
+        let from_address = in_progress.get(&address).copied().unwrap_or(0);
+        if total >= MAX_HANDSHAKES || from_address >= MAX_HANDSHAKES_PER_ADDRESS {
+            return None;
+        }
+        in_progress.insert(address, from_address + 1);
+        Some(HandshakeSlot {
+            limiter: Arc::clone(self),
+            address,
+        })
+    }
+}
+
+impl Drop for HandshakeSlot {
+    fn drop(&mut self) {
+        let mut in_progress = lock(&self.limiter.in_progress);
+        if let Some(count) = in_progress.get_mut(&self.address) {
+            *count -= 1;
+            if *count == 0 {
+                in_progress.remove(&self.address);
+            }
+        }
+    }
+}
+
+impl PairingGate for Inner {
+    fn begin(&self) -> Result<Ticket, PairRefusal> {
+        let mut slot = lock(&self.pairing);
+        let ticket = slot.begin();
+        self.publish_pin(&mut slot);
+        ticket
+    }
+
+    fn fail(&self, ticket: &Ticket) -> PairRefusal {
+        let mut slot = lock(&self.pairing);
+        let refusal = slot.fail(ticket);
+        warn!(
+            reason = refusal.reason(),
+            "pairing attempt with a wrong PIN"
+        );
+        self.publish_pin(&mut slot);
+        refusal
+    }
+
+    fn succeed(&self, ticket: &Ticket, peer: &PairedPeer) -> Result<bool> {
+        let mut slot = lock(&self.pairing);
+        let paired = slot.succeed(ticket, || {
+            lock(&self.clients).add(peer.name.clone(), peer.fingerprint)
+        })?;
+        if !paired {
+            return Ok(false);
+        }
+        self.publish_pin(&mut slot);
+        info!(client = %peer.name, fingerprint = %peer.fingerprint.short(), "paired");
+        let name = peer.name.clone();
+        self.status
+            .send_modify(|status| status.last_paired = Some(name));
+        Ok(true)
+    }
+}
+
+impl Inner {
+    /// Mirrors the pairing window into the status, under the pairing lock so updates stay ordered.
+    fn publish_pin(&self, slot: &mut PairingSlot) {
+        let pin = slot.pin().cloned();
+        self.status.send_if_modified(|status| {
+            let changed = status.pairing_pin != pin;
+            status.pairing_pin = pin;
+            changed
+        });
+    }
+
+    async fn handle(
+        self: Arc<Self>,
+        incoming: quinn::Incoming,
+        handshake: HandshakeSlot,
+        unpaired: Arc<Semaphore>,
+    ) -> Result<()> {
+        let connection = match tokio::time::timeout(HANDSHAKE_TIMEOUT, incoming).await {
+            Ok(connection) => connection.map_err(NetError::from_connection)?,
+            Err(_) => return Err(NetError::Protocol("handshake did not finish in time")),
+        };
+        drop(handshake);
+        let fingerprint = peer_fingerprint(&connection)
+            .ok_or(NetError::Protocol("client presented no certificate"))?;
+        let paired = lock(&self.clients).find(fingerprint).is_some();
+        let _slot: Option<OwnedSemaphorePermit> = if paired {
+            None
+        } else {
+            match unpaired.try_acquire_owned() {
+                Ok(slot) => Some(slot),
+                Err(_) => {
+                    close(&connection, CloseCode::Busy);
+                    return Err(NetError::Closed(CloseCode::Busy));
+                }
+            }
+        };
+        // One deadline for everything before a session, so an unpaired peer holds its slot no
+        // longer than this.
+        let deadline = tokio::time::Instant::now() + OPENING_TIMEOUT;
+        let opened = tokio::time::timeout_at(deadline, async {
+            let (send, mut recv) = connection
+                .accept_bi()
+                .await
+                .map_err(NetError::from_connection)?;
+            let opening: ClientOpening = framing::expect(&mut recv, "client sent nothing").await?;
+            Ok::<_, NetError>((send, recv, opening))
+        })
+        .await;
+        let (mut send, mut recv, opening) = match opened {
+            Ok(result) => result?,
+            Err(_) => {
+                close(&connection, CloseCode::ProtocolError);
+                return Err(NetError::Protocol("client sent nothing in time"));
+            }
+        };
+        match opening {
+            ClientOpening::Pair(start) => {
+                let pairing = async {
+                    let result = pairing::host_pair(
+                        &connection,
+                        &mut send,
+                        &mut recv,
+                        start,
+                        &self.name,
+                        &*self,
+                    )
+                    .await;
+                    // The client closes once it has read the result; finishing lets it arrive.
+                    let _ = send.finish();
+                    connection.closed().await;
+                    result
+                };
+                let result = match tokio::time::timeout_at(deadline, pairing).await {
+                    Ok(result) => result,
+                    Err(_) => Err(NetError::Protocol("client did not finish pairing in time")),
+                };
+                let code = match result {
+                    Ok(Some(_)) => CloseCode::Paired,
+                    Ok(None) => CloseCode::Normal,
+                    Err(_) => CloseCode::ProtocolError,
+                };
+                close(&connection, code);
+                result.map(|_| ())
+            }
+            ClientOpening::Session(hello) => {
+                self.session(connection, fingerprint, send, recv, hello)
+                    .await
+            }
+        }
+    }
+
+    async fn session(
+        self: Arc<Self>,
+        connection: quinn::Connection,
+        fingerprint: Fingerprint,
+        mut send: quinn::SendStream,
+        mut recv: quinn::RecvStream,
+        hello: ClientHello,
+    ) -> Result<()> {
+        // Refused early so an unpaired peer never gets as far as a reply; `register` repeats
+        // the check under the lock that makes it final.
+        if lock(&self.clients).find(fingerprint).is_none() {
+            close(&connection, CloseCode::NotPaired);
+            return Err(NetError::Closed(CloseCode::NotPaired));
+        }
+        if hello.protocol != PROTOCOL_VERSION {
+            let reason = format!(
+                "the host speaks protocol {PROTOCOL_VERSION} and the client {}",
+                hello.protocol
+            );
+            framing::send(
+                &mut send,
+                &HostHello::Refused {
+                    protocol: PROTOCOL_VERSION,
+                    reason,
+                },
+            )
+            .await?;
+            close(&connection, CloseCode::VersionMismatch);
+            return Err(NetError::Closed(CloseCode::VersionMismatch));
+        }
+
+        let Some((client, mut registration)) = self.register(fingerprint, &connection).await else {
+            close(&connection, CloseCode::NotPaired);
+            return Err(NetError::Closed(CloseCode::NotPaired));
+        };
+        if !self.is_active(registration.id) {
+            // Another session replaced this one while it waited for its own predecessor.
+            return Err(NetError::Closed(CloseCode::Replaced));
+        }
+
+        let (sink, frames) = FrameSink::new(HOST_QUEUE);
+        let request = StreamRequest {
+            decoders: hello.decoders,
+            max_width: hello.max_width,
+            max_height: hello.max_height,
+            max_fps: hello.max_fps,
+        };
+        let inner = Arc::clone(&self);
+        let starting = sink.clone();
+        let started =
+            tokio::task::spawn_blocking(move || inner.platform.start_session(&request, starting))
+                .await;
+        let platform: Arc<dyn PlatformSession> = match started {
+            Ok(Ok(platform)) => platform.into(),
+            Ok(Err(reason)) => return refuse(registration, &connection, &mut send, reason).await,
+            Err(_) => {
+                let reason = "the capture crashed while starting".to_owned();
+                return refuse(registration, &connection, &mut send, reason).await;
+            }
+        };
+        registration.platform = Some(Arc::clone(&platform));
+        let info = platform.info();
+        framing::send(
+            &mut send,
+            &HostHello::Accepted {
+                protocol: PROTOCOL_VERSION,
+                host_name: self.name.clone(),
+                stream: info,
+            },
+        )
+        .await?;
+        info!(client = %client.name, codec = info.codec.name(), width = info.width, height = info.height, fps = info.fps, "session started");
+        self.status
+            .send_modify(|status| status.session = Some(client.name.clone()));
+
+        let video = tokio::spawn(send_video(connection.clone(), frames, info.codec));
+        let order = Arc::new(PointerOrder::default());
+        let pointer = tokio::spawn(read_datagrams(
+            connection.clone(),
+            Arc::clone(&platform),
+            Arc::clone(&order),
+        ));
+        let (result, code) = tokio::select! {
+            result = read_control(&mut recv, &*platform, &sink, &order) => (result, CloseCode::Normal),
+            () = sink.stopped() => {
+                warn!(client = %client.name, "the capture stopped");
+                let code = CloseCode::CaptureStopped;
+                (Err(NetError::Closed(code)), code)
+            }
+        };
+
+        video.abort();
+        pointer.abort();
+        // The aborted tasks hold the platform session; once they are gone the registration holds
+        // the last reference, so the capture stops on its blocking thread.
+        let _ = pointer.await;
+        drop(platform);
+        drop(registration);
+        close(&connection, code);
+        info!(client = %client.name, "session ended");
+        result
+    }
+
+    /// Makes a paired client's connection the active session, or None when it is not paired. A
+    /// session it replaces is closed, and its capture and held input are gone before this
+    /// returns, so two never overlap on the platform. Platform teardown is bounded by the
+    /// platform's own timeouts, so waiting for it cannot hang.
+    async fn register(
+        self: &Arc<Self>,
+        fingerprint: Fingerprint,
+        connection: &quinn::Connection,
+    ) -> Option<(PairedClient, Registration)> {
+        let id = self.next_session.fetch_add(1, Ordering::Relaxed);
+        let (ended, ended_rx) = watch::channel(());
+        // The lookup and the takeover happen under the clients lock, so an unpair either runs
+        // first and refuses this session, or runs after and finds it active to close.
+        let (client, previous) = {
+            let clients = lock(&self.clients);
+            let client = clients.find(fingerprint)?.clone();
+            let previous = lock(&self.active).replace(Active {
+                id,
+                fingerprint,
+                connection: connection.clone(),
+                ended: ended_rx,
+            });
+            (client, previous)
+        };
+        if let Some(mut previous) = previous {
+            info!("a new session replaces the current one");
+            close(&previous.connection, CloseCode::Replaced);
+            // Errors once the old session's registration is gone, which is the signal.
+            let _ = previous.ended.changed().await;
+        }
+        let registration = Registration {
+            inner: Arc::clone(self),
+            id,
+            platform: None,
+            ended: Some(ended),
+        };
+        Some((client, registration))
+    }
+
+    fn is_active(&self, id: u64) -> bool {
+        lock(&self.active)
+            .as_ref()
+            .is_some_and(|active| active.id == id)
+    }
+
+    fn end_session(&self, id: u64) {
+        let mut active = lock(&self.active);
+        if active.as_ref().is_some_and(|active| active.id == id) {
+            *active = None;
+            self.status.send_modify(|status| status.session = None);
+        }
+    }
+}
+
+async fn refuse(
+    registration: Registration,
+    connection: &quinn::Connection,
+    send: &mut quinn::SendStream,
+    reason: String,
+) -> Result<()> {
+    warn!(%reason, "could not start the stream");
+    drop(registration);
+    framing::send(
+        send,
+        &HostHello::Refused {
+            protocol: PROTOCOL_VERSION,
+            reason,
+        },
+    )
+    .await?;
+    let _ = send.finish();
+    let _ = tokio::time::timeout(OPENING_TIMEOUT, connection.closed()).await;
+    close(connection, CloseCode::StreamFailed);
+    Err(NetError::Closed(CloseCode::StreamFailed))
+}
+
+async fn send_video(
+    connection: quinn::Connection,
+    mut frames: mpsc::Receiver<EncodedFrame>,
+    codec: Codec,
+) -> Result<()> {
+    let mut number = 0u64;
+    while let Some(frame) = frames.recv().await {
+        let header = FrameHeader {
+            number,
+            capture_us: frame.capture_us,
+            codec,
+            keyframe: frame.keyframe,
+        };
+        let mut stream = connection
+            .open_uni()
+            .await
+            .map_err(NetError::from_connection)?;
+        stream.write_all(&header.encode()).await?;
+        stream.write_chunk(frame.data).await?;
+        // Finishing only fails on a stream already reset, which ends the session anyway.
+        let _ = stream.finish();
+        number += 1;
+    }
+    Ok(())
+}
+
+/// The newest pointer move the host knows the client sent, from a datagram or from the fence a
+/// control-stream event carries. Moves arrive out of order, and none older than this applies.
+#[derive(Default)]
+struct PointerOrder {
+    last: Mutex<Option<u32>>,
+}
+
+/// Sequence numbers wrap, so newer means ahead by less than half the range.
+fn newer(seq: u32, than: u32) -> bool {
+    (seq.wrapping_sub(than) as i32) > 0
+}
+
+impl PointerOrder {
+    /// Applies a datagram move if it is newer than everything seen. The check and the input
+    /// happen under one lock, so a click cannot land between them.
+    fn apply_move(&self, seq: u32, apply: impl FnOnce()) {
+        let mut last = lock(&self.last);
+        if last.is_some_and(|last| !newer(seq, last)) {
+            return;
+        }
+        *last = Some(seq);
+        apply();
+    }
+
+    /// Applies a control-stream event. One that carries a position supersedes every move the
+    /// client sent before it; keys and scrolls leave pending moves alone.
+    fn apply_event(&self, event: &InputEvent, pointer_seq: u32, apply: impl FnOnce()) {
+        let mut last = lock(&self.last);
+        let positioned = matches!(
+            event,
+            InputEvent::Button { .. } | InputEvent::PointerMove { .. }
+        );
+        if positioned && last.is_none_or(|last| newer(pointer_seq, last)) {
+            *last = Some(pointer_seq);
+        }
+        apply();
+    }
+}
+
+async fn read_datagrams(
+    connection: quinn::Connection,
+    platform: Arc<dyn PlatformSession>,
+    order: Arc<PointerOrder>,
+) {
+    while let Ok(bytes) = connection.read_datagram().await {
+        let Ok(Datagram::PointerMove { seq, x, y }) =
+            macstream_proto::control::decode_datagram(&bytes)
+        else {
+            continue;
+        };
+        order.apply_move(seq, || platform.input(InputEvent::PointerMove { x, y }));
+    }
+}
+
+async fn read_control(
+    recv: &mut quinn::RecvStream,
+    platform: &dyn PlatformSession,
+    sink: &FrameSink,
+    order: &PointerOrder,
+) -> Result<()> {
+    let mut last_keyframe: Option<tokio::time::Instant> = None;
+    let deferred = Arc::new(AtomicBool::new(false));
+    while let Some(message) = framing::recv::<ClientMessage>(recv).await? {
+        match message {
+            ClientMessage::Input { event, pointer_seq } => {
+                order.apply_event(&event, pointer_seq, || platform.input(event));
+            }
+            ClientMessage::RequestKeyframe => {
+                let now = tokio::time::Instant::now();
+                match last_keyframe {
+                    // Too soon for another, but never dropped: the client may still be waiting
+                    // when the one it got arrived too late to use.
+                    Some(at) if now < at + KEYFRAME_INTERVAL => {
+                        if !deferred.swap(true, Ordering::AcqRel) {
+                            let due = at + KEYFRAME_INTERVAL;
+                            last_keyframe = Some(due);
+                            let (sink, deferred) = (sink.clone(), Arc::clone(&deferred));
+                            tokio::spawn(async move {
+                                tokio::time::sleep_until(due).await;
+                                deferred.store(false, Ordering::Release);
+                                sink.request_keyframe();
+                            });
+                        }
+                    }
+                    _ => {
+                        last_keyframe = Some(now);
+                        sink.request_keyframe();
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn handshakes_are_limited_per_address_and_in_all() {
+        let limiter = Arc::new(HandshakeLimiter::default());
+        let one = IpAddr::from([10, 0, 0, 1]);
+        let mut held: Vec<_> = (0..MAX_HANDSHAKES_PER_ADDRESS)
+            .map(|_| limiter.try_acquire(one).unwrap())
+            .collect();
+        assert!(
+            limiter.try_acquire(one).is_none(),
+            "one address gets only its share"
+        );
+        held.pop();
+        assert!(
+            limiter.try_acquire(one).is_some(),
+            "a finished handshake frees its place"
+        );
+
+        let limiter = Arc::new(HandshakeLimiter::default());
+        let held: Vec<_> = (0..MAX_HANDSHAKES)
+            .map(|i| {
+                limiter
+                    .try_acquire(IpAddr::from([10, 0, 1, i as u8]))
+                    .unwrap()
+            })
+            .collect();
+        assert!(limiter.try_acquire(IpAddr::from([10, 0, 2, 1])).is_none());
+        drop(held);
+        assert!(lock(&limiter.in_progress).is_empty());
+    }
+
+    #[test]
+    fn pointer_moves_sent_before_a_click_do_not_apply_after_it() {
+        let applied = |order: &PointerOrder, seq| {
+            let mut applied = false;
+            order.apply_move(seq, || applied = true);
+            applied
+        };
+        let click = InputEvent::Button {
+            button: macstream_proto::input::MouseButton::Left,
+            down: true,
+            x: 0,
+            y: 0,
+        };
+        let key = InputEvent::Key {
+            usage: 4,
+            down: true,
+        };
+        let order = PointerOrder::default();
+        assert!(applied(&order, 1));
+        order.apply_event(&key, 3, || {});
+        assert!(applied(&order, 2), "a key does not supersede a move");
+        order.apply_event(&click, 4, || {});
+        assert!(!applied(&order, 3), "a straggler from before the click");
+        assert!(!applied(&order, 4));
+        assert!(applied(&order, 5));
+        order.apply_event(&click, 2, || {});
+        assert!(!applied(&order, 4), "an older fence moves nothing back");
+
+        let order = PointerOrder::default();
+        assert!(applied(&order, u32::MAX));
+        assert!(applied(&order, 0), "sequence numbers wrap");
+        assert!(!applied(&order, u32::MAX - 1));
+    }
+
+    #[test]
+    fn handshakes_count_by_ipv4_address_or_ipv6_prefix() {
+        let mapped: IpAddr = "::ffff:10.0.0.1".parse().unwrap();
+        assert_eq!(source(mapped), IpAddr::from([10, 0, 0, 1]));
+        let a: IpAddr = "2001:db8:1:2:aaaa::1".parse().unwrap();
+        let b: IpAddr = "2001:db8:1:2:bbbb::2".parse().unwrap();
+        let c: IpAddr = "2001:db8:1:3::1".parse().unwrap();
+        assert_eq!(source(a), source(b));
+        assert_ne!(source(a), source(c));
+    }
+}

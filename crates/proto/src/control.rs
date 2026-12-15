@@ -1,0 +1,220 @@
+//! Messages on the control stream: the first bidirectional stream a client opens on a connection.
+//! Each message is a little-endian `u32` length followed by its postcard encoding.
+
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+
+use crate::MAX_CONTROL_MESSAGE;
+use crate::input::InputEvent;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Codec {
+    H264,
+    Hevc,
+}
+
+impl Codec {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::H264 => "H.264",
+            Self::Hevc => "HEVC",
+        }
+    }
+}
+
+/// The first message a client sends. It decides what the connection is for.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum ClientOpening {
+    Pair(PairStart),
+    Session(ClientHello),
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ClientHello {
+    pub protocol: u32,
+    /// Codecs the client can decode in hardware, most preferred first.
+    pub decoders: Vec<Codec>,
+    /// The largest picture worth sending: the client's monitor in pixels.
+    pub max_width: u32,
+    pub max_height: u32,
+    /// The client monitor's refresh rate; the host captures no faster.
+    pub max_fps: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamInfo {
+    pub codec: Codec,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum HostHello {
+    Accepted {
+        protocol: u32,
+        host_name: String,
+        stream: StreamInfo,
+    },
+    Refused {
+        protocol: u32,
+        reason: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum ClientMessage {
+    /// `pointer_seq` is the last pointer move the client sent as a datagram before this event.
+    /// Datagrams and the control stream are not ordered with each other, so the host drops a move
+    /// that arrives after this event but was sent before it, which would otherwise drag.
+    Input { event: InputEvent, pointer_seq: u32 },
+    /// The decoder lost its place; the next frame should be a keyframe.
+    RequestKeyframe,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum HostMessage {
+    /// The capture size or codec changed; frames after this message use the new stream.
+    StreamChanged(StreamInfo),
+}
+
+/// Pointer motion travels as unreliable datagrams: a lost move is superseded by the next one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Datagram {
+    /// `seq` increases with every move so the host can drop one that arrives after a newer one.
+    PointerMove { seq: u32, x: u16, y: u16 },
+}
+
+/// Pairing proves both ends know the PIN the host shows, with SPAKE2 so a wrong guess teaches an
+/// attacker nothing offline, and binds the result to this TLS session so a machine in the middle
+/// cannot relay it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PairStart {
+    pub protocol: u32,
+    pub client_name: String,
+    pub spake: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum PairReply {
+    Spake { host_name: String, spake: Vec<u8> },
+    Refused(PairRefusal),
+}
+
+/// The client's key confirmation, sent first so a client guessing PINs learns nothing from the host.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PairConfirm {
+    pub mac: [u8; 32],
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum PairResult {
+    Confirmed { mac: [u8; 32] },
+    Refused(PairRefusal),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PairRefusal {
+    /// Nobody opened pairing on the host, or its window expired.
+    NotPairing,
+    WrongPin,
+    /// Too many wrong PINs closed the pairing window.
+    TooManyAttempts,
+    VersionMismatch,
+    /// The PIN was right but the host could not save the pairing.
+    NotSaved,
+}
+
+impl PairRefusal {
+    /// Lower-case reason, for use after a colon.
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::NotPairing => "pairing is not open on the host",
+            Self::WrongPin => "the PIN is wrong",
+            Self::TooManyAttempts => "too many wrong PINs closed pairing on the host",
+            Self::VersionMismatch => "the host and client speak different protocol versions",
+            Self::NotSaved => "the host could not save the pairing",
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum FrameError {
+    #[error("control message of {0} bytes exceeds the {MAX_CONTROL_MESSAGE} byte limit")]
+    TooLarge(usize),
+    #[error("malformed control message: {0}")]
+    Malformed(#[from] postcard::Error),
+}
+
+/// Encodes `message` with its length prefix, ready to write to a stream.
+pub fn encode_frame<T: Serialize>(message: &T) -> Result<Vec<u8>, FrameError> {
+    let body = postcard::to_stdvec(message)?;
+    if body.len() > MAX_CONTROL_MESSAGE {
+        return Err(FrameError::TooLarge(body.len()));
+    }
+    let mut frame = Vec::with_capacity(4 + body.len());
+    frame.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    frame.extend_from_slice(&body);
+    Ok(frame)
+}
+
+/// Checks a length prefix read from a stream before its body is read.
+pub fn frame_len(prefix: [u8; 4]) -> Result<usize, FrameError> {
+    let len = u32::from_le_bytes(prefix) as usize;
+    if len > MAX_CONTROL_MESSAGE {
+        return Err(FrameError::TooLarge(len));
+    }
+    Ok(len)
+}
+
+pub fn decode_body<T: DeserializeOwned>(body: &[u8]) -> Result<T, FrameError> {
+    Ok(postcard::from_bytes(body)?)
+}
+
+pub fn encode_datagram(datagram: &Datagram) -> Vec<u8> {
+    // A two-field enum of integers always serializes.
+    postcard::to_stdvec(datagram).unwrap_or_default()
+}
+
+pub fn decode_datagram(bytes: &[u8]) -> Result<Datagram, FrameError> {
+    Ok(postcard::from_bytes(bytes)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::input::{InputEvent, MouseButton};
+
+    #[test]
+    fn frames_round_trip() {
+        let message = ClientMessage::Input {
+            event: InputEvent::Button {
+                button: MouseButton::Left,
+                down: true,
+                x: 100,
+                y: 65_535,
+            },
+            pointer_seq: 7,
+        };
+        let frame = encode_frame(&message).unwrap();
+        let len = frame_len(frame[..4].try_into().unwrap()).unwrap();
+        assert_eq!(len, frame.len() - 4);
+        let decoded: ClientMessage = decode_body(&frame[4..]).unwrap();
+        assert_eq!(decoded, message);
+    }
+
+    #[test]
+    fn oversized_length_is_refused_before_reading() {
+        let prefix = ((MAX_CONTROL_MESSAGE + 1) as u32).to_le_bytes();
+        assert!(matches!(frame_len(prefix), Err(FrameError::TooLarge(_))));
+    }
+
+    #[test]
+    fn datagrams_round_trip() {
+        let datagram = Datagram::PointerMove { seq: 7, x: 1, y: 2 };
+        assert_eq!(
+            decode_datagram(&encode_datagram(&datagram)).unwrap(),
+            datagram
+        );
+    }
+}

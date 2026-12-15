@@ -1,0 +1,29 @@
+# The command that runs each CI check locally, which zanotra/ci's watcher prints beside a failing
+# step: an entry naming the step wins over one naming its job alone, and `*` matches any text.
+
+[[check]]
+job = "Rust: Linux"
+step = "Check formatting"
+run = "cargo fmt --all --check"
+
+[[check]]
+job = "Rust: Linux"
+step = "Check warnings"
+run = "cargo clippy --locked --workspace --all-targets -- -D warnings"
+
+[[check]]
+job = "Rust: Linux"
+step = "Test"
+run = "cargo test --locked --workspace"
+
+[[check]]
+job = "Cross: macos"
+run = "tools/cross.sh macos clippy --locked -p macstream-host -p macstream-net -p macstream-proto --all-targets -- -D warnings && tools/cross.sh macos build --locked --release -p macstream-host"
+
+[[check]]
+job = "Cross: windows"
+run = "tools/cross.sh windows clippy --locked -p macstream-client -p macstream-net -p macstream-proto --all-targets -- -D warnings && tools/cross.sh windows build --locked --release -p macstream-client"
+
+[[check]]
+job = "Windows: Test"
+run = "on a Windows machine with Rust and MSVC: cargo test --locked --workspace"

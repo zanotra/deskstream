@@ -1,0 +1,137 @@
+use std::path::PathBuf;
+
+use clap::{Parser, Subcommand, ValueEnum};
+use macstream_proto::control::Codec;
+
+/// Remote desktop to a Mac running macstream Host.
+#[derive(Debug, Parser)]
+#[command(name = "macstream", version)]
+pub struct Cli {
+    /// Where to keep this client's identity and paired hosts, instead of the per-user default.
+    #[arg(long, global = true, value_name = "DIR")]
+    pub data_dir: Option<PathBuf>,
+
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Pair with a host using the PIN it shows under "Pair a Device".
+    Pair {
+        /// The host's name or IP address, with an optional port.
+        address: String,
+        /// The six digits, with or without the space the Mac shows them with.
+        #[arg(required = true, num_args = 1..)]
+        pin: Vec<String>,
+    },
+    /// Open a session with a paired host.
+    Connect {
+        /// The address used to pair, or the host's name.
+        host: String,
+    },
+    /// List paired hosts.
+    Hosts,
+    /// Decode an Annex B file through the session's decoder without a window.
+    #[command(hide = true)]
+    DecodeTest {
+        file: PathBuf,
+        /// The file's codec; guessed from its extension when left out.
+        #[arg(long)]
+        codec: Option<CodecArg>,
+        /// The picture size the stream announces, as WIDTHxHEIGHT.
+        #[arg(long, default_value = "1920x1080")]
+        size: Size,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum CodecArg {
+    Hevc,
+    H264,
+}
+
+impl From<CodecArg> for Codec {
+    fn from(codec: CodecArg) -> Self {
+        match codec {
+            CodecArg::Hevc => Codec::Hevc,
+            CodecArg::H264 => Codec::H264,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Size {
+    pub width: u32,
+    pub height: u32,
+}
+
+impl std::str::FromStr for Size {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let (width, height) = text.split_once('x').ok_or("expected WIDTHxHEIGHT")?;
+        let parse = |part: &str| part.parse::<u32>().ok().filter(|value| *value > 0);
+        match (parse(width), parse(height)) {
+            (Some(width), Some(height)) => Ok(Self { width, height }),
+            _ => Err("expected WIDTHxHEIGHT with positive numbers".to_owned()),
+        }
+    }
+}
+
+/// The codec a raw bitstream file holds, from its extension.
+pub fn codec_from_extension(file: &std::path::Path) -> Option<Codec> {
+    let extension = file.extension()?.to_str()?.to_ascii_lowercase();
+    match extension.as_str() {
+        "h265" | "hevc" | "265" => Some(Codec::Hevc),
+        "h264" | "avc" | "264" => Some(Codec::H264),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn commands_parse() {
+        let cli = Cli::parse_from(["macstream", "pair", "10.0.0.5", "123", "456"]);
+        assert!(
+            matches!(cli.command, Command::Pair { address, pin } if address == "10.0.0.5" && pin == ["123", "456"])
+        );
+        assert!(Cli::try_parse_from(["macstream", "pair", "10.0.0.5"]).is_err());
+        let cli = Cli::parse_from(["macstream", "--data-dir", "x", "connect", "Studio"]);
+        assert_eq!(cli.data_dir, Some(PathBuf::from("x")));
+        assert!(matches!(cli.command, Command::Connect { host } if host == "Studio"));
+        let cli = Cli::parse_from(["macstream", "decode-test", "a.bin", "--codec", "h264"]);
+        assert!(matches!(
+            cli.command,
+            Command::DecodeTest {
+                codec: Some(CodecArg::H264),
+                ..
+            }
+        ));
+        let cli = Cli::parse_from(["macstream", "decode-test", "a.bin", "--size", "2560x1440"]);
+        assert!(matches!(
+            cli.command,
+            Command::DecodeTest {
+                size: Size {
+                    width: 2560,
+                    height: 1440
+                },
+                ..
+            }
+        ));
+        assert!(Cli::try_parse_from(["macstream", "decode-test", "a", "--size", "0x5"]).is_err());
+    }
+
+    #[test]
+    fn codecs_come_from_extensions() {
+        assert_eq!(
+            codec_from_extension("clip.H265".as_ref()),
+            Some(Codec::Hevc)
+        );
+        assert_eq!(codec_from_extension("clip.264".as_ref()), Some(Codec::H264));
+        assert_eq!(codec_from_extension("clip.mp4".as_ref()), None);
+    }
+}

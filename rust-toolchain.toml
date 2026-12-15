@@ -1,0 +1,5 @@
+# The one place the Rust version is pinned: rustup reads it locally, and zanotra/ci's
+# rust-toolchain action reads it in CI.
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]

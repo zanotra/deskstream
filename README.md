@@ -1,3 +1,66 @@
 # macstream
 
 Low-latency remote desktop from a Windows PC to a Mac, over a LAN or a VPN, written in Rust.
+The Mac runs a menu bar host; the PC runs a native client. They talk QUIC directly, with no
+browser, account or relay, and trust each other only after pairing with a PIN.
+
+How it works, and where it is going: [architecture](docs/architecture.md).
+
+## Install the host on the Mac
+
+Needs Rust (`rustup`) and the Xcode command line tools. In Terminal, from a checkout:
+
+```sh
+tools/install-host.sh
+open ~/Applications/"macstream Host.app"
+```
+
+The script builds the app, signs it with a certificate kept in a keychain of its own and installs
+it in `~/Applications`. It asks for that keychain's password on every install and never stores
+it. Signing with the same certificate each time keeps macOS's permissions across rebuilds.
+
+Then in System Settings > Privacy & Security, switch on "macstream Host" under Screen & System
+Audio Recording and under Accessibility, and reopen the app. If an entry from an earlier install
+is already there, remove it with the minus button and add the app again.
+
+## Get the client on the PC
+
+Download `macstream.exe` from the latest CI run's artifacts, or cross-build it on Linux:
+
+```sh
+tools/cross.sh windows build --release -p macstream-client --bin macstream
+```
+
+It is a single file with no installer. Keep it anywhere and run it from a terminal.
+
+## Pair and connect
+
+1. On the Mac, choose Pair a Device… in the menu bar item, or run
+   `~/Applications/"macstream Host.app"/Contents/MacOS/macstream-host pair`.
+2. On the PC, within two minutes: `macstream pair <mac address> <PIN>`, for example
+   `macstream pair 192.168.1.20 740 938`.
+3. Then `macstream connect <mac address>`, or the Mac's name.
+
+Pairing pins each side's certificate, so a later connection to anything else fails. Three wrong
+PINs close the pairing window.
+
+In the session window:
+
+| Keys | Does |
+| --- | --- |
+| Ctrl+Alt+Shift+Enter | Toggle fullscreen |
+| Ctrl+Alt+Shift+Q | Disconnect |
+
+The Windows key acts as Command and Alt as Option. While the window is in front it captures
+system shortcuts such as Alt+Tab, so they reach the Mac.
+
+## Manage pairings
+
+On the Mac, `macstream-host status` lists paired PCs and the current session, and
+`macstream-host unpair <name or fingerprint start>` forgets a PC and ends its session. The command
+is inside the app, at `~/Applications/macstream Host.app/Contents/MacOS/macstream-host`. On the PC,
+`macstream hosts` lists paired Macs.
+
+The host listens on UDP 7420. To use another port, start it with
+`open ~/Applications/"macstream Host.app" --args --port <port>` and pair with `<mac address>:<port>`.
+Allow the port through any firewall between the two machines.

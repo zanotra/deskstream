@@ -1,0 +1,150 @@
+# Architecture
+
+macstream streams a Mac's screen to a Windows PC and sends the PC's keyboard and mouse back,
+over a LAN or a VPN, with no browser, account or relay in between.
+
+## Goal
+
+The lowest latency and the sharpest picture of any remote desktop on a LAN. Every change to the
+pipeline (capture, encode, transport, decode, present, input) is judged by measurement, so the
+client reports each stage's time and the end-to-end latency on a clock it synchronizes with the
+host.
+
+Hardware on the reference pair sets the ceiling. The M5 Pro encodes HEVC Main, Main 10, Main 4:4:4
+and Main 4:4:4 10-bit in hardware with low-latency rate control; the RTX 4090 decodes all of them
+through D3D11 (DXVA HEVC Main 4:4:4, Main 10 4:4:4). So text can stream at full chroma, which
+4:2:0 video blurs.
+
+## Roadmap
+
+1. Video plus keyboard and mouse (this milestone): the whole path working, HEVC 4:2:0, Media
+   Foundation decoding.
+2. Local cursor: the host leaves the pointer out of the video and sends its shape, hotspot and
+   visibility when they change; the client shows it as the real Windows cursor, so the pointer
+   moves at the PC's own speed instead of waiting a whole video round trip. The host also reports
+   pointer moves it makes itself.
+3. Measurement: clock sync over the control stream, per-stage timings in the frame header and the
+   client, a stats overlay, and a repeatable benchmark run.
+4. Launcher: a Slint window on the PC for paired hosts, pairing and settings, so nothing needs a
+   terminal. The session window stays raw Win32 and Direct3D, and overlays on it are drawn with
+   Direct2D, because a UI toolkit in the video path costs a copy or a frame.
+5. Browser client: WebTransport and WebCodecs, Chromium first, as the nothing-to-install option.
+   It starts with a spike on how a browser can trust the host over HTTPS on a LAN, which decides
+   how smooth this can be. The native client stays the fast path.
+6. Quality: HEVC 4:4:4 (8- and 10-bit) end to end. Media Foundation's HEVC decoder handles only
+   Main and Main 10, so decoding moves to FFmpeg's HEVC decoder on D3D11VA, which drives the
+   4:4:4 DXVA profiles and outputs D3D11 textures without copies. Bitrate and resolution chosen for the LAN, up to native 5K.
+7. Speed: frame pacing against the client's display, a 120 Hz virtual display on the Mac,
+   congestion control and pacing tuned by measurement.
+8. The other direction: a Windows host (Windows.Graphics.Capture, NVENC, SendInput, with a small
+   service for the login and UAC screens) and a Mac client (VideoToolbox decoding, Metal). The
+   protocol and `macstream-net` already run anywhere, so this is platform code only. Linux is
+   left to the browser client.
+9. Audio, clipboard, file transfer, display choice, then remote use (bitrate adaptation,
+   reconnects).
+
+## Crates
+
+| Crate | Runs on | Owns |
+| --- | --- | --- |
+| `macstream-proto` | anywhere | Wire types: control messages, the video frame header, input events, key tables. No I/O. |
+| `macstream-net` | anywhere | QUIC endpoints, identities, pairing, the paired-peer stores, and both sides of a session. Platform work plugs in through `HostPlatform` and its per-client `PlatformSession` on the host, and the frame channel and `InputSender` on the client. |
+| `macstream-host` | macOS | The host app: ScreenCaptureKit capture, VideoToolbox encoding, CGEvent input, the menu bar item and the local control socket. |
+| `macstream-client` | Windows | The client app: Media Foundation decoding on D3D11, presentation, keyboard and mouse capture. |
+
+`macstream-net` is where protocol behaviour lives and is tested, on loopback with a fake platform
+(`crates/net/tests/session.rs`). The apps hold only what needs the OS.
+
+## Connection
+
+One QUIC connection per session, TLS 1.3 with hybrid post-quantum key exchange (aws-lc-rs).
+Both sides present self-signed certificates; trust is by SHA-256 fingerprint, pinned at pairing:
+
+- The client refuses a host whose certificate differs from the one it paired with, inside the
+  handshake.
+- The host accepts any client certificate in the handshake, then reads the client's first
+  message. A pairing request needs an open pairing window; a session request needs a paired
+  fingerprint, or the host closes with `CloseCode::NotPaired`.
+
+The first bidirectional stream the client opens is the control stream. Its first message,
+`ClientOpening`, says what the connection is for.
+
+## Pairing
+
+The host opens a two-minute window and shows a six-digit PIN (menu bar, or `macstream-host pair`
+over SSH). The client runs SPAKE2 with the PIN, then each side sends an HMAC of the SPAKE2 key over
+the TLS session's exported keying material: client first, so a client guessing PINs learns nothing
+from the host. The export binds the proof to this TLS session and so to both certificates.
+
+- Each attempt counts when it starts, not when it fails, so attempts run side by side cannot try
+  more than three PINs. The third attempt closes the window.
+- A success records the client before telling it, and only if the window it started in is still
+  open; it closes the window. When the record cannot be saved, the window stays open and the
+  client hears why.
+- Unpairing a client ends its session. Checking that a client is paired and making it the active
+  session happen under one lock, so an unpair cannot miss a session that is starting.
+
+## Connection limits
+
+The host serves one person, so it bounds what strangers on the network can make it hold:
+
+- A QUIC retry validates each client's address before any handshake work.
+- At most 32 handshakes run at once, 4 per IPv4 address or IPv6 /64, each within 5 seconds.
+- After the handshake, paired clients go straight on. Unpaired peers can only pair; at most 4 are
+  handled at once (more are closed with `CloseCode::Busy`), each within one 10-second deadline.
+- The host lets a client open one bidirectional stream and no unidirectional ones, with small
+  receive windows.
+
+## Session
+
+1. Client sends `ClientHello`: protocol version, hardware decoders in preference order, and its
+   monitor's size and refresh rate.
+2. Host starts capture and encoding through `HostPlatform::start_session`, sized to fit the
+   client's monitor, and replies `HostHello::Accepted` with the codec, size and frame rate it chose.
+   One session runs at a time: a new one closes the old with `CloseCode::Replaced` and starts only
+   once the old capture has stopped and its input is released.
+3. Video: each encoded frame goes on its own unidirectional stream: a 24-byte `FrameHeader`, then
+   the frame as Annex B with parameter sets ahead of every keyframe. Streams make each frame
+   reliable without making one late frame hold up the connection. The client puts finished frames
+   back in order (`Sequencer`); a keyframe that finishes early makes older frames unnecessary.
+4. Input: key presses, buttons, scroll and `ReleaseAll` go on the control stream, in order. Pointer
+   motion goes as QUIC datagrams with a sequence number, latest wins; each button event carries the
+   position too, so a lost move never misplaces a click. Every control-stream event carries the
+   last move's sequence number, and a button supersedes the moves sent before it, so a late move
+   cannot turn a click into a drag.
+5. When the client closes, or the connection drops, the host drops the `PlatformSession`, which
+   stops capture and releases every key and button the client held. If the capture stops on its
+   own, for example when someone stops sharing on the Mac, the session ends with
+   `CloseCode::CaptureStopped`.
+
+### Latency rules
+
+- The host queues at most two encoded frames (`FrameSink`). When the network has not taken them, the
+  next frame is dropped, the encoder is asked for a keyframe, and everything until it is dropped too,
+  because P-frames after a gap cannot be decoded. A frame the encoder fails to produce counts as
+  dropped.
+- The client queues at most three frames for the decoder; past that it skips to the next keyframe
+  and asks for one.
+- The encoder runs in real-time mode, no B-frames, and makes a keyframe only on request.
+- Keyframes go out at most one per 250 ms. A request inside that interval is served when it ends,
+  never dropped, since the client may still be waiting.
+
+## Keys
+
+Keys travel by physical position as USB HID keyboard usages (`macstream-proto::keys`). The client
+maps Windows scan codes to usages; the host maps usages to macOS virtual key codes and posts
+modifier keys as flag changes with the combined modifier state on every event. The Mac's keyboard
+layout decides what each key types. The Windows key is Command, Alt is Option.
+
+## Coordinates
+
+Pointer positions are normalized to `0..=65535` across the captured display, so the client needs
+neither the host's point size nor its scale factor. The host maps them to the display's bounds in
+points.
+
+## Platform notes
+
+- macOS ties Screen Recording and Accessibility permission to the app's signature. The host is a
+  signed `.app` bundle with a stable identity, so permission survives rebuilds.
+- Windows decodes HEVC through Microsoft's HEVC Video Extensions (Media Foundation). Without them
+  the client offers only H.264, which Windows decodes itself.

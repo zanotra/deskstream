@@ -1,0 +1,53 @@
+use macstream_proto::CloseCode;
+use macstream_proto::control::{FrameError, PairRefusal};
+
+#[derive(Debug, thiserror::Error)]
+pub enum NetError {
+    #[error("could not resolve {address}: {reason}")]
+    Resolve { address: String, reason: String },
+    #[error("could not open a UDP socket: {0}")]
+    Socket(#[from] std::io::Error),
+    #[error("TLS setup failed: {0}")]
+    Tls(#[from] rustls::Error),
+    #[error("could not connect: {0}")]
+    Connect(#[from] quinn::ConnectError),
+    #[error("connection lost: {0}")]
+    Connection(#[from] quinn::ConnectionError),
+    /// The peer closed the connection on purpose and said why.
+    #[error("{}", .0.reason())]
+    Closed(CloseCode),
+    #[error("could not send: {0}")]
+    Write(#[from] quinn::WriteError),
+    #[error("could not receive: {0}")]
+    Read(#[from] quinn::ReadError),
+    #[error("could not receive a video frame: {0}")]
+    ReadToEnd(#[from] quinn::ReadToEndError),
+    #[error(transparent)]
+    Frame(#[from] FrameError),
+    #[error("pairing failed: {}", .0.reason())]
+    PairingRefused(PairRefusal),
+    #[error("pairing failed: the host did not prove it knows the PIN")]
+    HostNotAuthenticated,
+    #[error("the host refused the session: {0}")]
+    SessionRefused(String),
+    #[error("protocol error: {0}")]
+    Protocol(&'static str),
+    #[error(transparent)]
+    Store(#[from] crate::store::StoreError),
+}
+
+impl NetError {
+    /// Turns a connection loss caused by the peer's close code into [`NetError::Closed`].
+    pub(crate) fn from_connection(error: quinn::ConnectionError) -> Self {
+        if let quinn::ConnectionError::ApplicationClosed(close) = &error
+            && let Some(code) = u32::try_from(close.error_code.into_inner())
+                .ok()
+                .and_then(CloseCode::from_u32)
+        {
+            return Self::Closed(code);
+        }
+        Self::Connection(error)
+    }
+}
+
+pub type Result<T, E = NetError> = std::result::Result<T, E>;

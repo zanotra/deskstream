@@ -1,0 +1,24 @@
+//! The macstream protocol over QUIC, independent of platform: identities and pairing, the host's
+//! accept loop and session, and the client's session. The host and client apps plug capture,
+//! encoding, decoding and input into it.
+
+mod error;
+mod frames;
+mod framing;
+mod names;
+mod pairing;
+mod pin;
+mod tls;
+
+pub mod client;
+pub mod host;
+pub mod identity;
+pub mod store;
+pub mod transport;
+
+pub use error::{NetError, Result};
+pub use frames::{EncodedFrame, FrameSink, VideoFrame};
+pub use names::{MAX_NAME_CHARS, clean_name};
+pub use pairing::{MAX_PIN_FAILURES, PAIRING_WINDOW, pair};
+pub use pin::{BadPin, Pin};
+pub use tls::peer_fingerprint;

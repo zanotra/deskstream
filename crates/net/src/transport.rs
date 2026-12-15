@@ -1,0 +1,170 @@
+//! QUIC endpoints tuned for one interactive video session on a LAN or VPN.
+
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
+
+use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
+use socket2::{Domain, Protocol, Socket, Type};
+
+use crate::error::{NetError, Result};
+use crate::identity::{Fingerprint, Identity};
+use crate::tls;
+
+/// The name every client connects to. Certificates are pinned by fingerprint, so it is never
+/// checked; it only has to be a valid DNS name for the TLS handshake.
+const SERVER_NAME: &str = "macstream";
+
+fn common_config() -> quinn::TransportConfig {
+    let mut config = quinn::TransportConfig::default();
+    // Keep-alives let a client notice a vanished host within the idle timeout, and keep NAT and
+    // VPN mappings warm while the screen is still.
+    config.keep_alive_interval(Some(Duration::from_secs(1)));
+    // Milliseconds.
+    config.max_idle_timeout(Some(quinn::VarInt::from_u32(8_000).into()));
+    config
+}
+
+/// What the host lets a client send: one control stream and pointer datagrams. Small windows, so a
+/// stranger that has not proven anything yet cannot make the host buffer much.
+fn host_transport() -> quinn::TransportConfig {
+    let mut config = common_config();
+    config.max_concurrent_bidi_streams(quinn::VarInt::from_u32(1));
+    config.max_concurrent_uni_streams(quinn::VarInt::from_u32(0));
+    config.stream_receive_window(quinn::VarInt::from_u32(256 << 10));
+    config.receive_window(quinn::VarInt::from_u32(512 << 10));
+    config.datagram_receive_buffer_size(Some(64 << 10));
+    // Room for several keyframes in flight to the client.
+    config.send_window(64 << 20);
+    config
+}
+
+/// What the client lets the host send: video, one stream per frame, and a keyframe can be
+/// several megabytes.
+fn client_transport() -> quinn::TransportConfig {
+    let mut config = common_config();
+    config.max_concurrent_bidi_streams(quinn::VarInt::from_u32(0));
+    config.max_concurrent_uni_streams(quinn::VarInt::from_u32(256));
+    config.stream_receive_window(quinn::VarInt::from_u32(16 << 20));
+    config.receive_window(quinn::VarInt::from_u32(64 << 20));
+    // The host sends no datagrams, but quinn refuses to send any with this disabled.
+    config.datagram_receive_buffer_size(Some(4 << 10));
+    config
+}
+
+/// A UDP socket on `addr`. An unspecified IPv6 address also accepts IPv4, so one host endpoint
+/// serves both.
+fn bind(addr: SocketAddr) -> std::io::Result<std::net::UdpSocket> {
+    let socket = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
+    if addr.is_ipv6() {
+        socket.set_only_v6(false)?;
+    }
+    socket.bind(&addr.into())?;
+    Ok(socket.into())
+}
+
+/// The address a host listens on by default: every interface, IPv4 and IPv6.
+pub fn default_listen_addr() -> SocketAddr {
+    SocketAddr::new(
+        IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+        macstream_proto::DEFAULT_PORT,
+    )
+}
+
+pub fn host_endpoint(identity: &Identity, listen: SocketAddr) -> Result<quinn::Endpoint> {
+    let crypto = QuicServerConfig::try_from(tls::server_config(identity)?)
+        .map_err(|_| NetError::Protocol("TLS configuration has no QUIC cipher suite"))?;
+    let mut config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
+    config.transport_config(Arc::new(host_transport()));
+    // Connections waiting for the host to accept them. The host accepts as fast as they arrive and
+    // bounds handshakes itself, so this only caps a burst.
+    config.max_incoming(64);
+    let runtime = quinn::default_runtime()
+        .ok_or(NetError::Protocol("no async runtime for the QUIC endpoint"))?;
+    Ok(quinn::Endpoint::new(
+        quinn::EndpointConfig::default(),
+        Some(config),
+        bind(listen)?,
+        runtime,
+    )?)
+}
+
+/// Connects to `address` (`host`, `host:port`, an IP or `[v6]:port`). With `expected`, the
+/// handshake fails unless the host presents that certificate.
+pub async fn connect(
+    identity: &Identity,
+    address: &str,
+    expected: Option<Fingerprint>,
+) -> Result<quinn::Connection> {
+    let remote = resolve(address).await?;
+    let local = match remote {
+        SocketAddr::V4(_) => SocketAddr::from(([0, 0, 0, 0], 0)),
+        SocketAddr::V6(_) => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
+    };
+    let runtime = quinn::default_runtime()
+        .ok_or(NetError::Protocol("no async runtime for the QUIC endpoint"))?;
+    let endpoint = quinn::Endpoint::new(
+        quinn::EndpointConfig::default(),
+        None,
+        bind(local)?,
+        runtime,
+    )?;
+    let crypto = QuicClientConfig::try_from(tls::client_config(identity, expected)?)
+        .map_err(|_| NetError::Protocol("TLS configuration has no QUIC cipher suite"))?;
+    let mut config = quinn::ClientConfig::new(Arc::new(crypto));
+    config.transport_config(Arc::new(client_transport()));
+    let connecting = endpoint.connect_with(config, remote, SERVER_NAME)?;
+    connecting.await.map_err(NetError::from_connection)
+}
+
+/// Resolves a user-typed address, adding the default port when it has none.
+pub async fn resolve(address: &str) -> Result<SocketAddr> {
+    let address = address.trim();
+    if let Ok(addr) = address.parse::<SocketAddr>() {
+        return Ok(addr);
+    }
+    if let Ok(ip) = address.trim_matches(['[', ']']).parse::<IpAddr>() {
+        return Ok(SocketAddr::new(ip, macstream_proto::DEFAULT_PORT));
+    }
+    let with_port = match address.rsplit_once(':') {
+        Some((_, port)) if port.parse::<u16>().is_ok() => address.to_owned(),
+        _ => format!("{address}:{}", macstream_proto::DEFAULT_PORT),
+    };
+    let resolve_error = |reason: String| NetError::Resolve {
+        address: address.to_owned(),
+        reason,
+    };
+    let mut addrs = tokio::net::lookup_host(&with_port)
+        .await
+        .map_err(|error| resolve_error(error.to_string()))?
+        .collect::<Vec<_>>();
+    // Prefer IPv4: VPN and LAN routes for it are the ones people configure.
+    addrs.sort_by_key(|addr| addr.is_ipv6());
+    addrs
+        .into_iter()
+        .next()
+        .ok_or_else(|| resolve_error("no addresses".to_owned()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn addresses_get_the_default_port() {
+        let port = macstream_proto::DEFAULT_PORT;
+        assert_eq!(
+            resolve("10.1.2.3").await.unwrap(),
+            SocketAddr::from(([10, 1, 2, 3], port))
+        );
+        assert_eq!(
+            resolve("10.1.2.3:99").await.unwrap(),
+            SocketAddr::from(([10, 1, 2, 3], 99))
+        );
+        assert_eq!(
+            resolve("[::1]").await.unwrap(),
+            SocketAddr::from((Ipv6Addr::LOCALHOST, port))
+        );
+        assert_eq!(resolve("localhost").await.unwrap().port(), port);
+    }
+}

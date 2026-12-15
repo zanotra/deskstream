@@ -1,0 +1,78 @@
+//! Wire types shared by the macstream host and client: the messages on the control stream, the
+//! header of each video frame, input events and the key code tables both ends translate through.
+//! Nothing here does I/O; `macstream-net` carries these over QUIC.
+
+pub mod control;
+pub mod input;
+pub mod keys;
+pub mod video;
+
+/// The ALPN both ends offer. A peer speaking another protocol fails the TLS handshake.
+pub const ALPN: &[u8] = b"macstream/1";
+
+/// Bumped whenever a message or header changes shape. Hello carries it so a mismatch is reported
+/// by version instead of as a decode error.
+pub const PROTOCOL_VERSION: u32 = 1;
+
+/// The UDP port a host listens on unless configured otherwise.
+pub const DEFAULT_PORT: u16 = 7420;
+
+/// Largest control message either side accepts, so a corrupt length cannot allocate gigabytes.
+pub const MAX_CONTROL_MESSAGE: usize = 1 << 20;
+
+/// Application close codes, sent with QUIC CONNECTION_CLOSE so the peer can say why it ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum CloseCode {
+    Normal = 0,
+    /// The host accepted a newer session and dropped this one.
+    Replaced = 1,
+    /// The client's certificate is not paired with this host.
+    NotPaired = 2,
+    /// Pairing finished; the client reconnects to start a session.
+    Paired = 3,
+    ProtocolError = 4,
+    HostShutdown = 5,
+    VersionMismatch = 6,
+    /// The host could not start capture or encoding.
+    StreamFailed = 7,
+    /// The host is handling too many unpaired connections; pairing can be retried shortly.
+    Busy = 8,
+    /// The host's capture stopped during the session, for example when someone stopped sharing
+    /// on the Mac.
+    CaptureStopped = 9,
+}
+
+impl CloseCode {
+    pub fn from_u32(code: u32) -> Option<Self> {
+        Some(match code {
+            0 => Self::Normal,
+            1 => Self::Replaced,
+            2 => Self::NotPaired,
+            3 => Self::Paired,
+            4 => Self::ProtocolError,
+            5 => Self::HostShutdown,
+            6 => Self::VersionMismatch,
+            7 => Self::StreamFailed,
+            8 => Self::Busy,
+            9 => Self::CaptureStopped,
+            _ => return None,
+        })
+    }
+
+    /// Lower-case reason, for use after a colon.
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::Normal => "the session ended",
+            Self::Replaced => "another client took over the session",
+            Self::NotPaired => "this client is not paired with the host",
+            Self::Paired => "pairing finished",
+            Self::ProtocolError => "the peer sent something unexpected",
+            Self::HostShutdown => "the host shut down",
+            Self::VersionMismatch => "the host and client speak different protocol versions",
+            Self::StreamFailed => "the host could not start the video stream",
+            Self::Busy => "the host is busy with other connections; try again shortly",
+            Self::CaptureStopped => "the Mac stopped sharing its screen",
+        }
+    }
+}

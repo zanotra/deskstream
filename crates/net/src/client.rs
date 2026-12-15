@@ -1,0 +1,290 @@
+//! The client's side of a session: receiving video in order and sending input.
+
+use macstream_proto::control::{
+    ClientHello, ClientMessage, ClientOpening, Codec, Datagram, HostHello, HostMessage, StreamInfo,
+    encode_datagram,
+};
+use macstream_proto::input::InputEvent;
+use macstream_proto::video::{FrameHeader, HEADER_LEN, MAX_FRAME_BYTES};
+use macstream_proto::{CloseCode, PROTOCOL_VERSION};
+use tokio::sync::{mpsc, watch};
+use tracing::{debug, warn};
+
+use crate::error::{NetError, Result};
+use crate::frames::{Delivery, Sequencer, VideoFrame};
+use crate::framing;
+use crate::identity::Identity;
+use crate::store::KnownHost;
+use crate::transport;
+
+/// Frames decoded ahead of the screen. More only adds latency; when the decoder falls this far
+/// behind, the client skips to a keyframe instead.
+const DECODE_QUEUE: usize = 3;
+
+#[derive(Clone, Debug)]
+pub struct SessionOptions {
+    /// Codecs this machine decodes in hardware, most preferred first.
+    pub decoders: Vec<Codec>,
+    pub max_width: u32,
+    pub max_height: u32,
+    pub max_fps: u32,
+}
+
+/// A running session. Dropping it leaves the session running until [`ClientSession::close`] or
+/// the host ends it.
+pub struct ClientSession {
+    pub host_name: String,
+    pub stream: watch::Receiver<StreamInfo>,
+    pub input: InputSender,
+    connection: quinn::Connection,
+}
+
+impl ClientSession {
+    pub fn close(&self) {
+        self.connection
+            .close(quinn::VarInt::from_u32(CloseCode::Normal as u32), b"");
+    }
+
+    /// Waits for the session to end and says why.
+    pub async fn closed(&self) -> NetError {
+        NetError::from_connection(self.connection.closed().await)
+    }
+}
+
+enum Outgoing {
+    Input(InputEvent),
+    RequestKeyframe,
+    PointerMove { x: u16, y: u16 },
+}
+
+/// Sends input to the host. Callable from any thread without blocking.
+#[derive(Clone)]
+pub struct InputSender {
+    tx: mpsc::UnboundedSender<Outgoing>,
+}
+
+impl InputSender {
+    pub fn send(&self, event: InputEvent) {
+        let outgoing = match event {
+            InputEvent::PointerMove { x, y } => Outgoing::PointerMove { x, y },
+            event => Outgoing::Input(event),
+        };
+        // Fails only after the session ended, when input has nowhere to go.
+        let _ = self.tx.send(outgoing);
+    }
+
+    /// Asks the host for a keyframe, after the decoder lost its place.
+    pub fn request_keyframe(&self) {
+        let _ = self.tx.send(Outgoing::RequestKeyframe);
+    }
+}
+
+/// Starts a session with a paired host. Frames arrive on the returned receiver in order, starting
+/// with a keyframe.
+pub async fn connect(
+    identity: &Identity,
+    host: &KnownHost,
+    options: SessionOptions,
+) -> Result<(ClientSession, mpsc::Receiver<VideoFrame>)> {
+    let connection = transport::connect(identity, &host.address, Some(host.fingerprint)).await?;
+    let (mut send, mut recv) = connection
+        .open_bi()
+        .await
+        .map_err(NetError::from_connection)?;
+    let hello = ClientHello {
+        protocol: PROTOCOL_VERSION,
+        decoders: options.decoders,
+        max_width: options.max_width,
+        max_height: options.max_height,
+        max_fps: options.max_fps,
+    };
+    framing::send(&mut send, &ClientOpening::Session(hello)).await?;
+    let reply = match framing::recv::<HostHello>(&mut recv).await {
+        Ok(Some(reply)) => reply,
+        Ok(None) => {
+            return Err(NetError::Protocol(
+                "host ended the session before accepting it",
+            ));
+        }
+        // A host that refuses an unpaired client closes the connection with the reason.
+        Err(error) => return Err(error),
+    };
+    let (host_name, stream) = match reply {
+        HostHello::Accepted {
+            host_name, stream, ..
+        } => (crate::names::clean_name(&host_name), stream),
+        HostHello::Refused { reason, .. } => return Err(NetError::SessionRefused(reason)),
+    };
+
+    let (stream_tx, stream_rx) = watch::channel(stream);
+    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let input = InputSender { tx: input_tx };
+    let (frames_tx, frames_rx) = mpsc::channel(DECODE_QUEUE);
+
+    tokio::spawn(write_control(connection.clone(), send, input_rx));
+    tokio::spawn(read_control(recv, stream_tx));
+    tokio::spawn(receive_video(connection.clone(), frames_tx, input.clone()));
+
+    Ok((
+        ClientSession {
+            host_name,
+            stream: stream_rx,
+            input,
+            connection,
+        },
+        frames_rx,
+    ))
+}
+
+async fn write_control(
+    connection: quinn::Connection,
+    mut send: quinn::SendStream,
+    mut outgoing: mpsc::UnboundedReceiver<Outgoing>,
+) {
+    let mut datagrams = connection.max_datagram_size().is_some();
+    let mut seq = 0u32;
+    while let Some(mut next) = outgoing.recv().await {
+        // Pointer moves queued behind each other are superseded by the last one.
+        while let Outgoing::PointerMove { .. } = next {
+            match outgoing.try_recv() {
+                Ok(newer @ Outgoing::PointerMove { .. }) => next = newer,
+                Ok(other) => {
+                    send_one(&connection, &mut send, &mut datagrams, &mut seq, next).await;
+                    next = other;
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+        if !send_one(&connection, &mut send, &mut datagrams, &mut seq, next).await {
+            return;
+        }
+    }
+    // The application dropped every sender: say we are done.
+    let _ = send.finish();
+}
+
+async fn send_one(
+    connection: &quinn::Connection,
+    send: &mut quinn::SendStream,
+    datagrams: &mut bool,
+    seq: &mut u32,
+    outgoing: Outgoing,
+) -> bool {
+    let message = match outgoing {
+        Outgoing::PointerMove { x, y } if *datagrams => {
+            *seq = seq.wrapping_add(1);
+            let datagram = Datagram::PointerMove { seq: *seq, x, y };
+            match connection.send_datagram(encode_datagram(&datagram).into()) {
+                Ok(()) => return true,
+                // One move lost; the next replaces it.
+                Err(quinn::SendDatagramError::TooLarge) => return true,
+                Err(quinn::SendDatagramError::ConnectionLost(_)) => return false,
+                Err(error) => {
+                    warn!(%error, "pointer moves fall back to the control stream");
+                    *datagrams = false;
+                    ClientMessage::Input {
+                        event: InputEvent::PointerMove { x, y },
+                        pointer_seq: *seq,
+                    }
+                }
+            }
+        }
+        Outgoing::PointerMove { x, y } => ClientMessage::Input {
+            event: InputEvent::PointerMove { x, y },
+            pointer_seq: *seq,
+        },
+        Outgoing::Input(event) => ClientMessage::Input {
+            event,
+            pointer_seq: *seq,
+        },
+        Outgoing::RequestKeyframe => ClientMessage::RequestKeyframe,
+    };
+    match framing::send(send, &message).await {
+        Ok(()) => true,
+        Err(error) => {
+            debug!(%error, "control stream closed");
+            false
+        }
+    }
+}
+
+async fn read_control(mut recv: quinn::RecvStream, stream: watch::Sender<StreamInfo>) {
+    loop {
+        match framing::recv::<HostMessage>(&mut recv).await {
+            Ok(Some(HostMessage::StreamChanged(info))) => {
+                let _ = stream.send(info);
+            }
+            Ok(None) => return,
+            Err(error) => {
+                debug!(%error, "control stream from the host ended");
+                return;
+            }
+        }
+    }
+}
+
+/// A frame stream that ended, whole or not.
+enum Finished {
+    Frame(VideoFrame),
+    Lost,
+}
+
+async fn receive_video(
+    connection: quinn::Connection,
+    out: mpsc::Sender<VideoFrame>,
+    input: InputSender,
+) {
+    let (finished_tx, mut finished_rx) = mpsc::channel::<Finished>(64);
+    let accept = {
+        let connection = connection.clone();
+        tokio::spawn(async move {
+            while let Ok(mut stream) = connection.accept_uni().await {
+                let finished = finished_tx.clone();
+                tokio::spawn(async move {
+                    let outcome = match read_frame(&mut stream).await {
+                        Ok(frame) => Finished::Frame(frame),
+                        Err(error) => {
+                            warn!(%error, "lost a video frame");
+                            Finished::Lost
+                        }
+                    };
+                    // Fails only once the session is over.
+                    let _ = finished.send(outcome).await;
+                });
+            }
+        })
+    };
+    let mut sequencer = Sequencer::new();
+    while let Some(finished) = finished_rx.recv().await {
+        if out.is_closed() {
+            break;
+        }
+        let delivery = match finished {
+            Finished::Frame(frame) => sequencer.accept(frame, &out),
+            Finished::Lost => sequencer.lost(),
+        };
+        if delivery == Delivery::NeedKeyframe {
+            input.request_keyframe();
+        }
+    }
+    accept.abort();
+}
+
+async fn read_frame(stream: &mut quinn::RecvStream) -> Result<VideoFrame> {
+    let mut header = [0u8; HEADER_LEN];
+    stream
+        .read_exact(&mut header)
+        .await
+        .map_err(|_| NetError::Protocol("video stream ended inside its header"))?;
+    let header = FrameHeader::decode(&header)
+        .map_err(|_| NetError::Protocol("video stream has a malformed header"))?;
+    let data = stream.read_to_end(MAX_FRAME_BYTES).await?;
+    Ok(VideoFrame {
+        number: header.number,
+        capture_us: header.capture_us,
+        codec: header.codec,
+        keyframe: header.keyframe,
+        data: data.into(),
+    })
+}

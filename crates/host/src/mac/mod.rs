@@ -1,0 +1,33 @@
+//! Everything that needs macOS: capture, encoding, input injection, permissions and the menu bar.
+
+pub mod app;
+mod capture;
+mod cf;
+mod display;
+mod encoder;
+mod input;
+pub mod permissions;
+mod platform;
+
+pub use platform::MacPlatform;
+
+use std::ffi::c_void;
+use std::ptr::{self, NonNull};
+
+use objc2_core_foundation::{CFRetained, CFString};
+
+#[link(name = "SystemConfiguration", kind = "framework")]
+unsafe extern "C" {
+    fn SCDynamicStoreCopyComputerName(store: *const c_void, encoding: *mut u32) -> *mut CFString;
+}
+
+/// The name people gave this Mac in System Settings, which clients show when pairing.
+pub fn computer_name() -> String {
+    // SAFETY: a null store asks for the system's; the result is a +1 CFString or null.
+    let name = unsafe { SCDynamicStoreCopyComputerName(ptr::null(), ptr::null_mut()) };
+    NonNull::new(name)
+        // SAFETY: the copy is ours to release.
+        .map(|name| unsafe { CFRetained::from_raw(name) }.to_string())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "Mac".to_owned())
+}
