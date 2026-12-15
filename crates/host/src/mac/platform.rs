@@ -16,7 +16,7 @@ use super::encoder::{self, Encoder, EncoderConfig};
 use super::input::Injector;
 use super::microphone::{self, Microphone};
 use super::permissions;
-use super::sound::SoundEncoder;
+use super::sound::SoundTap;
 use crate::sizing;
 
 pub struct MacPlatform {
@@ -42,9 +42,6 @@ struct Stream {
     /// Overrides the bitrate [`sizing::bitrate`] would pick, in bits per second.
     bitrate: Option<u32>,
     shows_cursor: bool,
-    /// Every capture of the session hands the Mac's sound to this one encoder, so a restart
-    /// only pauses the sound.
-    sound: Option<Arc<Mutex<SoundEncoder>>>,
     sink: FrameSink,
 }
 
@@ -73,7 +70,6 @@ impl Stream {
                 fps: self.fps,
                 pixel_format: encoder::capture_pixel_format(format),
                 shows_cursor: self.shows_cursor,
-                sound: self.sound.clone(),
             },
             Arc::clone(encoder),
             self.sink.clone(),
@@ -105,6 +101,8 @@ struct MacSession {
     running: Mutex<Running>,
     _cursor: Option<CursorMonitor>,
     injector: Injector,
+    /// The Mac's sound lives beside the video capture, so restarting that leaves it playing.
+    _sound: Option<SoundTap>,
     microphone: Option<Microphone>,
     _awake: KeepAwake,
 }
@@ -218,24 +216,13 @@ impl HostPlatform for MacPlatform {
         if monitor.is_none() {
             info!("macOS does not share the pointer's shape, so the video carries the pointer");
         }
-        // Sound that cannot start leaves the screen and input working.
-        let sound = request
-            .audio
-            .sound
-            .then(|| SoundEncoder::new(sound))
-            .transpose()
-            .unwrap_or_else(|error| {
-                warn!(%error, "streaming without sound");
-                None
-            });
-        let mut stream = Stream {
+        let stream = Stream {
             display: screen.id,
             width,
             height,
             fps,
             bitrate: self.bitrate,
             shows_cursor: monitor.is_none(),
-            sound: sound.map(|sound| Arc::new(Mutex::new(sound))),
             sink,
         };
         let mut failures = Vec::new();
@@ -255,7 +242,17 @@ impl HostPlatform for MacPlatform {
         // Before capture starts, which needs the display on.
         let awake = KeepAwake::new();
         let capture = stream.capture(format, &encoder)?;
-        // As with sound, a microphone with nowhere to play leaves the session working.
+        // Sound that cannot start leaves the screen and input working.
+        let sound = request
+            .audio
+            .sound
+            .then(|| SoundTap::start(sound))
+            .transpose()
+            .unwrap_or_else(|error| {
+                warn!(%error, "streaming without sound");
+                None
+            });
+        // Likewise a microphone with nowhere to play.
         let microphone = (request.audio.microphone && microphone::available())
             .then(Microphone::start)
             .transpose()
@@ -264,13 +261,9 @@ impl HostPlatform for MacPlatform {
                 None
             });
         let audio = HostAudio {
-            sound: capture.captures_sound(),
+            sound: sound.is_some(),
             microphone: microphone.is_some(),
         };
-        // The session has no sound then, so later captures should not ask for it.
-        if !audio.sound {
-            stream.sound = None;
-        }
         Ok(Box::new(MacSession {
             stream,
             running: Mutex::new(Running {
@@ -281,6 +274,7 @@ impl HostPlatform for MacPlatform {
             audio,
             _cursor: monitor,
             injector: Injector::new(screen.id),
+            _sound: sound,
             microphone,
             _awake: awake,
         }))

@@ -9,7 +9,7 @@ use std::time::Instant;
 use anyhow::{Context, Result};
 use cpal::InputCallbackInfo;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use macstream_audio::{Capture, Failed, KeepOpen};
+use macstream_audio::{Capture, Failed, KeepOpen, MICROPHONE_BITRATE, MICROPHONE_CHANNELS};
 use macstream_net::MicrophoneSender;
 use tracing::{debug, warn};
 
@@ -110,7 +110,7 @@ fn open(shared: &Arc<Shared>, failed: Failed) -> Result<cpal::Stream> {
         .context("could not read the microphone's format")?
         .config();
     let (rate, channels) = (config.sample_rate, usize::from(config.channels));
-    let mut capture = Capture::new(rate, channels)?;
+    let mut capture = Capture::new(rate, channels, MICROPHONE_CHANNELS, MICROPHONE_BITRATE)?;
     let feed = Arc::clone(shared);
     let mut warned = false;
     // The unmute this stream last started from.

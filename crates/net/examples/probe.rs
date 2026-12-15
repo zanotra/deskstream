@@ -16,7 +16,9 @@ use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use macstream_audio::{Capture, Playout, SAMPLE_RATE, SOUND_CHANNELS};
+use macstream_audio::{
+    Capture, MICROPHONE_BITRATE, MICROPHONE_CHANNELS, Playout, SAMPLE_RATE, SOUND_CHANNELS,
+};
 use macstream_net::client::{self, SessionOptions};
 use macstream_net::identity::Identity;
 use macstream_net::store::KnownHosts;
@@ -208,7 +210,7 @@ const MICROPHONE_RATE: u32 = 44_100;
 /// Sends a 660 Hz tone as the microphone, 10 ms at a time as a device would capture it.
 fn speak(sender: macstream_net::MicrophoneSender) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let mut capture = Capture::new(MICROPHONE_RATE, 2)
+        let mut capture = Capture::new(MICROPHONE_RATE, 2, MICROPHONE_CHANNELS, MICROPHONE_BITRATE)
             .unwrap_or_else(|error| panic!("a capture at a common rate: {error}"));
         let mut device = tokio::time::interval(DEVICE_PERIOD);
         let block = MICROPHONE_RATE as usize / 100;

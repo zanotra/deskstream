@@ -76,9 +76,11 @@ cat >"$app/Contents/Info.plist" <<PLIST
 	<key>CFBundleVersion</key>
 	<string>$version</string>
 	<key>LSMinimumSystemVersion</key>
-	<string>13.0</string>
+	<string>14.2</string>
 	<key>LSUIElement</key>
 	<true/>
+	<key>NSAudioCaptureUsageDescription</key>
+	<string>macstream Host sends the Mac's sound to the PC you are connected from.</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
 </dict>

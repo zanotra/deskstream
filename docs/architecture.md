@@ -46,7 +46,7 @@ platform notes); the RTX 4090 decodes all of them through D3D11 (DXVA HEVC Main 
    service for the login and UAC screens) and a Mac client (VideoToolbox decoding, Metal). The
    protocol and `macstream-net` already run anywhere, so this is platform code only. Linux is
    left to the browser client.
-9. Audio both ways: the Mac's sound on the PC (ScreenCaptureKit audio, Opus, WASAPI), and the
+9. Audio both ways: the Mac's sound on the PC (a Core Audio process tap, Opus, WASAPI), and the
    PC's microphone as a microphone on the Mac, which needs a virtual audio device installed once
    with an administrator's password ([Audio](#audio)). Then clipboard, file transfer, display choice, and remote use
    (bitrate adaptation, reconnects).
@@ -58,7 +58,7 @@ platform notes); the RTX 4090 decodes all of them through D3D11 (DXVA HEVC Main 
 | `macstream-proto` | anywhere | Wire types: control messages, the video frame header, audio packets, input events, key tables. No I/O. |
 | `macstream-net` | anywhere | QUIC endpoints, identities, pairing, the paired-peer stores, and both sides of a session. Platform work plugs in through `HostPlatform` and its per-client `PlatformSession` on the host, and the frame channel and `InputSender` on the client. |
 | `macstream-audio` | anywhere | Opus encoding from a device at any rate, the playout that turns packets back into sound for a device on its own clock, and keeping a device's stream open as devices come and go. |
-| `macstream-host` | macOS | The host app: ScreenCaptureKit capture of the screen and sound, VideoToolbox encoding, CGEvent input, the menu bar item and the local control socket. |
+| `macstream-host` | macOS 14.2 or later | The host app: ScreenCaptureKit capture of the screen, a Core Audio process tap for the sound, VideoToolbox encoding, CGEvent input, the menu bar item and the local control socket. |
 | `macstream-client` | Windows | The client app: FFmpeg decoding on D3D11VA, presentation, sound through WASAPI, keyboard and mouse capture. |
 | `macstream-launcher` | Windows | The launcher: a tray icon and Slint window listing paired Macs with their presence and round trip, pairing and settings. Sessions run in its process through `macstream-client`, one at a time, each on its own thread. |
 
@@ -202,10 +202,21 @@ Either side can say it has no audio at all.
   ahead of stream data, sound is about 20 kB/s, and a 16 KiB send buffer makes a stalled path drop
   the oldest sound instead of queueing it. They still count against congestion control, like
   everything on the connection.
-- Mac: ScreenCaptureKit captures the whole Mac's sound in the session's capture, leaving out the
-  host's own, at 48 kHz stereo on a queue of its own so it never waits behind the screen. The
-  host stamps each packet with when its first sample was captured, and holds at most eight
-  packets for the network; past that it drops the newest and the PC makes them up.
+- Mac: a Core Audio process tap (macOS 14.2 and later) takes every process's output but the
+  host's own, mixed to stereo, through a private aggregate device whose IO buffer is 128 frames.
+  Each buffer is resampled to 48 kHz if the output device runs at another rate, and encoded and
+  sent from the tap's IO block, so the sound waits on no other thread. A tap delivers each
+  buffer its length plus Core Audio's fixed safety offset of 1024 frames after capture, steadily:
+  24 ms at 128 frames. ScreenCaptureKit's sound, which this replaced, arrived a median 51 ms after
+  capture in bursts of two to four packets, which the PC's playout had to queue for. A tap that
+  fails to open is tried again every second, and it opens again when the default output device
+  or the tap's format changes. The host stamps each
+  packet with when its first sample was captured, and holds at most eight packets for the
+  network; past that it drops the newest and the PC makes them up.
+- Permission: a tap needs System Audio Recording, which macOS asks for once, and only for an app
+  whose Info.plist says why (`NSAudioCaptureUsageDescription`, written by
+  `tools/install-host.sh`). Refused, the tap delivers silence rather than an error, so the host
+  logs a warning when a session's sound was silent throughout.
 - Mute: `ClientMessage::Sound` turns the Mac's sending off and on within a session. The PC
   stops what it has queued at once.
 - PC: a playout (`macstream_audio::Playout`) between the network and the default output device,
@@ -247,8 +258,8 @@ into it through Core Audio.
   has related the clocks, a round trip into the session. Muting (Ctrl+Alt+Shift+N) stops sending
   on the PC alone.
 - Mac: a playout like the PC's, without the picture sync, plays the voice into BlackHole's
-  output at the device's rate; apps record BlackHole's input. ScreenCaptureKit leaves the host's
-  own sound out of the Mac's sound, so the voice never comes back to the PC. The host logs the
+  output at the device's rate; apps record BlackHole's input. The sound tap leaves the host's own
+  process out, so the voice never comes back to the PC. The host logs the
   microphone's packets, losses and latency when the session ends.
 - Echo: the PC's speakers reach its microphone, so a call on the Mac hears itself unless the PC
   uses headphones or the call app cancels echo, which works when the echo comes back within its
@@ -302,8 +313,8 @@ of dense coloured text reached 1.66, which no picture of that size could decode.
   setting left, or when a restart fails, it asks for another keyframe each second in case the
   picture got simpler. The session never ends over it.
 - A restart stops the capture, finishes the old encoder so its frames come first, and captures
-  again in the new encoder's pixel format. The Mac's sound pauses meanwhile and goes on through
-  the same sound encoder. The client's FFmpeg decoder follows the switch at the
+  again in the new encoder's pixel format. The Mac's sound has a tap of its own and plays on
+  through it. The client's FFmpeg decoder follows the switch at the
   new keyframe's parameter sets, and the stats overlay names the format being sent.
 
 ## Measurement
@@ -334,7 +345,7 @@ Foundation's decoder list, the host accepting (after its capture starts), the GP
 renderer (swap chain and decoder), the first frame's last byte and the first picture presented.
 The host logs QUIC's round trip, congestion window and losses when each session ends.
 
-Sound's latency runs from the capture time ScreenCaptureKit gives a packet's first sample to when
+Sound's latency runs from the capture time the tap gives a packet's first sample to when
 WASAPI says that sample reaches the speaker, from the same related clocks. The overlay shows its
 average over the last half second; the summary gives its percentiles. `probe record --sound` takes
 the same sound on Linux without a device and measures to the moment its samples are taken, and

@@ -38,7 +38,9 @@ pub struct AudioSink {
 }
 
 impl AudioSink {
-    pub(crate) fn new() -> (Self, mpsc::Receiver<(u32, EncodedAudio)>) {
+    /// A sink and what the session sends from it; the host makes one per session, and a
+    /// platform's tests make their own.
+    pub fn new() -> (Self, mpsc::Receiver<(u32, EncodedAudio)>) {
         let (tx, rx) = mpsc::channel(HOST_AUDIO_QUEUE);
         let sink = Self {
             tx,

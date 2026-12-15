@@ -8,8 +8,8 @@ How it works, and where it is going: [architecture](docs/architecture.md).
 
 ## Install the host on the Mac
 
-Needs Rust (`rustup`), the Xcode command line tools and CMake (`brew install cmake`), which builds
-the Opus codec. In Terminal, from a checkout:
+Needs macOS 14.2 or later, Rust (`rustup`), the Xcode command line tools and CMake
+(`brew install cmake`), which builds the Opus codec. In Terminal, from a checkout:
 
 ```sh
 tools/install-host.sh
@@ -83,7 +83,9 @@ system shortcuts such as Alt+Tab, so they reach the Mac.
 
 Sessions play the Mac's sound on the PC's default output device, and follow Windows when it
 switches devices. The Mac's own sound keeps playing too; turn the Mac's volume down if it is in
-the same room. The host needs no extra permission: Screen & System Audio Recording covers it.
+the same room. The first session with sound asks to let macstream Host record the system's audio;
+allow it once. Refused, sessions get silence, and the host's log says so when the session ends.
+To change it later, see "System Audio Recording Only" under Screen & System Audio Recording.
 
 `macstream sound off` turns sound off for the sessions after it, and `macstream sound on` turns
 it back on; `macstream sound` says which it is. Ctrl+Alt+Shift+M mutes only the open session, and
