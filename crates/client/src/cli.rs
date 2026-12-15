@@ -58,6 +58,10 @@ pub enum Command {
     /// Show whether sessions play the Mac's sound, or turn it on or off for the sessions after
     /// this. Ctrl+Alt+Shift+M mutes the session that is open.
     Sound { state: Option<OnOff> },
+    /// Show whether sessions send this PC's microphone to the Mac, or turn it on or off for the
+    /// sessions after this. The Mac needs BlackHole to take it. Ctrl+Alt+Shift+N mutes it in
+    /// the session that is open.
+    Microphone { state: Option<OnOff> },
     /// Decode an Annex B file through the session's decoder without a window.
     #[command(hide = true)]
     DecodeTest {
@@ -188,6 +192,13 @@ mod tests {
         ));
         let cli = Cli::parse_from(["macstream", "sound"]);
         assert!(matches!(cli.command, Command::Sound { state: None }));
+        let cli = Cli::parse_from(["macstream", "microphone", "on"]);
+        assert!(matches!(
+            cli.command,
+            Command::Microphone {
+                state: Some(OnOff::On)
+            }
+        ));
     }
 
     #[test]

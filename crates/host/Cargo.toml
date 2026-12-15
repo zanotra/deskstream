@@ -22,7 +22,8 @@ tracing.workspace = true
 block2 = "0.6.2"
 directories.workspace = true
 dispatch2 = "0.3.1"
-macstream-audio.workspace = true
+cpal.workspace = true
+macstream-audio = { workspace = true, features = ["cpal"] }
 objc2 = "0.6.5"
 objc2-app-kit = "0.3.2"
 objc2-core-audio-types = "0.3.2"

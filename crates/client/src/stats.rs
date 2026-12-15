@@ -286,8 +286,15 @@ impl Stats {
             .collect()
     }
 
-    /// The overlay's text: rates and the median of each stage over the last second, then sound.
-    pub fn overlay(&self, now_us: u64, round_trip_us: Option<u64>, sound: SoundState) -> String {
+    /// The overlay's text: rates and the median of each stage over the last second, then sound
+    /// and the microphone.
+    pub fn overlay(
+        &self,
+        now_us: u64,
+        round_trip_us: Option<u64>,
+        sound: SoundState,
+        microphone: MicrophoneState,
+    ) -> String {
         let within = |at_us: u64| at_us + RECENT_US >= now_us;
         let recent = self.recent_stages(now_us);
         // Bytes received in the last second, idle time included: everything after the last
@@ -330,6 +337,12 @@ impl Stats {
                 stats.concealed,
                 stats.underruns
             ),
+        });
+        text.push_str(match microphone {
+            MicrophoneState::Off => "\nmicrophone off",
+            MicrophoneState::Muted => "\nmicrophone muted",
+            MicrophoneState::NoDevice => "\nmicrophone waiting for an input device",
+            MicrophoneState::On => "\nmicrophone on",
         });
         text
     }
@@ -382,6 +395,17 @@ pub enum SoundState {
     Muted,
     NoDevice,
     Playing(PlayoutStats),
+}
+
+/// What the session does with this PC's microphone, for the overlay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MicrophoneState {
+    /// The session takes no microphone: it is turned off on this PC, or the Mac has nowhere to
+    /// play it.
+    Off,
+    Muted,
+    NoDevice,
+    On,
 }
 
 /// Drops entries older than a second before `now_us`; they arrive in order.
@@ -675,7 +699,12 @@ mod tests {
         assert_eq!((display.stage, display.samples), ("display", 1));
         assert!((display.p50_ms - 0.9).abs() < 0.005, "{display:?}");
         assert!((glass.p50_ms - 11.5).abs() < 0.05, "{glass:?}");
-        let text = stats.overlay(frame.presented_us, None, SoundState::Off);
+        let text = stats.overlay(
+            frame.presented_us,
+            None,
+            SoundState::Off,
+            MicrophoneState::Off,
+        );
         assert!(text.contains("display          0.9 ms"), "{text}");
     }
 
@@ -699,21 +728,21 @@ mod tests {
         stats.arrived(1, false, &timing, 2_020_000, 100_000);
         assert!(
             stats
-                .overlay(2_500_000, None, SoundState::Off)
+                .overlay(2_500_000, None, SoundState::Off, MicrophoneState::Off)
                 .starts_with("0 fps  0.8 Mb/s")
         );
         assert!(
             stats
-                .overlay(3_500_000, None, SoundState::Off)
+                .overlay(3_500_000, None, SoundState::Off, MicrophoneState::Off)
                 .starts_with("0 fps  0.0 Mb/s")
         );
         stats.arrived(2, false, &timing, 3_600_000, 150_000);
         assert!(
             stats
-                .overlay(3_700_000, None, SoundState::Off)
+                .overlay(3_700_000, None, SoundState::Off, MicrophoneState::Off)
                 .starts_with("0 fps  0.4 Mb/s"),
             "{}",
-            stats.overlay(3_700_000, None, SoundState::Off)
+            stats.overlay(3_700_000, None, SoundState::Off, MicrophoneState::Off)
         );
     }
 
@@ -734,13 +763,13 @@ mod tests {
             frames.push(frame);
         }
         let now = 119 * 16_667 + 3_400;
-        let text = stats.overlay(now, Some(600), SoundState::Muted);
+        let text = stats.overlay(now, Some(600), SoundState::Muted, MicrophoneState::Off);
         assert!(
             text.starts_with("60 fps  24.0 Mb/s  round trip 0.6 ms"),
             "{text}"
         );
         assert!(text.contains("total           10.6 ms"), "{text}");
-        assert!(text.ends_with("\nsound muted"), "{text}");
+        assert!(text.ends_with("\nsound muted\nmicrophone off"), "{text}");
         assert_eq!(stats.recent_total_us(now), Some(10_600));
         assert_eq!(stats.recent_total_us(now + 2 * RECENT_US), None);
         // Once the display reports, sound waits for the screen rather than for presenting.
@@ -756,9 +785,16 @@ mod tests {
             underruns: 1,
             ..PlayoutStats::default()
         };
-        let text = stats.overlay(now, Some(600), SoundState::Playing(playing));
+        let text = stats.overlay(
+            now,
+            Some(600),
+            SoundState::Playing(playing),
+            MicrophoneState::On,
+        );
         assert!(
-            text.ends_with("\nsound           31.2 ms  queued 3.4 ms  lost 2  ran dry 1"),
+            text.ends_with(
+                "\nsound           31.2 ms  queued 3.4 ms  lost 2  ran dry 1\nmicrophone on"
+            ),
             "{text}"
         );
     }

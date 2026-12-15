@@ -6,12 +6,18 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[features]
+# Reading the errors of cpal's streams, for the apps that play and capture through it.
+cpal = ["dep:cpal"]
+
 [dependencies]
+cpal = { workspace = true, optional = true }
 hdrhistogram.workspace = true
 macstream-proto.workspace = true
 opus = "0.4"
 rubato = "5.1"
 thiserror.workspace = true
+tracing.workspace = true
 
 [lints]
 workspace = true

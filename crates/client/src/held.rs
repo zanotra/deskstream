@@ -8,6 +8,7 @@ use macstream_proto::keys::{Modifier, modifier};
 
 const ENTER: u16 = 0x28;
 const M: u16 = 0x10;
+const N: u16 = 0x11;
 const Q: u16 = 0x14;
 const S: u16 = 0x16;
 
@@ -22,6 +23,8 @@ pub enum Shortcut {
     ToggleStats,
     /// Ctrl+Alt+Shift+M.
     ToggleMute,
+    /// Ctrl+Alt+Shift+N, next to M.
+    ToggleMicrophone,
 }
 
 /// What a key event is for.
@@ -69,6 +72,7 @@ impl Held {
             Q if chord => Shortcut::Disconnect,
             S if chord => Shortcut::ToggleStats,
             M if chord => Shortcut::ToggleMute,
+            N if chord => Shortcut::ToggleMicrophone,
             _ => {
                 self.keys.insert(usage);
                 return KeyUse::Mac;
@@ -122,6 +126,10 @@ mod tests {
         assert_eq!(held.key(Q, true), KeyUse::Shortcut(Shortcut::Disconnect));
         assert_eq!(held.key(S, true), KeyUse::Shortcut(Shortcut::ToggleStats));
         assert_eq!(held.key(M, true), KeyUse::Shortcut(Shortcut::ToggleMute));
+        assert_eq!(
+            held.key(N, true),
+            KeyUse::Shortcut(Shortcut::ToggleMicrophone)
+        );
         held.key(ALT_LEFT, false);
         held.key(Q, false);
         assert_eq!(held.key(Q, true), KeyUse::Mac);

@@ -1,5 +1,5 @@
-//! Everything that needs macOS: capture of the screen and sound, encoding, input injection,
-//! permissions and the menu bar.
+//! Everything that needs macOS: capture of the screen and sound, encoding, input injection, the
+//! PC's microphone, permissions and the menu bar.
 
 pub mod app;
 mod awake;
@@ -10,6 +10,7 @@ mod display;
 mod encoder;
 mod input;
 mod machine;
+mod microphone;
 pub mod permissions;
 mod platform;
 mod sound;

@@ -1,6 +1,7 @@
 //! A stand-in host for testing the client without a Mac: streams the pictures of an Annex B file
-//! at a fixed rate, in a loop, with a 440 Hz tone as its sound, and prints the input it receives
-//! and how much microphone arrives.
+//! at a fixed rate, in a loop, with a 440 Hz tone as its sound, and prints the input it receives.
+//! It plays the client's microphone to a stand-in device read every 10 ms, and says when the
+//! session ends how late the microphone played and what pitch it heard.
 //!
 //! cargo run -p macstream-client --example fake_host -- <file> <width>x<height> [listen address] [format]
 //!
@@ -8,13 +9,16 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use bytes::Bytes;
-use macstream_audio::{Encoder, FRAME_SAMPLES, SAMPLE_RATE, SOUND_BITRATE, SOUND_CHANNELS};
+use macstream_audio::{
+    Encoder, FRAME_SAMPLES, MICROPHONE_CHANNELS, Playout, SAMPLE_RATE, SOUND_BITRATE,
+    SOUND_CHANNELS,
+};
 use macstream_client::annexb;
 use macstream_client::cli::codec_from_extension;
 use macstream_net::host::{Host, HostPlatform, PlatformSession, StreamRequest};
@@ -39,7 +43,7 @@ struct FileSession {
     info: StreamInfo,
     audio: HostAudio,
     stop: Arc<AtomicBool>,
-    microphone: AtomicU64,
+    microphone: Option<Arc<Speaker>>,
 }
 
 impl PlatformSession for FileSession {
@@ -56,12 +60,8 @@ impl PlatformSession for FileSession {
     }
 
     fn microphone(&self, packet: MicrophonePacket) {
-        let count = self.microphone.fetch_add(1, Ordering::Relaxed) + 1;
-        if count.is_multiple_of(500) {
-            println!(
-                "microphone: {count} packets, the last {} bytes",
-                packet.data.len()
-            );
+        if let Some(speaker) = &self.microphone {
+            speaker.push(&packet);
         }
     }
 
@@ -73,6 +73,91 @@ impl PlatformSession for FileSession {
 impl Drop for FileSession {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        if let Some(speaker) = &self.microphone {
+            speaker.report();
+        }
+    }
+}
+
+/// A stand-in for the Mac's BlackHole device, playing the microphone at 48 kHz mono.
+struct Speaker {
+    epoch: Instant,
+    played: Mutex<(Playout, Vec<f32>)>,
+}
+
+impl Speaker {
+    fn start(stop: Arc<AtomicBool>) -> Result<Arc<Self>, String> {
+        let playout = Playout::new(MICROPHONE_CHANNELS, SAMPLE_RATE, MICROPHONE_CHANNELS)
+            .map_err(|error| error.to_string())?;
+        let speaker = Arc::new(Self {
+            epoch: Instant::now(),
+            played: Mutex::new((playout, Vec::new())),
+        });
+        let device = Arc::clone(&speaker);
+        std::thread::spawn(move || {
+            let mut reads = 0u64;
+            while !stop.load(Ordering::Acquire) {
+                let mut block = vec![0.0; FRAME_SAMPLES];
+                let mut played = device.played();
+                played.0.pull(&mut block, device.now_us(), 0);
+                played.1.extend_from_slice(&block);
+                drop(played);
+                reads += 1;
+                let due = device.epoch + Duration::from_millis(reads * 10);
+                std::thread::sleep(due.saturating_duration_since(Instant::now()));
+            }
+        });
+        Ok(speaker)
+    }
+
+    fn played(&self) -> MutexGuard<'_, (Playout, Vec<f32>)> {
+        self.played
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn now_us(&self) -> u64 {
+        self.epoch.elapsed().as_micros() as u64
+    }
+
+    fn push(&self, packet: &MicrophonePacket) {
+        let captured_us = packet.captured_us_after(self.epoch);
+        let now_us = self.now_us();
+        self.played()
+            .0
+            .push(packet.seq, &packet.data, Some(captured_us), now_us);
+    }
+
+    fn report(&self) {
+        let played = self.played();
+        let (playout, samples) = &*played;
+        let stats = playout.stats();
+        let latency = playout.latency();
+        let ms = |quantile: f64| latency.value_at_quantile(quantile) as f64 / 1e3;
+        println!(
+            "microphone: {} packets, {} concealed, {} late, {} underruns; from the PC's capture to a device read: median {:.1} ms, p95 {:.1} ms, max {:.1} ms",
+            stats.received,
+            stats.concealed,
+            stats.late,
+            stats.underruns,
+            ms(0.5),
+            ms(0.95),
+            latency.max() as f64 / 1e3
+        );
+        // The pitch over the last five seconds, from upward zero crossings.
+        let tail = &samples[samples.len().saturating_sub(5 * SAMPLE_RATE as usize)..];
+        let crossings = tail
+            .windows(2)
+            .filter(|pair| pair[0] < 0.0 && pair[1] >= 0.0)
+            .count();
+        let peak = tail
+            .iter()
+            .fold(0.0f32, |peak, sample| peak.max(sample.abs()));
+        println!(
+            "microphone: the last {:.1} s played at {:.1} Hz, peak {peak:.3}",
+            tail.len() as f64 / f64::from(SAMPLE_RATE),
+            crossings as f64 * f64::from(SAMPLE_RATE) / tail.len().max(1) as f64
+        );
     }
 }
 
@@ -99,6 +184,11 @@ impl HostPlatform for FilePlatform {
         if request.audio.sound {
             play_tone(sound, Arc::clone(&stop))?;
         }
+        let microphone = request
+            .audio
+            .microphone
+            .then(|| Speaker::start(Arc::clone(&stop)))
+            .transpose()?;
         let stopped = Arc::clone(&stop);
         let units = Arc::clone(&self.units);
         std::thread::spawn(move || {
@@ -137,10 +227,10 @@ impl HostPlatform for FilePlatform {
             },
             audio: HostAudio {
                 sound: request.audio.sound,
-                microphone: request.audio.microphone,
+                microphone: microphone.is_some(),
             },
             stop,
-            microphone: AtomicU64::new(0),
+            microphone,
         }))
     }
 }

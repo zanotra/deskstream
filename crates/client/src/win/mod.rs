@@ -6,6 +6,7 @@ mod cursor;
 mod d3d;
 mod decoder;
 mod ffmpeg;
+mod microphone;
 mod monitor;
 mod overlay;
 mod render;
@@ -74,7 +75,7 @@ pub fn connect(
     window::enable_dpi_awareness();
     let screen = monitor::primary()?;
     let identity = data.identity()?;
-    let wants_sound = data.audio()?.sound;
+    let settings = data.audio()?;
     let size = (screen.width, screen.height);
     // The hello says what the GPU decodes, which takes making the GPU device to find out, and
     // that outlasts the handshake. What was measured last time on this GPU, driver and screen
@@ -127,10 +128,16 @@ pub fn connect(
             .await
             .with_context(|| format!("could not connect to {}", host.name))?;
         startup.handshake_ms = startup.at(Instant::now());
-        // Finding the speaker takes milliseconds, which making the GPU device outlasts.
-        let has_output = wants_sound && sound::has_output();
-        if wants_sound && !has_output {
+        // Finding the devices takes milliseconds, which making the GPU device outlasts.
+        let offered = ClientAudio {
+            sound: settings.sound && sound::has_output(),
+            microphone: settings.microphone && microphone::has_input(),
+        };
+        if settings.sound && !offered.sound {
             eprintln!("Windows has no sound output device, so this session has no sound.");
+        }
+        if settings.microphone && !offered.microphone {
+            eprintln!("Windows has no microphone, so this session sends none.");
         }
         let gpu = gpu_rx.await.context("making the GPU device crashed")?;
         let cached = cached
@@ -156,22 +163,19 @@ pub fn connect(
             max_width: screen.width,
             max_height: screen.height,
             max_fps: screen.refresh,
-            audio: ClientAudio {
-                sound: has_output,
-                microphone: false,
-            },
+            audio: offered,
         };
         let (session, incoming) = connected
             .start(options)
             .await
             .with_context(|| format!("could not start a session with {}", host.name))?;
-        anyhow::Ok((session, incoming, has_output))
+        anyhow::Ok((session, incoming, offered))
     });
     let accepted = Instant::now();
     // Joined even when connecting failed, so the measurement is saved before the process exits
     // and a retry after a refusal offers what the GPU decodes now.
     let joined = device.join();
-    let (session, incoming, has_output) = connected?;
+    let (session, incoming, offered) = connected?;
     startup.accepted_ms = startup.at(accepted);
     let (device, made, measured) =
         joined.map_err(|_| anyhow::anyhow!("making the GPU device crashed"))?;
@@ -200,8 +204,14 @@ pub fn connect(
         stream.height,
         stream.fps
     );
-    if has_output && !session.audio.sound {
+    if offered.sound && !session.audio.sound {
         eprintln!("{} sends no sound.", session.host_name);
+    }
+    if offered.microphone && !session.audio.microphone {
+        eprintln!(
+            "{} takes no microphone: it needs BlackHole installed.",
+            session.host_name
+        );
     }
     let speaker = session
         .audio
@@ -215,6 +225,11 @@ pub fn connect(
             )
         })
         .transpose()?;
+    let microphone = session
+        .microphone
+        .clone()
+        .map(microphone::MicrophoneCapture::start)
+        .transpose()?;
     let feed = render::Feed {
         frames: incoming.frames,
         input: session.input.clone(),
@@ -223,8 +238,12 @@ pub fn connect(
         stream: session.stream.clone(),
         startup,
         sound: speaker.as_ref().map(|speaker| speaker.sound().clone()),
+        microphone: microphone
+            .as_ref()
+            .map(|capture| capture.microphone().clone()),
     };
     let outcome = window::run(&runtime, &session, device, feed, view);
+    drop(microphone);
     drop(speaker);
     session.close();
     runtime.shutdown_timeout(Duration::from_secs(1));

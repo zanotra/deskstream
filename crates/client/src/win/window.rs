@@ -41,6 +41,7 @@ use windows_core::{HSTRING, PCWSTR, w};
 
 use super::cursor::OwnedCursor;
 use super::d3d::Device;
+use super::microphone::Microphone;
 use super::render::{self, Feed, Shared, WindowHandle};
 use super::sound::Sound;
 use crate::geometry::{Rect, letterbox, normalize};
@@ -70,6 +71,7 @@ struct State {
     shown_pointer: HostPointer,
     pointer_scale: f64,
     sound: Option<Sound>,
+    microphone: Option<Microphone>,
 }
 
 enum HostPointer {
@@ -134,6 +136,7 @@ pub fn run(
             shown_pointer: HostPointer::Hidden,
             pointer_scale: 0.0,
             sound: sound.clone(),
+            microphone: feed.microphone.clone(),
         })
     });
     let pointer_changes = {
@@ -361,6 +364,15 @@ fn perform(shortcut: Shortcut, hwnd: HWND) {
                     debug!(muted, "sound toggled");
                 }
                 None => debug!("no sound to mute"),
+            });
+        }
+        Shortcut::ToggleMicrophone => {
+            with_state(|state| match &state.microphone {
+                Some(microphone) => {
+                    let muted = microphone.toggle_mute();
+                    debug!(muted, "microphone toggled");
+                }
+                None => debug!("no microphone to mute"),
             });
         }
         // SAFETY: posting to our own window.

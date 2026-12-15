@@ -14,6 +14,7 @@ use super::cursor::CursorMonitor;
 use super::display;
 use super::encoder::{self, Encoder, EncoderConfig};
 use super::input::Injector;
+use super::microphone::{self, Microphone};
 use super::permissions;
 use super::sound::SoundEncoder;
 use crate::sizing;
@@ -104,6 +105,7 @@ struct MacSession {
     running: Mutex<Running>,
     _cursor: Option<CursorMonitor>,
     injector: Injector,
+    microphone: Option<Microphone>,
     _awake: KeepAwake,
 }
 
@@ -128,8 +130,11 @@ impl PlatformSession for MacSession {
         self.injector.handle(event);
     }
 
-    /// Never called: the session takes no microphone.
-    fn microphone(&self, _packet: MicrophonePacket) {}
+    fn microphone(&self, packet: MicrophonePacket) {
+        if let Some(microphone) = &self.microphone {
+            microphone.push(packet);
+        }
+    }
 
     fn restart(&self, format: VideoFormat, bitrate_divisor: u32) -> Result<StreamInfo, String> {
         let encoder = Arc::new(self.stream.encoder(format, bitrate_divisor)?);
@@ -250,9 +255,17 @@ impl HostPlatform for MacPlatform {
         // Before capture starts, which needs the display on.
         let awake = KeepAwake::new();
         let capture = stream.capture(format, &encoder)?;
+        // As with sound, a microphone with nowhere to play leaves the session working.
+        let microphone = (request.audio.microphone && microphone::available())
+            .then(Microphone::start)
+            .transpose()
+            .unwrap_or_else(|error| {
+                warn!("taking no microphone: {error:#}");
+                None
+            });
         let audio = HostAudio {
             sound: capture.captures_sound(),
-            microphone: false,
+            microphone: microphone.is_some(),
         };
         // The session has no sound then, so later captures should not ask for it.
         if !audio.sound {
@@ -268,6 +281,7 @@ impl HostPlatform for MacPlatform {
             audio,
             _cursor: monitor,
             injector: Injector::new(screen.id),
+            microphone,
             _awake: awake,
         }))
     }

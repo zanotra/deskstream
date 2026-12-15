@@ -19,10 +19,7 @@ use std::collections::{BTreeMap, VecDeque};
 use hdrhistogram::Histogram;
 use macstream_proto::audio::{FRAME_SAMPLES, SAMPLE_RATE};
 use rubato::audioadapter_buffers::direct::InterleavedSlice;
-use rubato::{
-    Adjustable, Async, FixedAsync, Resampler, SincInterpolationParameters, SincInterpolationType,
-    WindowFunction,
-};
+use rubato::{Adjustable, Async, Resampler};
 
 use crate::{AudioError, frames_us, opus_channels};
 
@@ -494,16 +491,13 @@ impl Playout {
 /// Converts from the stream's rate to the device's, a fraction of a percent faster or slower
 /// as the playout steers.
 fn resampler(channels: usize, device_rate: u32) -> Result<Async<f32>, AudioError> {
-    let parameters = SincInterpolationParameters::new(64, WindowFunction::BlackmanHarris2)
-        .interpolation(SincInterpolationType::Linear);
-    Ok(Async::<f32>::new_sinc(
-        f64::from(device_rate) / f64::from(SAMPLE_RATE),
+    crate::resampler(
+        SAMPLE_RATE,
+        device_rate,
         1.0 + MAX_SKEW * 2.0,
-        &parameters,
         FRAME_SAMPLES,
         channels,
-        FixedAsync::Input,
-    )?)
+    )
 }
 
 /// Appends one frame of the stream to the device's channels: stereo folds to mono, and a stream

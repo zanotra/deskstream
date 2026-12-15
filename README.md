@@ -74,6 +74,7 @@ In the session window:
 | Ctrl+Alt+Shift+Q | Disconnect |
 | Ctrl+Alt+Shift+S | Show or hide the stats overlay |
 | Ctrl+Alt+Shift+M | Mute or unmute the Mac's sound |
+| Ctrl+Alt+Shift+N | Mute or unmute this PC's microphone |
 
 The Windows key acts as Command and Alt as Option. While the window is in front it captures
 system shortcuts such as Alt+Tab, so they reach the Mac.
@@ -88,13 +89,25 @@ the same room. The host needs no extra permission: Screen & System Audio Recordi
 it back on; `macstream sound` says which it is. Ctrl+Alt+Shift+M mutes only the open session, and
 the Mac stops sending while it is muted.
 
+## Microphone
+
+Sessions can send the PC's default microphone to the Mac, where any app can record it by choosing
+BlackHole 2ch as its microphone. It is off until `macstream microphone on`; `macstream microphone
+off` turns it off again and `macstream microphone` says which it is. Ctrl+Alt+Shift+N mutes it
+in the open session.
+
+The Mac needs [BlackHole 2ch](https://existential.audio/blackhole/), a free virtual audio device,
+installed once with an administrator's password: `brew install blackhole-2ch`. The next session
+finds it. In a call, use headphones on the PC unless the call app cancels echo, since the PC's
+speakers reach its microphone.
+
 ## Measure latency
 
 The stats overlay shows the frame rate, bitrate, round trip and the median time each frame spends
 in every stage over the last second, from the Mac's screen showing a frame to the PC's screen.
-`macstream connect <mac> --stats` starts with it showing. Its last line is the sound: how long it
+`macstream connect <mac> --stats` starts with it showing. Its last lines are the sound: how long it
 takes from the Mac capturing it to the PC's speaker, how much is queued at the lowest point, how
-many packets were lost and how often the speaker ran dry. When a session ends, the client prints the same stages for
+many packets were lost and how often the speaker ran dry, then whether the microphone is on. When a session ends, the client prints the same stages for
 the whole session with their 95th and 99th percentiles, sound included.
 
 For numbers that compare between runs, play the same video full screen on the Mac, such as

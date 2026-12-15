@@ -70,11 +70,17 @@ const DECODING_FILE: &str = "decoding.json";
 pub struct AudioSettings {
     /// Play the Mac's sound.
     pub sound: bool,
+    /// Send this PC's microphone to the Mac. Off until the user turns it on, since it sends what
+    /// the room says.
+    pub microphone: bool,
 }
 
 impl Default for AudioSettings {
     fn default() -> Self {
-        Self { sound: true }
+        Self {
+            sound: true,
+            microphone: false,
+        }
     }
 }
 
@@ -91,13 +97,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn audio_settings_default_to_sound_and_survive_a_restart() {
+    fn audio_settings_default_to_sound_without_the_microphone_and_survive_a_restart() {
         let dir = tempfile::tempdir().unwrap();
         let data = Data::open(Some(dir.path().join("data"))).unwrap();
-        assert!(data.audio().unwrap().sound);
-        data.set_audio(&AudioSettings { sound: false }).unwrap();
+        assert_eq!(data.audio().unwrap(), AudioSettings::default());
+        assert!(data.audio().unwrap().sound && !data.audio().unwrap().microphone);
+        let changed = AudioSettings {
+            sound: false,
+            microphone: true,
+        };
+        data.set_audio(&changed).unwrap();
         let reopened = Data::open(Some(dir.path().join("data"))).unwrap();
-        assert!(!reopened.audio().unwrap().sound);
+        assert_eq!(reopened.audio().unwrap(), changed);
+        // A file from before the microphone keeps its sound and leaves the microphone off.
+        std::fs::write(
+            dir.path().join("data").join(AUDIO_FILE),
+            r#"{"sound":false}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            reopened.audio().unwrap(),
+            AudioSettings {
+                sound: false,
+                microphone: false
+            }
+        );
         std::fs::write(dir.path().join("data").join(AUDIO_FILE), "{ not json").unwrap();
         assert!(
             reopened.audio().is_err(),

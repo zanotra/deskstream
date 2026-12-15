@@ -136,6 +136,14 @@ impl MicrophonePacket {
             data: packet.data.into(),
         }
     }
+
+    /// When it was captured, in microseconds after `epoch`; negative for before it.
+    pub fn captured_us_after(&self, epoch: Instant) -> i64 {
+        match self.captured_at.checked_duration_since(epoch) {
+            Some(after) => after.as_micros() as i64,
+            None => -(epoch.duration_since(self.captured_at).as_micros() as i64),
+        }
+    }
 }
 
 /// Sends one packet as a datagram, which quinn puts ahead of stream data in each packet it

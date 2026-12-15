@@ -1,27 +1,29 @@
 //! A headless client for checking a host by hand: pair with it, then record what it streams.
 //!
 //!     cargo run -p macstream-net --example probe -- --dir <dir> pair <address> <pin>
-//!     cargo run -p macstream-net --example probe -- --dir <dir> record <address> <frames> <out> [--format <id>] [--sound <wav>]
+//!     cargo run -p macstream-net --example probe -- --dir <dir> record <address> <frames> <out> [--format <id>] [--sound <wav>] [--microphone] [--seconds <n>]
 //!
 //! The identity and known hosts live in `--dir`, so the probe never touches a real client's data.
-//! `record` writes the Annex B stream as received, ready for ffprobe or a decoder test. With
+//! `record` writes the Annex B stream as received, ready for ffprobe or a decoder test, and stops
+//! after `<frames>`, or after `--seconds` when the screen is too still to send that many. With
 //! `--sound` it also takes the host's sound through the client's own playout, read by a stand-in
 //! device every 10 ms, writes what that device played as a WAV file and reports how long sound
-//! took from the Mac's capture to the device.
+//! took from the Mac's capture to the device. With `--microphone` it sends a 660 Hz tone as its
+//! microphone, captured as a 44.1 kHz stereo device would, for the host to play.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use macstream_audio::{Playout, SAMPLE_RATE, SOUND_CHANNELS};
+use macstream_audio::{Capture, Playout, SAMPLE_RATE, SOUND_CHANNELS};
 use macstream_net::client::{self, SessionOptions};
 use macstream_net::identity::Identity;
 use macstream_net::store::KnownHosts;
 use macstream_proto::audio::ClientAudio;
 use macstream_proto::control::VideoFormat;
 
-const USAGE: &str = "usage: probe --dir <dir> pair <address> <pin>\n       probe --dir <dir> record <address> <frames> <out> [--format <id>] [--sound <wav>]";
+const USAGE: &str = "usage: probe --dir <dir> pair <address> <pin>\n       probe --dir <dir> record <address> <frames> <out> [--format <id>] [--sound <wav>] [--microphone] [--seconds <n>]";
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -39,6 +41,15 @@ async fn run(mut args: Vec<String>) -> Result<(), String> {
         Some(id) => vec![id.parse::<VideoFormat>()?],
         None => VideoFormat::ALL.to_vec(),
     };
+    let microphone = take_flag(&mut args, "--microphone");
+    let seconds = take_option(&mut args, "--seconds")
+        .map(|seconds| {
+            seconds
+                .parse::<u64>()
+                .map_err(|_| "seconds must be a number")
+        })
+        .transpose()?
+        .map(Duration::from_secs);
     let sound = take_option(&mut args, "--sound").map(PathBuf::from);
     let dir = take_option(&mut args, "--dir").ok_or(USAGE)?;
     let dir = PathBuf::from(dir);
@@ -60,18 +71,18 @@ async fn run(mut args: Vec<String>) -> Result<(), String> {
                 .find(address)
                 .map_err(|error| error.to_string())?
                 .clone();
-            record(
-                &identity,
-                &host,
-                frames,
-                &PathBuf::from(out),
-                formats,
-                sound,
-            )
-            .await
+            let audio = Audio { sound, microphone };
+            let until = Until { frames, seconds };
+            record(&identity, &host, until, &PathBuf::from(out), formats, audio).await
         }
         _ => Err(USAGE.to_owned()),
     }
+}
+
+fn take_flag(args: &mut Vec<String>, flag: &str) -> bool {
+    let before = args.len();
+    args.retain(|arg| arg != flag);
+    args.len() != before
 }
 
 fn take_option(args: &mut Vec<String>, name: &str) -> Option<String> {
@@ -84,10 +95,10 @@ fn take_option(args: &mut Vec<String>, name: &str) -> Option<String> {
 async fn record(
     identity: &Identity,
     host: &macstream_net::store::KnownHost,
-    count: usize,
+    until: Until,
     out: &PathBuf,
     formats: Vec<VideoFormat>,
-    sound: Option<PathBuf>,
+    Audio { sound, microphone }: Audio,
 ) -> Result<(), String> {
     let options = SessionOptions {
         formats,
@@ -96,7 +107,7 @@ async fn record(
         max_fps: 120,
         audio: ClientAudio {
             sound: sound.is_some(),
-            microphone: false,
+            microphone,
         },
         // Saves frames rather than decoding them.
         max_frame_bytes: None,
@@ -112,9 +123,13 @@ async fn record(
     if sound.is_some() && !session.audio.sound {
         return Err("the host sends no sound".to_owned());
     }
+    if microphone && session.microphone.is_none() {
+        return Err("the host takes no microphone".to_owned());
+    }
     let listening = sound
         .as_ref()
         .map(|_| listen(incoming.sound, Arc::clone(&session.clock)));
+    let speaking = session.microphone.clone().map(speak);
     let stream = *session.stream.borrow();
     println!(
         "session with {}: {} {}x{} at {} fps",
@@ -127,11 +142,18 @@ async fn record(
     let mut data = Vec::new();
     let mut sends = Vec::new();
     let mut keyframes = 0;
-    while sends.len() < count {
-        let frame = frames
-            .recv()
-            .await
-            .ok_or("the session ended before enough frames arrived")?;
+    let deadline = until
+        .seconds
+        .map(|seconds| tokio::time::Instant::now() + seconds);
+    while sends.len() < until.frames {
+        let next = match deadline {
+            Some(deadline) => match tokio::time::timeout_at(deadline, frames.recv()).await {
+                Ok(next) => next,
+                Err(_) => break,
+            },
+            None => frames.recv().await,
+        };
+        let frame = next.ok_or("the session ended before enough frames arrived")?;
         if sends.is_empty() && !frame.keyframe {
             return Err("the first frame is not a keyframe".to_owned());
         }
@@ -140,6 +162,9 @@ async fn record(
         data.extend_from_slice(&frame.data);
     }
     let elapsed = started.elapsed();
+    if let Some(speaking) = speaking {
+        speaking.abort();
+    }
     session.close();
     if let (Some((listener, played)), Some(path)) = (listening, &sound) {
         listener.abort();
@@ -164,10 +189,62 @@ async fn record(
     Ok(())
 }
 
+/// When `record` stops.
+struct Until {
+    frames: usize,
+    seconds: Option<Duration>,
+}
+
+/// What `record` does with audio.
+struct Audio {
+    /// Where to write the host's sound.
+    sound: Option<PathBuf>,
+    microphone: bool,
+}
+
+/// The rate of the stand-in microphone, which the client resamples as it would a real one.
+const MICROPHONE_RATE: u32 = 44_100;
+
+/// Sends a 660 Hz tone as the microphone, 10 ms at a time as a device would capture it.
+fn speak(sender: macstream_net::MicrophoneSender) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut capture = Capture::new(MICROPHONE_RATE, 2)
+            .unwrap_or_else(|error| panic!("a capture at a common rate: {error}"));
+        let mut device = tokio::time::interval(DEVICE_PERIOD);
+        let block = MICROPHONE_RATE as usize / 100;
+        let mut phase = 0.0f64;
+        let mut samples = Vec::with_capacity(block * 2);
+        loop {
+            device.tick().await;
+            samples.clear();
+            for _ in 0..block {
+                let value = (phase * std::f64::consts::TAU).sin() as f32 * 0.25;
+                samples.extend_from_slice(&[value, value]);
+                phase = (phase + 660.0 / f64::from(MICROPHONE_RATE)).fract();
+            }
+            // A device hands over a block once its last sample is in, so the first came a
+            // block earlier.
+            let captured_at = Instant::now() - DEVICE_PERIOD;
+            if let Err(error) = capture.push(&samples, captured_at, |data, at| {
+                sender.send(data, at);
+            }) {
+                eprintln!("probe: the microphone stopped: {error}");
+                return;
+            }
+        }
+    })
+}
+
 /// What the stand-in device played, and the playout that fed it.
 struct Played {
     playout: Playout,
     samples: Vec<f32>,
+    /// How long after its capture each packet arrived, in microseconds, which splits the
+    /// latency into the sender's and network's part and the playout's.
+    arrivals_us: Vec<i64>,
+    /// Packets that arrived within a millisecond of the one before: the sender's blocks.
+    bursts: Vec<usize>,
+    last_arrival_us: Option<u64>,
 }
 
 const DEVICE_PERIOD: Duration = Duration::from_millis(10);
@@ -183,6 +260,9 @@ fn listen(
     let played = Arc::new(Mutex::new(Played {
         playout,
         samples: Vec::new(),
+        arrivals_us: Vec::new(),
+        bursts: Vec::new(),
+        last_arrival_us: None,
     }));
     let shared = Arc::clone(&played);
     let task = tokio::spawn(async move {
@@ -193,7 +273,20 @@ fn listen(
                 packet = sound.recv() => {
                     let Some(packet) = packet else { return };
                     let mut played = shared.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                    played.playout.push(packet.seq, &packet.data, packet.captured_us, clock.now_us());
+                    let now_us = clock.now_us();
+                    played.playout.push(packet.seq, &packet.data, packet.captured_us, now_us);
+                    if let Some(captured_us) = packet.captured_us {
+                        played.arrivals_us.push(now_us as i64 - captured_us);
+                    }
+                    match played.last_arrival_us {
+                        Some(last) if now_us < last + 1_000 => {
+                            if let Some(burst) = played.bursts.last_mut() {
+                                *burst += 1;
+                            }
+                        }
+                        _ => played.bursts.push(1),
+                    }
+                    played.last_arrival_us = Some(now_us);
                 }
                 _ = device.tick() => {
                     let mut played = shared.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -224,6 +317,21 @@ fn report_sound(played: &Played, path: &Path) -> Result<(), String> {
             ms(0.95),
             ms(0.99),
             latency.max() as f64 / 1e3
+        );
+    }
+    let mut arrivals = played.arrivals_us.clone();
+    arrivals.sort_unstable();
+    let mut bursts = played.bursts.clone();
+    bursts.sort_unstable();
+    if let (Some(arrival), Some(burst)) = (
+        arrivals.get(arrivals.len() / 2),
+        bursts.get(bursts.len() / 2),
+    ) {
+        println!(
+            "sound arrived a median {:.1} ms after its capture (p95 {:.1} ms), in bursts of {burst} packets (largest {})",
+            *arrival as f64 / 1e3,
+            arrivals[arrivals.len() * 95 / 100] as f64 / 1e3,
+            bursts.last().unwrap_or(burst)
         );
     }
     write_wav(path, &played.samples)

@@ -69,6 +69,14 @@ impl Encoder {
         }
         Ok(())
     }
+
+    /// Forgets what was taken so far, for a capture that starts again after a pause.
+    pub fn reset(&mut self) -> Result<(), AudioError> {
+        self.pending.clear();
+        self.pending_start = None;
+        self.opus.reset_state()?;
+        Ok(())
+    }
 }
 
 fn frame_duration(frames: usize) -> Duration {

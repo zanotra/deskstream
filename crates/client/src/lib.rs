@@ -83,6 +83,22 @@ pub fn run(cli: Cli) -> Result<()> {
             );
             Ok(())
         }
+        Command::Microphone { state } => {
+            let mut settings = data.audio()?;
+            if let Some(state) = state {
+                settings.microphone = state == cli::OnOff::On;
+                data.set_audio(&settings)?;
+            }
+            println!(
+                "Sessions {} this PC's microphone to the Mac.",
+                if settings.microphone {
+                    "send"
+                } else {
+                    "do not send"
+                }
+            );
+            Ok(())
+        }
         Command::Connect {
             host,
             stats,

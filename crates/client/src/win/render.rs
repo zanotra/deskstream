@@ -31,10 +31,11 @@ use windows_core::{BOOL, Interface};
 use super::convert::{Converter, texture_size};
 use super::d3d::Device;
 use super::decoder::{Decoder, Picture};
+use super::microphone::Microphone;
 use super::overlay::Overlay;
 use super::sound::Sound;
 use crate::geometry::letterbox;
-use crate::stats::{Shown, SoundState, Startup, Stats, Summary};
+use crate::stats::{MicrophoneState, Shown, SoundState, Startup, Stats, Summary};
 
 /// How often the overlay's numbers change, slow enough to read.
 const OVERLAY_REFRESH: Duration = Duration::from_millis(500);
@@ -116,6 +117,7 @@ pub struct Feed {
     /// The connect steps so far, which this thread completes.
     pub startup: Startup,
     pub sound: Option<Sound>,
+    pub microphone: Option<Microphone>,
 }
 
 /// Starts the render thread, which ends with the session's timing summary.
@@ -165,6 +167,7 @@ fn render(
         stream,
         startup: _,
         sound,
+        microphone,
     } = feed;
     let mut screen = Screen::new(&device, window)?;
     let codec = stream.borrow().format.codec();
@@ -276,9 +279,12 @@ fn render(
         if visible && stale {
             let format = stream.borrow().format.name();
             let sound = sound.as_ref().map_or(SoundState::Off, Sound::state);
+            let microphone = microphone
+                .as_ref()
+                .map_or(MicrophoneState::Off, Microphone::state);
             overlay_text = format!(
                 "{format}\n{}",
-                stats.overlay(now, clock.round_trip_us(), sound)
+                stats.overlay(now, clock.round_trip_us(), sound, microphone)
             );
             overlay_written = Some(now);
         }
