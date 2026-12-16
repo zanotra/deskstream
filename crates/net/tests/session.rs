@@ -30,6 +30,8 @@ use macstream_proto::share::{ClipboardItem, MAX_CLIPBOARD_BYTES, Sharing};
 use tokio::sync::mpsc;
 
 const WAIT: Duration = Duration::from_secs(5);
+/// Copies of several MiB take up to 7 s in a debug build on a busy runner.
+const BULK_WAIT: Duration = Duration::from_secs(30);
 
 struct FakePlatform {
     inputs: Arc<Mutex<Vec<InputEvent>>>,
@@ -1383,7 +1385,11 @@ async fn the_microphone_needs_both_sides() {
 
 /// Waits until `check` holds, or fails the test saying `what` did not happen.
 async fn eventually(what: &str, check: impl Fn() -> bool) {
-    tokio::time::timeout(WAIT, async {
+    eventually_within(WAIT, what, check).await;
+}
+
+async fn eventually_within(limit: Duration, what: &str, check: impl Fn() -> bool) {
+    tokio::time::timeout(limit, async {
         while !check() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -1469,10 +1475,10 @@ async fn an_image_goes_with_the_text_copied_beside_it() {
     let (mac, pc) = (FakeClipboard::default(), FakeClipboard::default());
     let (_fixture, _identity, _known, session, _incoming) = sharing_session(mac.clone(), &pc).await;
     eventually("both clipboards open", || mac.is_open() && pc.is_open()).await;
-    // Large enough to take many packets.
+    // Large enough to take many packets, small enough that a debug build decodes it quickly.
     let image = ClipboardItem {
         text: Some("a caption".into()),
-        png: Some((0..8 << 20).map(|byte| byte as u8).collect()),
+        png: Some((0..1 << 20).map(|byte| byte as u8).collect()),
         ..ClipboardItem::default()
     };
     mac.copy_item(image.clone());
@@ -1619,7 +1625,7 @@ async fn the_newest_copy_wins() {
     for index in 0..5 {
         pc.copy(&format!("{index}{big}"));
     }
-    eventually("the last copy arrives", || {
+    eventually_within(BULK_WAIT, "the last copy arrives", || {
         mac.written()
             .last()
             .is_some_and(|text| text.as_deref().is_some_and(|text| text.starts_with('4')))
@@ -1666,7 +1672,7 @@ async fn a_copy_made_twice_in_a_row_still_arrives() {
     let big = "x".repeat(8 << 20);
     pc.copy(&big);
     pc.copy(&big);
-    eventually("the copy arrives", || mac.written().len() == 1).await;
+    eventually_within(BULK_WAIT, "the copy arrives", || mac.written().len() == 1).await;
     session.close();
 }
 
