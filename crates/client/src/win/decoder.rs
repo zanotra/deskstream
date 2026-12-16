@@ -23,7 +23,9 @@ use windows::Win32::Graphics::Dxgi::Common::{
 use windows_core::{GUID, Interface};
 
 use super::d3d::Device;
-use super::ffmpeg::{self, AVCodecContext, AVCodecID, AVFrame, AVPacket, AVPixelFormat, Ffmpeg};
+use macstream_ffmpeg::{
+    self as ffmpeg, AVCodecContext, AVCodecID, AVFrame, AVPacket, AVPixelFormat, Ffmpeg,
+};
 
 /// The DXVA profiles of HEVC's range extensions, which the Windows SDK names only for D3D12
 /// (`D3D12_VIDEO_DECODE_PROFILE_HEVC_MAIN_444`, `…_MAIN10_444`) though D3D11 decoders offer them.

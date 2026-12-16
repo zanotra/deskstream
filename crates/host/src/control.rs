@@ -1,21 +1,33 @@
-//! The local control socket: lets `macstream-host pair`, `status` and `unpair`, run in a
+//! The local control channel: lets `macstream-host pair`, `status` and `unpair`, run in a
 //! terminal or over SSH, talk to the host already running in the login session. One JSON request
-//! line, one JSON reply line. The socket is mode 0600 inside a 0700 directory, so only the user
-//! running the host can reach it.
+//! line, one JSON reply line. Only the user running the host can reach it: on macOS it is a Unix
+//! socket of mode 0600 inside a 0700 directory, on Windows a named pipe whose only access entry
+//! is that user's.
 
-use std::io::{self, BufRead, BufReader, Write};
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::UnixStream;
-use std::path::Path;
-use std::time::Duration;
+use std::fmt::Display;
+use std::io::{self, BufRead, BufReader, Read, Write};
 
 use macstream_net::Pin;
 use macstream_net::host::Host;
 use macstream_net::store::PairedClient;
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
-use tokio::net::UnixListener;
-use tracing::debug;
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt};
+
+#[cfg(windows)]
+mod pipe;
+#[cfg(unix)]
+mod unix;
+
+#[cfg(windows)]
+pub use pipe::{bind, pipe_name, request, serve};
+#[cfg(unix)]
+pub use unix::{bind, request, serve};
+
+/// Where the running host takes requests: a socket's path, or a pipe's name.
+#[cfg(unix)]
+pub type Address = std::path::PathBuf;
+#[cfg(windows)]
+pub type Address = String;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Request {
@@ -57,53 +69,28 @@ pub enum ControlError {
     AlreadyRunning,
     #[error("macstream Host is not running")]
     NotRunning,
-    #[error("could not use the control socket {path}: {source}")]
+    /// Another account made the channel first, so neither requests nor a host may use it.
+    #[error("another account holds the control channel {0}; it is not this user's host")]
+    Impostor(String),
+    #[error("could not use the control channel {path}: {source}")]
     Io { path: String, source: io::Error },
     #[error("the host sent a reply this version does not understand: {0}")]
     BadReply(serde_json::Error),
 }
 
-fn io_error(path: &Path) -> impl FnOnce(io::Error) -> ControlError + '_ {
+fn io_error(path: impl Display) -> impl FnOnce(io::Error) -> ControlError {
     move |source| ControlError::Io {
-        path: path.display().to_string(),
+        path: path.to_string(),
         source,
     }
 }
 
-/// Binds the control socket, refusing when another host answers on it and replacing a socket
-/// file a crashed host left behind. Must run inside a tokio runtime.
-pub fn bind(path: &Path) -> Result<UnixListener, ControlError> {
-    if path.exists() {
-        if UnixStream::connect(path).is_ok() {
-            return Err(ControlError::AlreadyRunning);
-        }
-        std::fs::remove_file(path).map_err(io_error(path))?;
-    }
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(io_error(dir))?;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
-            .map_err(io_error(dir))?;
-    }
-    let listener = UnixListener::bind(path).map_err(io_error(path))?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-        .map_err(io_error(path))?;
-    Ok(listener)
-}
-
-pub async fn serve(listener: UnixListener, host: Host, info: HostInfo) {
-    while let Ok((stream, _)) = listener.accept().await {
-        let host = host.clone();
-        let info = info.clone();
-        tokio::spawn(async move {
-            if let Err(error) = answer(stream, &host, &info).await {
-                debug!(%error, "control connection failed");
-            }
-        });
-    }
-}
-
-async fn answer(stream: tokio::net::UnixStream, host: &Host, info: &HostInfo) -> io::Result<()> {
-    let (read, mut write) = stream.into_split();
+async fn answer(
+    stream: impl AsyncRead + AsyncWrite + Unpin,
+    host: &Host,
+    info: &HostInfo,
+) -> io::Result<()> {
+    let (read, mut write) = tokio::io::split(stream);
     let mut line = String::new();
     tokio::io::BufReader::new(read).read_line(&mut line).await?;
     let reply = match serde_json::from_str::<Request>(&line) {
@@ -175,17 +162,14 @@ fn pick(clients: &[PairedClient], query: &str) -> Result<PairedClient, String> {
     }
 }
 
-/// Sends one request to the running host and waits for its reply.
-pub fn request(path: &Path, request: Request) -> Result<Reply, ControlError> {
-    let mut stream = UnixStream::connect(path).map_err(|error| match error.kind() {
-        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => ControlError::NotRunning,
-        _ => io_error(path)(error),
-    })?;
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .map_err(io_error(path))?;
+/// Sends `request` over a connected channel and reads the reply.
+fn exchange(
+    mut stream: impl Read + Write,
+    request: &Request,
+    path: impl Display + Copy,
+) -> Result<Reply, ControlError> {
     let mut json =
-        serde_json::to_vec(&request).map_err(|error| io_error(path)(io::Error::other(error)))?;
+        serde_json::to_vec(request).map_err(|error| io_error(path)(io::Error::other(error)))?;
     json.push(b'\n');
     stream.write_all(&json).map_err(io_error(path))?;
     let mut line = String::new();
@@ -195,20 +179,23 @@ pub fn request(path: &Path, request: Request) -> Result<Reply, ControlError> {
     serde_json::from_str(&line).map_err(ControlError::BadReply)
 }
 
+/// A host and the round trip every channel must carry, for each platform's tests.
 #[cfg(test)]
-mod tests {
+mod testing {
     use std::sync::Arc;
 
-    use macstream_net::FrameSink;
     use macstream_net::host::{HostPlatform, PlatformSession, StreamRequest};
+    use macstream_net::identity::Fingerprint;
     use macstream_net::store::PairedClients;
+    use macstream_net::{AudioSink, CursorSink, FrameSink};
+    use macstream_proto::control::VideoFormat;
 
     use super::*;
 
     struct NoPlatform;
 
     impl HostPlatform for NoPlatform {
-        fn formats(&self) -> Vec<macstream_proto::control::VideoFormat> {
+        fn formats(&self) -> Vec<VideoFormat> {
             Vec::new()
         }
 
@@ -216,43 +203,45 @@ mod tests {
             &self,
             _: &StreamRequest,
             _: FrameSink,
-            _: macstream_net::CursorSink,
-            _: macstream_net::AudioSink,
+            _: CursorSink,
+            _: AudioSink,
         ) -> Result<Box<dyn PlatformSession>, String> {
             Err("no capture in tests".into())
         }
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn pair_and_status_over_the_socket() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("run").join("control.sock");
-        let fingerprint = macstream_net::identity::Fingerprint([7; 32]);
-        let mut clients = PairedClients::load(dir.path().join("clients.json")).unwrap();
-        clients.add("PC".into(), fingerprint).unwrap();
+    const CLIENT: Fingerprint = Fingerprint([7; 32]);
+
+    /// A host with one paired client, "PC", made on the current runtime.
+    pub fn host(dir: &std::path::Path) -> (Host, HostInfo) {
+        let mut clients = PairedClients::load(dir.join("clients.json")).unwrap();
+        clients.add("PC".into(), CLIENT).unwrap();
         let host = Host::new(
-            "Test Mac".into(),
+            "Test host".into(),
             None,
             clients,
             Arc::new(NoPlatform),
             tokio::runtime::Handle::current(),
         );
         let info = HostInfo {
-            host_name: "Test Mac".into(),
+            host_name: "Test host".into(),
             fingerprint: "ab:cd".into(),
             port: 7420,
         };
-        let listener = bind(&path).unwrap();
-        tokio::spawn(serve(listener, host.clone(), info));
+        (host, info)
+    }
 
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600);
-        assert!(matches!(bind(&path), Err(ControlError::AlreadyRunning)));
-
-        let socket = path.clone();
-        let reply = tokio::task::spawn_blocking(move || request(&socket, Request::Pair).unwrap())
-            .await
-            .unwrap();
+    /// Pairs, asks for the status and unpairs through `send`, which carries one request to the
+    /// host serving `host` and returns its reply.
+    pub async fn round_trip<F>(host: &Host, send: F)
+    where
+        F: Fn(Request) -> Reply + Clone + Send + 'static,
+    {
+        let ask = |request: Request| {
+            let send = send.clone();
+            tokio::task::spawn_blocking(move || send(request))
+        };
+        let reply = ask(Request::Pair).await.unwrap();
         let Reply::Pairing {
             pin,
             valid_for_secs,
@@ -263,10 +252,7 @@ mod tests {
         assert_eq!(host.status().borrow().pairing_pin, Some(pin));
         assert_eq!(valid_for_secs, 120);
 
-        let socket = path.clone();
-        let reply = tokio::task::spawn_blocking(move || request(&socket, Request::Status).unwrap())
-            .await
-            .unwrap();
+        let reply = ask(Request::Status).await.unwrap();
         let Reply::Status(report) = reply else {
             panic!("{reply:?}")
         };
@@ -274,15 +260,15 @@ mod tests {
         assert_eq!(report.session, None);
         assert_eq!(report.port, 7420);
 
-        let socket = path.clone();
-        let reply = tokio::task::spawn_blocking(move || {
-            request(&socket, Request::Unpair("PC".into())).unwrap()
-        })
-        .await
-        .unwrap();
-        assert!(matches!(reply, Reply::Unpaired(client) if client.fingerprint == fingerprint));
+        let reply = ask(Request::Unpair("PC".into())).await.unwrap();
+        assert!(matches!(reply, Reply::Unpaired(client) if client.fingerprint == CLIENT));
         assert!(host.paired_clients().is_empty());
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
 
     #[test]
     fn clients_are_picked_by_name_or_fingerprint() {
@@ -313,23 +299,5 @@ mod tests {
             "a name never shadows a fingerprint"
         );
         assert!(pick(&clients, "Studio").is_err());
-    }
-
-    #[test]
-    fn a_missing_host_is_not_running() {
-        let dir = tempfile::tempdir().unwrap();
-        assert!(matches!(
-            request(&dir.path().join("control.sock"), Request::Status),
-            Err(ControlError::NotRunning)
-        ));
-    }
-
-    #[tokio::test]
-    async fn a_stale_socket_is_replaced() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("control.sock");
-        drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
-        assert!(path.exists());
-        bind(&path).unwrap();
     }
 }

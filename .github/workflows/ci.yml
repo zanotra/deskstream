@@ -68,11 +68,12 @@ jobs:
             files: macstream-host
           - platform: windows
             target: x86_64-pc-windows-msvc
-            packages: -p macstream-client -p macstream-launcher
-            # FFmpeg's DLLs and license go beside the client, which loads them from its folder.
+            packages: -p macstream-client -p macstream-launcher -p macstream-host -p macstream-ffmpeg
+            # FFmpeg's DLLs and licenses go beside the client and the host, which load them from
+            # their folder.
             files: >-
-              macstream.exe macstream-launcher.exe avcodec-63.dll avutil-61.dll
-              FFmpeg-COPYING.LGPLv2.1.txt
+              macstream.exe macstream-launcher.exe macstream-host.exe avcodec-63.dll avutil-61.dll
+              FFmpeg-COPYING.LGPLv2.1.txt nv-codec-headers-LICENSE.txt
     env:
       CARGO_TERM_COLOR: always
     steps:

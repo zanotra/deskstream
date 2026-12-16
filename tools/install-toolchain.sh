@@ -4,7 +4,7 @@
 # is kept, so a second run costs only its check, and cross.sh runs this before every build.
 #
 # Usage: install-toolchain.sh <dir> [piece…]
-#   pieces: zig cargo-zigbuild cargo-xwin macos-sdk xwin ffmpeg; all when none is named
+#   pieces: zig cargo-zigbuild cargo-xwin macos-sdk xwin ffmpeg nv-codec-headers; all when none is named
 #
 # CI keeps <dir> in the runner's tool cache, which outlives the job and serves later jobs, a pull
 # request's included. So a piece is never trusted for being there: every run hashes each one whole
@@ -33,7 +33,7 @@ fail() {
 mkdir -p "$1"
 dir="$(cd "$1" && pwd)"
 shift
-PIECES=(zig cargo-zigbuild cargo-xwin macos-sdk xwin ffmpeg)
+PIECES=(zig cargo-zigbuild cargo-xwin macos-sdk xwin ffmpeg nv-codec-headers)
 wanted=("$@")
 [ ${#wanted[@]} -gt 0 ] || wanted=("${PIECES[@]}")
 for piece in "${wanted[@]}"; do
@@ -120,6 +120,13 @@ has_configure() {
 	}
 }
 
+has_nvenc_header() {
+	[ -f "$1/include/ffnvcodec/nvEncodeAPI.h" ] || {
+		echo "$1 holds no include/ffnvcodec/nvEncodeAPI.h, so it is not nv-codec-headers" >&2
+		return 1
+	}
+}
+
 has_sdk_settings() {
 	[ -f "$1/SDKSettings.json" ] || {
 		echo "$1 holds no SDKSettings.json, so it is not a macOS SDK" >&2
@@ -140,6 +147,8 @@ has_sdk_settings() {
 	"--strip-components=1 --exclude=*.swiftmodule --exclude=*/usr/share/man" has_sdk_settings
 ! wants ffmpeg || install "ffmpeg-$FFMPEG_VERSION" "$FFMPEG_URL" "$FFMPEG_SHA256" "$FFMPEG_TREE" \
 	--strip-components=1 has_configure
+! wants nv-codec-headers || install "nv-codec-headers-$NV_CODEC_HEADERS_VERSION" "$NV_CODEC_HEADERS_URL" \
+	"$NV_CODEC_HEADERS_SHA256" "$NV_CODEC_HEADERS_TREE" --strip-components=1 has_nvenc_header
 
 # Microsoft's CRT and SDK come from Microsoft's own manifest, which cargo-xwin reads and checks;
 # there is no single archive to pin, so the versions and the tree digest are the pin. DONE lists

@@ -1,6 +1,6 @@
 [package]
 name = "macstream-host"
-description = "The macstream host: captures a Mac's screen and sound and injects the client's input"
+description = "The macstream host: captures a Mac's or a Windows PC's screen and sound and injects the client's input"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -38,6 +38,30 @@ libc = "0.2"
 objc2-screen-capture-kit = "0.3.2"
 objc2-video-toolbox = "0.3.2"
 tracing-subscriber.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+directories.workspace = true
+macstream-ffmpeg.workspace = true
+tracing-subscriber.workspace = true
+windows = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Performance",
+    "Win32_System_Power",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+windows-core = "0.101"
 
 [dev-dependencies]
 tempfile = "3"

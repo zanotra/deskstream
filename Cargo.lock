@@ -3292,8 +3292,8 @@ dependencies = [
  "clap",
  "directories",
  "hdrhistogram",
- "libloading",
  "macstream-audio",
+ "macstream-ffmpeg",
  "macstream-net",
  "macstream-proto",
  "serde",
@@ -3305,6 +3305,15 @@ dependencies = [
  "wasapi",
  "windows 0.101.0",
  "windows-core 0.101.0",
+]
+
+[[package]]
+name = "macstream-ffmpeg"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "libloading",
+ "tracing",
 ]
 
 [[package]]
@@ -3320,6 +3329,7 @@ dependencies = [
  "dispatch2",
  "libc",
  "macstream-audio",
+ "macstream-ffmpeg",
  "macstream-net",
  "macstream-proto",
  "objc2 0.6.5",
@@ -3341,6 +3351,8 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "windows 0.101.0",
+ "windows-core 0.101.0",
 ]
 
 [[package]]

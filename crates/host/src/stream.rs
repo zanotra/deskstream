@@ -1,0 +1,157 @@
+//! What a session streams, decided the same way on every OS: the picture's size and frame rate,
+//! each encoder's bitrate, and which of the client's formats the session starts in.
+
+use macstream_net::host::StreamRequest;
+use macstream_proto::control::{StreamInfo, VideoFormat};
+use tracing::info;
+
+use crate::sizing;
+
+/// The picture a session's encoders all make, whichever format and bitrate each one has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Settings {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    /// Overrides the bitrate [`sizing::bitrate`] would pick, in bits per second.
+    pub bitrate: Option<u32>,
+}
+
+impl Settings {
+    /// Fits a display of `pixels` refreshing at `refresh_hz` to what the client asked for.
+    pub fn new(
+        pixels: (u32, u32),
+        refresh_hz: f64,
+        request: &StreamRequest,
+        bitrate: Option<u32>,
+    ) -> Self {
+        let (width, height) = sizing::capture_size(pixels, (request.max_width, request.max_height));
+        let fps = sizing::frame_rate(refresh_hz, request.max_fps);
+        info!(display = ?pixels, refresh = refresh_hz, width, height, fps, "starting a stream");
+        Self {
+            width,
+            height,
+            fps,
+            bitrate,
+        }
+    }
+
+    /// The bitrate of an encoder for `format`, divided by the session's restarts, in bits per
+    /// second.
+    pub fn bitrate(&self, format: VideoFormat, divisor: u32) -> u32 {
+        let bitrate = self
+            .bitrate
+            .unwrap_or_else(|| sizing::bitrate((self.width, self.height), self.fps, format));
+        bitrate / divisor.max(1)
+    }
+
+    pub fn info(&self, format: VideoFormat) -> StreamInfo {
+        StreamInfo {
+            format,
+            width: self.width,
+            height: self.height,
+            fps: self.fps,
+        }
+    }
+}
+
+/// Opens an encoder for the first of `formats`, the client's in its order, that works, or names
+/// why each failed.
+pub fn first_encoder<E>(
+    formats: &[VideoFormat],
+    mut open: impl FnMut(VideoFormat) -> Result<E, String>,
+) -> Result<(VideoFormat, E), String> {
+    let mut failures = Vec::new();
+    for &format in formats {
+        match open(format) {
+            Ok(encoder) => return Ok((format, encoder)),
+            Err(error) => failures.push(error),
+        }
+    }
+    Err(failures.join("; "))
+}
+
+#[cfg(test)]
+mod tests {
+    use macstream_proto::audio::ClientAudio;
+
+    use super::*;
+
+    fn request(max: (u32, u32), fps: u32) -> StreamRequest {
+        StreamRequest {
+            formats: Vec::new(),
+            max_width: max.0,
+            max_height: max.1,
+            max_fps: fps,
+            audio: ClientAudio::default(),
+        }
+    }
+
+    #[test]
+    fn settings_fit_the_display_to_the_client() {
+        let settings = Settings::new((5120, 2880), 120.0, &request((2560, 1440), 60), None);
+        assert_eq!(
+            settings,
+            Settings {
+                width: 2560,
+                height: 1440,
+                fps: 60,
+                bitrate: None,
+            }
+        );
+        let full = sizing::bitrate((2560, 1440), 60, VideoFormat::HevcMain444_10);
+        assert_eq!(settings.bitrate(VideoFormat::HevcMain444_10, 1), full);
+        assert_eq!(settings.bitrate(VideoFormat::HevcMain444_10, 2), full / 2);
+        assert_eq!(settings.bitrate(VideoFormat::HevcMain444_10, 0), full);
+    }
+
+    #[test]
+    fn an_override_replaces_the_chosen_bitrate_but_still_divides() {
+        let settings = Settings::new(
+            (1920, 1080),
+            60.0,
+            &request((1920, 1080), 60),
+            Some(50_000_000),
+        );
+        assert_eq!(settings.bitrate(VideoFormat::H264, 1), 50_000_000);
+        assert_eq!(settings.bitrate(VideoFormat::HevcMain, 4), 12_500_000);
+    }
+
+    #[test]
+    fn the_first_format_that_opens_wins() {
+        let formats = [
+            VideoFormat::HevcMain444_10,
+            VideoFormat::HevcMain,
+            VideoFormat::H264,
+        ];
+        let mut tried = Vec::new();
+        let opened = first_encoder(&formats, |format| {
+            tried.push(format);
+            if format == VideoFormat::HevcMain444_10 {
+                Err("no 4:4:4".to_owned())
+            } else {
+                Ok(format.name())
+            }
+        });
+        assert_eq!(
+            opened,
+            Ok((VideoFormat::HevcMain, VideoFormat::HevcMain.name()))
+        );
+        assert_eq!(tried, [VideoFormat::HevcMain444_10, VideoFormat::HevcMain]);
+    }
+
+    #[test]
+    fn with_no_format_opening_every_failure_is_named() {
+        let opened = first_encoder(&[VideoFormat::HevcMain, VideoFormat::H264], |format| {
+            Err::<(), _>(format!("{} failed", format.name()))
+        });
+        assert_eq!(
+            opened,
+            Err(format!(
+                "{} failed; {} failed",
+                VideoFormat::HevcMain.name(),
+                VideoFormat::H264.name()
+            ))
+        );
+    }
+}

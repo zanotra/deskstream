@@ -143,6 +143,10 @@ async fn record(
     );
     let mut data = Vec::new();
     let mut sends = Vec::new();
+    let mut encode_us = Vec::new();
+    let mut queue_us = Vec::new();
+    let mut first_frame = None;
+    let mut host_dropped = 0;
     let mut keyframes = 0;
     let deadline = until
         .seconds
@@ -159,8 +163,14 @@ async fn record(
         if sends.is_empty() && !frame.keyframe {
             return Err("the first frame is not a keyframe".to_owned());
         }
+        first_frame.get_or_insert_with(|| started.elapsed());
         keyframes += usize::from(frame.keyframe);
         sends.push(frame.timing.sent_us);
+        // Negative when encoding finished before the screen showed the frame; counted as 0, as
+        // the client's capture+encode stage does.
+        encode_us.push(frame.timing.encode_us.max(0).unsigned_abs());
+        queue_us.push(frame.timing.queue_us);
+        host_dropped = frame.timing.host_dropped;
         data.extend_from_slice(&frame.data);
     }
     let elapsed = started.elapsed();
@@ -188,7 +198,30 @@ async fn record(
         elapsed.as_secs_f64(),
         interval_ms
     );
+    if let Some(first) = first_frame {
+        println!(
+            "first frame {:.0} ms after connecting; host capture+encode {}; host queue {}; host dropped {host_dropped}",
+            first.as_secs_f64() * 1000.0,
+            percentiles(encode_us),
+            percentiles(queue_us),
+        );
+    }
     Ok(())
+}
+
+/// The median, 95th percentile and largest of microsecond times, in milliseconds.
+fn percentiles(mut micros: Vec<u32>) -> String {
+    micros.sort_unstable();
+    let at = |fraction: f64| {
+        let index = ((micros.len() - 1) as f64 * fraction).round() as usize;
+        f64::from(micros[index]) / 1000.0
+    };
+    format!(
+        "median {:.2} ms, p95 {:.2} ms, max {:.2} ms",
+        at(0.5),
+        at(0.95),
+        at(1.0)
+    )
 }
 
 /// When `record` stops.

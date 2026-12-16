@@ -7,6 +7,7 @@ pub mod audio;
 pub mod control;
 pub mod input;
 pub mod keys;
+mod pointer;
 pub mod video;
 
 /// The ALPN both ends offer. A peer speaking another protocol fails the TLS handshake.

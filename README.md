@@ -133,6 +133,25 @@ The host listens on UDP 7420. To use another port, start it with
 `open ~/Applications/"macstream Host.app" --args --port <port>` and pair with `<mac address>:<port>`.
 Allow the port through any firewall between the two machines.
 
+## Run the host on a PC
+
+The other direction is under way: `macstream-host.exe` streams a Windows PC's screen and takes
+keyboard and mouse, and the Mac client to view it comes next. It needs an NVIDIA GPU with driver
+570 or later, and runs in your session with FFmpeg's DLLs beside it (the CI artifact holds them
+all):
+
+```powershell
+macstream-host.exe            # runs until stopped, listening on UDP 7420
+macstream-host.exe pair       # in another terminal: shows a PIN for two minutes
+macstream-host.exe status     # paired clients and the current session
+```
+
+Allow inbound UDP 7420 in Windows Firewall for the network the PC is on. If no rule names the
+host's program, Windows asks the first time it starts whether it may use the network: allow it
+as an administrator, or the rules Windows adds for it block the host even where the port is
+open. An allow rule for `macstream-host.exe` itself avoids the prompt. Its log is in
+`%LOCALAPPDATA%\zanotra\macstream\data\host\host.log`.
+
 ## Licenses
 
 The Windows client decodes video with [FFmpeg](https://ffmpeg.org) 9.1, licensed under the GNU
@@ -140,7 +159,9 @@ Lesser General Public License, version 2.1 or later, whose text ships beside the
 `FFmpeg-COPYING.LGPLv2.1.txt`. It is built from the unmodified 9.1 release (see
 `tools/toolchain.env` for its address and checksum) with one patch, `tools/ffmpeg/*.patch`, which
 adds HEVC 4:4:4 hardware decoding, by `tools/build-ffmpeg.sh`; that script and the patch are the
-complete corresponding source beside FFmpeg's own. The client loads FFmpeg's DLLs at run time,
+complete corresponding source beside FFmpeg's own. The Windows host encodes with the same
+DLLs, which compile in NVIDIA's NVENC headers ([nv-codec-headers](https://github.com/FFmpeg/nv-codec-headers)
+13.0, MIT), whose notices ship beside them as `nv-codec-headers-LICENSE.txt`. The apps load FFmpeg's DLLs at run time,
 so you can rebuild them, or build them with other options, and replace them, as long as they
 keep the same major versions.
 

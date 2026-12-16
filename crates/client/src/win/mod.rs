@@ -5,7 +5,6 @@ mod convert;
 mod cursor;
 mod d3d;
 mod decoder;
-mod ffmpeg;
 mod microphone;
 mod monitor;
 mod overlay;

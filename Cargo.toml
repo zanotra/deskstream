@@ -10,6 +10,7 @@ publish = false
 
 [workspace.dependencies]
 macstream-audio = { path = "crates/audio" }
+macstream-ffmpeg = { path = "crates/ffmpeg" }
 macstream-net = { path = "crates/net" }
 macstream-proto = { path = "crates/proto" }
 

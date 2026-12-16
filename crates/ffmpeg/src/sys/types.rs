@@ -15,6 +15,7 @@ pub type ID3D11Device = core::ffi::c_void;
 pub type ID3D11DeviceContext = core::ffi::c_void;
 pub type ID3D11VideoDevice = core::ffi::c_void;
 pub type ID3D11VideoContext = core::ffi::c_void;
+pub type ID3D11Texture2D = core::ffi::c_void;
 
 #[derive(PartialEq, Eq, Copy, Clone, Debug, Hash)]
 #[repr(C, align(8))]
@@ -43,6 +44,7 @@ pub const AV_LOG_PRINT_DATETIME: u32 = 8;
 pub const LIBAVCODEC_VERSION_MAJOR: u32 = 63;
 pub const AV_PKT_FLAG_KEY: u32 = 1;
 pub const AV_CODEC_FLAG_LOW_DELAY: u32 = 524288;
+pub const AV_OPT_SEARCH_CHILDREN: u32 = 1;
 pub const AVSampleFormat_AV_SAMPLE_FMT_NONE: AVSampleFormat = -1;
 pub const AVSampleFormat_AV_SAMPLE_FMT_U8: AVSampleFormat = 0;
 pub const AVSampleFormat_AV_SAMPLE_FMT_S16: AVSampleFormat = 1;
@@ -67,15 +69,19 @@ pub const AVMediaType_AVMEDIA_TYPE_SUBTITLE: AVMediaType = 3;
 pub const AVMediaType_AVMEDIA_TYPE_ATTACHMENT: AVMediaType = 4;
 pub const AVMediaType_AVMEDIA_TYPE_NB: AVMediaType = 5;
 pub type AVMediaType = ::core::ffi::c_int;
-pub const AVPictureType_AV_PICTURE_TYPE_NONE: AVPictureType = 0;
-pub const AVPictureType_AV_PICTURE_TYPE_I: AVPictureType = 1;
-pub const AVPictureType_AV_PICTURE_TYPE_P: AVPictureType = 2;
-pub const AVPictureType_AV_PICTURE_TYPE_B: AVPictureType = 3;
-pub const AVPictureType_AV_PICTURE_TYPE_S: AVPictureType = 4;
-pub const AVPictureType_AV_PICTURE_TYPE_SI: AVPictureType = 5;
-pub const AVPictureType_AV_PICTURE_TYPE_SP: AVPictureType = 6;
-pub const AVPictureType_AV_PICTURE_TYPE_BI: AVPictureType = 7;
-pub type AVPictureType = ::core::ffi::c_int;
+impl AVPictureType {
+    pub const AV_PICTURE_TYPE_NONE: AVPictureType = AVPictureType(0);
+    pub const AV_PICTURE_TYPE_I: AVPictureType = AVPictureType(1);
+    pub const AV_PICTURE_TYPE_P: AVPictureType = AVPictureType(2);
+    pub const AV_PICTURE_TYPE_B: AVPictureType = AVPictureType(3);
+    pub const AV_PICTURE_TYPE_S: AVPictureType = AVPictureType(4);
+    pub const AV_PICTURE_TYPE_SI: AVPictureType = AVPictureType(5);
+    pub const AV_PICTURE_TYPE_SP: AVPictureType = AVPictureType(6);
+    pub const AV_PICTURE_TYPE_BI: AVPictureType = AVPictureType(7);
+}
+#[repr(transparent)]
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+pub struct AVPictureType(pub ::core::ffi::c_int);
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct AVRational {
@@ -475,6 +481,11 @@ pub struct AVBufferRef {
     pub data: *mut u8,
     pub size: usize,
 }
+#[repr(C)]
+#[derive(Debug)]
+pub struct AVBufferPool {
+    _unused: [u8; 0],
+}
 pub const AVChannel_AV_CHAN_NONE: AVChannel = -1;
 pub const AVChannel_AV_CHAN_FRONT_LEFT: AVChannel = 0;
 pub const AVChannel_AV_CHAN_FRONT_RIGHT: AVChannel = 1;
@@ -619,6 +630,22 @@ pub struct AVHWDeviceContext {
     pub hwctx: *mut ::core::ffi::c_void,
     pub free: ::core::option::Option<unsafe extern "C" fn(ctx: *mut AVHWDeviceContext)>,
     pub user_opaque: *mut ::core::ffi::c_void,
+}
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct AVHWFramesContext {
+    pub av_class: *const AVClass,
+    pub device_ref: *mut AVBufferRef,
+    pub device_ctx: *mut AVHWDeviceContext,
+    pub hwctx: *mut ::core::ffi::c_void,
+    pub free: ::core::option::Option<unsafe extern "C" fn(ctx: *mut AVHWFramesContext)>,
+    pub user_opaque: *mut ::core::ffi::c_void,
+    pub pool: *mut AVBufferPool,
+    pub initial_pool_size: ::core::ffi::c_int,
+    pub format: AVPixelFormat,
+    pub sw_format: AVPixelFormat,
+    pub width: ::core::ffi::c_int,
+    pub height: ::core::ffi::c_int,
 }
 impl AVCodecID {
     pub const AV_CODEC_ID_NONE: AVCodecID = AVCodecID(0);
@@ -1475,8 +1502,39 @@ pub struct AVD3D11VADeviceContext {
 }
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
+pub struct AVD3D11FrameDescriptor {
+    pub texture: *mut ID3D11Texture2D,
+    pub index: isize,
+}
+#[repr(C)]
+pub struct AVD3D11VAFramesContext {
+    pub texture: *mut ID3D11Texture2D,
+    pub BindFlags: UINT,
+    pub MiscFlags: UINT,
+    pub texture_infos: *mut AVD3D11FrameDescriptor,
+}
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct AVOptionArrayDef {
+    pub def: *const ::core::ffi::c_char,
+    pub size_min: ::core::ffi::c_uint,
+    pub size_max: ::core::ffi::c_uint,
+    pub sep: ::core::ffi::c_char,
+}
+#[repr(C)]
+#[repr(align(8))]
+#[derive(Debug, Copy, Clone)]
 pub struct AVOption {
-    pub _address: u8,
+    pub _bindgen_opaque_blob: __BindgenOpaqueArray8<[u8; 64usize]>,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub union AVOption__bindgen_ty_1 {
+    pub i64_: i64,
+    pub dbl: f64,
+    pub str_: *const ::core::ffi::c_char,
+    pub q: AVRational,
+    pub arr: *const AVOptionArrayDef,
 }
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]

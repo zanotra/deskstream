@@ -32,11 +32,26 @@ pub struct Avutil {
         line_size: ::core::ffi::c_int,
         print_prefix: *mut ::core::ffi::c_int,
     ) -> ::core::ffi::c_int,
+    pub av_buffer_ref: unsafe extern "C" fn(buf: *const AVBufferRef) -> *mut AVBufferRef,
     pub av_buffer_unref: unsafe extern "C" fn(buf: *mut *mut AVBufferRef),
     pub av_frame_alloc: unsafe extern "C" fn() -> *mut AVFrame,
     pub av_frame_free: unsafe extern "C" fn(frame: *mut *mut AVFrame),
     pub av_hwdevice_ctx_alloc: unsafe extern "C" fn(type_: AVHWDeviceType) -> *mut AVBufferRef,
     pub av_hwdevice_ctx_init: unsafe extern "C" fn(ref_: *mut AVBufferRef) -> ::core::ffi::c_int,
+    pub av_hwframe_ctx_alloc:
+        unsafe extern "C" fn(device_ctx: *mut AVBufferRef) -> *mut AVBufferRef,
+    pub av_hwframe_ctx_init: unsafe extern "C" fn(ref_: *mut AVBufferRef) -> ::core::ffi::c_int,
+    pub av_hwframe_get_buffer: unsafe extern "C" fn(
+        hwframe_ctx: *mut AVBufferRef,
+        frame: *mut AVFrame,
+        flags: ::core::ffi::c_int,
+    ) -> ::core::ffi::c_int,
+    pub av_opt_set: unsafe extern "C" fn(
+        obj: *mut ::core::ffi::c_void,
+        name: *const ::core::ffi::c_char,
+        val: *const ::core::ffi::c_char,
+        search_flags: ::core::ffi::c_int,
+    ) -> ::core::ffi::c_int,
     pub av_get_pix_fmt_name:
         unsafe extern "C" fn(pix_fmt: AVPixelFormat) -> *const ::core::ffi::c_char,
 }
@@ -59,11 +74,16 @@ impl Avutil {
         let av_log_set_level = __library.get(b"av_log_set_level\0").map(|sym| *sym)?;
         let av_log_set_callback = __library.get(b"av_log_set_callback\0").map(|sym| *sym)?;
         let av_log_format_line2 = __library.get(b"av_log_format_line2\0").map(|sym| *sym)?;
+        let av_buffer_ref = __library.get(b"av_buffer_ref\0").map(|sym| *sym)?;
         let av_buffer_unref = __library.get(b"av_buffer_unref\0").map(|sym| *sym)?;
         let av_frame_alloc = __library.get(b"av_frame_alloc\0").map(|sym| *sym)?;
         let av_frame_free = __library.get(b"av_frame_free\0").map(|sym| *sym)?;
         let av_hwdevice_ctx_alloc = __library.get(b"av_hwdevice_ctx_alloc\0").map(|sym| *sym)?;
         let av_hwdevice_ctx_init = __library.get(b"av_hwdevice_ctx_init\0").map(|sym| *sym)?;
+        let av_hwframe_ctx_alloc = __library.get(b"av_hwframe_ctx_alloc\0").map(|sym| *sym)?;
+        let av_hwframe_ctx_init = __library.get(b"av_hwframe_ctx_init\0").map(|sym| *sym)?;
+        let av_hwframe_get_buffer = __library.get(b"av_hwframe_get_buffer\0").map(|sym| *sym)?;
+        let av_opt_set = __library.get(b"av_opt_set\0").map(|sym| *sym)?;
         let av_get_pix_fmt_name = __library.get(b"av_get_pix_fmt_name\0").map(|sym| *sym)?;
         Ok(Avutil {
             __library,
@@ -72,11 +92,16 @@ impl Avutil {
             av_log_set_level,
             av_log_set_callback,
             av_log_format_line2,
+            av_buffer_ref,
             av_buffer_unref,
             av_frame_alloc,
             av_frame_free,
             av_hwdevice_ctx_alloc,
             av_hwdevice_ctx_init,
+            av_hwframe_ctx_alloc,
+            av_hwframe_ctx_init,
+            av_hwframe_get_buffer,
+            av_opt_set,
             av_get_pix_fmt_name,
         })
     }
@@ -119,6 +144,9 @@ impl Avutil {
     ) -> ::core::ffi::c_int {
         (self.av_log_format_line2)(ptr, level, fmt, vl, line, line_size, print_prefix)
     }
+    pub unsafe fn av_buffer_ref(&self, buf: *const AVBufferRef) -> *mut AVBufferRef {
+        (self.av_buffer_ref)(buf)
+    }
     pub unsafe fn av_buffer_unref(&self, buf: *mut *mut AVBufferRef) {
         (self.av_buffer_unref)(buf)
     }
@@ -133,6 +161,29 @@ impl Avutil {
     }
     pub unsafe fn av_hwdevice_ctx_init(&self, ref_: *mut AVBufferRef) -> ::core::ffi::c_int {
         (self.av_hwdevice_ctx_init)(ref_)
+    }
+    pub unsafe fn av_hwframe_ctx_alloc(&self, device_ctx: *mut AVBufferRef) -> *mut AVBufferRef {
+        (self.av_hwframe_ctx_alloc)(device_ctx)
+    }
+    pub unsafe fn av_hwframe_ctx_init(&self, ref_: *mut AVBufferRef) -> ::core::ffi::c_int {
+        (self.av_hwframe_ctx_init)(ref_)
+    }
+    pub unsafe fn av_hwframe_get_buffer(
+        &self,
+        hwframe_ctx: *mut AVBufferRef,
+        frame: *mut AVFrame,
+        flags: ::core::ffi::c_int,
+    ) -> ::core::ffi::c_int {
+        (self.av_hwframe_get_buffer)(hwframe_ctx, frame, flags)
+    }
+    pub unsafe fn av_opt_set(
+        &self,
+        obj: *mut ::core::ffi::c_void,
+        name: *const ::core::ffi::c_char,
+        val: *const ::core::ffi::c_char,
+        search_flags: ::core::ffi::c_int,
+    ) -> ::core::ffi::c_int {
+        (self.av_opt_set)(obj, name, val, search_flags)
     }
     pub unsafe fn av_get_pix_fmt_name(&self, pix_fmt: AVPixelFormat) -> *const ::core::ffi::c_char {
         (self.av_get_pix_fmt_name)(pix_fmt)

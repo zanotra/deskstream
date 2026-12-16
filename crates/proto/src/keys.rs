@@ -177,6 +177,13 @@ pub fn usage_from_windows_scancode(scancode: u16) -> Option<u16> {
         .map(|key| key.usage)
 }
 
+/// The Windows scan code for a HID usage, extended keys carrying 0xE0 in the high byte.
+pub fn windows_scancode(usage: u16) -> Option<u16> {
+    KEYS.iter()
+        .find(|key| key.usage == usage)
+        .map(|key| key.windows)
+}
+
 /// The macOS virtual key code (`kVK_*`) for a HID usage, if the Mac has the key.
 pub fn mac_keycode(usage: u16) -> Option<u16> {
     KEYS.iter()
@@ -239,6 +246,14 @@ mod tests {
         assert_eq!(mac_keycode(win), Some(0x37));
         let right_ctrl = usage_from_windows_scancode(0xe01d).unwrap();
         assert_eq!(mac_keycode(right_ctrl), Some(0x3e));
+    }
+
+    #[test]
+    fn every_usage_finds_its_windows_scan_code_again() {
+        for key in KEYS {
+            assert_eq!(windows_scancode(key.usage), Some(key.windows));
+        }
+        assert_eq!(windows_scancode(0x00), None);
     }
 
     #[test]

@@ -7,8 +7,11 @@ use super::types::*;
 pub struct Avcodec {
     __library: ::libloading::Library,
     pub avcodec_find_decoder: unsafe extern "C" fn(id: AVCodecID) -> *const AVCodec,
+    pub avcodec_find_encoder_by_name:
+        unsafe extern "C" fn(name: *const ::core::ffi::c_char) -> *const AVCodec,
     pub av_packet_alloc: unsafe extern "C" fn() -> *mut AVPacket,
     pub av_packet_free: unsafe extern "C" fn(pkt: *mut *mut AVPacket),
+    pub av_packet_unref: unsafe extern "C" fn(pkt: *mut AVPacket),
     pub avcodec_version: unsafe extern "C" fn() -> ::core::ffi::c_uint,
     pub avcodec_alloc_context3: unsafe extern "C" fn(codec: *const AVCodec) -> *mut AVCodecContext,
     pub avcodec_free_context: unsafe extern "C" fn(avctx: *mut *mut AVCodecContext),
@@ -23,6 +26,14 @@ pub struct Avcodec {
     ) -> ::core::ffi::c_int,
     pub avcodec_receive_frame:
         unsafe extern "C" fn(avctx: *mut AVCodecContext, frame: *mut AVFrame) -> ::core::ffi::c_int,
+    pub avcodec_send_frame: unsafe extern "C" fn(
+        avctx: *mut AVCodecContext,
+        frame: *const AVFrame,
+    ) -> ::core::ffi::c_int,
+    pub avcodec_receive_packet: unsafe extern "C" fn(
+        avctx: *mut AVCodecContext,
+        avpkt: *mut AVPacket,
+    ) -> ::core::ffi::c_int,
     pub avcodec_flush_buffers: unsafe extern "C" fn(avctx: *mut AVCodecContext),
 }
 impl Avcodec {
@@ -40,37 +51,56 @@ impl Avcodec {
     {
         let __library = library.into();
         let avcodec_find_decoder = __library.get(b"avcodec_find_decoder\0").map(|sym| *sym)?;
+        let avcodec_find_encoder_by_name = __library
+            .get(b"avcodec_find_encoder_by_name\0")
+            .map(|sym| *sym)?;
         let av_packet_alloc = __library.get(b"av_packet_alloc\0").map(|sym| *sym)?;
         let av_packet_free = __library.get(b"av_packet_free\0").map(|sym| *sym)?;
+        let av_packet_unref = __library.get(b"av_packet_unref\0").map(|sym| *sym)?;
         let avcodec_version = __library.get(b"avcodec_version\0").map(|sym| *sym)?;
         let avcodec_alloc_context3 = __library.get(b"avcodec_alloc_context3\0").map(|sym| *sym)?;
         let avcodec_free_context = __library.get(b"avcodec_free_context\0").map(|sym| *sym)?;
         let avcodec_open2 = __library.get(b"avcodec_open2\0").map(|sym| *sym)?;
         let avcodec_send_packet = __library.get(b"avcodec_send_packet\0").map(|sym| *sym)?;
         let avcodec_receive_frame = __library.get(b"avcodec_receive_frame\0").map(|sym| *sym)?;
+        let avcodec_send_frame = __library.get(b"avcodec_send_frame\0").map(|sym| *sym)?;
+        let avcodec_receive_packet = __library.get(b"avcodec_receive_packet\0").map(|sym| *sym)?;
         let avcodec_flush_buffers = __library.get(b"avcodec_flush_buffers\0").map(|sym| *sym)?;
         Ok(Avcodec {
             __library,
             avcodec_find_decoder,
+            avcodec_find_encoder_by_name,
             av_packet_alloc,
             av_packet_free,
+            av_packet_unref,
             avcodec_version,
             avcodec_alloc_context3,
             avcodec_free_context,
             avcodec_open2,
             avcodec_send_packet,
             avcodec_receive_frame,
+            avcodec_send_frame,
+            avcodec_receive_packet,
             avcodec_flush_buffers,
         })
     }
     pub unsafe fn avcodec_find_decoder(&self, id: AVCodecID) -> *const AVCodec {
         (self.avcodec_find_decoder)(id)
     }
+    pub unsafe fn avcodec_find_encoder_by_name(
+        &self,
+        name: *const ::core::ffi::c_char,
+    ) -> *const AVCodec {
+        (self.avcodec_find_encoder_by_name)(name)
+    }
     pub unsafe fn av_packet_alloc(&self) -> *mut AVPacket {
         (self.av_packet_alloc)()
     }
     pub unsafe fn av_packet_free(&self, pkt: *mut *mut AVPacket) {
         (self.av_packet_free)(pkt)
+    }
+    pub unsafe fn av_packet_unref(&self, pkt: *mut AVPacket) {
+        (self.av_packet_unref)(pkt)
     }
     pub unsafe fn avcodec_version(&self) -> ::core::ffi::c_uint {
         (self.avcodec_version)()
@@ -102,6 +132,20 @@ impl Avcodec {
         frame: *mut AVFrame,
     ) -> ::core::ffi::c_int {
         (self.avcodec_receive_frame)(avctx, frame)
+    }
+    pub unsafe fn avcodec_send_frame(
+        &self,
+        avctx: *mut AVCodecContext,
+        frame: *const AVFrame,
+    ) -> ::core::ffi::c_int {
+        (self.avcodec_send_frame)(avctx, frame)
+    }
+    pub unsafe fn avcodec_receive_packet(
+        &self,
+        avctx: *mut AVCodecContext,
+        avpkt: *mut AVPacket,
+    ) -> ::core::ffi::c_int {
+        (self.avcodec_receive_packet)(avctx, avpkt)
     }
     pub unsafe fn avcodec_flush_buffers(&self, avctx: *mut AVCodecContext) {
         (self.avcodec_flush_buffers)(avctx)

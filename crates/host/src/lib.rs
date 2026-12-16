@@ -1,14 +1,20 @@
-//! The macstream host. Pure decisions (bitstream conversion, sizing, input sequencing, pointer
-//! images, the machine's kind, the local control protocol) build and test on any OS; capture,
-//! encoding, input injection and the menu bar app need macOS.
+//! The macstream host. Pure decisions (bitstream conversion, sizing and what a session streams,
+//! input sequencing and translation, pointer images, the machine's kind, encoder settings, the
+//! local control protocol) build and test on any OS; capture, encoding, input injection and the
+//! apps need macOS or Windows.
 
 pub mod bitstream;
-#[cfg(unix)]
 pub mod control;
 pub mod cursor_image;
 pub mod input_state;
 pub mod machine;
+pub mod nvenc;
+pub mod pointer_shape;
 pub mod sizing;
+pub mod stream;
+pub mod windows_input;
 
 #[cfg(target_os = "macos")]
 pub mod mac;
+#[cfg(windows)]
+pub mod win;

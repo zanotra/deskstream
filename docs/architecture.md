@@ -42,10 +42,12 @@ platform notes); the RTX 4090 decodes all of them through D3D11 (DXVA HEVC Main 
    which points at Windows composition) and other congestion controllers or initial windows (on
    the LAN the window is tens of megabytes and nothing is lost). Next: a 120 Hz virtual display
    on the Mac, and the 3.5 ms a frame takes to transfer.
-8. The other direction: a Windows host (Windows.Graphics.Capture, NVENC, SendInput, with a small
+8. The other direction: a Windows host (DXGI Desktop Duplication, NVENC, SendInput, with a small
    service for the login and UAC screens) and a Mac client (VideoToolbox decoding, Metal). The
    protocol and `macstream-net` already run anywhere, so this is platform code only. Linux is
-   left to the browser client.
+   left to the browser client. Done so far: the Windows host streams the PC's screen in all four
+   formats and takes keyboard and mouse (see [the Windows host](#the-windows-host)). Next: the Mac
+   client, then sound and microphone, the launcher, and the service.
 9. Audio both ways: the Mac's sound on the PC (a Core Audio process tap, Opus, WASAPI), and the
    PC's microphone as a microphone on the Mac, which needs a virtual audio device installed once
    with an administrator's password ([Audio](#audio)). Then clipboard, file transfer, display choice, and remote use
@@ -58,7 +60,8 @@ platform notes); the RTX 4090 decodes all of them through D3D11 (DXVA HEVC Main 
 | `macstream-proto` | anywhere | Wire types: control messages, the video frame header, audio packets, input events, key tables. No I/O. |
 | `macstream-net` | anywhere | QUIC endpoints, identities, pairing, the paired-peer stores, and both sides of a session. Platform work plugs in through `HostPlatform` and its per-client `PlatformSession` on the host, and the frame channel and `InputSender` on the client. |
 | `macstream-audio` | anywhere | Opus encoding from a device at any rate, the playout that turns packets back into sound for a device on its own clock, and keeping a device's stream open as devices come and go. |
-| `macstream-host` | macOS 14.2 or later | The host app: ScreenCaptureKit capture of the screen, a Core Audio process tap for the sound, VideoToolbox encoding, CGEvent input, the menu bar item and the local control socket. |
+| `macstream-host` | macOS 14.2 or later, Windows 10 or later | The host app. On the Mac: ScreenCaptureKit capture of the screen, a Core Audio process tap for the sound, VideoToolbox encoding, CGEvent input, the menu bar item and the local control socket. On Windows: Desktop Duplication capture, NVENC encoding through FFmpeg, SendInput, and the local control pipe. |
+| `macstream-ffmpeg` | Windows | Loading FFmpeg's DLLs at run time, and bindings to the parts of avcodec and avutil the client decodes and the host encodes with. |
 | `macstream-client` | Windows | The client app: FFmpeg decoding on D3D11VA, presentation, sound through WASAPI, keyboard and mouse capture. |
 | `macstream-launcher` | Windows | The launcher: a tray icon and Slint window listing paired Macs with their presence and round trip, pairing and settings. Sessions run in its process through `macstream-client`, one at a time, each on its own thread. |
 
@@ -306,6 +309,9 @@ Main 4:4:4, HEVC Main (4:2:0) and H.264 High (4:2:0).
   when the capture converted to sRGB, and about 2.4 ms more when the encoder set colours of its
   own, which made VideoToolbox convert every frame. The client's video processor converts with
   the range and matrix each decoded frame says.
+- The Windows host captures BGRA and NVENC converts it to the stream's chroma and depth on the
+  GPU, signalled as BT.601 video range (FFmpeg's choice for RGB input; colour bars decode within
+  one level of what was captured).
 - Bitrate is bits per pixel at the stream's size and frame rate: 0.14 for H.264, 0.1 for HEVC
   4:2:0, 0.15 for 4:4:4, between 8 and 200 Mbps. 2560x1440 at 60 fps in 4:4:4 is 33 Mbps, 5K is
   133 Mbps, both well within a gigabit LAN.
@@ -381,11 +387,16 @@ maps Windows scan codes to usages; the host maps usages to macOS virtual key cod
 modifier keys as flag changes with the combined modifier state on every event. The Mac's keyboard
 layout decides what each key types. The Windows key is Command, Alt is Option.
 
+The Windows host maps usages back to scan codes (`keys::windows_scancode`) and injects them with
+`SendInput`, so the PC's layout decides what each key types. The Mac client will send Command as
+Ctrl, so Command+C copies on the PC, Control as the Windows key and Option as Alt.
+
 ## Coordinates
 
 Pointer positions are normalized to `0..=65535` across the captured display, so the client needs
 neither the host's point size nor its scale factor. The host maps them to the display's bounds in
-points.
+points. The Windows host maps them to the display's rectangle on the virtual desktop, in
+`SendInput`'s absolute coordinates.
 
 ## Platform notes
 
@@ -404,3 +415,34 @@ points.
   every size a session uses.
 - VideoToolbox can answer a question about an encoder's supported profiles with those of another
   session's codec while that session is open, so the host asks before opening any.
+
+## The Windows host
+
+- Capture is DXGI Desktop Duplication of the primary display, in BGRA, rather than
+  Windows.Graphics.Capture: it gives each frame's pointer shape and position separately, which
+  is the local cursor macstream already sends; each frame's `LastPresentTime`, the same "behind
+  the host's screen" timing the Mac sends; no capture border or consent prompt; and, run as
+  SYSTEM, the UAC and sign-in screens, which the service needs. The process is per-monitor DPI
+  aware, or Windows would duplicate a scaled picture.
+- One GPU copy moves each frame out of the duplication's surface, which must be released before
+  the next, into the encoder's frame pool: a plain copy at the same size, else the D3D11 video
+  processor scales it. The encoder is FFmpeg's `hevc_nvenc` or `h264_nvenc` on those D3D11
+  textures (preset p1, ultra-low-latency tuning, the bitrate capped with a one-frame buffer, no
+  B-frames, keyframes only on request). HEVC runs at constant bitrate; H.264 at capped variable
+  bitrate, because in constant bitrate NVENC pads every H.264 frame with filler data up to the
+  bitrate (87% of a live desktop stream), which FFmpeg's setting does not stop. On the RTX 4090 a 2560x1440 HEVC 4:4:4 10-bit frame
+  encodes in about 3.8 ms, and opening the encoder takes about 30 ms.
+- Sessions start only while a display is attached to the session the host runs in. Started over
+  SSH (session 0) the host pairs and answers presence, then refuses sessions, saying Windows
+  lists no primary display.
+- `macstream-host` on Windows is a console program; the control commands reach the running host
+  through the named pipe `\\.\pipe\macstream-host-<user SID>`, which that user owns, only that
+  user can open, and which refuses remote clients. Any account may make a pipe of a free name, so
+  the commands, and a host finding its name taken, use a pipe only when that user owns it, and
+  open it at identification level so its server cannot act as them. Its identity and pairings
+  live in the user's `%APPDATA%\zanotra\macstream\data\host`, apart from the client's.
+- Input from the network cannot reach the secure desktop (UAC prompts, the lock and sign-in
+  screens) or windows of elevated programs (UIPI): Windows drops those events, and the host logs
+  the ones `SendInput` refuses at debug level. The service will run the host as SYSTEM on the
+  input desktop to lift both.
+

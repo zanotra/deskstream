@@ -1,5 +1,7 @@
-//! FFmpeg, loaded from the DLLs beside the client: its HEVC and H.264 decoders on D3D11VA. Its
-//! messages go to the client's log.
+//! FFmpeg, loaded from the DLLs beside the executable: the HEVC and H.264 decoders on D3D11VA the
+//! client uses and the NVENC encoders the host uses. Its messages go to the app's log. Windows
+//! only; elsewhere the crate is empty.
+#![cfg(windows)]
 
 #[allow(unsafe_op_in_unsafe_fn, clippy::missing_safety_doc)]
 mod sys {
@@ -41,11 +43,11 @@ pub fn ffmpeg() -> Result<&'static Ffmpeg> {
 
 fn load() -> Result<Ffmpeg> {
     let folder = std::env::current_exe()
-        .context("could not find the client's folder")?
+        .context("could not find the executable's folder")?
         .parent()
         .map(Path::to_path_buf)
-        .context("the client has no folder")?;
-    // Only from the client's folder and System32, never the working directory or PATH, which
+        .context("the executable has no folder")?;
+    // Only from the executable's folder and System32, never the working directory or PATH, which
     // could hold someone else's DLL of the same name.
     let open = |name: &str| -> Result<Library> {
         let path: PathBuf = folder.join(name);
@@ -65,9 +67,9 @@ fn load() -> Result<Ffmpeg> {
     let ffmpeg = unsafe {
         Ffmpeg {
             avutil: sys::avutil::Avutil::from_library(avutil)
-                .with_context(|| format!("{AVUTIL_DLL} lacks a function the client needs"))?,
+                .with_context(|| format!("{AVUTIL_DLL} lacks a function macstream needs"))?,
             avcodec: sys::avcodec::Avcodec::from_library(avcodec)
-                .with_context(|| format!("{AVCODEC_DLL} lacks a function the client needs"))?,
+                .with_context(|| format!("{AVCODEC_DLL} lacks a function macstream needs"))?,
         }
     };
     // SAFETY: plain calls into the loaded DLLs.
@@ -80,7 +82,7 @@ fn load() -> Result<Ffmpeg> {
     if avcodec != LIBAVCODEC_VERSION_MAJOR || avutil != LIBAVUTIL_VERSION_MAJOR {
         bail!(
             "{AVCODEC_DLL} is avcodec {avcodec} and {AVUTIL_DLL} avutil {avutil}, \
-             not the {LIBAVCODEC_VERSION_MAJOR} and {LIBAVUTIL_VERSION_MAJOR} the client was built for"
+             not the {LIBAVCODEC_VERSION_MAJOR} and {LIBAVUTIL_VERSION_MAJOR} macstream was built for"
         );
     }
     // SAFETY: the callback is a plain function that outlives the process's use of FFmpeg.
@@ -91,7 +93,7 @@ fn load() -> Result<Ffmpeg> {
     Ok(ffmpeg)
 }
 
-/// Sends FFmpeg's messages to the client's log.
+/// Sends FFmpeg's messages to the app's log.
 unsafe extern "C" fn log(object: *mut c_void, level: c_int, format: *const c_char, args: va_list) {
     // Never loads: the callback is set only once loading has succeeded.
     let Some(Ok(ffmpeg)) = LOADED.get() else {

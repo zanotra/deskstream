@@ -57,7 +57,7 @@ macos)
 	exec cargo-zigbuild "$command" --target "$target" "$@"
 	;;
 windows)
-	bash "$here/install-toolchain.sh" "$toolchain" zig cargo-xwin xwin ffmpeg
+	bash "$here/install-toolchain.sh" "$toolchain" zig cargo-xwin xwin ffmpeg nv-codec-headers
 	toolchain="$(cd "$toolchain" && pwd)"
 	export PATH="$toolchain/cargo-xwin-$CARGO_XWIN_VERSION:$PATH"
 	export XWIN_VERSION XWIN_CRT_VERSION XWIN_SDK_VERSION
@@ -113,15 +113,17 @@ windows)
 	sed -i -e '/^export RUSTFLAGS="";$/d' "$env_file"
 	# shellcheck source=/dev/null
 	. "$env_file"
-	# The client loads FFmpeg's DLLs from its own folder, so they go where cargo puts it, with
-	# the license that has to travel with them.
+	# The client and the host load FFmpeg's DLLs from their own folder, so they go where cargo
+	# puts them, with the licenses that have to travel with them.
 	ffmpeg="$repo/target/$target/ffmpeg"
 	PATH="$(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin:$PATH" \
-		bash "$here/build-ffmpeg.sh" "$toolchain/ffmpeg-$FFMPEG_VERSION" "$ffmpeg"
+		bash "$here/build-ffmpeg.sh" "$toolchain/ffmpeg-$FFMPEG_VERSION" \
+		"$toolchain/nv-codec-headers-$NV_CODEC_HEADERS_VERSION" "$ffmpeg"
 	for profile in debug release; do
 		mkdir -p "$repo/target/$target/$profile"
 		cp "$ffmpeg"/bin/*.dll "$repo/target/$target/$profile/"
 		cp "$ffmpeg/COPYING.LGPLv2.1" "$repo/target/$target/$profile/FFmpeg-COPYING.LGPLv2.1.txt"
+		cp "$ffmpeg/nv-codec-headers-LICENSE" "$repo/target/$target/$profile/nv-codec-headers-LICENSE.txt"
 	done
 	exec cargo "$command" --target "$target" "$@"
 	;;

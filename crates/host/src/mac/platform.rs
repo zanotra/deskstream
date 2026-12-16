@@ -17,10 +17,10 @@ use super::input::Injector;
 use super::microphone::{self, Microphone};
 use super::permissions;
 use super::sound::SoundTap;
-use crate::sizing;
+use crate::stream::{self, Settings};
 
 pub struct MacPlatform {
-    /// Overrides the bitrate [`sizing::bitrate`] would pick, in bits per second.
+    /// Overrides the bitrate [`crate::sizing::bitrate`] would pick, in bits per second.
     bitrate: Option<u32>,
     formats: Vec<VideoFormat>,
 }
@@ -36,26 +36,19 @@ impl MacPlatform {
 /// What every encoder and capture of one session share.
 struct Stream {
     display: CGDirectDisplayID,
-    width: u32,
-    height: u32,
-    fps: u32,
-    /// Overrides the bitrate [`sizing::bitrate`] would pick, in bits per second.
-    bitrate: Option<u32>,
+    settings: Settings,
     shows_cursor: bool,
     sink: FrameSink,
 }
 
 impl Stream {
     fn encoder(&self, format: VideoFormat, bitrate_divisor: u32) -> Result<Encoder, String> {
-        let bitrate = self
-            .bitrate
-            .unwrap_or_else(|| sizing::bitrate((self.width, self.height), self.fps, format));
         let config = EncoderConfig {
             format,
-            width: self.width,
-            height: self.height,
-            fps: self.fps,
-            bitrate: bitrate / bitrate_divisor.max(1),
+            width: self.settings.width,
+            height: self.settings.height,
+            fps: self.settings.fps,
+            bitrate: self.settings.bitrate(format, bitrate_divisor),
         };
         Encoder::new(&config, self.sink.clone())
     }
@@ -65,24 +58,15 @@ impl Stream {
         capture::start(
             self.display,
             capture::Format {
-                width: self.width,
-                height: self.height,
-                fps: self.fps,
+                width: self.settings.width,
+                height: self.settings.height,
+                fps: self.settings.fps,
                 pixel_format: encoder::capture_pixel_format(format),
                 shows_cursor: self.shows_cursor,
             },
             Arc::clone(encoder),
             self.sink.clone(),
         )
-    }
-
-    fn info(&self, format: VideoFormat) -> StreamInfo {
-        StreamInfo {
-            format,
-            width: self.width,
-            height: self.height,
-            fps: self.fps,
-        }
     }
 }
 
@@ -117,7 +101,7 @@ impl MacSession {
 
 impl PlatformSession for MacSession {
     fn info(&self) -> StreamInfo {
-        self.stream.info(self.running().format)
+        self.stream.settings.info(self.running().format)
     }
 
     fn audio(&self) -> HostAudio {
@@ -141,9 +125,10 @@ impl PlatformSession for MacSession {
         // and finishing it puts all its frames ahead of the new encoder's.
         running.capture = None;
         running.encoder.finish();
+        let settings = &self.stream.settings;
         self.stream
             .sink
-            .begin_stream(self.stream.width, self.stream.height);
+            .begin_stream(settings.width, settings.height);
         match self.stream.capture(format, &encoder) {
             Ok(capture) => {
                 *running = Running {
@@ -151,7 +136,7 @@ impl PlatformSession for MacSession {
                     encoder,
                     capture: Some(capture),
                 };
-                Ok(self.stream.info(format))
+                Ok(settings.info(format))
             }
             Err(error) => match self.stream.capture(running.format, &running.encoder) {
                 Ok(capture) => {
@@ -204,41 +189,24 @@ impl HostPlatform for MacPlatform {
             );
         }
         let screen = display::main_display();
-        let (width, height) =
-            sizing::capture_size(screen.pixels, (request.max_width, request.max_height));
-        let fps = sizing::frame_rate(screen.refresh_hz, request.max_fps);
-        info!(display = ?screen.pixels, refresh = screen.refresh_hz, width, height, fps, "starting a stream");
-        sink.begin_stream(width, height);
+        let settings = Settings::new(screen.pixels, screen.refresh_hz, request, self.bitrate);
+        sink.begin_stream(settings.width, settings.height);
 
         // Video pixels per point of the display, so the pointer is drawn at the video's scale.
-        let scale = f64::from(width) / CGDisplayBounds(screen.id).size.width;
+        let scale = f64::from(settings.width) / CGDisplayBounds(screen.id).size.width;
         let monitor = CursorMonitor::start(scale, cursor);
         if monitor.is_none() {
             info!("macOS does not share the pointer's shape, so the video carries the pointer");
         }
         let stream = Stream {
             display: screen.id,
-            width,
-            height,
-            fps,
-            bitrate: self.bitrate,
+            settings,
             shows_cursor: monitor.is_none(),
             sink,
         };
-        let mut failures = Vec::new();
-        let mut chosen = None;
-        for &format in &request.formats {
-            match stream.encoder(format, 1) {
-                Ok(encoder) => {
-                    chosen = Some((format, Arc::new(encoder)));
-                    break;
-                }
-                Err(error) => failures.push(error),
-            }
-        }
-        let Some((format, encoder)) = chosen else {
-            return Err(failures.join("; "));
-        };
+        let (format, encoder) = stream::first_encoder(&request.formats, |format| {
+            stream.encoder(format, 1).map(Arc::new)
+        })?;
         // Before capture starts, which needs the display on.
         let awake = KeepAwake::new();
         let capture = stream.capture(format, &encoder)?;
