@@ -993,9 +993,12 @@ async fn unpairing_ends_the_clients_session() {
     let mut frames = incoming.frames;
     next_frame(&mut frames).await;
     assert!(fixture.host.unpair(client.fingerprint()).unwrap());
+    // Closed with NotPaired. If that close is lost on a busy machine, the host has forgotten the
+    // connection by the time the client next sends, and answers with a stateless reset.
     let reason = tokio::time::timeout(WAIT, session.closed()).await.unwrap();
     assert!(
-        matches!(reason, NetError::Closed(CloseCode::NotPaired)),
+        matches!(reason, NetError::Closed(CloseCode::NotPaired))
+            || matches!(reason, NetError::Connection(quinn::ConnectionError::Reset)),
         "{reason}"
     );
     let error = open_session(&client, &known, options())
