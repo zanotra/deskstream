@@ -1026,10 +1026,13 @@ async fn strangers_cannot_crowd_out_a_paired_client() {
     let crowded = transport::connect(&stranger, &fixture.address, None)
         .await
         .unwrap();
+    // Refused with Busy. If that close is lost on a busy machine, the host has forgotten the
+    // connection by the time the stranger next sends, and answers with a stateless reset.
     let closed = tokio::time::timeout(WAIT, crowded.closed()).await.unwrap();
     let busy = quinn::VarInt::from_u32(CloseCode::Busy as u32);
     assert!(
-        matches!(&closed, quinn::ConnectionError::ApplicationClosed(close) if close.error_code == busy),
+        matches!(&closed, quinn::ConnectionError::ApplicationClosed(close) if close.error_code == busy)
+            || closed == quinn::ConnectionError::Reset,
         "{closed}"
     );
     let (_session, incoming) = open_session(&client, &known, options()).await.unwrap();
