@@ -1237,20 +1237,24 @@ async fn presence_reports_an_unanswered_address() {
 }
 
 /// Pushes a packet into `sink` every 5 ms, each captured 5 ms before it is pushed, until the
-/// returned flag is set.
-fn play_sound(sink: AudioSink) -> Arc<AtomicBool> {
+/// returned flag is set. Also returns when each packet was captured, by sequence number.
+fn play_sound(sink: AudioSink) -> (Arc<AtomicBool>, Arc<Mutex<Vec<std::time::Instant>>>) {
     let stop = Arc::new(AtomicBool::new(false));
     let stopped = Arc::clone(&stop);
+    let captures = Arc::new(Mutex::new(Vec::new()));
+    let captured = Arc::clone(&captures);
     std::thread::spawn(move || {
         while !stopped.load(Ordering::Acquire) && !sink.is_closed() {
+            let captured_at = std::time::Instant::now() - Duration::from_millis(5);
+            captured.lock().unwrap().push(captured_at);
             sink.push(EncodedAudio {
                 data: Bytes::from_static(&[1, 2, 3]),
-                captured_at: std::time::Instant::now() - Duration::from_millis(5),
+                captured_at,
             });
             std::thread::sleep(Duration::from_millis(5));
         }
     });
-    stop
+    (stop, captures)
 }
 
 async fn next_sound(sound: &mut mpsc::Receiver<SoundPacket>) -> SoundPacket {
@@ -1258,13 +1262,6 @@ async fn next_sound(sound: &mut mpsc::Receiver<SoundPacket>) -> SoundPacket {
         .await
         .expect("sound in time")
         .expect("sound in the session")
-}
-
-/// Whether any sound arrives within a while.
-async fn silent(sound: &mut mpsc::Receiver<SoundPacket>) -> bool {
-    tokio::time::timeout(Duration::from_millis(300), sound.recv())
-        .await
-        .is_err()
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1276,7 +1273,7 @@ async fn the_hosts_sound_reaches_the_client_until_it_mutes() {
     assert!(session.audio.sound);
     assert!(fixture.platform.requests.lock().unwrap()[0].audio.sound);
     let sink = fixture.platform.sounds.lock().unwrap()[0].clone();
-    let stop = play_sound(sink);
+    let (stop, captures) = play_sound(sink);
 
     let first = next_sound(&mut sound).await;
     let mut last = first.seq;
@@ -1287,29 +1284,42 @@ async fn the_hosts_sound_reaches_the_client_until_it_mutes() {
         last = packet.seq;
     }
     // Once a pong relates the clocks, each packet says when it was captured on the client's.
-    let packet = tokio::time::timeout(WAIT, async {
-        loop {
-            let packet = next_sound(&mut sound).await;
-            if packet.captured_us.is_some() {
-                return packet;
-            }
-        }
+    tokio::time::timeout(WAIT, async {
+        while next_sound(&mut sound).await.captured_us.is_none() {}
     })
     .await
     .expect("related clocks in time");
-    let age = session.clock.now_us() as i64 - packet.captured_us.unwrap();
-    assert!(
-        (0..100_000).contains(&age),
-        "captured {age} µs before it arrived"
-    );
+    // Both ends share this machine's clock, so a packet says when it was captured, within half
+    // the round trip of the best ping the client knew when it converted the time. For a packet
+    // captured from here on, that ping was no slower than the latest one now.
+    let round_trip_us = session.clock.round_trip_us().unwrap();
+    let since = std::time::Instant::now();
+    let (packet, captured_at) = loop {
+        let packet = next_sound(&mut sound).await;
+        let captured_at = captures.lock().unwrap()[packet.seq as usize];
+        if captured_at > since {
+            break (packet, captured_at);
+        }
+    };
+    let off = packet
+        .captured_us
+        .unwrap()
+        .abs_diff(session.clock.us_at(captured_at) as i64);
+    let within = round_trip_us / 2 + 100;
+    assert!(off <= within, "captured {off} µs off, more than {within}");
 
+    // Sound the host sent before it heard of the mute still arrives, later on a busy machine.
     session.input.set_sound(false);
-    tokio::time::sleep(Duration::from_millis(100)).await;
     let mut last = packet.seq;
-    while let Ok(packet) = sound.try_recv() {
-        last = packet.seq;
-    }
-    assert!(silent(&mut sound).await, "no sound while muted");
+    tokio::time::timeout(WAIT, async {
+        while let Ok(Some(packet)) =
+            tokio::time::timeout(Duration::from_millis(300), sound.recv()).await
+        {
+            last = packet.seq;
+        }
+    })
+    .await
+    .expect("no sound while muted");
 
     session.input.set_sound(true);
     let resumed = next_sound(&mut sound).await;
