@@ -152,6 +152,11 @@ fn run(source: &Source, duplication: Duplication, mut encoder: Encoder, stop: &A
                     // The picture may have changed completely meanwhile.
                     source.sink.request_keyframe();
                 }
+                Err(error) if super::display::find(Some(source.settings.display)).is_err() => {
+                    warn!("the display is gone: {error}");
+                    source.sink.capture_stopped();
+                    break;
+                }
                 Err(error) => tracing::debug!("{error}"),
             }
             continue;

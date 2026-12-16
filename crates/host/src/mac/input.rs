@@ -41,6 +41,11 @@ impl Injector {
         }
     }
 
+    /// Pointer coordinates map onto `display` from now on.
+    pub fn set_display(&self, display: CGDirectDisplayID) {
+        self.lock().display = display;
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         self.state
             .lock()

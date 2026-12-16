@@ -41,7 +41,7 @@ platform notes); the RTX 4090 decodes all of them through D3D11 (DXVA HEVC Main 
    through a waitable swap chain (the display stage stayed about 5.7 ms in every present mode,
    which points at Windows composition) and other congestion controllers or initial windows (on
    the LAN the window is tens of megabytes and nothing is lost). Next: a 120 Hz virtual display
-   on the Mac, and the 3.5 ms a frame takes to transfer.
+   on the Mac (step 2 of displays below), and the 3.5 ms a frame takes to transfer.
 8. The other direction: a Windows host (DXGI Desktop Duplication, NVENC, SendInput, with a small
    service for the login and UAC screens) and a Mac client (VideoToolbox decoding, Metal). The
    protocol and `macstream-net` already run anywhere, so this is platform code only. Linux is
@@ -52,8 +52,33 @@ platform notes); the RTX 4090 decodes all of them through D3D11 (DXVA HEVC Main 
    PC's microphone as a microphone on the Mac, which needs a virtual audio device installed once
    with an administrator's password ([Audio](#audio)).
 10. Clipboard and files (this milestone): copying on one machine fills the other's clipboard,
-    text and rich text first, then images, then files both ways ([Clipboard](#clipboard)). Then
-    display choice, and remote use (bitrate adaptation, reconnects).
+    text and rich text first, then images, then files both ways ([Clipboard](#clipboard)).
+11. Displays ([Displays](#displays)), each step its own change:
+    1. Choosing which of the host's displays a session shows, and switching during it
+       (Ctrl+Alt+Shift+D and 1 to 9). Done, on both hosts.
+    2. Virtual displays on the Mac: the host makes a display of the size and refresh rate the
+       client asks for, up to 120 Hz or more, removed when the session ends, so the stream is the
+       PC's native size with no dummy plug. CoreGraphics' private `CGVirtualDisplay`, which
+       BetterDisplay also uses; looked up at run time, so a macOS that changes it only loses the
+       option. They live beside BetterDisplay's screens, which the host lists like any display
+       and which keep a Mac with its lid closed awake between sessions. A Windows host says it
+       cannot make one, and the client and launcher do not offer it there.
+    3. Several displays at once: a stream per display on one connection, each in its own window
+       or spread over the PC's monitors, with input going to the display under the pointer.
+    4. The Mac client switching and showing several displays, once it exists.
+
+    Virtual displays on the Windows host are left out for now. Windows adds a monitor only
+    through an Indirect Display Driver, which needs an installer run as administrator, and none
+    of the existing ones fits as it is: Parsec's VDD is properly signed and removes its displays
+    when the program stops pinging it, but its licence is Parsec's and sizes outside its EDID
+    need a registry entry per size written as administrator; SudoVDA takes any size per call and
+    has a watchdog, but installing it trusts its maker's certificate as a root for the whole
+    machine, and it is unmaintained since April 2025; VirtualDrivers' VDD is MIT and signed, but
+    any local user can reconfigure it through its pipe, sizes change by reloading the driver, and
+    a crash leaves its monitors behind. A driver of our own would need attestation signing
+    through Microsoft's Partner Center with an EV certificate. Any of these is a possible later
+    step.
+12. Remote use (bitrate adaptation, reconnects).
 
 ## Crates
 
@@ -106,10 +131,11 @@ The launcher keeps a connection open to each paired Mac, opened with `ClientOpen
 to show whether it answers and who is streaming from it.
 
 - The host replies with `Presence`: its protocol version, its name, who it is streaming to
-  (nobody, the asking client, or another client by name) and what kind of Mac it is (laptop,
-  all-in-one, compact or tower), which the launcher draws beside the name. The asking client is
-  recognised by its certificate, so a renamed PC still knows its own session. The host sends
-  another each time the session changes.
+  (nobody, the asking client, or another client by name), what kind of Mac it is (laptop,
+  all-in-one, compact or tower), which the launcher draws beside the name, and its
+  [displays](#displays). The asking client is recognised by its certificate, so a renamed PC
+  still knows its own session. The host sends another each time the session or the displays
+  change.
 - The host reads its kind once at start: the marketing name Apple silicon keeps in the device
   tree (`IODeviceTree:/product`, `product-name`), or on Intel the model identifier (`hw.model`).
   A model it does not recognise sends none, and the launcher draws a plain monitor.
@@ -147,10 +173,12 @@ The host serves one person, so it bounds what strangers on the network can make 
    says whether it shares the [clipboard](#clipboard). Only a first
    session, or one after a driver or screen change, waits for the device. If the host picks a
    format the GPU turns out not to decode any more, the session ends asking to connect again.
+   The hello also names the display to show, or none for the main one; a display the host does
+   not list refuses the session before any capture starts.
 2. Host starts capture and encoding through `HostPlatform::start_session`, in the first format of
    the client's list it can encode, sized to fit the client's monitor, and replies
-   `HostHello::Accepted` with the format, size and frame rate it chose and the audio it will send
-   and take. It wakes the Mac's display first and keeps it awake until the session ends, since a
+   `HostHello::Accepted` with the format, size, frame rate and display it chose, the audio it will
+   send and take, and its displays. It wakes the Mac's display first and keeps it awake until the session ends, since a
    display that is off gives the capture nothing and a quiet session would otherwise let it sleep.
    One session runs at a time: a new one closes the old with `CloseCode::Replaced` and starts only
    once the old capture has stopped and its input is released.
@@ -369,6 +397,32 @@ Mac client will reuse the engine and the Mac layer.
   100 ms: an app copying through OLE (any .NET app) announces its copy before it flushes it, and a
   read in between makes that app's copy fail.
 
+## Displays
+
+The host lists its displays, in `Presence` and the hello, and sends `HostMessage::Displays` on
+the control stream when one is connected, removed or rearranged. Each has an id, its name, its
+place in the host's arrangement, its size in pixels and refresh rate, and whether it is the main
+one. The host lists them left to right, then top to bottom, at most 16, and clients number them
+from 1 in that order, which `macstream displays`, `--display` and Ctrl+Alt+Shift+1 to 9 use.
+
+- Ids: on the Mac a display's `CGDirectDisplayID`, which macOS keeps for the same monitor across
+  restarts; on Windows the number in its device name (2 for `\\.\DISPLAY2`). Names come from
+  AppKit (`NSScreen.localizedName`) on the Mac and from `QueryDisplayConfig`'s monitor names on
+  Windows, else "Display" and the id. Displays mirroring another are left out: they show the
+  same picture.
+- Changes: the Mac host hears of them through `CGDisplayRegisterReconfigurationCallback` and
+  makes the list again on the main thread, which AppKit needs for the names. The Windows host has
+  no window to hear `WM_DISPLAYCHANGE` with, so it lists its monitors every 2 seconds.
+- Switching: `ClientMessage::Show` asks for another listed display. The host moves the stream
+  through `PlatformSession::show`, one switch at a time and, when asks come faster, only the
+  latest: it stops the capture, finishes the encoder so its frames come first, and captures the
+  other display at the size that fits the client, in the same format and at the same bitrate
+  divisor, starting with a keyframe. It answers with `StreamChanged`, or `ShowRefused` with a
+  reason while the stream carries on as it was. Pointer positions and the pointer's scale follow
+  the display shown from then on.
+- A display that goes away while it is shown stops its capture, which ends the session as any
+  stopped capture does.
+
 ## Video formats
 
 A `VideoFormat` names the codec, profile, chroma and bit depth together: HEVC Main 4:4:4 10, HEVC
@@ -482,10 +536,10 @@ Ctrl, so Command+C copies on the PC, Control as the Windows key and Option as Al
 
 ## Coordinates
 
-Pointer positions are normalized to `0..=65535` across the captured display, so the client needs
+Pointer positions are normalized to `0..=65535` across the display shown, so the client needs
 neither the host's point size nor its scale factor. The host maps them to the display's bounds in
 points. The Windows host maps them to the display's rectangle on the virtual desktop, in
-`SendInput`'s absolute coordinates.
+`SendInput`'s absolute coordinates. After a switch they map onto the new display.
 
 ## Platform notes
 
@@ -511,7 +565,8 @@ points. The Windows host maps them to the display's rectangle on the virtual des
 
 ## The Windows host
 
-- Capture is DXGI Desktop Duplication of the primary display, in BGRA, rather than
+- Capture is DXGI Desktop Duplication of the display shown, the primary one unless the client
+  asks for another, in BGRA, rather than
   Windows.Graphics.Capture: it gives each frame's pointer shape and position separately, which
   is the local cursor macstream already sends; each frame's `LastPresentTime`, the same "behind
   the host's screen" timing the Mac sends; no capture border or consent prompt; and, run as
@@ -526,8 +581,9 @@ points. The Windows host maps them to the display's rectangle on the virtual des
   bitrate (87% of a live desktop stream), which FFmpeg's setting does not stop. On the RTX 4090 a 2560x1440 HEVC 4:4:4 10-bit frame
   encodes in about 3.8 ms, and opening the encoder takes about 30 ms.
 - Sessions start only while a display is attached to the session the host runs in. Started over
-  SSH (session 0) the host pairs and answers presence, then refuses sessions, saying Windows
-  lists no primary display.
+  SSH (session 0) the host pairs and answers presence, lists no displays, then refuses sessions,
+  saying Windows lists no primary display. A switch to a display on another GPU opens a D3D11
+  device on that GPU.
 - `macstream-host` on Windows is a console program; the control commands reach the running host
   through the named pipe `\\.\pipe\macstream-host-<user SID>`, which that user owns, only that
   user can open, and which refuses remote clients. Any account may make a pipe of a free name, so

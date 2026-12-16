@@ -2,7 +2,7 @@
 //! and it moves at the client's speed instead of waiting for video.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -40,6 +40,8 @@ fn system_cursor() -> Option<Retained<NSCursor>> {
 
 pub struct CursorMonitor {
     stop: Arc<AtomicBool>,
+    /// Video pixels per point, as `f64` bits, which changes with the display streamed.
+    scale: Arc<AtomicU64>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -49,16 +51,23 @@ impl CursorMonitor {
     pub fn start(scale: f64, sink: CursorSink) -> Option<Self> {
         system_cursor()?;
         let stop = Arc::new(AtomicBool::new(false));
-        let stopped = Arc::clone(&stop);
+        let scale = Arc::new(AtomicU64::new(scale.to_bits()));
+        let (stopped, scaled) = (Arc::clone(&stop), Arc::clone(&scale));
         let thread = std::thread::Builder::new()
             .name("macstream-cursor".into())
-            .spawn(move || watch(scale, &sink, &stopped))
+            .spawn(move || watch(&scaled, &sink, &stopped))
             .inspect_err(|error| warn!(%error, "could not start watching the pointer"))
             .ok()?;
         Some(Self {
             stop,
+            scale,
             thread: Some(thread),
         })
+    }
+
+    /// Draws the pointer at `scale` video pixels per point from now on, sending it again.
+    pub fn set_scale(&self, scale: f64) {
+        self.scale.store(scale.to_bits(), Ordering::Release);
     }
 }
 
@@ -72,16 +81,19 @@ impl Drop for CursorMonitor {
     }
 }
 
-fn watch(scale: f64, sink: &CursorSink, stop: &AtomicBool) {
-    let mut seed = None;
+fn watch(scale: &AtomicU64, sink: &CursorSink, stop: &AtomicBool) {
+    let mut drawn = None;
     while !stop.load(Ordering::Acquire) {
         // SAFETY: takes no arguments and only reads a counter.
-        let current = unsafe { CGSCurrentCursorSeed() };
-        if seed != Some(current) {
-            match autoreleasepool(|_| read(scale)) {
+        let current = (
+            unsafe { CGSCurrentCursorSeed() },
+            scale.load(Ordering::Acquire),
+        );
+        if drawn != Some(current) {
+            match autoreleasepool(|_| read(f64::from_bits(current.1))) {
                 Some(image) => {
                     sink.update(image);
-                    seed = Some(current);
+                    drawn = Some(current);
                 }
                 // Left unrecorded, so the next poll tries again.
                 None => debug!("the system pointer was not available"),

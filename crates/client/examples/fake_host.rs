@@ -1,5 +1,6 @@
 //! A stand-in host for testing the client without a Mac: streams the pictures of an Annex B file
 //! at a fixed rate, in a loop, with a 440 Hz tone as its sound, and prints the input it receives.
+//! It lists two displays, both showing the file, so switching between them can be tried.
 //! It plays the client's microphone to a stand-in device read every 10 ms, and says when the
 //! session ends how late the microphone played and what pitch it heard.
 //!
@@ -28,7 +29,9 @@ use macstream_net::{
     AudioSink, CursorSink, EncodedAudio, EncodedFrame, FrameSink, MicrophonePacket, transport,
 };
 use macstream_proto::audio::HostAudio;
-use macstream_proto::control::{Codec, Machine, StreamInfo, VideoFormat};
+use macstream_proto::control::{
+    Codec, Display, DisplayBounds, DisplayId, Machine, StreamInfo, VideoFormat,
+};
 use macstream_proto::input::InputEvent;
 
 const FPS: u32 = 60;
@@ -40,7 +43,8 @@ struct FilePlatform {
 }
 
 struct FileSession {
-    info: StreamInfo,
+    info: Mutex<StreamInfo>,
+    sink: FrameSink,
     audio: HostAudio,
     stop: Arc<AtomicBool>,
     microphone: Option<Arc<Speaker>>,
@@ -48,7 +52,7 @@ struct FileSession {
 
 impl PlatformSession for FileSession {
     fn info(&self) -> StreamInfo {
-        self.info
+        *self.info()
     }
 
     fn audio(&self) -> HostAudio {
@@ -68,6 +72,43 @@ impl PlatformSession for FileSession {
     fn restart(&self, _: VideoFormat, _: u32) -> Result<StreamInfo, String> {
         Err("a file cannot be encoded again".to_owned())
     }
+
+    fn show(&self, display: DisplayId) -> Result<StreamInfo, String> {
+        println!("showing display {}", display.0);
+        let mut info = self.info();
+        info.display = display;
+        self.sink.request_keyframe();
+        Ok(*info)
+    }
+}
+
+impl FileSession {
+    fn info(&self) -> MutexGuard<'_, StreamInfo> {
+        self.info
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+/// Two displays side by side, the file's size each.
+fn displays(size: (u32, u32)) -> Vec<Display> {
+    let display = |id, name: &str, x, main| Display {
+        id: DisplayId(id),
+        name: name.to_owned(),
+        bounds: DisplayBounds {
+            x,
+            y: 0,
+            width: size.0,
+            height: size.1,
+        },
+        pixels: size,
+        refresh_hz: FPS,
+        main,
+    };
+    vec![
+        display(1, "File", 0, true),
+        display(2, "File again", size.0 as i32, false),
+    ]
 }
 
 impl Drop for FileSession {
@@ -196,6 +237,7 @@ impl HostPlatform for FilePlatform {
             .transpose()?;
         let stopped = Arc::clone(&stop);
         let units = Arc::clone(&self.units);
+        let streaming = sink.clone();
         std::thread::spawn(move || {
             let started = Instant::now();
             let mut index = 0usize;
@@ -224,12 +266,14 @@ impl HostPlatform for FilePlatform {
             println!("stream stopped after {sent} frames");
         });
         Ok(Box::new(FileSession {
-            info: StreamInfo {
+            info: Mutex::new(StreamInfo {
                 format: self.format,
                 width: self.size.0,
                 height: self.size.1,
                 fps: FPS,
-            },
+                display: request.display.unwrap_or(DisplayId(1)),
+            }),
+            sink: streaming,
             audio: HostAudio {
                 sound: request.audio.sound,
                 microphone: microphone.is_some(),
@@ -333,6 +377,7 @@ async fn main() -> Result<()> {
         platform,
         tokio::runtime::Handle::current(),
     );
+    host.set_displays(displays((size.width, size.height)));
     let endpoint = transport::host_endpoint(&identity, listen)?;
     println!(
         "listening on {}; pairing PIN {}",

@@ -171,6 +171,7 @@ pub fn connect(
             audio: offered,
             sharing: host.sharing(),
             clipboard: macstream_clipboard::system(),
+            display: view.display,
         };
         let (session, incoming) = connected
             .start(options)
@@ -203,8 +204,10 @@ pub fn connect(
             stream.format.name()
         );
     }
+    let shown = crate::displays::label(&session.displays.borrow(), stream.display)
+        .map_or_else(String::new, |display| format!(" of {display}"));
     eprintln!(
-        "Connected to {}: {} {}x{} at {} fps.",
+        "Connected to {}: {} {}x{} at {} fps{shown}.",
         session.host_name,
         stream.format.name(),
         stream.width,
@@ -244,6 +247,7 @@ pub fn connect(
         clock: Arc::clone(&session.clock),
         video_bytes: Arc::clone(&session.video_bytes),
         stream: session.stream.clone(),
+        displays: session.displays.clone(),
         startup,
         sound: speaker.as_ref().map(|speaker| speaker.sound().clone()),
         microphone: microphone

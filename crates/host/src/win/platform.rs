@@ -3,12 +3,12 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use macstream_net::host::{HostPlatform, PlatformSession, StreamRequest};
 use macstream_net::{AudioSink, Clipboard, CursorSink, FrameSink, MicrophonePacket};
 use macstream_proto::audio::HostAudio;
-use macstream_proto::control::{StreamInfo, VideoFormat};
+use macstream_proto::control::{DisplayId, StreamInfo, VideoFormat};
 use macstream_proto::input::InputEvent;
 use tracing::info;
 
 use super::capture::{Capture, Source};
-use super::display::{self, Device};
+use super::display::{self, Device, Display};
 use super::encoder::{Config, Encoder};
 use super::input::Injector;
 use crate::stream::{self, Settings};
@@ -36,7 +36,7 @@ impl WinPlatform {
 /// The formats NVENC encodes, found by opening each on the primary display's GPU, or on the
 /// largest GPU while no display is attached, as before anyone signs in.
 fn supported_formats() -> Result<Vec<VideoFormat>, String> {
-    let adapter = match display::primary() {
+    let adapter = match display::find(None) {
         Ok(screen) => screen.adapter,
         Err(error) => {
             info!("{error}; asking the largest GPU what it encodes");
@@ -72,15 +72,19 @@ fn supported_formats() -> Result<Vec<VideoFormat>, String> {
     Ok(formats)
 }
 
-/// The encoder running now, which a restart that fails opens again as it was.
+/// What the stream shows now and the encoder running, which a restart that fails opens again as
+/// it was.
 struct Running {
+    source: Arc<Source>,
     format: VideoFormat,
     bitrate_divisor: u32,
     capture: Option<Capture>,
 }
 
 struct WinSession {
-    source: Arc<Source>,
+    request: StreamRequest,
+    /// Overrides the bitrate [`crate::sizing::bitrate`] would pick, in bits per second.
+    bitrate: Option<u32>,
     running: Mutex<Running>,
     injector: Injector,
 }
@@ -92,11 +96,49 @@ impl WinSession {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Captures into a new encoder. The capture thread owns its encoder, so going back to a
-    /// format means opening it again.
-    fn capture(&self, format: VideoFormat, bitrate_divisor: u32) -> Result<Capture, String> {
-        let encoder = encoder(&self.source, format, bitrate_divisor)?;
-        Capture::start(Arc::clone(&self.source), encoder)
+    /// Stops `running`'s capture, which finishes its encoder so its frames come first, and
+    /// captures `source` into `next` instead. When that fails, the capture starts again as it
+    /// was.
+    fn replace(
+        running: &mut Running,
+        source: Arc<Source>,
+        format: VideoFormat,
+        bitrate_divisor: u32,
+        next: Encoder,
+    ) -> Result<(), String> {
+        running.capture = None;
+        let settings = &source.settings;
+        source.sink.begin_stream(settings.width, settings.height);
+        match Capture::start(Arc::clone(&source), next) {
+            Ok(capture) => {
+                *running = Running {
+                    source,
+                    format,
+                    bitrate_divisor,
+                    capture: Some(capture),
+                };
+                Ok(())
+            }
+            Err(error) => {
+                let old = &running.source;
+                old.sink
+                    .begin_stream(old.settings.width, old.settings.height);
+                let again = encoder(old, running.format, running.bitrate_divisor)
+                    .and_then(|encoder| Capture::start(Arc::clone(old), encoder));
+                match again {
+                    Ok(capture) => {
+                        running.capture = Some(capture);
+                        Err(error)
+                    }
+                    Err(again) => {
+                        old.sink.capture_stopped();
+                        Err(format!(
+                            "{error}; restarting the capture as it was failed too: {again}"
+                        ))
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -114,9 +156,31 @@ fn encoder(source: &Source, format: VideoFormat, bitrate_divisor: u32) -> Result
     )
 }
 
+/// Everything a capture of `screen` needs, sized for the client.
+fn source(
+    screen: &Display,
+    request: &StreamRequest,
+    bitrate: Option<u32>,
+    sink: FrameSink,
+    cursor: CursorSink,
+) -> Result<Source, String> {
+    let device = Arc::new(Device::new(&screen.adapter)?);
+    let pixels = (screen.rect.width as u32, screen.rect.height as u32);
+    let settings = Settings::new(screen.id, pixels, screen.refresh_hz, request, bitrate);
+    Ok(Source {
+        device,
+        output: screen.output.clone(),
+        settings,
+        scale: f64::from(settings.width) / f64::from(pixels.0.max(1)),
+        sink,
+        cursor,
+    })
+}
+
 impl PlatformSession for WinSession {
     fn info(&self) -> StreamInfo {
-        self.source.settings.info(self.running().format)
+        let running = self.running();
+        running.source.settings.info(running.format)
     }
 
     fn audio(&self) -> HostAudio {
@@ -133,36 +197,37 @@ impl PlatformSession for WinSession {
     fn microphone(&self, _packet: MicrophonePacket) {}
 
     fn restart(&self, format: VideoFormat, bitrate_divisor: u32) -> Result<StreamInfo, String> {
-        let next = encoder(&self.source, format, bitrate_divisor)?;
         let mut running = self.running();
-        // Stopping the capture finishes the old encoder, so its frames come first.
-        running.capture = None;
-        let settings = &self.source.settings;
-        self.source
-            .sink
-            .begin_stream(settings.width, settings.height);
-        match Capture::start(Arc::clone(&self.source), next) {
-            Ok(capture) => {
-                *running = Running {
-                    format,
-                    bitrate_divisor,
-                    capture: Some(capture),
-                };
-                Ok(settings.info(format))
-            }
-            Err(error) => match self.capture(running.format, running.bitrate_divisor) {
-                Ok(capture) => {
-                    running.capture = Some(capture);
-                    Err(error)
-                }
-                Err(again) => {
-                    self.source.sink.capture_stopped();
-                    Err(format!(
-                        "{error}; restarting the capture as it was failed too: {again}"
-                    ))
-                }
-            },
-        }
+        let source = Arc::clone(&running.source);
+        let next = encoder(&source, format, bitrate_divisor)?;
+        Self::replace(
+            &mut running,
+            Arc::clone(&source),
+            format,
+            bitrate_divisor,
+            next,
+        )?;
+        Ok(source.settings.info(format))
+    }
+
+    fn show(&self, wanted: DisplayId) -> Result<StreamInfo, String> {
+        let screen = display::find(Some(wanted))?;
+        let mut running = self.running();
+        let (format, divisor) = (running.format, running.bitrate_divisor);
+        let old = &running.source;
+        let source = Arc::new(source(
+            &screen,
+            &self.request,
+            self.bitrate,
+            old.sink.clone(),
+            old.cursor.clone(),
+        )?);
+        let next = encoder(&source, format, divisor)?;
+        Self::replace(&mut running, Arc::clone(&source), format, divisor, next)?;
+        // Under the lock, so input follows the capture in step.
+        self.injector
+            .set_monitor(screen.rect, display::virtual_screen());
+        Ok(source.settings.info(format))
     }
 }
 
@@ -194,25 +259,18 @@ impl HostPlatform for WinPlatform {
         cursor: CursorSink,
         _sound: AudioSink,
     ) -> Result<Box<dyn PlatformSession>, String> {
-        let screen = display::primary()?;
-        let device = Arc::new(Device::new(&screen.adapter)?);
-        let pixels = (screen.rect.width as u32, screen.rect.height as u32);
-        let settings = Settings::new(pixels, screen.refresh_hz, request, self.bitrate);
-        sink.begin_stream(settings.width, settings.height);
-        let source = Arc::new(Source {
-            device,
-            output: screen.output,
-            settings,
-            scale: f64::from(settings.width) / f64::from(pixels.0.max(1)),
-            sink,
-            cursor,
-        });
+        let screen = display::find(request.display)?;
+        let source = Arc::new(source(&screen, request, self.bitrate, sink, cursor)?);
+        let settings = &source.settings;
+        source.sink.begin_stream(settings.width, settings.height);
         let (format, encoder) =
             stream::first_encoder(&request.formats, |format| encoder(&source, format, 1))?;
         let capture = Capture::start(Arc::clone(&source), encoder)?;
         Ok(Box::new(WinSession {
-            source,
+            request: request.clone(),
+            bitrate: self.bitrate,
             running: Mutex::new(Running {
+                source,
                 format,
                 bitrate_divisor: 1,
                 capture: Some(capture),

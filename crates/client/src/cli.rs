@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 use clap::{Parser, Subcommand, ValueEnum};
 use macstream_proto::control::{Codec, VideoFormat};
 
+use crate::displays::Choice;
+
 /// Remote desktop to a Mac running macstream Host.
 #[derive(Debug, Parser)]
 #[command(name = "macstream", version)]
@@ -38,6 +40,8 @@ pub enum Command {
         /// Print how the session ended as one line of JSON on standard output, for the launcher.
         #[arg(long, hide = true)]
         report: bool,
+        #[arg(long, value_name = "DISPLAY", help = DISPLAY_HELP)]
+        display: Option<Choice>,
     },
     /// Stream from a paired host for a while, then report where each frame's time went. Keep
     /// the same thing moving on the Mac between runs, such as a video playing full screen, so
@@ -52,6 +56,8 @@ pub enum Command {
         json: Option<PathBuf>,
         #[arg(long, value_name = "FORMAT", help = FORMAT_HELP)]
         format: Option<VideoFormat>,
+        #[arg(long, value_name = "DISPLAY", help = DISPLAY_HELP)]
+        display: Option<Choice>,
         /// Tell the host the decoder takes frames of at most this many bytes, instead of what
         /// the GPU says, to try how the host handles frames too large.
         #[arg(long, value_name = "BYTES", hide = true)]
@@ -59,6 +65,12 @@ pub enum Command {
     },
     /// List paired hosts.
     Hosts,
+    /// List a paired host's displays, numbered as `--display` and Ctrl+Alt+Shift+1 to 9 count
+    /// them.
+    Displays {
+        /// The address used to pair, or the host's name.
+        host: String,
+    },
     /// Show whether sessions play the Mac's sound, or turn it on or off for the sessions after
     /// this. Ctrl+Alt+Shift+M mutes the session that is open.
     Sound { state: Option<OnOff> },
@@ -86,6 +98,9 @@ pub enum Command {
         reference: Option<PathBuf>,
     },
 }
+
+const DISPLAY_HELP: &str = "Show this display of the host instead of its main one: its number, from 1 left to right as \
+     `macstream displays` lists them, or its name";
 
 const FORMAT_HELP: &str = "Ask for this video format only, instead of the best both machines can do: hevc-444-10, \
      hevc-444, hevc or h264";
@@ -169,7 +184,7 @@ mod tests {
             assert_eq!(cli.data_dir, Some(PathBuf::from(r"C:\data")));
             assert!(matches!(
                 cli.command,
-                Command::Connect { host, stats: shown, format: None, report: true }
+                Command::Connect { host, stats: shown, format: None, report: true, display: None }
                     if host == "10.0.0.5" && shown == stats
             ));
         }
@@ -186,8 +201,26 @@ mod tests {
         assert_eq!(cli.data_dir, Some(PathBuf::from("x")));
         assert!(matches!(
             cli.command,
-            Command::Connect { host, stats: false, format: None, report: false } if host == "Studio"
+            Command::Connect { host, stats: false, format: None, report: false, display: None } if host == "Studio"
         ));
+        let cli = Cli::parse_from(["macstream", "connect", "Studio", "--display", "2"]);
+        assert!(matches!(
+            cli.command,
+            Command::Connect {
+                display: Some(Choice::Number(2)),
+                ..
+            }
+        ));
+        let cli = Cli::parse_from(["macstream", "bench", "Studio", "--display", "Virtual 1"]);
+        assert!(matches!(
+            cli.command,
+            Command::Bench {
+                display: Some(Choice::Name(name)),
+                ..
+            } if name == "Virtual 1"
+        ));
+        let cli = Cli::parse_from(["macstream", "displays", "Studio"]);
+        assert!(matches!(cli.command, Command::Displays { host } if host == "Studio"));
         let cli = Cli::parse_from(["macstream", "bench", "Studio", "--format", "hevc-444"]);
         assert!(matches!(
             cli.command,

@@ -9,6 +9,7 @@ use tracing::{info, warn};
 
 use crate::frames::FrameSink;
 use crate::host::PlatformSession;
+use crate::switch::exclusive;
 
 /// How far frames too large for the client may push the bitrate down. Below a quarter the
 /// Mac's encoder drops frames instead of making them smaller.
@@ -53,18 +54,11 @@ pub(crate) async fn fit_frames_to_client(
             bitrate_divisor = next_divisor,
             "a frame was too large for the client's decoder; restarting the encoder"
         );
-        // Held until the restart is done, which the session waits for before it ends.
-        let busy = Arc::clone(&restarting).lock_owned().await;
-        let platform = Arc::clone(&platform);
-        let restarted = tokio::task::spawn_blocking(move || {
-            let restarted = platform.restart(format, next_divisor);
-            // The platform first: once `busy` goes, the session may drop the last reference.
-            drop(platform);
-            drop(busy);
-            restarted
+        let restarted = exclusive(&platform, &restarting, move |platform| {
+            platform.restart(format, next_divisor)
         })
         .await
-        .unwrap_or_else(|_| Err("the restart panicked".to_owned()));
+        .unwrap_or_else(|| Err("the restart panicked".to_owned()));
         match restarted {
             Ok(restarted) => {
                 divisor = next_divisor;

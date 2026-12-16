@@ -365,7 +365,8 @@ mod host {
         let name = name.unwrap_or_else(win::computer_name);
         let platform = Arc::new(WinPlatform::new(bitrate_mbps.map(|mbps| mbps * 1_000_000)));
         // A PC names no machine kind yet: the launcher's pictures are of Macs.
-        let (runtime, _host, serve) = start(paths, port, name, None, platform)?;
+        let (runtime, host, serve) = start(paths, port, name, None, platform)?;
+        win::publish_displays(host);
         runtime.block_on(serve);
         Ok(())
     }

@@ -1,7 +1,17 @@
-//! The monitor the host shares, and a D3D11 device on the GPU that drives it: Desktop Duplication
-//! hands over textures only on that GPU, and NVENC reads them there.
+//! The monitors the host can share, and a D3D11 device on the GPU that drives one: Desktop
+//! Duplication hands over textures only on that GPU, and NVENC reads them there.
 
-use windows::Win32::Foundation::HMODULE;
+use std::collections::HashMap;
+
+use macstream_net::host::Host;
+use macstream_proto::control::{self, DisplayBounds, DisplayId};
+use windows::Win32::Devices::Display::{
+    DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
+    DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO,
+    DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME, DisplayConfigGetDeviceInfo,
+    GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
+};
+use windows::Win32::Foundation::{ERROR_SUCCESS, HMODULE};
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
 };
@@ -21,15 +31,31 @@ use windows_core::{Interface, PCWSTR};
 use crate::windows_input::Rect;
 
 pub struct Display {
+    pub id: DisplayId,
     pub adapter: IDXGIAdapter1,
     pub output: IDXGIOutput5,
     /// Where it sits on the desktop, in pixels.
     pub rect: Rect,
     pub refresh_hz: f64,
+    /// Windows' name for it, such as `\\.\DISPLAY1`, which `QueryDisplayConfig` names too.
+    device: String,
 }
 
-/// The primary monitor: the one at the desktop's origin.
-pub fn primary() -> Result<Display, String> {
+impl Display {
+    /// The monitor at the desktop's origin, which has the taskbar's start button.
+    fn primary(&self) -> bool {
+        self.rect.left == 0 && self.rect.top == 0
+    }
+}
+
+/// The number Windows gives a display, from its device name: 2 for `\\.\DISPLAY2`.
+fn number(device: &str) -> Option<u32> {
+    device.strip_prefix(r"\\.\DISPLAY")?.parse().ok()
+}
+
+/// Every monitor attached to the desktop.
+fn attached() -> Result<Vec<Display>, String> {
+    let mut displays = Vec::new();
     // SAFETY: plain DXGI and GDI calls on live objects with valid out parameters.
     unsafe {
         let factory: IDXGIFactory1 = CreateDXGIFactory1()
@@ -43,8 +69,13 @@ pub fn primary() -> Result<Display, String> {
                 let Ok(desc) = output.GetDesc() else {
                     continue;
                 };
-                let bounds = desc.DesktopCoordinates;
-                if !desc.AttachedToDesktop.as_bool() || bounds.left != 0 || bounds.top != 0 {
+                let device = String::from_utf16_lossy(&desc.DeviceName)
+                    .trim_end_matches('\0')
+                    .to_owned();
+                let Some(id) = number(&device) else {
+                    continue;
+                };
+                if !desc.AttachedToDesktop.as_bool() {
                     continue;
                 }
                 let output: IDXGIOutput5 = output.cast().map_err(|error| {
@@ -65,8 +96,10 @@ pub fn primary() -> Result<Display, String> {
                 } else {
                     0.0
                 };
-                return Ok(Display {
-                    adapter,
+                let bounds = desc.DesktopCoordinates;
+                displays.push(Display {
+                    id: DisplayId(id),
+                    adapter: adapter.clone(),
                     output,
                     rect: Rect {
                         left: bounds.left,
@@ -75,11 +108,142 @@ pub fn primary() -> Result<Display, String> {
                         height: bounds.bottom - bounds.top,
                     },
                     refresh_hz,
+                    device,
                 });
             }
         }
-        Err("Windows lists no primary display".to_owned())
     }
+    Ok(displays)
+}
+
+/// The monitor a session shows: `wanted` while it is attached, else the primary one.
+pub fn find(wanted: Option<DisplayId>) -> Result<Display, String> {
+    let mut displays = attached()?.into_iter();
+    match wanted {
+        Some(id) => displays
+            .find(|display| display.id == id)
+            .ok_or_else(|| format!("Windows no longer shows display {}", id.0)),
+        None => displays
+            .find(Display::primary)
+            .ok_or_else(|| "Windows lists no primary display".to_owned()),
+    }
+}
+
+/// Every display a session can show, as clients see them.
+pub fn list() -> Vec<control::Display> {
+    let displays = match attached() {
+        Ok(displays) => displays,
+        Err(error) => {
+            tracing::warn!("{error}");
+            return Vec::new();
+        }
+    };
+    let names = friendly_names();
+    displays
+        .into_iter()
+        .map(|display| control::Display {
+            id: display.id,
+            name: names
+                .get(&display.device)
+                .cloned()
+                .unwrap_or_else(|| format!("Display {}", display.id.0)),
+            bounds: DisplayBounds {
+                x: display.rect.left,
+                y: display.rect.top,
+                width: display.rect.width.max(0) as u32,
+                height: display.rect.height.max(0) as u32,
+            },
+            pixels: (
+                display.rect.width.max(0) as u32,
+                display.rect.height.max(0) as u32,
+            ),
+            refresh_hz: display.refresh_hz.round() as u32,
+            main: display.primary(),
+        })
+        .collect()
+}
+
+/// How often the host looks for monitors added, removed or rearranged. It has no window to hear
+/// `WM_DISPLAYCHANGE` with, and listing them takes well under a millisecond.
+const LIST_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Tells `host` the displays now and after every change, for as long as the process runs.
+pub fn publish(host: Host) {
+    host.set_displays(list());
+    let spawned = std::thread::Builder::new()
+        .name("macstream-displays".into())
+        .spawn(move || {
+            loop {
+                std::thread::sleep(LIST_INTERVAL);
+                host.set_displays(list());
+            }
+        });
+    if let Err(error) = spawned {
+        tracing::warn!(%error, "will not notice displays changing");
+    }
+}
+
+/// Each active monitor's own name, such as "LG ULTRAGEAR", by the device name of the display
+/// showing it. Empty when Windows will not say, and the displays go by number instead.
+fn friendly_names() -> HashMap<String, String> {
+    let mut names = HashMap::new();
+    let (mut path_count, mut mode_count) = (0, 0);
+    // SAFETY: the counts size the arrays passed next; each request packet is the size its
+    // header says.
+    unsafe {
+        if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count)
+            != ERROR_SUCCESS
+        {
+            return names;
+        }
+        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
+        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
+        if QueryDisplayConfig(
+            QDC_ONLY_ACTIVE_PATHS,
+            &mut path_count,
+            paths.as_mut_ptr(),
+            &mut mode_count,
+            modes.as_mut_ptr(),
+            None,
+        ) != ERROR_SUCCESS
+        {
+            return names;
+        }
+        for path in &paths[..path_count as usize] {
+            let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
+                header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                    r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+                    size: size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
+                    adapterId: path.sourceInfo.adapterId,
+                    id: path.sourceInfo.id,
+                },
+                ..Default::default()
+            };
+            let mut target = DISPLAYCONFIG_TARGET_DEVICE_NAME {
+                header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                    r#type: DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
+                    size: size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32,
+                    adapterId: path.targetInfo.adapterId,
+                    id: path.targetInfo.id,
+                },
+                ..Default::default()
+            };
+            if DisplayConfigGetDeviceInfo(&mut source.header) != 0
+                || DisplayConfigGetDeviceInfo(&mut target.header) != 0
+            {
+                continue;
+            }
+            let text = |wide: &[u16]| {
+                let end = wide.iter().position(|&c| c == 0).unwrap_or(wide.len());
+                String::from_utf16_lossy(&wide[..end])
+            };
+            let name = text(&target.monitorFriendlyDeviceName);
+            if !name.is_empty() {
+                names.insert(text(&source.viewGdiDeviceName), name);
+            }
+        }
+    }
+    names
 }
 
 /// The GPU with the most memory of its own, for work that needs no display.

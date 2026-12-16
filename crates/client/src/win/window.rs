@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 use macstream_net::client::{ClientSession, InputSender, SharingControl};
-use macstream_proto::control::CursorImage;
+use macstream_proto::control::{CursorImage, Display, DisplayId, StreamInfo};
 use macstream_proto::input::{InputEvent, MouseButton};
 use macstream_proto::share::Sharing;
 use tokio::sync::watch;
@@ -45,6 +45,7 @@ use super::d3d::Device;
 use super::microphone::Microphone;
 use super::render::{self, Feed, Shared, WindowHandle};
 use super::sound::Sound;
+use crate::displays;
 use crate::geometry::{Rect, letterbox, normalize};
 use crate::held::{Held, KeyUse, Shortcut};
 use crate::pointer;
@@ -52,8 +53,21 @@ use crate::{Ended, View};
 
 /// Posted by other threads when the session ends without the user closing the window.
 const WM_SESSION_ENDED: u32 = WM_APP + 1;
-/// Posted when the Mac's pointer changes shape or hides.
+/// Posted when the Mac's pointer changes shape or hides, or the video changes size.
 const WM_POINTER_CHANGED: u32 = WM_APP + 2;
+
+/// Tells the window to remake the Mac's pointer, from any thread.
+pub(super) fn pointer_changed(window: WindowHandle) {
+    // SAFETY: posting to a window that may already be gone fails harmlessly.
+    let _ = unsafe {
+        PostMessageW(
+            Some(HWND(window.0 as *mut _)),
+            WM_POINTER_CHANGED,
+            WPARAM(0),
+            LPARAM(0),
+        )
+    };
+}
 
 pub fn enable_dpi_awareness() {
     // SAFETY: plain call. It fails only when awareness was already set, which is fine.
@@ -74,6 +88,9 @@ struct State {
     sound: Option<Sound>,
     microphone: Option<Microphone>,
     sharing: SharingControl,
+    /// The host's displays and the stream, for switching between them.
+    displays: watch::Receiver<Vec<Display>>,
+    stream: watch::Receiver<StreamInfo>,
 }
 
 enum HostPointer {
@@ -140,21 +157,15 @@ pub fn run(
             sound: sound.clone(),
             microphone: feed.microphone.clone(),
             sharing: session.sharing.clone(),
+            displays: session.displays.clone(),
+            stream: session.stream.clone(),
         })
     });
     let pointer_changes = {
         let mut changes = session.cursor.clone();
         runtime.spawn(async move {
             while changes.changed().await.is_ok() {
-                // SAFETY: posting to a window that may already be gone fails harmlessly.
-                let _ = unsafe {
-                    PostMessageW(
-                        Some(HWND(window.0 as *mut _)),
-                        WM_POINTER_CHANGED,
-                        WPARAM(0),
-                        LPARAM(0),
-                    )
-                };
+                pointer_changed(window);
             }
         })
     };
@@ -389,6 +400,14 @@ fn perform(shortcut: Shortcut, hwnd: HWND) {
                 state.sharing.set(Sharing { clipboard: !shared });
             });
         }
+        Shortcut::NextDisplay => {
+            with_state(|state| state.show(displays::next));
+        }
+        Shortcut::ShowDisplay(number) => {
+            with_state(|state| {
+                state.show(|displays, _| displays::numbered_at(displays, number.into()));
+            });
+        }
         // SAFETY: posting to our own window.
         Shortcut::Disconnect => {
             let _ = unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
@@ -456,6 +475,17 @@ impl State {
             unsafe { SetCursor(next.handle()) };
         }
         self.shown_pointer = next;
+    }
+
+    /// Asks the host to show the display `choose` picks from its displays and the one shown
+    /// now. The window follows when the host's stream changes. Even the display shown now is
+    /// asked for, since it replaces an earlier ask the host may not have carried out yet.
+    fn show(&mut self, choose: impl FnOnce(&[Display], DisplayId) -> Option<DisplayId>) {
+        let current = self.stream.borrow().display;
+        match choose(&self.displays.borrow(), current) {
+            Some(display) => self.input.show(display),
+            None => debug!("the host has no such display"),
+        }
     }
 
     fn release_all(&mut self) {

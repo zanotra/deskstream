@@ -16,7 +16,7 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{NSObject, NSObjectProtocol, NSString, NSURL, ns_string};
 
-use super::permissions;
+use super::{display, permissions};
 
 pub struct MenuIvars {
     host: Host,
@@ -184,6 +184,7 @@ fn open_url(url: &str) {
 pub fn run(mtm: MainThreadMarker, host: Host) {
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+    display::publish(mtm, host.clone());
 
     let controller = MenuController::new(mtm, host);
     let menu = NSMenu::new(mtm);

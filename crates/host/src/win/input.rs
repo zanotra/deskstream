@@ -32,12 +32,19 @@ impl Injector {
         }
     }
 
-    pub fn handle(&self, event: InputEvent) {
-        let actions = self
-            .translator
+    /// Positions land on `monitor` from now on, on a desktop now spanning `desktop`.
+    pub fn set_monitor(&self, monitor: Rect, desktop: Rect) {
+        self.translator().set_monitor(monitor, desktop);
+    }
+
+    fn translator(&self) -> std::sync::MutexGuard<'_, Translator> {
+        self.translator
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .translate(event);
+    }
+
+    pub fn handle(&self, event: InputEvent) {
+        let actions = self.translator().translate(event);
         if actions.is_empty() {
             return;
         }

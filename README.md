@@ -78,9 +78,19 @@ In the session window:
 | Ctrl+Alt+Shift+M | Mute or unmute the Mac's sound |
 | Ctrl+Alt+Shift+N | Mute or unmute this PC's microphone |
 | Ctrl+Alt+Shift+C | Share the clipboard in this session, or stop |
+| Ctrl+Alt+Shift+D | Show the Mac's next display |
+| Ctrl+Alt+Shift+1 to 9 | Show the Mac's display with that number |
 
 The Windows key acts as Command and Alt as Option. While the window is in front it captures
 system shortcuts such as Alt+Tab, so they reach the Mac.
+
+## Displays
+
+Sessions show the Mac's main display. `macstream displays <mac>` lists them all, numbered from 1
+left to right as the Mac arranges them, and `macstream connect <mac> --display <number or name>`
+starts on another one (`bench` takes `--display` too). Within a session, Ctrl+Alt+Shift+D moves to the next display and
+Ctrl+Alt+Shift+1 to 9 to the one with that number; the stats overlay names the display shown.
+Virtual displays, from BetterDisplay for example, count like any other.
 
 ## Sound
 

@@ -8,7 +8,7 @@ use macstream_proto::{CloseCode, PROTOCOL_VERSION};
 use crate::error::{NetError, Result};
 use crate::framing;
 use crate::identity::Identity;
-use crate::names::clean_name;
+use crate::names::{clean_displays, clean_name};
 use crate::store::KnownHost;
 use crate::transport;
 
@@ -109,6 +109,7 @@ fn tidy(mut presence: Presence) -> Presence {
     if let Streaming::Other(client) = &mut presence.streaming {
         *client = clean_name(client);
     }
+    presence.displays = clean_displays(presence.displays);
     presence
 }
 
@@ -152,6 +153,7 @@ mod tests {
             host_name: "Mac\u{7}Studio".into(),
             streaming: Streaming::Nobody,
             machine: None,
+            displays: Vec::new(),
         };
         let read = read_first(&encode_frame(&current).unwrap()[4..]).unwrap();
         assert_eq!(read.host_name, clean_name(&current.host_name));

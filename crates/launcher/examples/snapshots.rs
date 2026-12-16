@@ -252,6 +252,7 @@ fn presence(name: &str, streaming: Streaming, machine: Machine) -> Observation {
         host_name: name.into(),
         streaming,
         machine: Some(machine),
+        displays: Vec::new(),
     })
 }
 

@@ -5,6 +5,7 @@ pub mod annexb;
 pub mod cli;
 pub mod data;
 pub mod decoding;
+pub mod displays;
 pub mod fidelity;
 pub mod geometry;
 pub mod held;
@@ -20,8 +21,9 @@ use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use macstream_net::presence::PresenceWatch;
 use macstream_net::store::{KnownHost, KnownHosts, LookupError};
-use macstream_proto::control::{StreamInfo, VideoFormat};
+use macstream_proto::control::{Display, DisplayId, StreamInfo, VideoFormat};
 use serde::{Deserialize, Serialize};
 
 use crate::cli::{Cli, Command};
@@ -38,6 +40,8 @@ pub struct View {
     pub format: Option<VideoFormat>,
     /// Report this frame limit instead of the decoder's.
     pub max_frame_bytes: Option<u32>,
+    /// The host's display to show, or None for its main one.
+    pub display: Option<DisplayId>,
 }
 
 pub struct Ended {
@@ -145,13 +149,36 @@ pub fn run(cli: Cli) -> Result<()> {
             );
             Ok(())
         }
+        Command::Displays { host } => {
+            let known = known_host(&data, &host)?;
+            let displays = host_displays(&data, &known)?;
+            if displays.is_empty() {
+                println!("{} lists no displays.", known.name);
+            }
+            for (at, display) in displays.iter().enumerate() {
+                println!(
+                    "{}  {}  {}x{} at {} Hz{}",
+                    at + 1,
+                    display.name,
+                    display.pixels.0,
+                    display.pixels.1,
+                    display.refresh_hz,
+                    if display.main { ", main" } else { "" }
+                );
+            }
+            Ok(())
+        }
         Command::Connect {
             host,
             stats,
             format,
             report,
+            display,
         } => {
             let ended = known_host(&data, &host).and_then(|known| {
+                let display = display
+                    .map(|choice| pick_display(&data, &known, &choice))
+                    .transpose()?;
                 session(
                     &data,
                     known,
@@ -160,6 +187,7 @@ pub fn run(cli: Cli) -> Result<()> {
                         close_after: None,
                         format,
                         max_frame_bytes: None,
+                        display,
                     },
                 )
             });
@@ -181,9 +209,13 @@ pub fn run(cli: Cli) -> Result<()> {
             seconds,
             json,
             format,
+            display,
             max_frame_bytes,
         } => {
             let known = known_host(&data, &host)?;
+            let display = display
+                .map(|choice| pick_display(&data, &known, &choice))
+                .transpose()?;
             let ended = session(
                 &data,
                 known,
@@ -192,6 +224,7 @@ pub fn run(cli: Cli) -> Result<()> {
                     close_after: Some(Duration::from_secs(seconds.into())),
                     format,
                     max_frame_bytes,
+                    display,
                 },
             )?;
             let summary = ended
@@ -238,6 +271,22 @@ fn find_host(hosts: &KnownHosts, host: &str) -> Result<KnownHost> {
         }
         Err(error) => Err(error.into()),
     }
+}
+
+/// The displays `host` lists, asked for without starting a session.
+fn host_displays(data: &Data, host: &KnownHost) -> Result<Vec<Display>> {
+    let identity = data.identity()?;
+    let (_watch, presence) = runtime()?
+        .block_on(PresenceWatch::open(&identity, host))
+        .with_context(|| format!("could not ask {} for its displays", host.name))?;
+    Ok(presence.displays)
+}
+
+/// The display of `host` that `choice` names, looked up before the session starts so the host
+/// starts its capture on it.
+fn pick_display(data: &Data, host: &KnownHost, choice: &displays::Choice) -> Result<DisplayId> {
+    let listed = host_displays(data, host)?;
+    displays::pick(&listed, choice).map_err(anyhow::Error::msg)
 }
 
 fn write_json(path: &Path, summary: &Summary) -> Result<()> {

@@ -2,14 +2,16 @@
 //! each encoder's bitrate, and which of the client's formats the session starts in.
 
 use macstream_net::host::StreamRequest;
-use macstream_proto::control::{StreamInfo, VideoFormat};
+use macstream_proto::control::{DisplayId, StreamInfo, VideoFormat};
 use tracing::info;
 
 use crate::sizing;
 
-/// The picture a session's encoders all make, whichever format and bitrate each one has.
+/// The picture a session's encoders make of one display, whichever format and bitrate each one
+/// has.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Settings {
+    pub display: DisplayId,
     pub width: u32,
     pub height: u32,
     pub fps: u32,
@@ -18,8 +20,9 @@ pub struct Settings {
 }
 
 impl Settings {
-    /// Fits a display of `pixels` refreshing at `refresh_hz` to what the client asked for.
+    /// Fits `display`, of `pixels` refreshing at `refresh_hz`, to what the client asked for.
     pub fn new(
+        display: DisplayId,
         pixels: (u32, u32),
         refresh_hz: f64,
         request: &StreamRequest,
@@ -27,8 +30,18 @@ impl Settings {
     ) -> Self {
         let (width, height) = sizing::capture_size(pixels, (request.max_width, request.max_height));
         let fps = sizing::frame_rate(refresh_hz, request.max_fps);
-        info!(display = ?pixels, refresh = refresh_hz, width, height, fps, "starting a stream");
+        let id = display.0;
+        info!(
+            display = id,
+            pixels = ?pixels,
+            refresh = refresh_hz,
+            width,
+            height,
+            fps,
+            "starting a stream"
+        );
         Self {
+            display,
             width,
             height,
             fps,
@@ -51,6 +64,7 @@ impl Settings {
             width: self.width,
             height: self.height,
             fps: self.fps,
+            display: self.display,
         }
     }
 }
@@ -84,15 +98,23 @@ mod tests {
             max_height: max.1,
             max_fps: fps,
             audio: ClientAudio::default(),
+            display: None,
         }
     }
 
     #[test]
     fn settings_fit_the_display_to_the_client() {
-        let settings = Settings::new((5120, 2880), 120.0, &request((2560, 1440), 60), None);
+        let settings = Settings::new(
+            DisplayId(3),
+            (5120, 2880),
+            120.0,
+            &request((2560, 1440), 60),
+            None,
+        );
         assert_eq!(
             settings,
             Settings {
+                display: DisplayId(3),
                 width: 2560,
                 height: 1440,
                 fps: 60,
@@ -108,6 +130,7 @@ mod tests {
     #[test]
     fn an_override_replaces_the_chosen_bitrate_but_still_divides() {
         let settings = Settings::new(
+            DisplayId(1),
             (1920, 1080),
             60.0,
             &request((1920, 1080), 60),

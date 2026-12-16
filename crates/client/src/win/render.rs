@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use macstream_net::client::InputSender;
 use macstream_net::{Frames, SessionClock, ShareStatus, VideoFrame};
-use macstream_proto::control::StreamInfo;
+use macstream_proto::control::{Display, StreamInfo};
 use tokio::sync::{Notify, watch};
 use tracing::{debug, warn};
 use windows::Win32::Foundation::HWND;
@@ -117,6 +117,8 @@ pub struct Feed {
     pub video_bytes: Arc<AtomicU64>,
     /// The stream the host sends now, which it can change mid-session.
     pub stream: watch::Receiver<StreamInfo>,
+    /// The host's displays, to name the one shown.
+    pub displays: watch::Receiver<Vec<Display>>,
     /// The connect steps so far, which this thread completes.
     pub startup: Startup,
     pub sound: Option<Sound>,
@@ -170,6 +172,7 @@ fn render(
         clock,
         video_bytes,
         stream,
+        displays,
         startup: _,
         sound,
         microphone,
@@ -273,10 +276,14 @@ fn render(
                     continue;
                 };
                 let visible = picture.format.visible;
-                shared.sizes().video = (
+                let size = (
                     (visible.right - visible.left) as u32,
                     (visible.bottom - visible.top) as u32,
                 );
+                if std::mem::replace(&mut shared.sizes().video, size) != size {
+                    // The Mac's pointer is drawn at the video's scale.
+                    super::window::pointer_changed(window);
+                }
                 last = Some(picture);
                 timed = Some(Shown {
                     timing: frame.timing,
@@ -308,7 +315,11 @@ fn render(
         let stale = overlay_written
             .is_none_or(|written: u64| now >= written + OVERLAY_REFRESH.as_micros() as u64);
         if stats_visible && stale {
-            let format = stream.borrow().format.name();
+            let shown = *stream.borrow();
+            let format = match crate::displays::label(&displays.borrow(), shown.display) {
+                Some(display) => format!("{}, {display}", shown.format.name()),
+                None => shown.format.name().to_owned(),
+            };
             let sound = sound.as_ref().map_or(SoundState::Off, Sound::state);
             let microphone = microphone
                 .as_ref()

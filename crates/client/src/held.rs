@@ -8,10 +8,14 @@ use macstream_proto::keys::{Modifier, modifier};
 
 const C: u16 = 0x06;
 const ENTER: u16 = 0x28;
+const D: u16 = 0x07;
 const M: u16 = 0x10;
 const N: u16 = 0x11;
 const Q: u16 = 0x14;
 const S: u16 = 0x16;
+/// The digits 1 to 9 on the main keys, in order; 0 follows 9.
+const DIGIT_1: u16 = 0x1e;
+const DIGIT_9: u16 = 0x26;
 
 /// Shortcuts the client keeps for itself instead of sending to the Mac.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,6 +32,10 @@ pub enum Shortcut {
     ToggleMicrophone,
     /// Ctrl+Alt+Shift+C: share the clipboard in this session, or stop.
     ToggleClipboard,
+    /// Ctrl+Alt+Shift+D: the host's next display.
+    NextDisplay,
+    /// Ctrl+Alt+Shift+1 to 9: the host's display with that number.
+    ShowDisplay(u8),
 }
 
 /// What a key event is for.
@@ -77,6 +85,8 @@ impl Held {
             M if chord => Shortcut::ToggleMute,
             N if chord => Shortcut::ToggleMicrophone,
             C if chord => Shortcut::ToggleClipboard,
+            D if chord => Shortcut::NextDisplay,
+            DIGIT_1..=DIGIT_9 if chord => Shortcut::ShowDisplay((usage - DIGIT_1 + 1) as u8),
             _ => {
                 self.keys.insert(usage);
                 return KeyUse::Mac;
@@ -138,6 +148,16 @@ mod tests {
             held.key(C, true),
             KeyUse::Shortcut(Shortcut::ToggleClipboard)
         );
+        assert_eq!(held.key(D, true), KeyUse::Shortcut(Shortcut::NextDisplay));
+        assert_eq!(
+            held.key(DIGIT_1, true),
+            KeyUse::Shortcut(Shortcut::ShowDisplay(1))
+        );
+        assert_eq!(
+            held.key(DIGIT_9, true),
+            KeyUse::Shortcut(Shortcut::ShowDisplay(9))
+        );
+        assert_eq!(held.key(DIGIT_9 + 1, true), KeyUse::Mac, "0 is not taken");
         held.key(ALT_LEFT, false);
         held.key(Q, false);
         assert_eq!(held.key(Q, true), KeyUse::Mac);

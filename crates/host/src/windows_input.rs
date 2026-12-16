@@ -71,6 +71,12 @@ impl Translator {
         }
     }
 
+    /// Positions span `monitor` from now on, on a desktop now spanning `desktop`.
+    pub fn set_monitor(&mut self, monitor: Rect, desktop: Rect) {
+        self.monitor = monitor;
+        self.desktop = desktop;
+    }
+
     pub fn translate(&mut self, event: InputEvent) -> Vec<Action> {
         match event {
             InputEvent::PointerMove { x, y } => vec![self.position(x, y)],
@@ -253,6 +259,26 @@ mod tests {
             y: POINTER_MAX / 2,
         });
         assert_eq!(pixel(middle[0], desktop), (1279, 719));
+    }
+
+    #[test]
+    fn positions_follow_the_monitor_shown() {
+        let mut translator = translator();
+        let desktop = translator.desktop;
+        let left = Rect {
+            left: -1920,
+            top: 0,
+            width: 1920,
+            height: 1080,
+        };
+        translator.set_monitor(left, desktop);
+        let corner = translator.translate(InputEvent::PointerMove { x: 0, y: 0 });
+        assert_eq!(pixel(corner[0], desktop), (-1920, 0));
+        let far = translator.translate(InputEvent::PointerMove {
+            x: POINTER_MAX,
+            y: POINTER_MAX,
+        });
+        assert_eq!(pixel(far[0], desktop), (-1, 1079));
     }
 
     #[test]

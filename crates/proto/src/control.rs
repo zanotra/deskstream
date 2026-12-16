@@ -122,6 +122,49 @@ pub struct Presence {
     pub streaming: Streaming,
     /// What kind of Mac the host is, None when it could not tell.
     pub machine: Option<Machine>,
+    /// The displays a session can show, in the host's order.
+    pub displays: Vec<Display>,
+}
+
+/// The most displays a host lists. More are left out, last in the host's order first.
+pub const MAX_DISPLAYS: usize = 16;
+
+/// Names one of the host's displays while it stays connected. On the Mac it is the display's
+/// `CGDirectDisplayID`, which macOS keeps for the same monitor across restarts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct DisplayId(pub u32);
+
+/// One of the host's displays. Hosts list them left to right, then top to bottom, and clients
+/// number them from 1 in that order.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Display {
+    pub id: DisplayId,
+    pub name: String,
+    /// Where the display sits in the host's arrangement, in the host's desktop units: points
+    /// on the Mac, pixels on Windows.
+    pub bounds: DisplayBounds,
+    /// Its picture in pixels, twice its points on a Retina display.
+    pub pixels: (u32, u32),
+    pub refresh_hz: u32,
+    /// The display with the menu bar or the taskbar, which a session shows unless asked
+    /// otherwise.
+    pub main: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DisplayBounds {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Display {
+    /// Puts `displays` in the order hosts list them: left to right, then top to bottom.
+    pub fn arrange(displays: &mut Vec<Self>) {
+        displays.sort_by_key(|display| (display.bounds.x, display.bounds.y, display.id.0));
+        displays.truncate(MAX_DISPLAYS);
+    }
 }
 
 /// The shape of a host's computer, for the icon beside its name.
@@ -164,6 +207,8 @@ pub struct ClientHello {
     pub max_frame_bytes: Option<u32>,
     /// What the client lets this session share.
     pub sharing: Sharing,
+    /// The display to show, or None for the host's main display.
+    pub display: Option<DisplayId>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -172,6 +217,8 @@ pub struct StreamInfo {
     pub width: u32,
     pub height: u32,
     pub fps: u32,
+    /// The display the stream shows.
+    pub display: DisplayId,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -183,6 +230,8 @@ pub enum HostHello {
         audio: HostAudio,
         /// What the host lets this session share; the session shares what both allow.
         sharing: Sharing,
+        /// The displays the client can switch between, in the host's order.
+        displays: Vec<Display>,
     },
     Refused {
         protocol: u32,
@@ -206,14 +255,21 @@ pub enum ClientMessage {
     Sound { on: bool },
     /// What the client lets the session share from now on.
     Sharing(Sharing),
+    /// Shows another of the host's displays. The host answers with `StreamChanged`, or with
+    /// `ShowRefused` and the stream as it was.
+    Show { display: DisplayId },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum HostMessage {
-    /// The host restarted the stream in another format or size. Video and control travel apart,
-    /// so frames of the new stream can arrive before this message; each starts with a keyframe
-    /// whose parameter sets describe it.
+    /// The host restarted the stream in another format or size, or on another display. Video
+    /// and control travel apart, so frames of the new stream can arrive before this message;
+    /// each starts with a keyframe whose parameter sets describe it.
     StreamChanged(StreamInfo),
+    /// The host's displays changed: one was connected, removed or rearranged.
+    Displays(Vec<Display>),
+    /// The host could not show `display`, for a lower-case reason; the stream carries on.
+    ShowRefused { display: DisplayId, reason: String },
     /// The host's pointer changed shape, or None when it is hidden. The host leaves the pointer
     /// out of the video and the client draws it as its own, so it moves without waiting for a
     /// frame.
@@ -394,6 +450,29 @@ mod tests {
         for image in broken {
             assert!(!image.is_valid(), "{image:?}");
         }
+    }
+
+    #[test]
+    fn displays_are_listed_left_to_right_then_top_to_bottom() {
+        let display = |id, x, y| Display {
+            id: DisplayId(id),
+            name: String::new(),
+            bounds: DisplayBounds {
+                x,
+                y,
+                width: 100,
+                height: 100,
+            },
+            pixels: (100, 100),
+            refresh_hz: 60,
+            main: false,
+        };
+        let mut displays = vec![display(1, 0, 0), display(2, -100, 0), display(3, 0, -100)];
+        displays.extend((10..30).map(|id| display(id, 1000, 0)));
+        Display::arrange(&mut displays);
+        let ids: Vec<u32> = displays.iter().map(|display| display.id.0).collect();
+        assert_eq!(ids[..4], [2, 3, 1, 10]);
+        assert_eq!(displays.len(), MAX_DISPLAYS);
     }
 
     #[test]

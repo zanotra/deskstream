@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use macstream_proto::audio::{AudioPacket, ClientAudio, HostAudio, MAX_PACKET_BYTES};
 use macstream_proto::control::{
-    ClientHello, ClientMessage, ClientOpening, CursorImage, Datagram, HostHello, HostMessage,
-    Machine, PairRefusal, Presence, StreamInfo, Streaming, VideoFormat,
+    ClientHello, ClientMessage, ClientOpening, CursorImage, Datagram, Display, DisplayId,
+    HostHello, HostMessage, Machine, PairRefusal, Presence, StreamInfo, Streaming, VideoFormat,
 };
 use macstream_proto::input::InputEvent;
 use macstream_proto::share::{MAX_TRANSFERS, Sharing};
@@ -31,6 +31,7 @@ use crate::pairing::{self, PAIRING_WINDOW, PairedPeer, PairingGate, PairingSlot,
 use crate::pin::Pin;
 use crate::share::{self, Announcements, Clipboard, ShareLink, ShareStatus};
 use crate::store::{PairedClient, PairedClients};
+use crate::switch::show_displays;
 use crate::tls::peer_fingerprint;
 
 /// How long a connection has to finish its TLS handshake.
@@ -58,6 +59,8 @@ pub struct StreamRequest {
     pub max_height: u32,
     pub max_fps: u32,
     pub audio: ClientAudio,
+    /// The display to show, one the host lists, or None for the main display.
+    pub display: Option<DisplayId>,
 }
 
 /// One client's session on the host machine: capture and encoding running, and input applied to
@@ -83,6 +86,12 @@ pub trait PlatformSession: Send + Sync + 'static {
     /// reaches the sink before [`FrameSink::begin_stream`], which comes before any frame from
     /// after. Called on a blocking thread. On an error the stream carries on as it was.
     fn restart(&self, format: VideoFormat, bitrate_divisor: u32) -> Result<StreamInfo, String>;
+
+    /// Moves the stream to `display`, in the format and at the bitrate it has, sized to fit the
+    /// client as at the start, and returns the new stream. Input from here on lands on that
+    /// display. The ordering of frames is as for [`PlatformSession::restart`]. Called on a
+    /// blocking thread. On an error the stream carries on as it was.
+    fn show(&self, display: DisplayId) -> Result<StreamInfo, String>;
 }
 
 /// Capture, encoding and input injection on the host machine.
@@ -182,6 +191,8 @@ struct Inner {
     status: watch::Sender<HostStatus>,
     /// Changes whenever a client is unpaired, so connections watching presence can recheck.
     unpaired: watch::Sender<()>,
+    /// The displays a session can show, in the order clients number them.
+    displays: watch::Sender<Vec<Display>>,
     runtime: Handle,
 }
 
@@ -221,6 +232,7 @@ impl Host {
                 next_session: AtomicU64::new(0),
                 status: watch::Sender::new(HostStatus::default()),
                 unpaired: watch::Sender::new(()),
+                displays: watch::Sender::new(Vec::new()),
                 runtime,
             }),
         }
@@ -228,6 +240,20 @@ impl Host {
 
     pub fn status(&self) -> watch::Receiver<HostStatus> {
         self.inner.status.subscribe()
+    }
+
+    /// Tells clients which displays this machine has, at start and whenever they change. A
+    /// session asking for a display missing here is refused, and switching to one is too.
+    pub fn set_displays(&self, mut displays: Vec<Display>) {
+        Display::arrange(&mut displays);
+        self.inner.displays.send_if_modified(|current| {
+            let changed = *current != displays;
+            if changed {
+                info!(displays = %names(&displays), "displays changed");
+                *current = displays;
+            }
+            changed
+        });
     }
 
     pub fn paired_clients(&self) -> Vec<PairedClient> {
@@ -538,6 +564,7 @@ impl Inner {
         protocol: u32,
     ) -> Result<()> {
         let mut status = self.status.subscribe();
+        let mut displays = self.displays.subscribe();
         let mut sent = None;
         loop {
             let streaming = match &status.borrow_and_update().session {
@@ -545,15 +572,17 @@ impl Inner {
                 Some(client) if client.fingerprint == fingerprint => Streaming::You,
                 Some(client) => Streaming::Other(client.name.clone()),
             };
-            if sent.as_ref() != Some(&streaming) {
+            let now = (streaming, displays.borrow_and_update().clone());
+            if sent.as_ref() != Some(&now) {
                 let presence = Presence {
                     protocol: PROTOCOL_VERSION,
                     host_name: self.name.clone(),
-                    streaming: streaming.clone(),
+                    streaming: now.0.clone(),
                     machine: self.machine,
+                    displays: now.1.clone(),
                 };
                 framing::send(&mut send, &presence).await?;
-                sent = Some(streaming);
+                sent = Some(now);
             }
             if protocol != PROTOCOL_VERSION {
                 // The client reads the host's version from the reply, then closes.
@@ -564,6 +593,11 @@ impl Inner {
             }
             tokio::select! {
                 changed = status.changed() => {
+                    if changed.is_err() {
+                        return Ok(());
+                    }
+                }
+                changed = displays.changed() => {
                     if changed.is_err() {
                         return Ok(());
                     }
@@ -615,6 +649,17 @@ impl Inner {
             );
             return refuse(&connection, &mut send, reason).await;
         }
+        let displays = self.displays.borrow().clone();
+        if let Some(display) = hello.display
+            && !displays.iter().any(|listed| listed.id == display)
+        {
+            let reason = format!(
+                "the host has no display {}; it has {}",
+                display.0,
+                names(&displays)
+            );
+            return refuse(&connection, &mut send, reason).await;
+        }
 
         let Some((client, mut registration, mine)) = self.register(fingerprint, &connection).await
         else {
@@ -641,6 +686,7 @@ impl Inner {
             max_height: hello.max_height,
             max_fps: hello.max_fps,
             audio: hello.audio,
+            display: hello.display,
         };
         let inner = Arc::clone(&self);
         let starting = sink.clone();
@@ -682,6 +728,10 @@ impl Inner {
         // open the control stream alone.
         connection.set_max_concurrent_bi_streams(quinn::VarInt::from_u32(1 + MAX_TRANSFERS));
         let allowed = *mine.borrow();
+        // Subscribed before reading, so a change from here on reaches the client too. Read
+        // before sending: a guard held across the send would make the future unsendable.
+        let mut display_changes = self.displays.subscribe();
+        let displays = display_changes.borrow_and_update().clone();
         framing::send(
             &mut send,
             &HostHello::Accepted {
@@ -690,10 +740,11 @@ impl Inner {
                 stream: info,
                 audio,
                 sharing: allowed,
+                displays,
             },
         )
         .await?;
-        info!(client = %client.name, format = info.format.name(), width = info.width, height = info.height, fps = info.fps, sound = audio.sound, microphone = audio.microphone, "session started");
+        info!(client = %client.name, format = info.format.name(), width = info.width, height = info.height, fps = info.fps, display = info.display.0, sound = audio.sound, microphone = audio.microphone, "session started");
         self.status.send_modify(|status| {
             status.session = Some(SessionClient {
                 name: client.name.clone(),
@@ -708,6 +759,7 @@ impl Inner {
         let control_out = tokio::spawn(write_control(
             send,
             cursor_updates,
+            display_changes,
             messages_rx,
             Announcements::new(mine.clone(), allowed),
         ));
@@ -722,6 +774,14 @@ impl Inner {
             status: share_status,
         }));
         let restarting = Arc::new(tokio::sync::Mutex::new(()));
+        let (show, shows) = watch::channel(None);
+        let switching = tokio::spawn(show_displays(
+            Arc::clone(&platform),
+            Arc::clone(&restarting),
+            shows,
+            self.displays.subscribe(),
+            messages.clone(),
+        ));
         let adapting = tokio::spawn(fit_frames_to_client(
             Arc::clone(&platform),
             Arc::clone(&restarting),
@@ -751,6 +811,7 @@ impl Inner {
             },
             sound_on,
             theirs,
+            show,
         };
         let (result, code) = tokio::select! {
             result = read_control(&mut recv, control) => (result, CloseCode::Normal),
@@ -769,11 +830,13 @@ impl Inner {
         }
         adapting.abort();
         sharing.abort();
+        switching.abort();
         // The aborted tasks hold the platform session; once they are gone the registration holds
-        // the last reference, so the capture stops on its blocking thread. A restart cannot be
-        // aborted, so it is waited for.
+        // the last reference, so the capture stops on its blocking thread. A restart or a switch
+        // cannot be aborted, so it is waited for.
         let _ = datagrams.await;
         let _ = adapting.await;
+        let _ = switching.await;
         let _ = restarting.lock().await;
         drop(platform);
         drop(registration);
@@ -858,6 +921,18 @@ impl Inner {
             self.status.send_modify(|status| status.session = None);
         }
     }
+}
+
+/// The displays as one phrase for logs and refusals: each name with its id.
+fn names(displays: &[Display]) -> String {
+    if displays.is_empty() {
+        return "no displays".to_owned();
+    }
+    let names: Vec<String> = displays
+        .iter()
+        .map(|display| format!("{} ({})", display.name, display.id.0))
+        .collect();
+    names.join(", ")
 }
 
 /// The formats in both lists, in the client's order of preference.
@@ -998,16 +1073,18 @@ struct Pongs {
     epoch: std::time::Instant,
 }
 
-/// The host's side of the control stream: each pointer shape the platform reports, skipping any
-/// it replaced before they went out, what the host lets the session share when that changes,
-/// and `messages`.
+/// The host's side of the control stream: each pointer shape the platform reports and each
+/// change to the displays, skipping any replaced before they went out, what the host lets the
+/// session share when that changes, and `messages`.
 async fn write_control(
     mut send: quinn::SendStream,
     mut cursor: watch::Receiver<Option<CursorImage>>,
+    mut displays: watch::Receiver<Vec<Display>>,
     mut messages: mpsc::Receiver<HostMessage>,
     mut sharing: Announcements,
 ) {
     let mut shapes = true;
+    let mut listing = true;
     loop {
         let message = tokio::select! {
             now = sharing.next() => HostMessage::Sharing(now),
@@ -1017,6 +1094,13 @@ async fn write_control(
                     continue;
                 }
                 HostMessage::Cursor(cursor.borrow_and_update().clone())
+            }
+            changed = displays.changed(), if listing => {
+                if changed.is_err() {
+                    listing = false;
+                    continue;
+                }
+                HostMessage::Displays(displays.borrow_and_update().clone())
             }
             message = messages.recv() => match message {
                 Some(message) => message,
@@ -1063,6 +1147,8 @@ struct Control<'a> {
     sound_on: watch::Sender<bool>,
     /// What the client lets the session share.
     theirs: watch::Sender<Sharing>,
+    /// The display the client asked for last, which [`show_displays`] moves the stream to.
+    show: watch::Sender<Option<DisplayId>>,
 }
 
 async fn read_control(recv: &mut quinn::RecvStream, control: Control<'_>) -> Result<()> {
@@ -1073,6 +1159,7 @@ async fn read_control(recv: &mut quinn::RecvStream, control: Control<'_>) -> Res
         pongs,
         sound_on,
         theirs,
+        show,
     } = control;
     let mut last_keyframe: Option<tokio::time::Instant> = None;
     let deferred = Arc::new(AtomicBool::new(false));
@@ -1092,6 +1179,9 @@ async fn read_control(recv: &mut quinn::RecvStream, control: Control<'_>) -> Res
             }
             ClientMessage::Sharing(sharing) => {
                 theirs.send_replace(sharing);
+            }
+            ClientMessage::Show { display } => {
+                show.send_replace(Some(display));
             }
             ClientMessage::RequestKeyframe => {
                 let now = tokio::time::Instant::now();

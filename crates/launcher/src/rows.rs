@@ -392,6 +392,7 @@ mod tests {
             protocol: PROTOCOL_VERSION,
             host_name: "Mac Studio".into(),
             streaming,
+            displays: Vec::new(),
             machine: Some(Machine::Compact),
         })
     }
@@ -635,6 +636,7 @@ mod tests {
                 protocol: PROTOCOL_VERSION,
                 host_name: "Mac Pro".into(),
                 streaming: Streaming::Nobody,
+                displays: Vec::new(),
                 machine: Some(Machine::Tower),
             }),
             at(0),
