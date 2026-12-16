@@ -535,7 +535,7 @@ impl Inner {
         &self,
         connection: quinn::Connection,
         fingerprint: Fingerprint,
-        send: quinn::SendStream,
+        mut send: quinn::SendStream,
         protocol: u32,
     ) -> Result<()> {
         let mut unpaired = self.unpaired.subscribe();
@@ -555,7 +555,9 @@ impl Inner {
                 close(&connection, CloseCode::NotPaired);
                 Err(NetError::Closed(CloseCode::NotPaired))
             }
-            answered = self.answer_presence(&connection, fingerprint, send, protocol) => answered,
+            // Lent rather than given: select drops the losing branch before running the winner,
+            // and a dropped stream ends cleanly, which the client would read before the close.
+            answered = self.answer_presence(&connection, fingerprint, &mut send, protocol) => answered,
         }
     }
 
@@ -563,7 +565,7 @@ impl Inner {
         &self,
         connection: &quinn::Connection,
         fingerprint: Fingerprint,
-        mut send: quinn::SendStream,
+        send: &mut quinn::SendStream,
         protocol: u32,
     ) -> Result<()> {
         let mut status = self.status.subscribe();
@@ -585,7 +587,7 @@ impl Inner {
                     machine: self.machine,
                     displays: now.1.clone(),
                 };
-                framing::send(&mut send, &presence).await?;
+                framing::send(send, &presence).await?;
                 sent = Some(now);
             }
             if protocol != PROTOCOL_VERSION {

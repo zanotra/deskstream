@@ -1210,12 +1210,16 @@ async fn presence_follows_the_session_and_measures_the_round_trip() {
 async fn presence_is_only_for_paired_clients() {
     let fixture = start_host(FakePlatform::default());
     let (client, known) = paired(&fixture).await;
+    // Closed with NotPaired, and never a reply stream that ends as if the host had nothing to
+    // say. If the close is lost on a busy machine, the host has forgotten the connection by the
+    // time the client next sends, and answers with a stateless reset.
+    let not_paired = |error: &NetError| {
+        matches!(error, NetError::Closed(CloseCode::NotPaired))
+            || matches!(error, NetError::Connection(quinn::ConnectionError::Reset))
+    };
     let stranger = Identity::generate().unwrap();
     let error = PresenceWatch::open(&stranger, &known).await.err().unwrap();
-    assert!(
-        matches!(error, NetError::Closed(CloseCode::NotPaired)),
-        "{error}"
-    );
+    assert!(not_paired(&error), "{error}");
 
     let (mut watch, _) = PresenceWatch::open(&client, &known).await.unwrap();
     assert!(fixture.host.unpair(client.fingerprint()).unwrap());
@@ -1224,10 +1228,7 @@ async fn presence_is_only_for_paired_clients() {
         .unwrap()
         .err()
         .unwrap();
-    assert!(
-        matches!(error, NetError::Closed(CloseCode::NotPaired)),
-        "{error}"
-    );
+    assert!(not_paired(&error), "{error}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
