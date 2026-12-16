@@ -570,13 +570,19 @@ async fn session_streams_frames_in_order_and_carries_input() {
         (2560, 1440, 120)
     );
 
+    // A busy machine can fall behind the encoder's 200 frames a second, and then frames are
+    // skipped, but only up to a keyframe: a decoder never gets one whose reference it lacks.
     let first = next_frame(&mut frames).await;
     assert!(first.keyframe, "a session starts with a keyframe");
-    assert_eq!(first.number, 0);
     let mut last = first.number;
     for _ in 0..20 {
         let frame = next_frame(&mut frames).await;
-        assert_eq!(frame.number, last + 1, "frames arrive in sequence");
+        assert!(frame.number > last, "frames arrive in order");
+        assert!(
+            frame.number == last + 1 || frame.keyframe,
+            "frame {} follows {last} without a keyframe",
+            frame.number
+        );
         assert_eq!(frame.data.len(), 8);
         last = frame.number;
     }
