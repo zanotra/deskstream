@@ -35,9 +35,10 @@ tools/cross.sh windows build --release -p macstream-client -p macstream-launcher
 Keep its files together in one folder; there is no installer:
 
 - `macstream-launcher.exe`, the app: a tray icon and a small window listing your Macs.
-- `macstream.exe`, the same sessions from a terminal, for scripts and benchmarks.
-- `avcodec-63.dll` and `avutil-61.dll`, FFmpeg's video decoders, which both load from their own
-  folder, and `FFmpeg-COPYING.LGPLv2.1.txt`, their license.
+- `macstream.exe`, which runs each session the launcher starts, and the same sessions from a
+  terminal, for scripts and benchmarks.
+- `avcodec-63.dll` and `avutil-61.dll`, FFmpeg's video decoders, which `macstream.exe` loads from
+  its own folder, and `FFmpeg-COPYING.LGPLv2.1.txt`, their license.
 
 The cross build puts them all in `target/x86_64-pc-windows-msvc/release/`. It builds FFmpeg from
 source the first time, which takes a few minutes.
@@ -50,7 +51,8 @@ With the launcher:
    minutes.
 2. On the PC, open `macstream-launcher.exe`, choose Pair a Mac, and enter the Mac's address and
    the PIN.
-3. The Mac appears in the list with its round trip once it answers. Select it and choose Connect.
+3. The Mac appears in the list, with its round trip once it answers. Select it and choose Connect;
+   that works while the launcher is still checking it too.
 
 Closing the window keeps the launcher in the tray, where a click opens it again and the menu
 connects to any Mac that answers. Settings, behind the gear, can start it when you sign in.

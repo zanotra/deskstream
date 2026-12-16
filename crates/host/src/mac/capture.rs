@@ -2,8 +2,8 @@
 //! the capture's own queue. The Mac's sound comes from a process tap instead (`sound`).
 
 use std::ptr;
-use std::sync::Arc;
 use std::sync::mpsc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use block2::RcBlock;
@@ -31,6 +31,16 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(2);
 pub struct OutputIvars {
     encoder: Arc<Encoder>,
     sink: FrameSink,
+    /// Set as the capture is dropped. A stream that failed to stop keeps calling, and what it
+    /// sends belongs to a stream that is gone: a frame for the encoder replaced, or a stop that
+    /// would end the session. Held while either is handed over, so none is midway once it is set.
+    closed: Mutex<bool>,
+}
+
+impl OutputIvars {
+    fn closed(&self) -> MutexGuard<'_, bool> {
+        self.closed.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 define_class!(
@@ -53,6 +63,10 @@ define_class!(
             if kind != SCStreamOutputType::Screen || !frame_complete(sample) {
                 return;
             }
+            let closed = self.ivars().closed();
+            if *closed {
+                return;
+            }
             // SAFETY: a complete screen sample carries its pixel buffer.
             let Some(image) = (unsafe { sample.image_buffer() }) else {
                 return;
@@ -67,6 +81,10 @@ define_class!(
         /// Someone stopped sharing from the menu bar, the display went away, or capture failed.
         #[unsafe(method(stream:didStopWithError:))]
         fn stream_did_stop(&self, _stream: &SCStream, error: &NSError) {
+            let closed = self.ivars().closed();
+            if *closed {
+                return;
+            }
             warn!(error = %error.localizedDescription(), "the capture stopped");
             self.ivars().sink.capture_stopped();
         }
@@ -75,7 +93,11 @@ define_class!(
 
 impl CaptureOutput {
     fn new(encoder: Arc<Encoder>, sink: FrameSink) -> Retained<Self> {
-        let this = Self::alloc().set_ivars(OutputIvars { encoder, sink });
+        let this = Self::alloc().set_ivars(OutputIvars {
+            encoder,
+            sink,
+            closed: Mutex::new(false),
+        });
         // SAFETY: plain NSObject initialisation.
         unsafe { msg_send![super(this), init] }
     }
@@ -94,7 +116,7 @@ fn frame_complete(sample: &CMSampleBuffer) -> bool {
 
 pub struct Capture {
     stream: Retained<SCStream>,
-    _output: Retained<CaptureOutput>,
+    output: Retained<CaptureOutput>,
     _queue: DispatchRetained<DispatchQueue>,
 }
 
@@ -227,14 +249,17 @@ pub fn start(
         );
         Ok(Capture {
             stream,
-            _output: output,
+            output,
             _queue: queue,
         })
     }
 }
 
 impl Drop for Capture {
+    /// Once this returns no frame reaches the encoder, whether or not the stream stopped.
     fn drop(&mut self) {
+        // Released before stopping, which may wait on a callback that wants it.
+        *self.output.ivars().closed() = true;
         // SAFETY: stopping a started stream; the handler only reports the outcome.
         let stopped = wait_for(
             |block| unsafe { self.stream.stopCaptureWithCompletionHandler(Some(block)) },

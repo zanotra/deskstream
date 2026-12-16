@@ -340,8 +340,13 @@ fn report_sound(played: &Played, path: &Path) -> Result<(), String> {
     let latency = played.playout.latency();
     let ms = |quantile: f64| latency.value_at_quantile(quantile) as f64 / 1e3;
     println!(
-        "sound: {} packets, {} concealed, {} late, {} underruns, {} dropped; {:.0} ppm",
-        stats.received, stats.concealed, stats.late, stats.underruns, stats.dropped, stats.skew_ppm
+        "sound: {} packets, {} concealed, {} late, {} underruns, {} ms dropped; {:.0} ppm",
+        stats.received,
+        stats.concealed,
+        stats.late,
+        stats.underruns,
+        stats.dropped_us / 1_000,
+        stats.skew_ppm
     );
     if latency.is_empty() {
         println!("sound: no latency measured; the clocks were never related");

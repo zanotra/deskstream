@@ -1,4 +1,5 @@
-use std::path::PathBuf;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand, ValueEnum};
 use macstream_proto::control::{Codec, VideoFormat};
@@ -34,6 +35,9 @@ pub enum Command {
         stats: bool,
         #[arg(long, value_name = "FORMAT", help = FORMAT_HELP)]
         format: Option<VideoFormat>,
+        /// Print how the session ended as one line of JSON on standard output, for the launcher.
+        #[arg(long, hide = true)]
+        report: bool,
     },
     /// Stream from a paired host for a while, then report where each frame's time went. Keep
     /// the same thing moving on the Mac between runs, such as a video playing full screen, so
@@ -119,8 +123,24 @@ impl std::str::FromStr for Size {
     }
 }
 
+/// The arguments the launcher runs `macstream` with for a session, with the launcher's data
+/// directory, so both find the same identity and paired hosts.
+pub fn launcher_session(data_dir: &Path, host: &str, stats: bool) -> Vec<OsString> {
+    let mut arguments: Vec<OsString> = vec![
+        "--data-dir".into(),
+        data_dir.into(),
+        "connect".into(),
+        host.into(),
+        "--report".into(),
+    ];
+    if stats {
+        arguments.push("--stats".into());
+    }
+    arguments
+}
+
 /// The codec a raw bitstream file holds, from its extension.
-pub fn codec_from_extension(file: &std::path::Path) -> Option<Codec> {
+pub fn codec_from_extension(file: &Path) -> Option<Codec> {
     let extension = file.extension()?.to_str()?.to_ascii_lowercase();
     match extension.as_str() {
         "h265" | "hevc" | "265" => Some(Codec::Hevc),
@@ -131,9 +151,22 @@ pub fn codec_from_extension(file: &std::path::Path) -> Option<Codec> {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-
     use super::*;
+
+    #[test]
+    fn the_launchers_session_arguments_parse() {
+        let program = std::iter::once(OsString::from("macstream"));
+        for stats in [false, true] {
+            let arguments = launcher_session(Path::new(r"C:\data"), "10.0.0.5", stats);
+            let cli = Cli::try_parse_from(program.clone().chain(arguments)).unwrap();
+            assert_eq!(cli.data_dir, Some(PathBuf::from(r"C:\data")));
+            assert!(matches!(
+                cli.command,
+                Command::Connect { host, stats: shown, format: None, report: true }
+                    if host == "10.0.0.5" && shown == stats
+            ));
+        }
+    }
 
     #[test]
     fn commands_parse() {
@@ -146,7 +179,7 @@ mod tests {
         assert_eq!(cli.data_dir, Some(PathBuf::from("x")));
         assert!(matches!(
             cli.command,
-            Command::Connect { host, stats: false, format: None } if host == "Studio"
+            Command::Connect { host, stats: false, format: None, report: false } if host == "Studio"
         ));
         let cli = Cli::parse_from(["macstream", "bench", "Studio", "--format", "hevc-444"]);
         assert!(matches!(

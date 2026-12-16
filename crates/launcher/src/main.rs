@@ -5,6 +5,8 @@
 #[cfg(windows)]
 mod app;
 #[cfg(windows)]
+mod session;
+#[cfg(windows)]
 mod system;
 
 #[cfg(windows)]

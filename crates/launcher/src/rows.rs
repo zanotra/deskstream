@@ -154,11 +154,13 @@ impl HostEntry {
             )
     }
 
-    /// What the card's primary button can do now, if anything.
+    /// What the card's primary button can do now, if anything. A Mac still being checked takes a
+    /// connection at once rather than after its first answer: the session's own handshake finds
+    /// out as soon as the watch's would.
     pub fn action(&self) -> Option<Action> {
         match &self.reach {
             _ if self.streaming_here() => None,
-            Reach::Answering { .. } => Some(Action::Connect),
+            Reach::Checking | Reach::Answering { .. } => Some(Action::Connect),
             Reach::NotPaired => Some(Action::PairAgain),
             _ => None,
         }
@@ -171,7 +173,7 @@ impl HostEntry {
             Reach::Answering {
                 streaming: Streaming::Other(_),
             } => format!("Take over {}", self.name()),
-            Reach::Answering { .. } => format!("Connect to {}", self.name()),
+            _ if self.action() == Some(Action::Connect) => format!("Connect to {}", self.name()),
             _ => format!("{} (offline)", self.name()),
         }
     }
@@ -407,8 +409,6 @@ mod tests {
     #[test]
     fn an_answering_mac_shows_its_round_trip_under_its_own_name() {
         let mut host = entry();
-        assert_eq!(host.row(at(0)).status, "CHECKING");
-        assert_eq!(host.action(), None);
         host.observe(presence(Streaming::Nobody), at(0));
         assert_eq!(host.row(at(0)).status, "ONLINE");
         for ms in [1.2, 0.8, 14.6] {
@@ -427,6 +427,29 @@ mod tests {
         assert_eq!(row.history.matches('L').count(), 2);
         assert!(row.can_act);
         assert_eq!(host.tray_title(), "Connect to Mac Studio");
+    }
+
+    #[test]
+    fn a_mac_still_being_checked_can_be_connected_to_at_once() {
+        let mut host = entry();
+        let row = host.row(at(0));
+        assert_eq!(row.status, "CHECKING");
+        assert_eq!(
+            (row.action.as_str(), row.action_glyph),
+            ("Connect", Glyph::Play)
+        );
+        assert!(row.can_act);
+        assert_eq!(host.action(), Some(Action::Connect));
+        assert_eq!(host.tray_title(), "Connect to Studio");
+        // Connecting before the first answer shows the session starting, not the check.
+        host.session_here = true;
+        assert_eq!(host.row(at(0)).status, "CONNECTING");
+        assert_eq!(host.action(), None);
+        // A Mac that turns out not to answer cannot be connected to until it does.
+        host.session_here = false;
+        host.observe(Observation::Failed(timed_out()), at(5));
+        assert_eq!(host.action(), None);
+        assert!(!host.row(at(5)).can_act);
     }
 
     #[test]

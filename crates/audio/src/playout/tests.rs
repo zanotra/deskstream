@@ -21,7 +21,9 @@ struct Sim {
     epoch: Instant,
     now_us: u64,
     sent: u32,
-    phase: f64,
+    /// The level of the tone the sender sends, by sample.
+    level: fn(u64) -> f64,
+    samples_sent: u64,
     next_send_us: f64,
     next_pull_us: f64,
     in_flight: Vec<(u64, u32, Vec<u8>, i64)>,
@@ -29,7 +31,9 @@ struct Sim {
     played: Vec<f32>,
 }
 
-const TONE_HZ: f64 = 440.0;
+/// Not a whole number of cycles in any run of packets shorter than a second, so sound skipped
+/// mid-stream breaks the tone's phase.
+const TONE_HZ: f64 = 443.0;
 
 impl Sim {
     fn new(device_rate: u32, device_channels: usize) -> Self {
@@ -45,7 +49,8 @@ impl Sim {
             epoch: Instant::now(),
             now_us: 0,
             sent: 0,
-            phase: 0.0,
+            level: |_| 0.5,
+            samples_sent: 0,
             next_send_us: 0.0,
             next_pull_us: 5_000.0,
             in_flight: Vec::new(),
@@ -89,9 +94,9 @@ impl Sim {
     fn send(&mut self) {
         let mut samples = Vec::with_capacity(FRAME_SAMPLES * 2);
         for _ in 0..FRAME_SAMPLES {
-            let value = (self.phase * std::f64::consts::TAU).sin() as f32 * 0.5;
+            let value = self.source(self.samples_sent as f64) as f32;
             samples.extend_from_slice(&[value, value]);
-            self.phase = (self.phase + TONE_HZ / f64::from(SAMPLE_RATE)).fract();
+            self.samples_sent += 1;
         }
         let captured = self.now_us;
         let at = self.epoch + Duration::from_micros(captured);
@@ -107,6 +112,12 @@ impl Sim {
                     .push((self.now_us + delay, seq, data, captured as i64));
             }
         }
+    }
+
+    /// The sound sent, at `sample` (in samples at [`SAMPLE_RATE`]) from the start.
+    fn source(&self, sample: f64) -> f64 {
+        let level = (self.level)(sample.max(0.0) as u64);
+        level * (sample / f64::from(SAMPLE_RATE) * TONE_HZ * std::f64::consts::TAU).sin()
     }
 
     /// Sign changes per second in the first channel of the last `seconds` played.
@@ -162,7 +173,7 @@ fn the_playout_follows_a_sender_clock_that_runs_fast_or_slow() {
         sim.run(25.0);
         let stats = sim.playout.stats();
         assert_eq!(stats.underruns, settled.underruns, "{ppm} ppm: {stats:?}");
-        assert_eq!(stats.dropped, settled.dropped, "{ppm} ppm: {stats:?}");
+        assert_eq!(stats.dropped_us, settled.dropped_us, "{ppm} ppm: {stats:?}");
         let (_, worst) = latency_ms(&sim.playout);
         assert!(worst < 40.0, "{ppm} ppm: up to {worst} ms");
         // Over the run the device plays the sender's sound at the sender's speed: the tone
@@ -377,5 +388,104 @@ fn sound_starts_above_its_margin_when_packets_come_late() {
             "offset {offset_us}: p95 {spread_us} us over the median"
         );
         assert_eq!(sim.playout.stats().underruns, 0, "offset {offset_us}");
+    }
+}
+
+/// How far the first channel of what was played since `from` frames strays from a pure tone at
+/// [`TONE_HZ`], at its worst: a sine meets `x[n-1] + x[n+1] = 2 cos(w) x[n]` at any phase and
+/// level, so only a break in the tone leaves a remainder.
+fn largest_break(sim: &Sim, from: usize) -> f64 {
+    let two_cos = 2.0 * (std::f64::consts::TAU * TONE_HZ / f64::from(sim.device_rate)).cos();
+    let left: Vec<f64> = sim.played[from * sim.device_channels..]
+        .chunks_exact(sim.device_channels)
+        .map(|frame| f64::from(frame[0]))
+        .collect();
+    left.windows(3)
+        .map(|run| (run[0] + run[2] - two_cos * run[1]).abs())
+        .fold(0.0, f64::max)
+}
+
+/// Runs until the playout catches up, from sound queued far over its target, and returns the
+/// device frame the cut is at, give or take a read.
+fn catch_up(sim: &mut Sim) -> usize {
+    sim.playout.sync_to(Some(130_000));
+    // A restart starts in step with the picture, which the speed change alone would take
+    // seconds to reach.
+    sim.run(2.0);
+    sim.playout.stop();
+    sim.run(3.0);
+    assert!(sim.playout.stats().latency_us.unwrap() > 120_000);
+    // A picture that got much faster leaves sound queued far over the target at once.
+    sim.playout.sync_to(None);
+    while sim.playout.stats().dropped_us == 0 {
+        assert!(sim.now_us < 7_000_000, "no catch-up");
+        sim.run(0.001);
+    }
+    sim.played.len() / sim.device_channels
+}
+
+#[test]
+fn catching_up_fades_across_the_cut() {
+    let mut sim = Sim::new(48_000, 2);
+    let at = catch_up(&mut sim);
+    sim.run(1.0);
+    let stats = sim.playout.stats();
+    assert!(stats.dropped_us >= 80_000, "{stats:?}");
+    assert!(stats.latency_us.unwrap() < 30_000, "{stats:?}");
+    // The codec alone leaves about a hundredth of this, and a cut without a fade jumps by up to
+    // the tone's whole height.
+    let step = largest_break(&sim, at - 4_800);
+    assert!(step < 0.01, "the tone breaks by {step}");
+}
+
+#[test]
+fn catching_up_plays_the_sound_after_the_cut_as_sent() {
+    let mut sim = Sim::new(48_000, 2);
+    // Louder and quieter every 37 ms, which the codec codes as changes from packet to packet.
+    sim.level = |sample| if (sample / 1_776) % 2 == 0 { 0.5 } else { 0.08 };
+    let at = catch_up(&mut sim) + 480;
+    // Long enough that the last window's latency is all after the cut.
+    sim.run(1.2);
+    // The device plays the sound sent this many samples earlier, which steady at the target is
+    // the same for every sample: about the latency, and found exactly by matching the sound.
+    let played: Vec<f64> = sim.played[at * 2..(at + 14_400) * 2]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|frame| f64::from(frame[0]))
+        .collect();
+    let error = |behind: f64| -> Vec<(f64, f64)> {
+        played
+            .as_chunks::<480>()
+            .0
+            .iter()
+            .enumerate()
+            .map(|(block, samples)| {
+                samples
+                    .iter()
+                    .enumerate()
+                    .fold((0.0, 0.0), |(signal, error), (i, x)| {
+                        let sent = sim.source((at + block * 480 + i) as f64 - behind);
+                        (signal + sent * sent, error + (x - sent).powi(2))
+                    })
+            })
+            .collect()
+    };
+    let total = |behind: &f64| error(*behind).iter().map(|block| block.1).sum::<f64>();
+    let nearest = |around: f64, step: f64| {
+        (-20..=20)
+            .map(|steps| around + f64::from(steps) * step)
+            .min_by(|a, b| total(a).total_cmp(&total(b)))
+            .unwrap()
+    };
+    // Frame 0 was read at 5 ms and each frame plays a device's delay after its read.
+    let read_us = 5_000 + sim.device_us;
+    let latency_us = sim.playout.stats().latency_us.unwrap() - read_us;
+    let behind = nearest(nearest(latency_us as f64 * 48e-3, 1.0), 0.05);
+    // A packet skipped without decoding leaves the decoder expecting the wrong level, and the
+    // packets after it play louder or quieter than sent for tens of milliseconds.
+    for (block, (signal, error)) in error(behind).into_iter().enumerate() {
+        let snr = 10.0 * (signal / error).log10();
+        assert!(snr > 15.0, "{snr:.1} dB, {block} x 10 ms after the cut");
     }
 }

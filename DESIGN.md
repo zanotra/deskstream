@@ -356,7 +356,7 @@ The instrument. One per paired Mac.
 - **Footer:** the count ("4 Macs, 2 online", "1 Mac, online") and the settings gear.
 
 ### Tray Icon and Menu
-A native Windows system tray icon with the app icon and the tooltip "macstream". A left click opens the window. The menu is the operating system's own: Open macstream, a separator, one entry per Mac ("Connect to Mac Studio" when it answers, "Mac Studio (connected)" when streaming here, "Mac Studio (offline)" greyed out otherwise), a separator, Quit. The menu is not themed; it follows Windows.
+A native Windows system tray icon with the app icon and the tooltip "macstream". A left click opens the window. The menu is the operating system's own: Open macstream, a separator, one entry per Mac ("Connect to Mac Studio" when it answers or is still being checked, "Mac Studio (connected)" when streaming here, "Mac Studio (offline)" greyed out otherwise), a separator, Quit. The menu is not themed; it follows Windows.
 
 ## Do's and Don'ts
 

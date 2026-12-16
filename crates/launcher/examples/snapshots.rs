@@ -196,7 +196,7 @@ fn main() -> Result<()> {
         now,
     );
     connecting.session_here = true;
-    let pending = [
+    let mut pending = [
         HostEntry::new(known("Mac mini", "192.168.1.44"), None, Notes::default()),
         connecting,
         answering("Mac Studio", "192.168.1.31", Machine::Compact, &[], now),
@@ -211,6 +211,11 @@ fn main() -> Result<()> {
     ui.set_online(2);
     ui.set_selected(-1);
     camera.settled("pending")?;
+    // A Mac still being checked takes a connection before it first answers.
+    pending[1].session_here = false;
+    ui.set_hosts(ModelRc::from(rows(&pending)));
+    ui.set_selected(0);
+    camera.settled("checking")?;
 
     ui.set_hosts(ModelRc::from(rows(&[])));
     ui.set_online(0);

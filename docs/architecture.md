@@ -63,7 +63,7 @@ platform notes); the RTX 4090 decodes all of them through D3D11 (DXVA HEVC Main 
 | `macstream-host` | macOS 14.2 or later, Windows 10 or later | The host app. On the Mac: ScreenCaptureKit capture of the screen, a Core Audio process tap for the sound, VideoToolbox encoding, CGEvent input, the menu bar item and the local control socket. On Windows: Desktop Duplication capture, NVENC encoding through FFmpeg, SendInput, and the local control pipe. |
 | `macstream-ffmpeg` | Windows | Loading FFmpeg's DLLs at run time, and bindings to the parts of avcodec and avutil the client decodes and the host encodes with. |
 | `macstream-client` | Windows | The client app: FFmpeg decoding on D3D11VA, presentation, sound through WASAPI, keyboard and mouse capture. |
-| `macstream-launcher` | Windows | The launcher: a tray icon and Slint window listing paired Macs with their presence and round trip, pairing and settings. Sessions run in its process through `macstream-client`, one at a time, each on its own thread. |
+| `macstream-launcher` | Windows | The launcher: a tray icon and Slint window listing paired Macs with their presence and round trip, pairing and settings. Sessions run one at a time, each as its own `macstream.exe` beside it. |
 
 `macstream-net` is where protocol behaviour lives and is tested, on loopback with a fake platform
 (`crates/net/tests/session.rs`). The apps hold only what needs the OS.
@@ -234,8 +234,11 @@ Either side can say it has no audio at all.
   or slower through the resampler that also converts to the device's rate. That one loop absorbs jitter and follows the Mac's sample clock, which drifts
   from the PC's. The lowest point is measured as each packet arrives: what is queued, less the
   time since the device last took any. Lost packets are concealed by Opus. A device that runs dry is fed concealment and the late packet keeps its
-  place, so the queue grows by what the jitter needed. When the network delivers a burst, sound
-  more than 80 ms past the target is dropped. After 60 ms with nothing the playout goes silent,
+  place, so the queue grows by what the jitter needed. When the network delivers a burst, or the
+  picture it waits for gets faster, sound more than 80 ms past the target is cut the same way as
+  at the start: every packet is still decoded, since Opus codes each packet against the one
+  before and a skipped one leaves the next tens of milliseconds louder or quieter than sent. That
+  cut, too, waits while a packet is overdue. After 60 ms with nothing the playout goes silent,
   and a jump in sequence numbers, as after a mute, starts it again.
 - Sync: the picture usually trails the Mac by more than its sound, so each half second the
   client holds the sound back to the median time a frame takes from the Mac's screen to the PC's,
@@ -339,7 +342,8 @@ of dense coloured text reached 1.66, which no picture of that size could decode.
   setting left, or when a restart fails, it asks for another keyframe each second in case the
   picture got simpler. The session never ends over it.
 - A restart stops the capture, finishes the old encoder so its frames come first, and captures
-  again in the new encoder's pixel format. The Mac's sound has a tap of its own and plays on
+  again in the new encoder's pixel format. A stopped capture passes on nothing more, not even a
+  frame already arriving or a stream that failed to stop, so no frame of the old format follows. The Mac's sound has a tap of its own and plays on
   through it. The client's FFmpeg decoder follows the switch at the
   new keyframe's parameter sets, and the stats overlay names the format being sent.
 
@@ -387,6 +391,13 @@ maps Windows scan codes to usages; the host maps usages to macOS virtual key cod
 modifier keys as flag changes with the combined modifier state on every event. The Mac's keyboard
 layout decides what each key types. The Windows key is Command, Alt is Option.
 
+The client takes keys through a low-level keyboard hook, so Windows' own shortcuts reach the Mac,
+and only while its window is in the foreground. The launcher runs each session as its own
+`macstream.exe`: on a thread of the launcher's process, the hook was never called once the
+session's window was in front, so no key reached the Mac. The launcher passes the foreground on to
+the session, which reports how it ended as one line of JSON (`connect --report`), and a job ends
+the session when the launcher ends.
+
 The Windows host maps usages back to scan codes (`keys::windows_scancode`) and injects them with
 `SendInput`, so the PC's layout decides what each key types. The Mac client will send Command as
 Ctrl, so Command+C copies on the PC, Control as the Windows key and Option as Alt.
@@ -413,8 +424,12 @@ points. The Windows host maps them to the display's rectangle on the virtual des
   (`444f`) at 2560x1440 it hung the hardware encoder until macOS 26.7.3 panicked (a DART fault in
   `dart-ave0`), three times. Turn it on only after testing it on a Mac whose work is saved, at
   every size a session uses.
-- VideoToolbox can answer a question about an encoder's supported profiles with those of another
-  session's codec while that session is open, so the host asks before opening any.
+- VideoToolbox answers every question about the low-latency encoder's profiles in a process for
+  the codec of the first one asked or opened, whatever codec a later one names, so asking for
+  HEVC and then H.264 listed HEVC's profiles twice and the host never offered H.264. The host
+  asks about the hardware encoder without low latency, which answers for each codec; the lists
+  differ only in H.264's 4:2:2 and 4:4:4 profiles, which low latency lacks, and an encoder opens
+  without low latency when it is not offered.
 
 ## The Windows host
 

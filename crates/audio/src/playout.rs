@@ -41,7 +41,7 @@ const CORRECTION_US: f64 = 3_000_000.0;
 /// The most the speed changes: 0.3% is about five cents of pitch, and clocks differ by far
 /// less.
 const MAX_SKEW: f64 = 0.003;
-/// Sound queued past the target by more than this is dropped instead of played faster, as after
+/// Sound queued past the target by more than this is cut instead of played faster, as after
 /// the network held packets back and then delivered them at once.
 const CATCH_UP_US: i64 = 80_000;
 /// How long a cut in the sound fades from what came before it to what comes after.
@@ -77,8 +77,8 @@ pub struct PlayoutStats {
     pub late: u64,
     /// Times the device ran dry.
     pub underruns: u64,
-    /// Packets dropped to catch up after a burst.
-    pub dropped: u64,
+    /// Sound cut to catch up after a burst, in microseconds.
+    pub dropped_us: u64,
 }
 
 struct Window {
@@ -458,9 +458,10 @@ impl Playout {
             self.at_margin_us = Some(latency as i64 - (lowest - MARGIN_US));
         }
         let target = MARGIN_US + self.sync_extra();
-        // A packet overdue right now leaves less queued than the window saw, so the cut waits
-        // for the next window.
-        if !self.settled && self.low_ahead_us(now_us) >= lowest {
+        // A packet overdue right now leaves less queued than the window saw, so a cut waits for
+        // the next window.
+        let in_step = self.low_ahead_us(now_us) >= lowest;
+        if !self.settled && in_step {
             self.settled = true;
             if lowest > target {
                 tracing::debug!(excess_us = lowest - target, "the playout settled");
@@ -469,14 +470,12 @@ impl Playout {
                 lowest = target;
             }
         }
-        if lowest > target + CATCH_UP_US {
-            let excess = (lowest - target) as u64;
-            let mut dropped = 0;
-            while dropped + FRAME_US <= excess && !self.packets.is_empty() {
-                self.drop_oldest();
-                dropped += FRAME_US;
-            }
+        if in_step && lowest > target + CATCH_UP_US {
+            let excess_us = (lowest - target).unsigned_abs();
+            tracing::debug!(excess_us, "the playout caught up");
+            self.stats.dropped_us += self.cut(excess_us);
             self.minima.clear();
+            lowest = target;
         }
         let error = (lowest - target) as f64;
         let skew = (-error / CORRECTION_US).clamp(-MAX_SKEW, MAX_SKEW);
@@ -515,8 +514,10 @@ impl Playout {
         }
     }
 
-    /// Plays `excess_us` less of what is queued, fading across the cut so it does not click.
-    fn cut(&mut self, excess_us: u64) {
+    /// Plays `excess_us` less of what is queued, fading across the cut so it does not click, and
+    /// returns how much it cut. Every packet is decoded, so the decoder's state follows the
+    /// stream.
+    fn cut(&mut self, excess_us: u64) -> u64 {
         let channels = self.device_channels;
         let rate = u64::from(self.device_rate);
         let mut skip = (excess_us * rate / 1_000_000) as usize;
@@ -536,15 +537,7 @@ impl Playout {
         self.pcm.drain(..skip * channels);
         // The device never takes the frames cut, so their marks pass unmeasured.
         self.read += skip as u64;
-    }
-
-    fn drop_oldest(&mut self) {
-        if let Some((seq, _)) = self.packets.pop_first() {
-            self.stats.dropped += 1;
-            if self.next.is_some_and(|next| next <= seq) {
-                self.next = Some(seq + 1);
-            }
-        }
+        frames_us(skip, self.device_rate)
     }
 
     /// Forgets what is queued and plays silence until enough packets queue again, as at the

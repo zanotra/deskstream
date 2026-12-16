@@ -21,6 +21,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use macstream_net::store::{KnownHost, LookupError};
 use macstream_proto::control::{StreamInfo, VideoFormat};
+use serde::{Deserialize, Serialize};
 
 use crate::cli::{Cli, Command};
 use crate::data::Data;
@@ -47,6 +48,31 @@ pub struct Ended {
     pub timed_out: bool,
     /// The last stream the host sent: codec, size and frame rate.
     pub stream: StreamInfo,
+}
+
+/// How a session ended. `macstream connect --report` prints it, or why the session failed, as one
+/// line of JSON (`Result<Report, String>`) for the launcher.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub struct Report {
+    /// Why the session ended, when the user did not end it.
+    pub reason: Option<String>,
+    /// The last stream the host sent.
+    pub stream: StreamInfo,
+    /// Where the frames' time went, as text for the log.
+    pub summary: Option<String>,
+}
+
+impl Report {
+    fn of(ended: &Result<Ended>) -> Result<Self, String> {
+        match ended {
+            Ok(ended) => Ok(Self {
+                reason: ended.reason.clone(),
+                stream: ended.stream,
+                summary: ended.summary.as_ref().map(ToString::to_string),
+            }),
+            Err(error) => Err(format!("{error:#}")),
+        }
+    }
 }
 
 pub fn run(cli: Cli) -> Result<()> {
@@ -104,18 +130,25 @@ pub fn run(cli: Cli) -> Result<()> {
             host,
             stats,
             format,
+            report,
         } => {
-            let known = known_host(&data, &host)?;
-            let ended = session(
-                &data,
-                known,
-                View {
-                    stats,
-                    close_after: None,
-                    format,
-                    max_frame_bytes: None,
-                },
-            )?;
+            let ended = known_host(&data, &host).and_then(|known| {
+                session(
+                    &data,
+                    known,
+                    View {
+                        stats,
+                        close_after: None,
+                        format,
+                        max_frame_bytes: None,
+                    },
+                )
+            });
+            if report {
+                println!("{}", serde_json::to_string(&Report::of(&ended))?);
+                return Ok(());
+            }
+            let ended = ended?;
             if let Some(summary) = &ended.summary {
                 eprint!("{summary}");
             }
@@ -222,12 +255,12 @@ fn pair(data: &Data, address: &str, pin: &[String]) -> Result<()> {
 /// Shows a session with `host` until it ends, on the calling thread, which runs the window's
 /// message loop.
 #[cfg(windows)]
-pub fn session(data: &Data, host: KnownHost, view: View) -> Result<Ended> {
+fn session(data: &Data, host: KnownHost, view: View) -> Result<Ended> {
     win::connect(data, host, runtime()?, view)
 }
 
 #[cfg(not(windows))]
-pub fn session(_data: &Data, _host: KnownHost, _view: View) -> Result<Ended> {
+fn session(_data: &Data, _host: KnownHost, _view: View) -> Result<Ended> {
     anyhow::bail!("sessions run on Windows; this build can only pair and list hosts")
 }
 

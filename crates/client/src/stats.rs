@@ -492,8 +492,8 @@ pub struct SoundSummary {
     pub late: u64,
     /// Times the device ran dry and sound was made up until packets came.
     pub underruns: u64,
-    /// Packets dropped to catch up after the network held them back.
-    pub dropped: u64,
+    /// Sound cut to catch up after the network held it back.
+    pub dropped_ms: f64,
     /// From capture on the Mac to the PC's speaker.
     pub latency: StageSummary,
     /// From the device taking sound to the speaker playing it, as WASAPI last said; part of
@@ -512,7 +512,7 @@ impl SoundSummary {
             concealed: stats.concealed,
             late: stats.late,
             underruns: stats.underruns,
-            dropped: stats.dropped,
+            dropped_ms: ms(stats.dropped_us),
             latency: StageSummary::new("sound", latency),
             device_delay_ms: device_delay_us.map(ms),
         }
@@ -568,8 +568,8 @@ impl fmt::Display for Summary {
             sound.latency.row(f)?;
             writeln!(
                 f,
-                "sound: {} packets, {} made up, {} late, {} times the speaker ran dry, {} dropped to catch up",
-                sound.received, sound.concealed, sound.late, sound.underruns, sound.dropped
+                "sound: {} packets, {} made up, {} late, {} times the speaker ran dry, {:.0} ms dropped to catch up",
+                sound.received, sound.concealed, sound.late, sound.underruns, sound.dropped_ms
             )?;
             if let Some(delay) = sound.device_delay_ms {
                 writeln!(

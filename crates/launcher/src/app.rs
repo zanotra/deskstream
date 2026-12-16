@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result};
+use macstream_client::Report;
 use macstream_client::data::{self, Data};
-use macstream_client::{Ended, View};
 use macstream_launcher::rows::{self, Action, HostEntry};
 use macstream_launcher::state::{Format, Remembered, Store};
 use macstream_launcher::ui::{HostRow, Launcher, Motion, Page, Tray, TrayHost};
@@ -20,6 +20,7 @@ use macstream_net::{NetError, Pin};
 use slint::winit_030::{WinitWindowAccessor, winit};
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 
+use crate::session;
 use crate::system::{self, Instance};
 
 /// How often "Last seen" and "Last used" catch up while nothing else changes.
@@ -404,17 +405,12 @@ impl App {
         self.remembered.used(&host.address, now);
         self.window.set_notice("".into());
         self.save();
-        let data = self.data.clone();
-        let view = View {
-            stats: self.remembered.show_stats,
-            close_after: None,
-            format: None,
-            max_frame_bytes: None,
-        };
+        let data_dir = self.data.dir().to_owned();
+        let stats = self.remembered.show_stats;
         let started = std::thread::Builder::new()
             .name("macstream-session".into())
             .spawn(move || {
-                let ended = macstream_client::session(&data, host, view);
+                let ended = session::run(&data_dir, &host.address, stats);
                 post(move |app| app.ended(id, &name, ended));
             });
         if let Err(error) = started {
@@ -427,12 +423,12 @@ impl App {
         self.retell();
     }
 
-    fn ended(&mut self, id: u64, name: &str, ended: Result<Ended>) {
+    fn ended(&mut self, id: u64, name: &str, ended: Result<Report>) {
         self.session = None;
         if let Some(watched) = self.hosts.iter_mut().find(|watched| watched.id == id) {
             watched.entry.session_here = false;
-            if let Ok(ended) = &ended {
-                let format = Format::from(ended.stream);
+            if let Ok(report) = &ended {
+                let format = Format::from(report.stream);
                 watched.entry.last_stream = Some(format);
                 self.remembered
                     .streamed(&watched.entry.known.address, format);
@@ -441,11 +437,11 @@ impl App {
         }
         self.retell();
         match ended {
-            Ok(ended) => {
-                if let Some(summary) = ended.summary {
+            Ok(report) => {
+                if let Some(summary) = report.summary {
                     tracing::info!("the session with {name} ended\n{summary}");
                 }
-                if let Some(reason) = ended.reason {
+                if let Some(reason) = report.reason {
                     self.say(format!("The session with {name} ended: {reason}."));
                 }
             }

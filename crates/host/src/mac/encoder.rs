@@ -96,59 +96,53 @@ fn specification(low_latency: bool) -> CFRetained<CFDictionary<CFString, CFType>
     }
 }
 
-/// The profiles the hardware encoder for `codec` lists, low-latency first.
+/// The profiles the hardware encoder for `codec` lists. Asked without low-latency rate control:
+/// VideoToolbox answers every low-latency question in a process for the codec of the first one,
+/// so asking for HEVC and then H.264 lists HEVC's profiles twice. [`Encoder::new`] opens without
+/// low latency when it is not offered, so any profile listed here opens either way.
 fn supported_profiles(codec: Codec) -> Vec<String> {
-    for low_latency in [true, false] {
-        let specification = specification(low_latency);
-        let mut properties: *const CFDictionary = ptr::null();
-        // SAFETY: the out-pointer is valid; a successful call returns a +1 dictionary.
-        let status = unsafe {
-            VTCopySupportedPropertyDictionaryForEncoder(
-                1920,
-                1080,
-                codec_type(codec),
-                Some(specification.as_opaque()),
-                ptr::null_mut(),
-                &mut properties,
-            )
-        };
-        let Some(properties) = NonNull::new(properties.cast_mut()) else {
-            debug!(
-                status,
-                low_latency,
-                codec = codec.name(),
-                "no hardware encoder"
-            );
-            continue;
-        };
-        // SAFETY: the copy is ours. It maps property names to dictionaries describing them, and
-        // the profile's lists the names of the profiles as strings.
-        let profiles = unsafe {
-            let properties: CFRetained<CFDictionary> = CFRetained::from_raw(properties);
-            properties
-                .cast_unchecked::<CFString, CFType>()
-                .get(kVTCompressionPropertyKey_ProfileLevel)
-                .and_then(|entry| entry.downcast::<CFDictionary>().ok())
-                .and_then(|entry| {
-                    entry
-                        .cast_unchecked::<CFString, CFType>()
-                        .get(kVTPropertySupportedValueListKey)
-                })
-                .and_then(|list| list.downcast::<CFArray>().ok())
-                .map(|list| {
-                    list.cast_unchecked::<CFString>()
-                        .iter()
-                        .map(|profile| profile.to_string())
-                        .collect()
-                })
-        };
-        return profiles.unwrap_or_default();
+    let specification = specification(false);
+    let mut properties: *const CFDictionary = ptr::null();
+    // SAFETY: the out-pointer is valid; a successful call returns a +1 dictionary.
+    let status = unsafe {
+        VTCopySupportedPropertyDictionaryForEncoder(
+            1920,
+            1080,
+            codec_type(codec),
+            Some(specification.as_opaque()),
+            ptr::null_mut(),
+            &mut properties,
+        )
+    };
+    let Some(properties) = NonNull::new(properties.cast_mut()) else {
+        debug!(status, codec = codec.name(), "no hardware encoder");
+        return Vec::new();
+    };
+    // SAFETY: the copy is ours. It maps property names to dictionaries describing them, and the
+    // profile's lists the names of the profiles as strings.
+    unsafe {
+        let properties: CFRetained<CFDictionary> = CFRetained::from_raw(properties);
+        properties
+            .cast_unchecked::<CFString, CFType>()
+            .get(kVTCompressionPropertyKey_ProfileLevel)
+            .and_then(|entry| entry.downcast::<CFDictionary>().ok())
+            .and_then(|entry| {
+                entry
+                    .cast_unchecked::<CFString, CFType>()
+                    .get(kVTPropertySupportedValueListKey)
+            })
+            .and_then(|list| list.downcast::<CFArray>().ok())
+            .map(|list| {
+                list.cast_unchecked::<CFString>()
+                    .iter()
+                    .map(|profile| profile.to_string())
+                    .collect()
+            })
+            .unwrap_or_default()
     }
-    Vec::new()
 }
 
-/// The formats this Mac's hardware encoders offer. Ask while no compression session is open:
-/// with one open, VideoToolbox can answer with the open session's codec instead.
+/// The formats this Mac's hardware encoders offer.
 pub fn supported_formats() -> Vec<VideoFormat> {
     let hevc = supported_profiles(Codec::Hevc);
     let h264 = supported_profiles(Codec::H264);
@@ -732,9 +726,6 @@ mod tests {
     /// MACSTREAM_ENCODER_OUT to a directory to keep the Annex B stream and the pattern's frames as
     /// raw RGBA, for the decoder test on the PC.
     fn encode_clip(format: VideoFormat, size: (usize, usize)) -> Option<StreamShape> {
-        let _alone = ALONE
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let codec = format.codec();
         let (sink, mut received) = FrameSink::new(FRAMES as usize);
         let (width, height) = (size.0 as u32, size.1 as u32);
@@ -795,21 +786,28 @@ mod tests {
         shape
     }
 
-    /// Keeps encoder sessions from overlapping the question of what the encoders support.
-    static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
+    /// Each codec's question answers for that codec, whatever the process asked or opened before,
+    /// and while a low-latency session of either codec is open.
     #[test]
-    fn the_mac_offers_hevc() {
-        let _alone = ALONE
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let formats = supported_formats();
-        assert!(
-            formats.contains(&VideoFormat::HevcMain),
-            "{formats:?} from {:?}",
-            supported_profiles(Codec::Hevc)
-        );
-        assert!(!formats.contains(&VideoFormat::HevcMain444));
+    fn the_mac_offers_hevc_and_h264() {
+        for open in [VideoFormat::H264, VideoFormat::HevcMain] {
+            let (sink, _received) = FrameSink::new(1);
+            let config = EncoderConfig {
+                format: open,
+                width: SMALL.0 as u32,
+                height: SMALL.1 as u32,
+                fps: 60,
+                bitrate: 2_000_000,
+            };
+            let _encoder = Encoder::new(&config, sink).unwrap();
+            let formats = supported_formats();
+            assert!(
+                formats.contains(&VideoFormat::HevcMain) && formats.contains(&VideoFormat::H264),
+                "{formats:?} with {} open",
+                open.name()
+            );
+            assert!(!formats.contains(&VideoFormat::HevcMain444));
+        }
     }
 
     #[test]
