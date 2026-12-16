@@ -162,8 +162,17 @@ struct Seen {
     /// on both machines: it is the other's item coming back, through a clipboard manager or the
     /// platform's own echo, and is not sent again.
     last: Option<[u8; 32]>,
+    /// Counts each item recorded as `last`.
+    recorded: u64,
     /// The newest item applied from the other side; an older one finishing later is dropped.
     applied: Option<u64>,
+}
+
+impl Seen {
+    fn record(&mut self, hash: [u8; 32]) {
+        self.last = Some(hash);
+        self.recorded += 1;
+    }
 }
 
 impl State {
@@ -431,7 +440,11 @@ fn encode(item: &ClipboardItem) -> Option<Vec<u8>> {
     };
     fits(item).or_else(|| {
         let plain = item.plain();
-        if plain.is_empty() { None } else { fits(&plain) }
+        if plain.is_empty() || plain == *item {
+            None
+        } else {
+            fits(&plain)
+        }
     })
 }
 
@@ -478,6 +491,7 @@ async fn send(
         return;
     }
     let len = bytes.len();
+    let recorded = state.seen().recorded;
     let sending = async {
         if cancelled_now(&mut cancelled) {
             return None;
@@ -507,8 +521,14 @@ async fn send(
     };
     match sending.await {
         Some(None) => {
-            // Only once delivered: a copy cancelled or refused on the way may be sent again.
-            state.seen().last = Some(hash);
+            // Only once delivered: a copy cancelled or refused on the way may be sent again. This
+            // side hears of delivery only some time after the other took the copy; a copy from
+            // there received meanwhile is newer on both machines, so it stays the one recorded.
+            let mut seen = state.seen();
+            if seen.recorded == recorded {
+                seen.record(hash);
+            }
+            drop(seen);
             info!(seq, %kinds, bytes = len, "clipboard sent");
             status.send_modify(|status| status.sent += 1);
         }
@@ -646,7 +666,7 @@ async fn receive_one(
     {
         let mut seen = state.seen();
         seen.applied = Some(seq);
-        seen.last = Some(hash);
+        seen.record(hash);
     }
     let kinds = item.kinds();
     match tokio::task::spawn_blocking(move || local.write(&item)).await {

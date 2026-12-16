@@ -1730,7 +1730,7 @@ async fn a_copy_too_large_to_share_stays_put() {
     let (_fixture, _identity, _known, session, _incoming) = sharing_session(mac.clone(), &pc).await;
     eventually("both clipboards open", || mac.is_open() && pc.is_open()).await;
     pc.copy(&"x".repeat(MAX_CLIPBOARD_BYTES));
-    eventually("the copy counts as too large", || {
+    eventually_within(BULK_WAIT, "the copy counts as too large", || {
         session.sharing.status().too_large == 1
     })
     .await;
