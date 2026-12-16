@@ -58,11 +58,13 @@ pub struct ClipboardItem {
     pub html: Option<String>,
     /// Rich Text Format.
     pub rtf: Option<Vec<u8>>,
+    /// An image, as PNG.
+    pub png: Option<Vec<u8>>,
 }
 
 impl ClipboardItem {
     pub fn is_empty(&self) -> bool {
-        self.text.is_none() && self.html.is_none() && self.rtf.is_none()
+        self.text.is_none() && self.html.is_none() && self.rtf.is_none() && self.png.is_none()
     }
 
     /// The representations present, for logs, which never carry contents.
@@ -71,6 +73,7 @@ impl ClipboardItem {
             self.text.as_ref().map(|_| "text"),
             self.html.as_ref().map(|_| "html"),
             self.rtf.as_ref().map(|_| "rtf"),
+            self.png.as_ref().map(|_| "png"),
         ]
         .into_iter()
         .flatten()
@@ -109,8 +112,9 @@ mod tests {
             text: Some("secret".into()),
             rtf: Some(b"{\\rtf1 secret}".to_vec()),
             html: None,
+            png: Some(vec![1]),
         };
-        assert_eq!(item.kinds(), "text, rtf");
+        assert_eq!(item.kinds(), "text, rtf, png");
         assert_eq!(ClipboardItem::default().kinds(), "nothing");
         assert!(item.plain().rtf.is_none());
     }

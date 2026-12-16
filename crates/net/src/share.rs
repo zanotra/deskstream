@@ -420,6 +420,7 @@ fn encode(item: &ClipboardItem) -> Option<Vec<u8>> {
             item.text.as_ref().map_or(0, String::len),
             item.html.as_ref().map_or(0, String::len),
             item.rtf.as_ref().map_or(0, Vec::len),
+            item.png.as_ref().map_or(0, Vec::len),
         ];
         if contents.iter().sum::<usize>() > MAX_CLIPBOARD_BYTES {
             return None;
@@ -667,12 +668,13 @@ mod tests {
         let text = "a".repeat(1000);
         let rich = ClipboardItem {
             text: Some(text.clone()),
-            rtf: Some(vec![0; MAX_CLIPBOARD_BYTES]),
+            png: Some(vec![0; MAX_CLIPBOARD_BYTES]),
             html: None,
+            rtf: None,
         };
         let sent: ClipboardItem = postcard::from_bytes(&encode(&rich).unwrap()).unwrap();
         assert_eq!(sent.text, Some(text));
-        assert!(sent.rtf.is_none());
+        assert!(sent.png.is_none());
 
         let no_text = ClipboardItem {
             rtf: Some(vec![0; MAX_CLIPBOARD_BYTES]),

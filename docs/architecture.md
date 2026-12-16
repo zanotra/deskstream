@@ -306,10 +306,20 @@ Mac client will reuse the engine and the Mac layer.
 
 - What travels: one `ClipboardItem` per copy, holding each representation the copy had that
   both sides know: plain text (UTF-8, lines ending in `\n`), HTML (a document, as the Mac's
-  `public.html` holds it) and RTF. The paste picks the richest its target takes, as it would
-  locally. Windows' "HTML Format" wraps the document in a header of byte offsets, which
-  `macstream-clipboard` writes and reads; its text gets `\r\n` line ends. Both platforms write
-  the richest representation first, for apps that paste the first one they know.
+  `public.html` holds it), RTF and an image as PNG. The paste picks the richest its target
+  takes, as it would locally. Windows' "HTML Format" wraps the document in a header of byte
+  offsets, which `macstream-clipboard` writes and reads; its text gets `\r\n` line ends. Both
+  platforms write the image first, then the richest text, for apps that paste the first
+  representation they know.
+- Images: Windows offers a copied image as "PNG" or, from screenshots and most apps, as a
+  device-independent bitmap (`CF_DIBV5`, 24- or 32-bit), which `macstream-clipboard` converts to
+  PNG; the Mac offers `public.png` or `public.tiff`, which AppKit converts. A received PNG is
+  decoded and encoded again in Rust before anything else reads it, and a copy whose image does
+  not decode is refused whole, so neither the Mac's image decoders nor Windows apps parse bytes
+  the other machine chose. It lands as PNG and `CF_DIBV5` on Windows, which also offers it as
+  `CF_DIB` and `CF_BITMAP`, and as PNG and TIFF on the Mac. An image over 16384 pixels a side
+  or 64 megapixels is left out like a representation over the limit. Windows converts a bitmap
+  after closing the clipboard, so other apps never wait on it.
 - Limits: an encoded item may take 64 MiB. A larger copy goes as its plain text alone, and when
   that is larger too it stays where it was copied; the session window says so. The platform
   layers leave out any representation over the limit before reading it whole, and report a copy
@@ -348,10 +358,11 @@ Mac client will reuse the engine and the Mac layer.
   keeps the copy private.
   Logs carry what kinds an item had and its size, never its contents; a loopback test checks the
   log of a session for what was copied.
-- Mac: macOS sends no notice when the pasteboard changes, so a thread reads its change count,
-  which reads no contents, every 250 ms, and reads the types before any data. An app copies by
-  clearing the pasteboard, which changes the count, then writing, which does not, so a change
-  that finds the pasteboard empty is looked at again.
+- Mac: a copy in Finder goes without the file icon Finder puts beside it. macOS sends no
+  notice when the pasteboard changes, so a thread reads its change count, which reads no
+  contents, every 250 ms, and reads the types before any data. An app copies by clearing the
+  pasteboard, which changes the count, then writing, which does not, so a change that finds the
+  pasteboard empty is looked at again.
 - Windows: a message-only window on a thread of its own hears each change
   (`AddClipboardFormatListener`) and does the session's reads and writes, since the clipboard
   belongs to the window that empties it. It reads a change once the clipboard has been quiet for

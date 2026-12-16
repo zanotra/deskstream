@@ -7,6 +7,7 @@
 //! reported.
 
 pub mod html;
+pub mod image;
 pub mod text;
 
 #[cfg(target_os = "macos")]

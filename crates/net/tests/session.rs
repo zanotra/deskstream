@@ -86,7 +86,10 @@ impl FakeClipboard {
 
     /// The user copies `text`.
     fn copy(&self, text: &str) {
-        let item = text_item(text);
+        self.copy_item(text_item(text));
+    }
+
+    fn copy_item(&self, item: ClipboardItem) {
         *self.0.content.lock().unwrap() = Some(item.clone());
         if let Some(watcher) = &*self.0.watcher.lock().unwrap() {
             watcher.copied(Copied::Item(item));
@@ -98,6 +101,10 @@ impl FakeClipboard {
         if let Some(watcher) = &*self.0.watcher.lock().unwrap() {
             watcher.copied(Copied::TooLarge);
         }
+    }
+
+    fn written_items(&self) -> Vec<ClipboardItem> {
+        self.0.written.lock().unwrap().clone()
     }
 
     fn written(&self) -> Vec<Option<String>> {
@@ -119,6 +126,7 @@ fn text_item(text: &str) -> ClipboardItem {
         text: Some(text.to_owned()),
         html: Some(format!("<p>{text}</p>")),
         rtf: None,
+        png: None,
     }
 }
 
@@ -1454,6 +1462,25 @@ async fn copies_reach_the_other_machine_both_ways_and_never_come_back() {
         !mac.is_open() && !pc.is_open()
     })
     .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_image_goes_with_the_text_copied_beside_it() {
+    let (mac, pc) = (FakeClipboard::default(), FakeClipboard::default());
+    let (_fixture, _identity, _known, session, _incoming) = sharing_session(mac.clone(), &pc).await;
+    eventually("both clipboards open", || mac.is_open() && pc.is_open()).await;
+    // Large enough to take many packets.
+    let image = ClipboardItem {
+        text: Some("a caption".into()),
+        png: Some((0..8 << 20).map(|byte| byte as u8).collect()),
+        ..ClipboardItem::default()
+    };
+    mac.copy_item(image.clone());
+    eventually("the image reaches the PC", || {
+        pc.written_items() == [image.clone()]
+    })
+    .await;
+    session.close();
 }
 
 #[tokio::test(flavor = "multi_thread")]

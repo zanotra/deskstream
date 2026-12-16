@@ -21,7 +21,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
-use windows::Win32::System::Ole::CF_UNICODETEXT;
+use windows::Win32::System::Ole::{CF_DIBV5, CF_UNICODETEXT};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, HWND_MESSAGE,
     KillTimer, MSG, PostMessageW, PostQuitMessage, RegisterClassExW, SetTimer, WM_APP,
@@ -29,7 +29,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows_core::{PCWSTR, w};
 
+use crate::image::{self, Image};
 use crate::{Reading, html, text};
+
+/// The most a bitmap may take to be read: the largest image converted, with room for its header.
+const MAX_DIB_BYTES: usize = image::MAX_PIXELS as usize * 4 + 4096;
 
 /// Posted when a request waits.
 const WM_REQUEST: u32 = WM_APP + 1;
@@ -140,6 +144,8 @@ impl Drop for Watching {
 struct Formats {
     html: u32,
     rtf: u32,
+    /// What browsers and image apps put beside a bitmap.
+    png: u32,
     /// Marks what macstream wrote, so the watcher does not report it back.
     marker: u32,
     /// Set by password managers and similar apps on copies that clipboard histories and syncing
@@ -158,6 +164,7 @@ impl Formats {
             Self {
                 html: RegisterClipboardFormatW(w!("HTML Format")),
                 rtf: RegisterClipboardFormatW(w!("Rich Text Format")),
+                png: RegisterClipboardFormatW(w!("PNG")),
                 marker: RegisterClipboardFormatW(w!("macstream.remote")),
                 exclude: RegisterClipboardFormatW(w!(
                     "ExcludeClipboardContentFromMonitorProcessing"
@@ -435,18 +442,48 @@ fn read(formats: &Formats, hwnd: HWND) -> Option<Reading> {
     let html = fetch(formats.html, MAX_CLIPBOARD_BYTES)
         .and_then(|bytes| html::from_cf_html(text::until_nul(&bytes)));
     let rtf = fetch(formats.rtf, MAX_CLIPBOARD_BYTES).map(|bytes| text::until_nul(&bytes).to_vec());
+    // Screenshots offer a bitmap alone, which Windows also offers as CF_DIBV5 whatever its form.
+    let png = fetch(formats.png, MAX_CLIPBOARD_BYTES);
+    let dib = png
+        .is_none()
+        .then(|| fetch(CF_DIBV5.0.into(), MAX_DIB_BYTES))
+        .flatten();
+    // Converting a large bitmap takes a moment, which other apps should not wait for.
+    drop(open);
+    let png = match (png, dib) {
+        (Some(png), _) => Some(image::checked_png(png)),
+        (None, dib) => dib.map(|dib| image::png_from_dib(&dib)),
+    }
+    .and_then(|png| image::sent(png, &mut oversized));
     Some(Reading {
-        item: ClipboardItem { text, html, rtf },
+        item: ClipboardItem {
+            text,
+            html,
+            rtf,
+            png,
+        },
         oversized,
     })
 }
 
 fn write(formats: &Formats, hwnd: HWND, item: &ClipboardItem) -> Result<(), String> {
+    let image = item
+        .png
+        .as_deref()
+        .map(Image::received)
+        .transpose()?
+        .map(|(image, png)| (png, image.dibv5()));
     let open = Open::new(hwnd).ok_or("another app keeps the clipboard open")?;
     // SAFETY: the clipboard is open; emptying makes this window its owner.
     unsafe { EmptyClipboard() }
         .map_err(|error| format!("could not empty the clipboard: {error}"))?;
-    // Richest first: an app that takes the first format it knows then keeps the formatting.
+    // Richest first: an app that takes the first format it knows then keeps the formatting. A
+    // copy with an image is about the image. Windows offers the bitmap as CF_DIB and CF_BITMAP
+    // too.
+    if let Some((png, dib)) = &image {
+        open.set(formats.png, png)?;
+        open.set(CF_DIBV5.0.into(), dib)?;
+    }
     if let Some(rtf) = &item.rtf {
         let mut bytes = rtf.clone();
         bytes.push(0);
@@ -493,6 +530,7 @@ mod tests {
             text: Some("Grüße\nzwei".into()),
             html: Some("<html><body><b>Grüße</b></body></html>".into()),
             rtf: Some(b"{\\rtf1\\ansi Gr\\'fc\\'dfe}".to_vec()),
+            png: None,
         };
         local.write(&item).unwrap();
         std::thread::sleep(Duration::from_millis(300));
@@ -630,6 +668,119 @@ mod tests {
         });
         std::thread::sleep(Duration::from_millis(300));
         assert_eq!(rx.borrow_and_update().as_deref(), Some(&Copied::TooLarge));
+
+        copy_as_other_app(None, |formats| {
+            vec![(formats.png, crate::image::tests::too_wide())]
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(rx.has_changed().unwrap(), "the image was not reported");
+        assert_eq!(rx.borrow_and_update().as_deref(), Some(&Copied::TooLarge));
+        drop(local);
+    }
+
+    #[test]
+    #[ignore = "uses the clipboard of the window station it runs in"]
+    fn a_bitmap_goes_as_png_and_an_image_comes_as_a_bitmap_too() {
+        use windows::Win32::System::Ole::CF_DIB;
+        let (changes, mut rx) = ClipboardChanges::new();
+        let local = WindowsClipboard.open(changes).unwrap();
+
+        // A screenshot: a bitmap alone, 2 by 1, red then blue, bottom-up 24-bit.
+        copy_as_other_app(None, |_| {
+            let mut dib = Vec::new();
+            for value in [40u32, 2, 1] {
+                dib.extend(value.to_le_bytes());
+            }
+            dib.extend([1, 0, 24, 0]);
+            dib.extend([0; 24]);
+            dib.extend([0, 0, 255, 255, 0, 0, 0, 0]);
+            vec![(CF_DIB.0.into(), dib)]
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        let reported = reported_item(&rx.borrow_and_update());
+        let image = Image::from_png(&reported.png.unwrap()).unwrap();
+        assert_eq!((image.width(), image.height()), (2, 1));
+        assert_eq!(image.rgba(), [255, 0, 0, 255, 0, 0, 255, 255]);
+
+        // The other machine's image, half transparent, lands as PNG, encoded here, and as a bitmap.
+        let mut png = Vec::new();
+        let mut encoder = png::Encoder::new(&mut png, 1, 2);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().unwrap();
+        writer
+            .write_image_data(&[0, 255, 0, 128, 10, 20, 30, 255])
+            .unwrap();
+        writer.finish().unwrap();
+        let item = ClipboardItem {
+            png: Some(png),
+            ..ClipboardItem::default()
+        };
+        local.write(&item).unwrap();
+        let check_written = || {
+            std::thread::spawn(|| {
+                let hwnd = create().unwrap();
+                let open = Open::new(hwnd).unwrap();
+                let formats = Formats::register();
+                let png = open.data(formats.png, 1 << 20).ok().flatten().unwrap();
+                let dib = open
+                    .data(CF_DIBV5.0.into(), 1 << 20)
+                    .ok()
+                    .flatten()
+                    .unwrap();
+                // Apps that ask for the older form get it too.
+                assert!(available(CF_DIB.0.into()));
+                drop(open);
+                // SAFETY: made on this thread.
+                unsafe { DestroyWindow(hwnd) }.unwrap();
+                (png, dib)
+            })
+            .join()
+            .unwrap()
+        };
+        let (written, dib) = check_written();
+        let pixels = [0, 255, 0, 128, 10, 20, 30, 255];
+        assert_eq!(Image::from_png(&written).unwrap().rgba(), pixels);
+        assert_eq!(Image::from_dib(&dib).unwrap().rgba(), pixels);
+
+        // Bytes that do not decode are refused, and what was there stays.
+        let broken = ClipboardItem {
+            png: Some(b"not an image".to_vec()),
+            text: Some("beside it".to_owned()),
+            ..ClipboardItem::default()
+        };
+        assert!(local.write(&broken).is_err());
+        let (written, _) = check_written();
+        assert_eq!(Image::from_png(&written).unwrap().rgba(), pixels);
+        drop(local);
+    }
+
+    #[test]
+    #[ignore = "uses the clipboard of the window station it runs in"]
+    fn an_image_copied_by_a_windows_app_reads() {
+        let (changes, mut rx) = ClipboardChanges::new();
+        let local = WindowsClipboard.open(changes).unwrap();
+        // .NET puts a GDI bitmap, from which Windows makes the device-independent forms.
+        let script = "Add-Type -AssemblyName System.Windows.Forms, System.Drawing; \
+            $b = New-Object Drawing.Bitmap 3, 2; \
+            [Drawing.Graphics]::FromImage($b).Clear([Drawing.Color]::White); \
+            $b.SetPixel(0, 0, [Drawing.Color]::Red); \
+            $b.SetPixel(2, 1, [Drawing.Color]::Blue); \
+            [Windows.Forms.Clipboard]::SetImage($b)";
+        let status = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Sta", "-Command", script])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        std::thread::sleep(Duration::from_millis(300));
+        let reported = reported_item(&rx.borrow_and_update());
+        let image = Image::from_png(&reported.png.unwrap()).unwrap();
+        assert_eq!((image.width(), image.height()), (3, 2));
+        let (red, white, blue) = ([255, 0, 0, 255], [255; 4], [0, 0, 255, 255]);
+        assert_eq!(
+            image.rgba(),
+            [red, white, white, white, white, blue].concat()
+        );
         drop(local);
     }
 

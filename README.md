@@ -109,8 +109,9 @@ speakers reach its microphone.
 ## Clipboard
 
 Sessions share the clipboard: copy on the Mac and paste on the PC, or the other way round. Plain
-text and rich text (HTML and RTF, from browsers, Word, Pages or TextEdit) go across; images and
-files are still to come. When a session starts, what the PC's clipboard holds goes to the Mac.
+text, rich text (HTML and RTF, from browsers, Word, Pages or TextEdit) and images, such as
+screenshots, go across; files are still to come. Images over 16384 pixels a side or 64
+megapixels stay behind. When a session starts, what the PC's clipboard holds goes to the Mac.
 A copy over 64 MiB goes as its plain text alone, or stays where it was copied. Copies that a
 password manager marks private never leave the machine.
 

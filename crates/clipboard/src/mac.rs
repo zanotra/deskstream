@@ -10,15 +10,20 @@ use macstream_proto::share::{ClipboardItem, MAX_CLIPBOARD_BYTES};
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::ProtocolObject;
 use objc2_app_kit::{
-    NSPasteboard, NSPasteboardItem, NSPasteboardType, NSPasteboardTypeHTML, NSPasteboardTypeRTF,
-    NSPasteboardTypeString, NSPasteboardWriting,
+    NSBitmapImageFileType, NSBitmapImageRep, NSPasteboard, NSPasteboardItem, NSPasteboardType,
+    NSPasteboardTypeFileURL, NSPasteboardTypeHTML, NSPasteboardTypePNG, NSPasteboardTypeRTF,
+    NSPasteboardTypeString, NSPasteboardTypeTIFF, NSPasteboardWriting,
 };
-use objc2_foundation::{NSArray, NSData, NSString};
+use objc2_foundation::{NSArray, NSData, NSDictionary, NSString};
 use tracing::warn;
 
 use crate::Reading;
+use crate::image::{self, Image, LeftOut};
 
 const POLL: Duration = Duration::from_millis(250);
+/// The most a TIFF may take to be read: the largest image converted, uncompressed, with room for
+/// its tags.
+const MAX_TIFF_BYTES: usize = image::MAX_PIXELS as usize * 4 + (1 << 20);
 /// Marks what macstream wrote, so the watcher does not report it back.
 const MARKER: &str = "com.zanotra.macstream.remote";
 /// What password managers and similar apps mark a copy with to keep it out of clipboard
@@ -141,16 +146,19 @@ fn read(board: &NSPasteboard) -> Option<Reading> {
         return None;
     }
     // SAFETY: AppKit's constant strings, valid for the life of the process.
-    let (string, html, rtf) = unsafe {
+    let (string, html, rtf, png, tiff, file_url) = unsafe {
         (
             NSPasteboardTypeString,
             NSPasteboardTypeHTML,
             NSPasteboardTypeRTF,
+            NSPasteboardTypePNG,
+            NSPasteboardTypeTIFF,
+            NSPasteboardTypeFileURL,
         )
     };
     let mut oversized = false;
-    let mut fits = |len: usize| {
-        let fits = len <= MAX_CLIPBOARD_BYTES;
+    let mut fits = |len: usize, limit: usize| {
+        let fits = len <= limit;
         oversized |= !fits;
         fits
     };
@@ -158,38 +166,86 @@ fn read(board: &NSPasteboard) -> Option<Reading> {
         .then(|| board.stringForType(string))
         .flatten()
         .map(|text| text.to_string())
-        .filter(|text| fits(text.len()));
-    let mut data = |kind: &NSPasteboardType| {
+        .filter(|text| fits(text.len(), MAX_CLIPBOARD_BYTES));
+    let mut data = |kind: &NSPasteboardType, limit: usize| {
         has_type(&types, &kind.to_string())
             .then(|| board.dataForType(kind))
             .flatten()
-            .filter(|data| fits(data.length()))
-            .map(|data| data.to_vec())
+            .filter(|data| fits(data.length(), limit))
     };
-    let html = data(html).and_then(|bytes| String::from_utf8(bytes).ok());
-    let rtf = data(rtf);
+    let html =
+        data(html, MAX_CLIPBOARD_BYTES).and_then(|data| String::from_utf8(data.to_vec()).ok());
+    let rtf = data(rtf, MAX_CLIPBOARD_BYTES).map(|data| data.to_vec());
+    // Apps that copy an image offer TIFF, and most PNG beside it. Finder puts a copied file's
+    // icon beside it, which is no image the person copied.
+    let png = (!has_type(&types, &file_url.to_string()))
+        .then(|| {
+            data(png, MAX_CLIPBOARD_BYTES)
+                .map(|data| image::checked_png(data.to_vec()))
+                .or_else(|| {
+                    data(tiff, MAX_TIFF_BYTES)
+                        .map(|data| converted(&data, NSBitmapImageFileType::PNG))
+                })
+        })
+        .flatten()
+        .and_then(|png| image::sent(png, &mut oversized));
     // Another copy made meanwhile could mix its data with these types, a private one's included.
     if board.changeCount() != count {
         return None;
     }
     Some(Reading {
-        item: ClipboardItem { text, html, rtf },
+        item: ClipboardItem {
+            text,
+            html,
+            rtf,
+            png,
+        },
         oversized,
     })
 }
 
+/// An image in another file format.
+fn converted(data: &NSData, to: NSBitmapImageFileType) -> Result<Vec<u8>, LeftOut> {
+    let bitmap = NSBitmapImageRep::imageRepWithData(data).ok_or(LeftOut::Unreadable)?;
+    let size = |side: isize| u32::try_from(side).map_err(|_| LeftOut::Unreadable);
+    if !image::fits(size(bitmap.pixelsWide())?, size(bitmap.pixelsHigh())?) {
+        return Err(LeftOut::TooLarge);
+    }
+    // SAFETY: an empty dictionary holds no object of the wrong type.
+    let bytes = unsafe { bitmap.representationUsingType_properties(to, &NSDictionary::new()) }
+        .ok_or(LeftOut::Unreadable)?;
+    Ok(bytes.to_vec())
+}
+
 fn write(board: &NSPasteboard, item: &ClipboardItem) -> Result<(), String> {
+    let image = item
+        .png
+        .as_deref()
+        .map(|png| {
+            let png = NSData::with_bytes(&Image::received(png)?.1);
+            let tiff = converted(&png, NSBitmapImageFileType::TIFF)
+                .map_err(|_| "the copied image did not convert to TIFF")?;
+            Ok::<_, &str>((png, NSData::with_bytes(&tiff)))
+        })
+        .transpose()?;
     // SAFETY: AppKit's constant strings, valid for the life of the process.
-    let (string, html, rtf) = unsafe {
+    let (string, html, rtf, png, tiff) = unsafe {
         (
             NSPasteboardTypeString,
             NSPasteboardTypeHTML,
             NSPasteboardTypeRTF,
+            NSPasteboardTypePNG,
+            NSPasteboardTypeTIFF,
         )
     };
     let entry = NSPasteboardItem::new();
     let mut set = true;
-    // Richest first, as apps that copy order their types.
+    // Richest first, as apps that copy order their types; a copy with an image is about the
+    // image. TIFF too, for apps that read nothing else.
+    if let Some((png_data, tiff_data)) = &image {
+        set &= entry.setData_forType(png_data, png);
+        set &= entry.setData_forType(tiff_data, tiff);
+    }
     if let Some(bytes) = &item.rtf {
         set &= entry.setData_forType(&NSData::with_bytes(bytes), rtf);
     }
@@ -254,6 +310,7 @@ mod tests {
             text: Some("Grüße\nzwei".into()),
             html: Some("<html><body><b>Grüße</b></body></html>".into()),
             rtf: Some(b"{\\rtf1\\ansi Gr\\'fc\\'dfe}".to_vec()),
+            png: None,
         }
     }
 
@@ -329,6 +386,90 @@ mod tests {
         scratch.copy(&[("public.rtf", &vec![b'a'; MAX_CLIPBOARD_BYTES + 1])]);
         std::thread::sleep(POLL * 3);
         assert_eq!(rx.borrow_and_update().as_deref(), Some(&Copied::TooLarge));
+
+        scratch.copy(&[("public.png", &crate::image::tests::too_wide())]);
+        std::thread::sleep(POLL * 3);
+        assert!(rx.has_changed().unwrap(), "the image was not reported");
+        assert_eq!(rx.borrow_and_update().as_deref(), Some(&Copied::TooLarge));
+        drop(local);
+    }
+
+    /// A 2 by 1 PNG: red, then fully transparent.
+    fn png() -> Vec<u8> {
+        let mut png = Vec::new();
+        let mut encoder = png::Encoder::new(&mut png, 2, 1);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().unwrap();
+        writer
+            .write_image_data(&[255, 0, 0, 255, 0, 0, 0, 0])
+            .unwrap();
+        writer.finish().unwrap();
+        png
+    }
+
+    #[test]
+    fn a_file_copied_in_finder_goes_without_its_icon() {
+        let scratch = Scratch::new();
+        let (changes, _rx) = ClipboardChanges::new();
+        let local = Pasteboard::named(scratch.0.clone()).open(changes).unwrap();
+        let icon = converted(&NSData::with_bytes(&png()), NSBitmapImageFileType::TIFF).unwrap();
+        scratch.copy(&[
+            ("public.file-url", b"file:///tmp/notes.txt".as_slice()),
+            ("public.utf8-plain-text", b"notes.txt".as_slice()),
+            ("public.tiff", &icon),
+        ]);
+        let Some(Copied::Item(read)) = local.read() else {
+            panic!("the copy did not read");
+        };
+        assert_eq!(read.text.as_deref(), Some("notes.txt"));
+        assert_eq!(read.png, None);
+        drop(local);
+    }
+
+    #[test]
+    fn images_go_as_png_and_land_as_png_and_tiff() {
+        let scratch = Scratch::new();
+        let (changes, _rx) = ClipboardChanges::new();
+        let local = Pasteboard::named(scratch.0.clone()).open(changes).unwrap();
+        let pixels = Image::from_png(&png()).unwrap();
+
+        // An app that offers TIFF alone.
+        let tiff = converted(&NSData::with_bytes(&png()), NSBitmapImageFileType::TIFF).unwrap();
+        scratch.copy(&[("public.tiff", &tiff)]);
+        let Some(Copied::Item(read)) = local.read() else {
+            panic!("the TIFF did not read");
+        };
+        assert_eq!(Image::from_png(&read.png.unwrap()).unwrap(), pixels);
+
+        local
+            .write(&ClipboardItem {
+                png: Some(png()),
+                ..ClipboardItem::default()
+            })
+            .unwrap();
+        let board = scratch.board();
+        let written = board
+            .dataForType(&NSString::from_str("public.png"))
+            .unwrap();
+        assert_eq!(Image::from_png(&written.to_vec()).unwrap(), pixels);
+        let tiff = board
+            .dataForType(&NSString::from_str("public.tiff"))
+            .unwrap();
+        let back = converted(&tiff, NSBitmapImageFileType::PNG).unwrap();
+        assert_eq!(Image::from_png(&back).unwrap(), pixels);
+
+        // Bytes that do not decode are refused, and what was there stays.
+        let broken = ClipboardItem {
+            png: Some(b"not an image".to_vec()),
+            text: Some("beside it".to_owned()),
+            ..ClipboardItem::default()
+        };
+        assert!(local.write(&broken).is_err());
+        let kept = board
+            .dataForType(&NSString::from_str("public.png"))
+            .unwrap();
+        assert_eq!(Image::from_png(&kept.to_vec()).unwrap(), pixels);
         drop(local);
     }
 
