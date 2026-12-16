@@ -10,12 +10,15 @@ changing the protocol, pairing, or how frames and input flow.
 - Linux, any change: `cargo fmt --all --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings`
   and `cargo test --locked --workspace`. Protocol behaviour is tested in `crates/net/tests/session.rs`
   on loopback; add a case there when a session or pairing rule changes.
-- The Mac host and the Windows apps: `tools/cross.sh macos …` and `tools/cross.sh windows …`
+- The Mac apps and the Windows apps: `tools/cross.sh macos …` and `tools/cross.sh windows …`
   lint and build them from Linux with the pinned toolchain (`tools/toolchain.env`). CI runs the same
   commands; [`.github/ci-local.toml`](.github/ci-local.toml) lists each check's local command.
-- Capture, encoding, decoding and input need the real machines. The host builds natively on the Mac
-  (`tools/install-host.sh`); the client and the Windows host cross-build here and run on the PC.
-  Use a task-specific temp directory on each machine and delete it when done.
+- Capture, encoding, decoding and input need the real machines. The Mac apps build natively on the
+  Mac (`tools/install-host.sh`, `tools/install-client.sh`, or `cargo` for headless checks); the
+  Windows apps cross-build here and run on the PC. Use a task-specific temp directory on each
+  machine and delete it when done. The install scripts stop a host running from the copy they
+  replace and use the login keychain search list while signing, so point them only at a temp
+  directory, never at a running install, and only with the owner's go-ahead.
 - Never launch the client's window on someone's desktop without asking: it captures the keyboard.
 
 ## CI

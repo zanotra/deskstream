@@ -56,6 +56,8 @@ enum Command {
         /// differs. Defaults to the stream's.
         #[arg(long, value_parser = parse_size)]
         source: Option<(u32, u32)>,
+        #[arg(long, value_enum, default_value_t = macstream_host::win::Pattern::Desktop)]
+        pattern: macstream_host::win::Pattern,
     },
 }
 
@@ -105,9 +107,11 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             height,
             frames,
             source,
+            pattern,
         }) => {
             return macstream_host::win::encode_test(
                 format,
+                pattern,
                 source.unwrap_or((width, height)),
                 (width, height),
                 frames,
@@ -235,6 +239,7 @@ fn start(
     paths: &Paths,
     port: u16,
     name: String,
+    os: macstream_proto::control::Os,
     machine: Option<macstream_proto::control::Machine>,
     platform: std::sync::Arc<dyn macstream_net::host::HostPlatform>,
 ) -> anyhow::Result<(
@@ -261,6 +266,7 @@ fn start(
         .context("cannot start the network runtime")?;
     let host = Host::new(
         name.clone(),
+        os,
         machine,
         clients,
         platform,
@@ -292,6 +298,7 @@ mod host {
 
     use anyhow::Context;
     use macstream_host::mac::{self, MacPlatform, permissions};
+    use macstream_proto::control::Os;
     use objc2::MainThreadMarker;
 
     use super::{Paths, init_logging, start};
@@ -318,7 +325,7 @@ mod host {
         init_logging(&paths.log)?;
         let name = name.unwrap_or_else(mac::computer_name);
         let platform = Arc::new(MacPlatform::new(bitrate_mbps.map(|mbps| mbps * 1_000_000)));
-        let (runtime, host, serve) = start(paths, port, name, mac::machine(), platform)?;
+        let (runtime, host, serve) = start(paths, port, name, Os::MacOs, mac::machine(), platform)?;
         runtime.spawn(serve);
 
         // Ask once at launch so the system prompts appear while someone is at the Mac.
@@ -339,6 +346,7 @@ mod host {
     use anyhow::Context;
     use macstream_host::control;
     use macstream_host::win::{self, WinPlatform};
+    use macstream_proto::control::Os;
 
     use super::{Paths, init_logging, start};
 
@@ -364,8 +372,8 @@ mod host {
         init_logging(&paths.log)?;
         let name = name.unwrap_or_else(win::computer_name);
         let platform = Arc::new(WinPlatform::new(bitrate_mbps.map(|mbps| mbps * 1_000_000)));
-        // A PC names no machine kind yet: the launcher's pictures are of Macs.
-        let (runtime, host, serve) = start(paths, port, name, None, platform)?;
+        let (runtime, host, serve) =
+            start(paths, port, name, Os::Windows, win::machine(), platform)?;
         win::publish_displays(host);
         runtime.block_on(serve);
         Ok(())

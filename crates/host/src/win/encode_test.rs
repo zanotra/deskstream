@@ -4,12 +4,22 @@
 use super::scale::Scaler;
 use super::{display, encoder};
 
-/// Encodes `frames` pictures of a moving test pattern made at `source` size into a stream of
+/// The moving picture to encode.
+#[derive(Clone, Copy, clap::ValueEnum)]
+pub enum Pattern {
+    /// Like a desktop: colour bars, a gradient, text-like detail and one moving block.
+    Desktop,
+    /// Bars scrolling across a dark background, as the live bench's frame window shows them.
+    Bars,
+}
+
+/// Encodes `frames` pictures of a moving `pattern` made at `source` size into a stream of
 /// `size` in `format`, as a session would but from memory instead of the display, and writes the
 /// stream to `out` and the pictures, as RGBA, to `reference`. Prints what it made and how long
 /// NVENC took.
 pub fn encode_test(
     format: macstream_proto::control::VideoFormat,
+    pattern: Pattern,
     source_size: (u32, u32),
     size: (u32, u32),
     frames: u32,
@@ -89,7 +99,10 @@ pub fn encode_test(
         written.push(packet.data);
     };
     for index in 0..frames {
-        test_pattern(&mut bgra, source_size, index);
+        match pattern {
+            Pattern::Desktop => test_pattern(&mut bgra, source_size, index),
+            Pattern::Bars => bars(&mut bgra, source_size, index),
+        }
         if let Some(pictures) = &mut pictures {
             let rgba: Vec<u8> = bgra
                 .as_chunks::<4>()
@@ -142,6 +155,30 @@ pub fn encode_test(
         "NVENC held back or dropped frames"
     );
     Ok(())
+}
+
+/// Bars 160 pixels wide every 320 on a dark background, as the live bench's frame window draws
+/// them: 240 pixels a second at each tick of its 64 Hz timer, so 3 or 4 whole pixels a picture.
+fn bars(bgra: &mut [u8], size: (u32, u32), index: u32) {
+    const BACKGROUND: [u8; 3] = [40, 40, 48];
+    const BARS: [[u8; 3]; 4] = [
+        [70, 110, 160],
+        [80, 140, 100],
+        [150, 120, 70],
+        [120, 90, 140],
+    ];
+    let width = size.0 as usize;
+    let offset = (index as usize * 15 + 2) / 4 % 1280;
+    for (x, column) in (0..width).map(|x| (x, (x + 1280 - offset) % 1280)) {
+        let [r, g, b] = if column % 320 < 160 {
+            BARS[column / 320]
+        } else {
+            BACKGROUND
+        };
+        for row in bgra.chunks_exact_mut(width * 4) {
+            row[x * 4..x * 4 + 4].copy_from_slice(&[b, g, r, 255]);
+        }
+    }
 }
 
 /// A picture like a desktop's: flat colour bars, a smooth gradient, dark text-like detail on

@@ -30,7 +30,7 @@ use macstream_net::{
 };
 use macstream_proto::audio::HostAudio;
 use macstream_proto::control::{
-    Codec, Display, DisplayBounds, DisplayId, Machine, StreamInfo, VideoFormat,
+    Codec, Display, DisplayBounds, DisplayId, Machine, Os, StreamInfo, VideoFormat,
 };
 use macstream_proto::input::InputEvent;
 
@@ -372,6 +372,7 @@ async fn main() -> Result<()> {
     });
     let host = Host::new(
         "Fake Mac".into(),
+        Os::MacOs,
         Some(Machine::Compact),
         clients,
         platform,

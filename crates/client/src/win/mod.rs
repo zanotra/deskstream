@@ -18,7 +18,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use macstream_net::client::SessionOptions;
 use macstream_net::store::KnownHost;
 use macstream_proto::audio::ClientAudio;
 use macstream_proto::control::{Codec, VideoFormat};
@@ -32,24 +31,41 @@ use windows::Win32::Graphics::Dxgi::Common::{
 };
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
 
+use crate::annexb::AccessUnit;
 use crate::data::Data;
+use crate::decode_test::TestDecoder;
 use crate::decoding::Decoding;
-use crate::fidelity::{Fidelity, mean_rgb};
 use crate::geometry::letterbox;
-use crate::stats::Startup;
+use crate::render::{Audio, Feed};
+use crate::session::{self, Gpu};
+use crate::stats::{MicrophoneState, SoundState, Startup};
 use crate::{Ended, View};
 
-/// What the GPU on `gpu` decodes and shows, and each format's frame limit at `screen`.
-fn measure(device: &d3d::Device, gpu: String, screen: (u32, u32)) -> Result<Decoding> {
-    let formats = decoder::decodable_formats(&device.device)?
-        .into_iter()
-        .map(|format| (format, frame_limit(device, format, screen)))
-        .collect();
-    Ok(Decoding {
-        gpu,
-        screen,
-        formats,
-    })
+/// The GPU through Direct3D 11.
+struct D3d;
+
+impl Gpu for D3d {
+    type Device = d3d::Device;
+
+    fn identity() -> Result<String> {
+        d3d::adapter_identity()
+    }
+
+    fn device() -> Result<d3d::Device> {
+        d3d::Device::new()
+    }
+
+    fn measure(device: &d3d::Device, gpu: String, screen: (u32, u32)) -> Result<Decoding> {
+        let formats = decoder::decodable_formats(&device.device)?
+            .into_iter()
+            .map(|format| (format, frame_limit(device, format, screen)))
+            .collect();
+        Ok(Decoding {
+            gpu,
+            screen,
+            formats,
+        })
+    }
 }
 
 /// The most bytes one frame of `format` at `screen` may take, or None when the GPU will not
@@ -65,155 +81,83 @@ fn frame_limit(device: &d3d::Device, format: VideoFormat, screen: (u32, u32)) ->
         .ok()
 }
 
+/// The session's sound and microphone, for the render thread.
+struct WinAudio {
+    sound: Option<sound::Sound>,
+    microphone: Option<microphone::Microphone>,
+}
+
+impl Audio for WinAudio {
+    fn sound(&self) -> SoundState {
+        self.sound
+            .as_ref()
+            .map_or(SoundState::Off, sound::Sound::state)
+    }
+
+    fn microphone(&self) -> MicrophoneState {
+        self.microphone
+            .as_ref()
+            .map_or(MicrophoneState::Off, microphone::Microphone::state)
+    }
+
+    fn sync_to(&self, total_us: u64) {
+        if let Some(sound) = &self.sound {
+            sound.sync_to(total_us);
+        }
+    }
+}
+
 pub fn connect(
     data: &Data,
     host: KnownHost,
     runtime: tokio::runtime::Runtime,
     view: View,
 ) -> Result<Ended> {
-    let mut startup = Startup::new(Instant::now());
+    let startup = Startup::new(Instant::now());
     window::enable_dpi_awareness();
     let screen = monitor::primary()?;
-    let identity = data.identity()?;
     let settings = data.audio()?;
     let verdicts = wasapi::Verdicts::load(data);
     if settings.sound {
         // Alongside the handshake and the GPU's setup.
         sound::prepare(&verdicts);
     }
-    let size = (screen.width, screen.height);
-    // The hello says what the GPU decodes, which takes making the GPU device to find out, and
-    // that outlasts the handshake. What was measured last time on this GPU, driver and screen
-    // goes in the hello instead, and the device thread measures again for the next session.
-    // The device itself is needed only once the host has started its capture; frames that
-    // arrive before the renderer is ready wait in the session's startup queue.
-    let cached = data.decoding().unwrap_or_else(|error| {
-        tracing::warn!("{error:#}");
-        Decoding::default()
-    });
-    let (last, kept) = (cached.clone(), data.clone());
-    let (gpu_tx, gpu_rx) = tokio::sync::oneshot::channel();
-    let (measured_tx, measured_rx) = tokio::sync::oneshot::channel();
-    let device = std::thread::Builder::new()
-        .name("macstream-device".into())
-        .spawn(move || {
-            let gpu = d3d::adapter_identity().unwrap_or_else(|error| {
-                tracing::warn!("could not identify the GPU: {error:#}");
-                String::new()
-            });
-            // Fails only once connecting already failed.
-            let _ = gpu_tx.send(gpu.clone());
-            let device = d3d::Device::new();
-            let made = Instant::now();
-            let measured = match &device {
-                Ok(device) => measure(device, gpu, size),
-                Err(error) => Err(anyhow::anyhow!("{error:#}")),
+    let opened = session::open::<D3d>(
+        data,
+        &host,
+        &runtime,
+        &view,
+        screen,
+        startup,
+        || {
+            // Finding the devices takes milliseconds, which making the GPU device outlasts.
+            let offered = ClientAudio {
+                sound: settings.sound && sound::has_output(),
+                microphone: settings.microphone && microphone::has_input(),
             };
-            // Kept whatever becomes of this session, so a retry never repeats a stale hello.
-            if let Ok(measured) = &measured
-                && *measured != last
-                && !measured.gpu.is_empty()
-                && let Err(error) = kept.set_decoding(measured)
-            {
-                tracing::warn!("could not keep what the GPU decodes: {error:#}");
+            if settings.sound && !offered.sound {
+                eprintln!("Windows has no sound output device, so this session has no sound.");
             }
-            // Nobody waits for it when the hello used last time's.
-            let _ = measured_tx.send(
-                measured
-                    .as_ref()
-                    .map(|measured| (measured.clone(), Instant::now()))
-                    .map_err(|error| anyhow::anyhow!("{error:#}")),
-            );
-            (device, made, measured)
-        })
-        .context("could not start making the GPU device")?;
-    eprintln!("Connecting to {} at {}...", host.name, host.address);
-    let connected = runtime.block_on(async {
-        let connected = macstream_net::client::connect(&identity, &host)
-            .await
-            .with_context(|| format!("could not connect to {}", host.name))?;
-        startup.handshake_ms = startup.at(Instant::now());
-        // Finding the devices takes milliseconds, which making the GPU device outlasts.
-        let offered = ClientAudio {
-            sound: settings.sound && sound::has_output(),
-            microphone: settings.microphone && microphone::has_input(),
-        };
-        if settings.sound && !offered.sound {
-            eprintln!("Windows has no sound output device, so this session has no sound.");
-        }
-        if settings.microphone && !offered.microphone {
-            eprintln!("Windows has no microphone, so this session sends none.");
-        }
-        let gpu = gpu_rx.await.context("making the GPU device crashed")?;
-        let cached = cached
-            .fits(&gpu, size)
-            .then(|| cached.offer(view.format).ok())
-            .flatten();
-        let (formats, limit) = match cached {
-            Some(offer) => {
-                startup.codecs_ms = startup.at(Instant::now());
-                offer
+            if settings.microphone && !offered.microphone {
+                eprintln!("Windows has no microphone, so this session sends none.");
             }
-            None => {
-                let (measured, listed) = measured_rx
-                    .await
-                    .context("making the GPU device crashed")??;
-                startup.codecs_ms = startup.at(listed);
-                measured.offer(view.format)?
-            }
-        };
-        let options = SessionOptions {
-            formats,
-            max_frame_bytes: view.max_frame_bytes.or(limit),
-            max_width: screen.width,
-            max_height: screen.height,
-            max_fps: screen.refresh,
-            audio: offered,
-            sharing: host.sharing(),
-            clipboard: macstream_clipboard::system(),
-            display: view.display,
-        };
-        let (session, incoming) = connected
-            .start(options)
-            .await
-            .with_context(|| format!("could not start a session with {}", host.name))?;
-        anyhow::Ok((session, incoming, offered))
-    });
-    let accepted = Instant::now();
-    // Joined even when connecting failed, so the measurement is saved before the process exits
-    // and a retry after a refusal offers what the GPU decodes now.
-    let joined = device.join();
-    let (session, incoming, offered) = connected?;
-    startup.accepted_ms = startup.at(accepted);
-    let (device, made, measured) =
-        joined.map_err(|_| anyhow::anyhow!("making the GPU device crashed"))?;
-    let device = device?;
-    startup.device_ms = startup.at(made);
-    let measured = measured.context("could not find out what the GPU decodes")?;
+            offered
+        },
+        macstream_clipboard::system(),
+    )?;
+    let session::Opened {
+        session,
+        incoming,
+        device,
+        offered,
+        startup,
+    } = opened;
     // The window thread is single-threaded COM, which clipboard and drag and drop will need.
     // SAFETY: plain initialization call; S_FALSE (already initialized) counts as success.
-    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }
-        .ok()
-        .context("could not initialize COM")?;
-    let stream = *session.stream.borrow();
-    if !measured.decodes(stream.format) {
+    if let Err(error) = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.ok() {
         session.close();
-        anyhow::bail!(
-            "this PC no longer decodes {}, which it offered from what it measured last time; \
-             connect again",
-            stream.format.name()
-        );
+        return Err(error).context("could not initialize COM");
     }
-    let shown = crate::displays::label(&session.displays.borrow(), stream.display)
-        .map_or_else(String::new, |display| format!(" of {display}"));
-    eprintln!(
-        "Connected to {}: {} {}x{} at {} fps{shown}.",
-        session.host_name,
-        stream.format.name(),
-        stream.width,
-        stream.height,
-        stream.fps
-    );
     if offered.sound && !session.audio.sound {
         eprintln!("{} sends no sound.", session.host_name);
     }
@@ -241,7 +185,11 @@ pub fn connect(
         .clone()
         .map(|sender| microphone::MicrophoneCapture::start(sender, verdicts))
         .transpose()?;
-    let feed = render::Feed {
+    let sound = speaker.as_ref().map(|speaker| speaker.sound().clone());
+    let mic = microphone
+        .as_ref()
+        .map(|capture| capture.microphone().clone());
+    let feed = Feed {
         frames: incoming.frames,
         input: session.input.clone(),
         clock: Arc::clone(&session.clock),
@@ -249,13 +197,13 @@ pub fn connect(
         stream: session.stream.clone(),
         displays: session.displays.clone(),
         startup,
-        sound: speaker.as_ref().map(|speaker| speaker.sound().clone()),
-        microphone: microphone
-            .as_ref()
-            .map(|capture| capture.microphone().clone()),
-        sharing: session.sharing.watch(),
+        audio: Box::new(WinAudio {
+            sound: sound.clone(),
+            microphone: mic.clone(),
+        }),
+        sharing: Some(session.sharing.watch()),
     };
-    let outcome = window::run(&runtime, &session, device, feed, view);
+    let outcome = window::run(&runtime, &session, device, feed, view, sound, mic);
     drop(microphone);
     drop(speaker);
     session.close();
@@ -269,124 +217,83 @@ pub fn decode_test(file: &Path, codec: Codec, reference: Option<&Path>) -> Resul
     let device = d3d::Device::new()?;
     let decodable = decoder::decodable_formats(&device.device)?;
     println!("this PC decodes {}", VideoFormat::names(&decodable));
-    let bytes =
-        std::fs::read(file).with_context(|| format!("could not read {}", file.display()))?;
-    let units = crate::annexb::access_units(&bytes, codec);
-    anyhow::ensure!(
-        !units.is_empty(),
-        "{} holds no {} pictures",
-        file.display(),
-        codec.name()
-    );
-    let reference = reference
-        .map(|path| {
-            std::fs::read(path).with_context(|| format!("could not read {}", path.display()))
-        })
-        .transpose()?;
+    let mut test = WinTest {
+        decoder: decoder::Decoder::new(&device.device, codec)?,
+        converter: convert::Converter::new(&device.device, &device.context)?,
+        device,
+        target: None,
+        decodable,
+        codec,
+    };
+    crate::decode_test::run(&mut test, file, codec, reference)
+}
 
-    let mut decoder = decoder::Decoder::new(&device.device, codec)?;
-    let mut converter = convert::Converter::new(&device.device, &device.context)?;
-    let mut target = None;
-    let mut fidelity = Fidelity::default();
-    let mut decoded = 0usize;
-    let mut immediate = 0usize;
-    let mut slowest = Duration::ZERO;
-    let mut decoding = Duration::ZERO;
-    let mut last_rgba = Vec::new();
-    let mut last_format = None;
-    // Each texture format in the order they came: a stream can switch at a keyframe.
-    let mut textures: Vec<String> = Vec::new();
-    for unit in &units {
+struct WinTest {
+    device: d3d::Device,
+    decoder: decoder::Decoder,
+    converter: convert::Converter,
+    target: Option<(ID3D11Texture2D, (u32, u32))>,
+    decodable: Vec<VideoFormat>,
+    codec: Codec,
+}
+
+impl TestDecoder for WinTest {
+    type Picture = decoder::Picture;
+
+    fn decode(&mut self, unit: &AccessUnit) -> Result<Vec<decoder::Picture>> {
         let mut pictures = Vec::new();
-        let call = Instant::now();
-        decoder.decode(unit.data, unit.keyframe, &mut |picture| {
-            pictures.push(picture)
-        })?;
-        let took = call.elapsed();
-        decoding += took;
-        slowest = slowest.max(took);
-        if !pictures.is_empty() {
-            immediate += 1;
-        }
-        // Converted and read back outside the timing, which is the decoder's alone.
-        for picture in pictures {
-            let visible = picture.format.visible;
-            let size = (
-                (visible.right - visible.left) as u32,
-                (visible.bottom - visible.top) as u32,
-            );
-            let target = match &target {
-                Some((texture, at)) if *at == size => texture,
-                _ => &target.insert((render_target(&device, size)?, size)).0,
-            };
-            let rgba = to_rgba(&device, &mut converter, &picture, target, size)?;
-            if let Some(reference) = &reference {
-                let length = rgba.len();
-                anyhow::ensure!(
-                    reference.len() % length == 0,
-                    "the reference is not whole {}x{} RGBA pictures",
-                    size.0,
-                    size.1
-                );
-                if let Some(source) = reference.get(decoded * length..(decoded + 1) * length) {
-                    fidelity.add(source, &rgba);
-                }
-            }
-            let texture = texture_format(&picture.texture);
-            if textures.last() != Some(&texture) {
-                textures.push(texture);
-            }
-            last_format = Some((picture.format, size));
-            last_rgba = rgba;
-            decoded += 1;
-        }
+        self.decoder
+            .decode(unit.data, unit.keyframe, &mut |picture| {
+                pictures.push(picture)
+            })?;
+        Ok(pictures)
     }
-    let (format, size) = last_format.context("the decoder produced no pictures")?;
-    println!(
-        "decoded {decoded} pictures from {} access units in {:.1} ms",
-        units.len(),
-        decoding.as_secs_f64() * 1e3
-    );
-    println!(
-        "{immediate} of {} access units gave a picture straight away",
-        units.len()
-    );
-    println!(
-        "mean {:.2} ms, slowest {:.2} ms per access unit",
-        decoding.as_secs_f64() * 1e3 / units.len() as f64,
-        slowest.as_secs_f64() * 1e3
-    );
-    println!(
-        "pictures {}x{} in {} textures, {} range, {}",
-        size.0,
-        size.1,
-        textures.join(", then "),
-        if format.full_range { "full" } else { "video" },
-        if format.bt601 { "BT.601" } else { "BT.709" }
-    );
-    let largest = units.iter().map(|unit| unit.data.len()).max().unwrap_or(0);
-    let limit = decodable
-        .into_iter()
-        .filter(|format| format.codec() == codec)
-        .filter_map(|format| frame_limit(&device, format, size))
-        .min();
-    match limit {
-        Some(limit) => println!(
-            "largest access unit {largest} bytes; at {}x{} the decoder takes up to {limit}",
-            size.0, size.1
-        ),
-        None => println!("largest access unit {largest} bytes"),
-    }
-    let [r, g, b] = mean_rgb(&last_rgba);
-    println!("last picture in RGB: mean R {r:.2} G {g:.2} B {b:.2}");
-    if reference.is_some() {
-        anyhow::ensure!(
-            fidelity.pictures() > 0,
-            "the reference holds no picture of this size"
+
+    fn to_rgba(&mut self, picture: &decoder::Picture) -> Result<((u32, u32), Vec<u8>)> {
+        let visible = picture.format.visible;
+        let size = (
+            (visible.right - visible.left) as u32,
+            (visible.bottom - visible.top) as u32,
         );
-        println!("against the reference: {fidelity}");
+        let target = match &self.target {
+            Some((texture, at)) if *at == size => texture.clone(),
+            _ => {
+                let texture = render_target(&self.device, size)?;
+                self.target = Some((texture.clone(), size));
+                texture
+            }
+        };
+        let rgba = to_rgba(&self.device, &mut self.converter, picture, &target, size)?;
+        Ok((size, rgba))
     }
-    Ok(())
+
+    fn storage(&self, picture: &decoder::Picture) -> String {
+        format!("{} textures", texture_format(&picture.texture))
+    }
+
+    fn colour(&self, picture: &decoder::Picture) -> String {
+        format!(
+            "{} range, {}",
+            if picture.format.full_range {
+                "full"
+            } else {
+                "video"
+            },
+            if picture.format.bt601 {
+                "BT.601"
+            } else {
+                "BT.709"
+            }
+        )
+    }
+
+    fn frame_limit(&self, size: (u32, u32)) -> Option<u32> {
+        self.decodable
+            .iter()
+            .filter(|format| format.codec() == self.codec)
+            .filter_map(|&format| frame_limit(&self.device, format, size))
+            .min()
+    }
 }
 
 /// The name of a decoder texture's format, for reports.

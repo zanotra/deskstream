@@ -1,5 +1,5 @@
-//! Where each frame's time goes, from capture on the Mac to the picture on the PC's screen, and
-//! how the Mac's sound plays, for the stats overlay and the summary a session ends with.
+//! Where each frame's time goes, from capture on the host to the picture on the client's screen, and
+//! how the host's sound plays, for the stats overlay and the summary a session ends with.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -12,28 +12,29 @@ use serde::Serialize;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stage {
-    /// From the time macOS stamps the frame with, when the Mac's own screen shows it, to the
-    /// encoder handing it over. A frame encoded before the Mac's screen shows it counts 0 here,
-    /// though the total still starts at the Mac's screen.
+    /// From the time macOS stamps the frame with, when the host's own screen shows it, to the
+    /// encoder handing it over. A frame encoded before the host's screen shows it counts 0 here,
+    /// though the total still starts at the host's screen.
     Encode,
-    /// Waiting on the Mac for the network to take the frame.
+    /// Waiting on the host for the network to take the frame.
     Queue,
-    /// From the Mac sending to the first byte arriving: the one-way trip.
+    /// From the host sending to the first byte arriving: the one-way trip.
     Network,
     /// From the first byte to the last: how long the frame's size takes at the link's speed.
     Transfer,
-    /// Waiting on the PC for the decoder.
+    /// Waiting on the client for the decoder.
     Wait,
     /// Handing the frame to the GPU decoder until it returns the picture.
     Decode,
     /// Converting the picture onto the screen's buffer and presenting it. GPU decode work that
     /// was still running when the decoder returned finishes here.
     Present,
-    /// From the Mac's screen showing the frame to the PC presenting it.
+    /// From the host's screen showing the frame to the client presenting it.
     Total,
-    /// From presenting to the PC's display starting to show the picture, as DXGI reports it.
+    /// From presenting to the client's display starting to show the picture, as the system
+    /// reports it or, where it reports nothing, as estimated from the display's refreshes.
     Display,
-    /// From the Mac's screen showing the frame to the PC's screen showing it.
+    /// From the host's screen showing the frame to the client's screen showing it.
     Glass,
 }
 
@@ -65,6 +66,34 @@ impl Stage {
             Self::Glass => "glass to glass",
         }
     }
+
+    /// Whether the stage ends on the client's screen, which is known only after presenting.
+    fn on_screen(self) -> bool {
+        matches!(self, Self::Display | Self::Glass)
+    }
+}
+
+/// Where a frame's time on the client's screen came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScreenTime {
+    /// The system said when the display began showing it.
+    Reported,
+    /// Worked out from the display's refreshes, for a display that says nothing. It can be off
+    /// by a refresh.
+    Estimated,
+}
+
+/// Marks an estimated stage's name in the overlay and the summary.
+const ESTIMATED: &str = "*";
+/// Says what the mark means, below the stages.
+const ESTIMATED_NOTE: &str = "* estimated: first refresh after the GPU finished";
+
+fn label(stage: &str, estimated: bool) -> String {
+    if estimated {
+        format!("{stage}{ESTIMATED}")
+    } else {
+        stage.to_owned()
+    }
 }
 
 type Stages = [Option<u64>; Stage::ALL.len()];
@@ -87,7 +116,7 @@ fn after(later: i64, earlier: i64) -> Option<u64> {
 }
 
 impl Shown {
-    /// When the Mac's screen showed the frame, on this clock.
+    /// When the host's screen showed the frame, on this clock.
     fn captured_us(&self) -> Option<i64> {
         let timing = &self.timing;
         self.sent_us
@@ -137,8 +166,11 @@ pub struct Stats {
     next_number: u64,
     host_dropped: u32,
     pub startup: Startup,
-    /// The PC display's measured refresh rate.
+    /// The client display's measured refresh rate.
     pub display_hz: Option<f64>,
+    /// Which kind of screen time fills the display stages. Reported times replace estimates for
+    /// good: a system that reports times leaves out only frames that never showed.
+    screen_times: Option<ScreenTime>,
 }
 
 /// When each step of opening a session finished, in milliseconds from the start of connecting.
@@ -160,7 +192,7 @@ pub struct Startup {
     pub first_frame_ms: Option<f64>,
     /// The first picture presented.
     pub first_picture_ms: Option<f64>,
-    /// The first of the Mac's sound reaching the speaker, when WASAPI said it would.
+    /// The first of the host's sound reaching the speaker, when WASAPI said it would.
     pub first_sound_ms: Option<f64>,
 }
 
@@ -203,7 +235,12 @@ impl Stats {
             host_dropped: 0,
             startup,
             display_hz: None,
+            screen_times: None,
         }
+    }
+
+    fn estimated(&self) -> bool {
+        self.screen_times == Some(ScreenTime::Estimated)
     }
 
     /// Counts a frame reaching the decoder at `at_us`, when `video_bytes` had been received in
@@ -252,8 +289,14 @@ impl Stats {
         forget_before(&mut self.recent, frame.presented_us);
     }
 
-    /// Records when the PC's display began showing a frame already counted by [`Self::shown`].
-    pub fn displayed(&mut self, frame: &Shown, displayed_us: u64) {
+    /// Records when the client's display began showing a frame already counted by [`Self::shown`].
+    pub fn displayed(&mut self, frame: &Shown, displayed_us: u64, how: ScreenTime) {
+        match (self.screen_times, how) {
+            (Some(ScreenTime::Reported), ScreenTime::Estimated) => return,
+            (Some(ScreenTime::Estimated), ScreenTime::Reported) => self.forget_screen_times(),
+            _ => {}
+        }
+        self.screen_times = Some(how);
         let display = after(displayed_us as i64, frame.presented_us as i64);
         let glass = frame
             .captured_us()
@@ -273,8 +316,17 @@ impl Stats {
         }
     }
 
-    /// The median time from the Mac's screen to the PC's over the last second, which sound
-    /// waits for so it plays with the picture. The display's own delay counts once DXGI reports
+    fn forget_screen_times(&mut self) {
+        for stage in Stage::ALL.into_iter().filter(|stage| stage.on_screen()) {
+            self.histograms[stage as usize].reset();
+            for (_, stages) in &mut self.recent {
+                stages[stage as usize] = None;
+            }
+        }
+    }
+
+    /// The median time from the host's screen to the client's over the last second, which sound
+    /// waits for so it plays with the picture. The display's own delay counts once the system reports
     /// it; before then, or on a display that never does, the time to presenting is the nearest.
     pub fn recent_total_us(&self, now_us: u64) -> Option<u64> {
         let recent = self.recent_stages(now_us);
@@ -316,13 +368,19 @@ impl Stats {
             megabits(received - before, span),
             round_trip_us.map_or("-".to_owned(), |us| format!("{:.1} ms", ms(us)))
         );
+        let estimated = self.estimated();
         for (index, stage) in Stage::ALL.iter().enumerate() {
             let median =
                 median(&recent, index).map_or("-".to_owned(), |us| format!("{:5.1} ms", ms(us)));
-            text.push_str(&format!("{:<15}{median}\n", stage.name()));
+            let name = label(stage.name(), estimated && stage.on_screen());
+            text.push_str(&format!("{name:<15} {median}\n"));
+        }
+        if estimated {
+            text.push_str(ESTIMATED_NOTE);
+            text.push('\n');
         }
         text.push_str(&format!(
-            "dropped  Mac {}  PC {}\n",
+            "dropped  host {}  here {}\n",
             self.host_dropped,
             self.dropped_by_client()
         ));
@@ -331,7 +389,7 @@ impl Stats {
             SoundState::Muted => "sound muted".to_owned(),
             SoundState::NoDevice => "sound waiting for an output device".to_owned(),
             SoundState::Playing(stats) => format!(
-                "{:<15}{}  queued {:.1} ms  lost {}  ran dry {}",
+                "{:<15} {}  queued {:.1} ms  lost {}  ran dry {}",
                 "sound",
                 stats
                     .latency_us
@@ -372,7 +430,10 @@ impl Stats {
             stages: Stage::ALL
                 .iter()
                 .zip(&self.histograms)
-                .map(|(stage, histogram)| StageSummary::new(stage.name(), histogram))
+                .map(|(stage, histogram)| StageSummary {
+                    estimated: self.estimated() && stage.on_screen(),
+                    ..StageSummary::new(stage.name(), histogram)
+                })
                 .collect(),
             sound: None,
         }
@@ -393,17 +454,17 @@ fn median(stages: &[&Stages], index: usize) -> Option<u64> {
 /// What the session's sound is doing, for the overlay.
 #[derive(Clone, Copy, Debug)]
 pub enum SoundState {
-    /// The session has no sound: it is turned off on this PC, or the Mac sends none.
+    /// The session has no sound: it is turned off here, or the host sends none.
     Off,
     Muted,
     NoDevice,
     Playing(PlayoutStats),
 }
 
-/// What the session does with this PC's microphone, for the overlay.
+/// What the session does with this computer's microphone, for the overlay.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MicrophoneState {
-    /// The session takes no microphone: it is turned off on this PC, or the Mac has nowhere to
+    /// The session takes no microphone: it is turned off here, or the host has nowhere to
     /// play it.
     Off,
     Muted,
@@ -457,6 +518,9 @@ pub struct StageSummary {
     pub p95_ms: f64,
     pub p99_ms: f64,
     pub max_ms: f64,
+    /// Worked out from the display's refreshes rather than reported by the system.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub estimated: bool,
 }
 
 impl StageSummary {
@@ -468,22 +532,24 @@ impl StageSummary {
             p95_ms: ms(histogram.value_at_quantile(0.95)),
             p99_ms: ms(histogram.value_at_quantile(0.99)),
             max_ms: ms(histogram.max()),
+            estimated: false,
         }
     }
 
     fn row(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = label(self.stage, self.estimated);
         if self.samples == 0 {
-            return writeln!(f, "{:<15}{:>9}", self.stage, "-");
+            return writeln!(f, "{name:<15}{:>9}", "-");
         }
         writeln!(
             f,
-            "{:<15}{:>9.2}{:>9.2}{:>9.2}{:>9.2}",
-            self.stage, self.p50_ms, self.p95_ms, self.p99_ms, self.max_ms
+            "{name:<15}{:>9.2}{:>9.2}{:>9.2}{:>9.2}",
+            self.p50_ms, self.p95_ms, self.p99_ms, self.max_ms
         )
     }
 }
 
-/// How the Mac's sound played over a session.
+/// How the host's sound played over a session.
 #[derive(Clone, Debug, Serialize)]
 pub struct SoundSummary {
     pub received: u64,
@@ -494,7 +560,7 @@ pub struct SoundSummary {
     pub underruns: u64,
     /// Sound cut to catch up after the network held it back.
     pub dropped_ms: f64,
-    /// From capture on the Mac to the PC's speaker.
+    /// From capture on the host to the client's speaker.
     pub latency: StageSummary,
     /// From the device taking sound to the speaker playing it, as WASAPI last said; part of
     /// the latency.
@@ -523,7 +589,7 @@ impl fmt::Display for Summary {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(
             f,
-            "{} frames in {:.1} s: {:.1} fps, {:.1} Mb/s, {} keyframes, dropped {} on the Mac and {} on the PC",
+            "{} frames in {:.1} s: {:.1} fps, {:.1} Mb/s, {} keyframes, dropped {} on the host and {} here",
             self.frames_shown,
             self.seconds,
             self.fps,
@@ -536,7 +602,7 @@ impl fmt::Display for Summary {
             writeln!(f, "round trip {round_trip:.2} ms")?;
         }
         if let Some(hz) = self.display_hz {
-            writeln!(f, "PC display {hz:.1} Hz")?;
+            writeln!(f, "display {hz:.1} Hz")?;
         }
         let startup = &self.startup;
         let steps = [
@@ -563,6 +629,9 @@ impl fmt::Display for Summary {
         )?;
         for stage in &self.stages {
             stage.row(f)?;
+        }
+        if self.stages.iter().any(|stage| stage.estimated) {
+            writeln!(f, "{ESTIMATED_NOTE}")?;
         }
         if let Some(sound) = &self.sound {
             sound.latency.row(f)?;
@@ -696,7 +765,7 @@ mod tests {
         let mut stats = Stats::new(Startup::new(Instant::now()));
         let (_, frame) = shown(1, Some(0));
         stats.shown(&frame);
-        stats.displayed(&frame, frame.presented_us + 900);
+        stats.displayed(&frame, frame.presented_us + 900, ScreenTime::Reported);
         let summary = stats.summary(1_000_000, 0, None);
         let display = &summary.stages[Stage::Display as usize];
         let glass = &summary.stages[Stage::Glass as usize];
@@ -709,7 +778,54 @@ mod tests {
             SoundState::Off,
             MicrophoneState::Off,
         );
-        assert!(text.contains("display          0.9 ms"), "{text}");
+        assert!(text.contains("display           0.9 ms"), "{text}");
+    }
+
+    #[test]
+    fn estimated_screen_times_are_marked_until_a_reported_one_replaces_them() {
+        let mut stats = Stats::new(Startup::new(Instant::now()));
+        let (_, first) = shown(1, Some(0));
+        stats.shown(&first);
+        stats.displayed(&first, first.presented_us + 2_000, ScreenTime::Estimated);
+        let summary = stats.summary(1_000_000, 0, None);
+        let display = &summary.stages[Stage::Display as usize];
+        assert!(display.estimated && summary.stages[Stage::Glass as usize].estimated);
+        assert!(!summary.stages[Stage::Total as usize].estimated);
+        let json = serde_json::to_string(&summary).unwrap();
+        assert_eq!(json.matches(r#""estimated":true"#).count(), 2, "{json}");
+        assert!(!json.contains(r#""estimated":false"#), "{json}");
+        let text = summary.to_string();
+        assert!(text.contains("\ndisplay*            2.00"), "{text}");
+        assert!(text.contains("\nglass to glass*"), "{text}");
+        assert!(text.contains(ESTIMATED_NOTE), "{text}");
+        let overlay = stats.overlay(
+            first.presented_us,
+            None,
+            SoundState::Off,
+            MicrophoneState::Off,
+        );
+        assert!(overlay.contains("display*          2.0 ms"), "{overlay}");
+        assert!(overlay.contains(ESTIMATED_NOTE), "{overlay}");
+
+        let (_, second) = shown(2, Some(0));
+        stats.shown(&second);
+        stats.displayed(&second, second.presented_us + 900, ScreenTime::Reported);
+        let (_, third) = shown(3, Some(0));
+        stats.shown(&third);
+        stats.displayed(&third, third.presented_us + 2_000, ScreenTime::Estimated);
+        let summary = stats.summary(1_000_000, 0, None);
+        let display = &summary.stages[Stage::Display as usize];
+        assert!(!display.estimated, "{display:?}");
+        assert_eq!(display.samples, 1, "only the reported time counts");
+        assert!((display.p50_ms - 0.9).abs() < 0.005, "{display:?}");
+        let overlay = stats.overlay(
+            third.presented_us,
+            None,
+            SoundState::Off,
+            MicrophoneState::Off,
+        );
+        assert!(overlay.contains("display           0.9 ms"), "{overlay}");
+        assert!(!overlay.contains('*'), "{overlay}");
     }
 
     #[test]
@@ -772,13 +888,13 @@ mod tests {
             text.starts_with("60 fps  24.0 Mb/s  round trip 0.6 ms"),
             "{text}"
         );
-        assert!(text.contains("total           10.6 ms"), "{text}");
+        assert!(text.contains("total            10.6 ms"), "{text}");
         assert!(text.ends_with("\nsound muted\nmicrophone off"), "{text}");
         assert_eq!(stats.recent_total_us(now), Some(10_600));
         assert_eq!(stats.recent_total_us(now + 2 * RECENT_US), None);
         // Once the display reports, sound waits for the screen rather than for presenting.
         for frame in &frames {
-            stats.displayed(frame, frame.presented_us + 5_000);
+            stats.displayed(frame, frame.presented_us + 5_000, ScreenTime::Reported);
         }
         assert_eq!(stats.recent_total_us(now), Some(15_600));
 
@@ -797,7 +913,7 @@ mod tests {
         );
         assert!(
             text.ends_with(
-                "\nsound           31.2 ms  queued 3.4 ms  lost 2  ran dry 1\nmicrophone on"
+                "\nsound            31.2 ms  queued 3.4 ms  lost 2  ran dry 1\nmicrophone on"
             ),
             "{text}"
         );

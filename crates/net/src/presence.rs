@@ -121,7 +121,7 @@ fn close(connection: &quinn::Connection) {
 mod tests {
     #![allow(clippy::unwrap_used)]
 
-    use macstream_proto::control::encode_frame;
+    use macstream_proto::control::{Os, encode_frame};
     use serde::Serialize;
 
     use super::*;
@@ -152,6 +152,7 @@ mod tests {
             protocol: PROTOCOL_VERSION,
             host_name: "Mac\u{7}Studio".into(),
             streaming: Streaming::Nobody,
+            os: Os::MacOs,
             machine: None,
             displays: Vec::new(),
         };

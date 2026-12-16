@@ -1,7 +1,7 @@
 //! Key translation through USB HID keyboard usages (page 0x07), the one code every platform's
-//! physical keys map onto. The client turns a Windows scan code into a usage and the host turns
-//! the usage into a macOS virtual key code, so keys travel by position, not by character, and the
-//! Mac's own keyboard layout decides what each one types. The table follows the USB HID Usage
+//! physical keys map onto. The client turns a Windows scan code or macOS virtual key code into a
+//! usage and the host turns the usage into its own code, so keys travel by position, not by
+//! character, and the host's own keyboard layout decides what each one types. The table follows the USB HID Usage
 //! Tables and Chromium's `dom_code_data.inc`.
 
 /// Windows scan codes are written with the 0xE0 prefix in the high byte for extended keys, the
@@ -184,6 +184,13 @@ pub fn windows_scancode(usage: u16) -> Option<u16> {
         .map(|key| key.windows)
 }
 
+/// The HID usage for a macOS virtual key code (`kVK_*`).
+pub fn usage_from_mac_keycode(keycode: u16) -> Option<u16> {
+    KEYS.iter()
+        .find(|key| key.mac == Some(keycode))
+        .map(|key| key.usage)
+}
+
 /// The macOS virtual key code (`kVK_*`) for a HID usage, if the Mac has the key.
 pub fn mac_keycode(usage: u16) -> Option<u16> {
     KEYS.iter()
@@ -254,6 +261,19 @@ mod tests {
             assert_eq!(windows_scancode(key.usage), Some(key.windows));
         }
         assert_eq!(windows_scancode(0x00), None);
+    }
+
+    #[test]
+    fn every_mac_key_code_finds_its_usage_again() {
+        for key in KEYS {
+            if let Some(code) = key.mac {
+                assert_eq!(usage_from_mac_keycode(code), Some(key.usage));
+            }
+        }
+        assert_eq!(usage_from_mac_keycode(0x37), Some(META_LEFT), "Command");
+        assert_eq!(usage_from_mac_keycode(0x3a), Some(ALT_LEFT), "Option");
+        // Fn has no usage.
+        assert_eq!(usage_from_mac_keycode(0x3f), None);
     }
 
     #[test]

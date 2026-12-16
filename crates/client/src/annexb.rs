@@ -1,5 +1,6 @@
 //! Splitting an Annex B byte stream into access units, for decoding a recorded stream the way a
-//! session delivers it: one picture at a time.
+//! session delivers it: one picture at a time, and into NAL units for decoders that take them
+//! length-prefixed, as in MP4.
 
 use macstream_proto::control::Codec;
 
@@ -69,6 +70,62 @@ fn kind(codec: Codec, nal: &[u8]) -> Kind {
                 _ => Kind::Other,
             }
         }
+    }
+}
+
+/// Each NAL unit's bytes, without start codes or the zero bytes that may trail it.
+pub fn nal_units(data: &[u8]) -> Vec<&[u8]> {
+    let starts = nal_starts(data);
+    starts
+        .iter()
+        .enumerate()
+        .map(|(index, &(_, body))| {
+            let end = starts.get(index + 1).map_or(data.len(), |next| next.0);
+            let nal = &data[body..end];
+            let kept = nal
+                .iter()
+                .rposition(|&byte| byte != 0)
+                .map_or(0, |last| last + 1);
+            &nal[..kept]
+        })
+        .filter(|nal| !nal.is_empty())
+        .collect()
+}
+
+/// Whether `nal` is a parameter set: H.264's SPS and PPS, or HEVC's VPS, SPS and PPS.
+pub fn is_parameter_set(codec: Codec, nal: &[u8]) -> bool {
+    let Some(&header) = nal.first() else {
+        return false;
+    };
+    match codec {
+        Codec::H264 => matches!(header & 0x1f, 7 | 8),
+        Codec::Hevc => matches!((header >> 1) & 0x3f, 32..=34),
+    }
+}
+
+/// An access unit for a decoder that takes NAL units behind their length.
+#[derive(Debug, PartialEq, Eq)]
+pub struct LengthPrefixed<'a> {
+    /// The parameter sets the unit carried, in order, which describe the stream from here on.
+    pub parameter_sets: Vec<&'a [u8]>,
+    /// The other NAL units, each behind its length as 4 big-endian bytes.
+    pub data: Vec<u8>,
+}
+
+pub fn length_prefixed(unit: &[u8], codec: Codec) -> LengthPrefixed<'_> {
+    let mut parameter_sets = Vec::new();
+    let mut data = Vec::with_capacity(unit.len() + 16);
+    for nal in nal_units(unit) {
+        if is_parameter_set(codec, nal) {
+            parameter_sets.push(nal);
+        } else {
+            data.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+            data.extend_from_slice(nal);
+        }
+    }
+    LengthPrefixed {
+        parameter_sets,
+        data,
     }
 }
 
@@ -153,6 +210,33 @@ mod tests {
         assert!(units[0].keyframe);
         assert!(units[0].data.starts_with(&[0, 0, 0, 1, 0x67]));
         assert!(!units[2].keyframe);
+    }
+
+    #[test]
+    fn length_prefixing_sets_parameter_sets_apart() {
+        let sps = [0x67, 0x42, 0x1e];
+        let pps = [0x68, 0xce];
+        let idr = [0x65, 0x88, 0x84];
+        // A four-byte start code, a three-byte one, and trailing zeros after the slice.
+        let unit = [
+            &[0, 0, 0, 1][..],
+            &sps,
+            &[0, 0, 1],
+            &pps,
+            &[0, 0, 0, 1],
+            &idr,
+            &[0, 0],
+        ]
+        .concat();
+        let prefixed = length_prefixed(&unit, Codec::H264);
+        assert_eq!(prefixed.parameter_sets, vec![&sps[..], &pps[..]]);
+        assert_eq!(prefixed.data, [&[0, 0, 0, 3][..], &idr].concat());
+        let hevc_vps = nal(&[32 << 1, 1]);
+        let hevc_slice = nal(&[19 << 1, 1, 0x80]);
+        let stream = [hevc_vps, hevc_slice].concat();
+        let prefixed = length_prefixed(&stream, Codec::Hevc);
+        assert_eq!(prefixed.parameter_sets.len(), 1);
+        assert_eq!(prefixed.data.len(), 4 + 5);
     }
 
     #[test]

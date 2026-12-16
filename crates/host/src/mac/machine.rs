@@ -6,12 +6,12 @@ use macstream_proto::control::Machine;
 use objc2_core_foundation::{CFData, CFString};
 use objc2_io_kit::{IOObjectRelease, IORegistryEntryCreateCFProperty, IORegistryEntryFromPath};
 
-use crate::machine::classify;
+use crate::machine::from_mac_model;
 
 /// The shape of this Mac, None when its model names no family the client draws.
 pub fn machine() -> Option<Machine> {
     let model = product_name().or_else(hardware_model);
-    let machine = model.as_deref().and_then(classify);
+    let machine = model.as_deref().and_then(from_mac_model);
     tracing::info!(?model, ?machine, "this Mac's model");
     machine
 }

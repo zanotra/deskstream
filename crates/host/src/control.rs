@@ -251,6 +251,7 @@ mod testing {
         clients.add("PC".into(), CLIENT).unwrap();
         let host = Host::new(
             "Test host".into(),
+            macstream_proto::control::Os::MacOs,
             None,
             clients,
             Arc::new(NoPlatform),

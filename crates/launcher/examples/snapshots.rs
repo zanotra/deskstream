@@ -17,7 +17,7 @@ use macstream_net::NetError;
 use macstream_net::identity::Fingerprint;
 use macstream_net::store::KnownHost;
 use macstream_proto::PROTOCOL_VERSION;
-use macstream_proto::control::{Machine, Presence, Streaming, VideoFormat};
+use macstream_proto::control::{Machine, Os, Presence, Streaming, VideoFormat};
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
 use slint::platform::{Platform, WindowAdapter, WindowEvent};
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
@@ -251,6 +251,7 @@ fn presence(name: &str, streaming: Streaming, machine: Machine) -> Observation {
         protocol: PROTOCOL_VERSION,
         host_name: name.into(),
         streaming,
+        os: Os::MacOs,
         machine: Some(machine),
         displays: Vec::new(),
     })

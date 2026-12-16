@@ -1,4 +1,4 @@
-//! What the user holds down on the client, so focus loss can release it on the Mac and the local
+//! What the user holds down on the client, so focus loss can release it on the host and the local
 //! escape shortcuts can be recognized.
 
 use std::collections::{BTreeSet, HashSet};
@@ -17,7 +17,9 @@ const S: u16 = 0x16;
 const DIGIT_1: u16 = 0x1e;
 const DIGIT_9: u16 = 0x26;
 
-/// Shortcuts the client keeps for itself instead of sending to the Mac.
+/// Shortcuts the client keeps for itself instead of sending to the host. Each is a key with
+/// Ctrl+Alt+Shift held, which on a Mac keyboard are Control+Option+Shift, whatever the keys send
+/// to the host.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shortcut {
     /// Ctrl+Alt+Shift+Enter.
@@ -41,8 +43,8 @@ pub enum Shortcut {
 /// What a key event is for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeyUse {
-    /// The Mac's: send it.
-    Mac,
+    /// The host's: send it.
+    Host,
     /// One of the client's shortcuts, just pressed.
     Shortcut(Shortcut),
     /// A shortcut's key repeating or let go, which is the client's too.
@@ -52,14 +54,14 @@ pub enum KeyUse {
 #[derive(Debug, Default)]
 pub struct Held {
     keys: BTreeSet<u16>,
-    /// Keys down that pressed a shortcut. Windows repeats a held key, which must not toggle
+    /// Keys down that pressed a shortcut. The system repeats a held key, which must not toggle
     /// the shortcut again.
     shortcut_keys: BTreeSet<u16>,
     buttons: HashSet<MouseButton>,
 }
 
 impl Held {
-    /// Records a key event and says whether it goes to the Mac or belongs to one of the
+    /// Records a key event and says whether it goes to the host or belongs to one of the
     /// client's own shortcuts, which is then not recorded or sent.
     pub fn key(&mut self, usage: u16, down: bool) -> KeyUse {
         if !down {
@@ -67,14 +69,14 @@ impl Held {
                 return KeyUse::Ignore;
             }
             self.keys.remove(&usage);
-            return KeyUse::Mac;
+            return KeyUse::Host;
         }
         if self.shortcut_keys.contains(&usage) {
             return KeyUse::Ignore;
         }
-        // A repeat of a key the Mac already has stays the Mac's, or its release would be lost.
+        // A repeat of a key the host already has stays the host's, or its release would be lost.
         if self.keys.contains(&usage) {
-            return KeyUse::Mac;
+            return KeyUse::Host;
         }
         let held = |wanted| self.keys.iter().any(|&key| modifier(key) == Some(wanted));
         let chord = held(Modifier::Control) && held(Modifier::Option) && held(Modifier::Shift);
@@ -89,7 +91,7 @@ impl Held {
             DIGIT_1..=DIGIT_9 if chord => Shortcut::ShowDisplay((usage - DIGIT_1 + 1) as u8),
             _ => {
                 self.keys.insert(usage);
-                return KeyUse::Mac;
+                return KeyUse::Host;
             }
         };
         self.shortcut_keys.insert(usage);
@@ -107,7 +109,7 @@ impl Held {
         !self.buttons.is_empty()
     }
 
-    /// Forgets everything held, after the Mac was told to release it.
+    /// Forgets everything held, after the host was told to release it.
     pub fn clear(&mut self) {
         self.keys.clear();
         self.shortcut_keys.clear();
@@ -128,8 +130,8 @@ mod tests {
         held.key(ALT_LEFT, true);
         assert_eq!(
             held.key(ENTER, true),
-            KeyUse::Mac,
-            "Ctrl+Alt+Enter goes to the Mac"
+            KeyUse::Host,
+            "Ctrl+Alt+Enter goes to the host"
         );
         held.key(ENTER, false);
         held.key(SHIFT_RIGHT, true);
@@ -157,10 +159,10 @@ mod tests {
             held.key(DIGIT_9, true),
             KeyUse::Shortcut(Shortcut::ShowDisplay(9))
         );
-        assert_eq!(held.key(DIGIT_9 + 1, true), KeyUse::Mac, "0 is not taken");
+        assert_eq!(held.key(DIGIT_9 + 1, true), KeyUse::Host, "0 is not taken");
         held.key(ALT_LEFT, false);
         held.key(Q, false);
-        assert_eq!(held.key(Q, true), KeyUse::Mac);
+        assert_eq!(held.key(Q, true), KeyUse::Host);
     }
 
     #[test]
@@ -174,7 +176,7 @@ mod tests {
         assert_eq!(
             held.key(M, false),
             KeyUse::Ignore,
-            "the Mac never saw it pressed"
+            "the host never saw it pressed"
         );
         assert_eq!(held.key(M, true), KeyUse::Shortcut(Shortcut::ToggleMute));
 
@@ -185,10 +187,10 @@ mod tests {
         }
         assert_eq!(
             held.key(M, true),
-            KeyUse::Mac,
-            "a repeat of a key the Mac has"
+            KeyUse::Host,
+            "a repeat of a key the host has"
         );
-        assert_eq!(held.key(M, false), KeyUse::Mac);
+        assert_eq!(held.key(M, false), KeyUse::Host);
     }
 
     #[test]
@@ -207,6 +209,6 @@ mod tests {
         held.key(ALT_LEFT, true);
         held.key(SHIFT_LEFT, true);
         held.clear();
-        assert_eq!(held.key(ENTER, true), KeyUse::Mac);
+        assert_eq!(held.key(ENTER, true), KeyUse::Host);
     }
 }

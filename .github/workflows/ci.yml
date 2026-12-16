@@ -64,8 +64,8 @@ jobs:
         include:
           - platform: macos
             target: aarch64-apple-darwin
-            packages: -p macstream-host
-            files: macstream-host
+            packages: -p macstream-client -p macstream-host
+            files: macstream macstream-host
           - platform: windows
             target: x86_64-pc-windows-msvc
             packages: -p macstream-client -p macstream-launcher -p macstream-host -p macstream-ffmpeg

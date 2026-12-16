@@ -11,6 +11,11 @@ pub const POINTER_MAX: u16 = u16::MAX;
 /// high-resolution wheel or touchpad can send fractions of a notch.
 pub const SCROLL_NOTCH: i32 = 120;
 
+/// How far one notch scrolls on a Mac host, in points: about what a Mac mouse wheel scrolls in a
+/// text view. A Mac client turns trackpad points back
+/// into notches with it, so scrolling from one Mac to another keeps its distance.
+pub const POINTS_PER_NOTCH: i32 = 40;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum MouseButton {
     Left,

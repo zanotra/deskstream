@@ -4,7 +4,7 @@
 use macstream_proto::audio::{ClientAudio, HostAudio, MAX_PACKET_BYTES};
 use macstream_proto::control::{
     ClientHello, ClientMessage, ClientOpening, CursorImage, Datagram, Display, DisplayId,
-    HostHello, HostMessage, StreamInfo, VideoFormat, encode_datagram,
+    HostHello, HostMessage, Os, StreamInfo, VideoFormat, encode_datagram,
 };
 use macstream_proto::input::InputEvent;
 use macstream_proto::share::{MAX_TRANSFERS, Sharing};
@@ -58,6 +58,7 @@ pub struct SessionOptions {
 /// the host ends it.
 pub struct ClientSession {
     pub host_name: String,
+    pub host_os: Os,
     pub stream: watch::Receiver<StreamInfo>,
     /// The host's displays, in the order it numbers them.
     pub displays: watch::Receiver<Vec<Display>>,
@@ -207,9 +208,10 @@ impl Connected {
             // A host that refuses an unpaired client closes the connection with the reason.
             Err(error) => return Err(error),
         };
-        let (host_name, stream, audio, displays, theirs) = match reply {
+        let (host_name, host_os, stream, audio, displays, theirs) = match reply {
             HostHello::Accepted {
                 host_name,
+                os,
                 stream,
                 audio,
                 displays,
@@ -217,6 +219,7 @@ impl Connected {
                 ..
             } => (
                 crate::names::clean_name(&host_name),
+                os,
                 stream,
                 audio,
                 crate::names::clean_displays(displays),
@@ -292,6 +295,7 @@ impl Connected {
         Ok((
             ClientSession {
                 host_name,
+                host_os,
                 stream: stream_rx,
                 displays: displays_rx,
                 show_refused: refused_rx,

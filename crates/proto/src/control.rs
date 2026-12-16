@@ -120,7 +120,8 @@ pub struct Presence {
     pub protocol: u32,
     pub host_name: String,
     pub streaming: Streaming,
-    /// What kind of Mac the host is, None when it could not tell.
+    pub os: Os,
+    /// What kind of computer the host is, None when it could not tell.
     pub machine: Option<Machine>,
     /// The displays a session can show, in the host's order.
     pub displays: Vec<Display>,
@@ -167,16 +168,24 @@ impl Display {
     }
 }
 
+/// The host's operating system, which decides what clients call it and how a keyboard made for
+/// another one maps onto it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Os {
+    MacOs,
+    Windows,
+}
+
 /// The shape of a host's computer, for the icon beside its name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Machine {
-    /// MacBook, MacBook Air and MacBook Pro.
+    /// MacBook, MacBook Air and MacBook Pro, or any notebook PC.
     Laptop,
-    /// iMac: the screen is the computer.
+    /// iMac, or an all-in-one PC: the screen is the computer.
     AllInOne,
-    /// Mac mini and Mac Studio.
+    /// Mac mini and Mac Studio, or a mini PC.
     Compact,
-    /// Mac Pro.
+    /// Mac Pro, or a desktop PC.
     Tower,
 }
 
@@ -198,7 +207,9 @@ pub struct ClientHello {
     /// The largest picture worth sending: the client's monitor in pixels.
     pub max_width: u32,
     pub max_height: u32,
-    /// The client monitor's refresh rate; the host captures no faster.
+    /// The client monitor's refresh rate: the highest frame rate the session asks for. A Windows
+    /// host lets pictures go up to 18% more often rather than hold back ones from a slightly
+    /// faster screen.
     pub max_fps: u32,
     pub audio: ClientAudio,
     /// The most bytes one encoded frame of a `max_width` by `max_height` stream may take for the
@@ -226,6 +237,7 @@ pub enum HostHello {
     Accepted {
         protocol: u32,
         host_name: String,
+        os: Os,
         stream: StreamInfo,
         audio: HostAudio,
         /// What the host lets this session share; the session shares what both allow.

@@ -1,6 +1,6 @@
-//! The session window: a Win32 window on the main thread showing the Mac's screen, with the
+//! The session window: a Win32 window on the main thread showing the host's screen, with the
 //! keyboard captured through a low-level hook while it has focus so system shortcuts reach the
-//! Mac, and the mouse taken from the window's own messages. The Mac's pointer is drawn as a local
+//! host, and the mouse taken from the window's own messages. The host's pointer is drawn as a local
 //! cursor rather than in the video, so it moves without waiting for the network.
 
 use std::cell::RefCell;
@@ -43,21 +43,22 @@ use windows_core::{HSTRING, PCWSTR, w};
 use super::cursor::OwnedCursor;
 use super::d3d::Device;
 use super::microphone::Microphone;
-use super::render::{self, Feed, Shared, WindowHandle};
+use super::render::{WinPipeline, WindowHandle};
 use super::sound::Sound;
 use crate::displays;
 use crate::geometry::{Rect, letterbox, normalize};
 use crate::held::{Held, KeyUse, Shortcut};
 use crate::pointer;
+use crate::render::{self, Feed, Shared};
 use crate::{Ended, View};
 
 /// Posted by other threads when the session ends without the user closing the window.
 const WM_SESSION_ENDED: u32 = WM_APP + 1;
-/// Posted when the Mac's pointer changes shape or hides, or the video changes size.
+/// Posted when the host's pointer changes shape or hides, or the video changes size.
 const WM_POINTER_CHANGED: u32 = WM_APP + 2;
 
-/// Tells the window to remake the Mac's pointer, from any thread.
-pub(super) fn pointer_changed(window: WindowHandle) {
+/// Tells the window to remake the host's pointer, from any thread.
+fn pointer_changed(window: WindowHandle) {
     // SAFETY: posting to a window that may already be gone fails harmlessly.
     let _ = unsafe {
         PostMessageW(
@@ -82,7 +83,7 @@ struct State {
     last_pointer: Option<(u16, u16)>,
     windowed: Option<WINDOWPLACEMENT>,
     host_pointer: watch::Receiver<Option<CursorImage>>,
-    /// The Mac's pointer at `pointer_scale` window pixels per video pixel.
+    /// The host's pointer at `pointer_scale` window pixels per video pixel.
     shown_pointer: HostPointer,
     pointer_scale: f64,
     sound: Option<Sound>,
@@ -94,7 +95,7 @@ struct State {
 }
 
 enum HostPointer {
-    /// The Mac hides its pointer, or has not said what it looks like. Until it does, any pointer
+    /// The host hides its pointer, or has not said what it looks like. Until it does, any pointer
     /// is in the video.
     Hidden,
     Shown(OwnedCursor),
@@ -130,10 +131,11 @@ pub fn run(
     device: Device,
     feed: Feed,
     view: View,
+    sound: Option<Sound>,
+    microphone: Option<Microphone>,
 ) -> Result<Ended> {
     let stream = *feed.stream.borrow();
     let shared = Arc::new(Shared::new((stream.width, stream.height)));
-    let sound = feed.sound.clone();
     if view.stats {
         shared.toggle_stats();
     }
@@ -155,7 +157,7 @@ pub fn run(
             shown_pointer: HostPointer::Hidden,
             pointer_scale: 0.0,
             sound: sound.clone(),
-            microphone: feed.microphone.clone(),
+            microphone,
             sharing: session.sharing.clone(),
             displays: session.displays.clone(),
             stream: session.stream.clone(),
@@ -191,11 +193,11 @@ pub fn run(
         }
     };
     let renderer = render::spawn(
-        window,
-        device,
+        move |codec| WinPipeline::new(device, window, codec),
         runtime.handle().clone(),
         feed,
         Arc::clone(&shared),
+        move || pointer_changed(window),
         end.clone(),
     )
     .context("could not start the render thread")?;
@@ -216,6 +218,8 @@ pub fn run(
             };
         })
     });
+
+    let stop = crate::stop::on_request(runtime.handle(), end.clone());
 
     // SAFETY: the hook procedure only runs on this thread, inside the message loop below.
     let hook = unsafe {
@@ -259,6 +263,7 @@ pub fn run(
     // goes on running, and this one is about to exit.
     let _ = unsafe { UnhookWindowsHookEx(hook) };
     pointer_changes.abort();
+    stop.abort();
     if let Some(timer) = timer {
         timer.abort();
     }
@@ -429,7 +434,7 @@ impl State {
         normalize(self.video_rect(), x, y)
     }
 
-    /// Whether the pointer shown now belongs to the Mac: over the video, or dragging from it.
+    /// Whether the pointer shown now belongs to the host: over the video, or dragging from it.
     fn over_video(&self) -> bool {
         let mut point = POINT::default();
         // SAFETY: plain queries with a valid out pointer; none of them sends messages.
@@ -441,7 +446,7 @@ impl State {
         }
     }
 
-    /// Remakes the Mac's pointer when its shape or the video's scale changed, so it stays the
+    /// Remakes the host's pointer when its shape or the video's scale changed, so it stays the
     /// size it has in the video. A shape that arrives while the window is minimized waits in the
     /// receiver until the window is restored.
     fn update_pointer(&mut self) {
@@ -462,7 +467,7 @@ impl State {
                 Ok(cursor) => HostPointer::Shown(cursor),
                 Err(error) => {
                     eprintln!(
-                        "showing an arrow for the Mac's {}x{} pointer: {error:#}",
+                        "showing an arrow for the host's {}x{} pointer: {error:#}",
                         image.width, image.height
                     );
                     HostPointer::Failed
@@ -502,12 +507,12 @@ impl State {
         let down = event.flags.0 & LLKHF_UP.0 == 0;
         // SAFETY: plain conversion call.
         let fallback = || unsafe { MapVirtualKeyW(event.vkCode, MAPVK_VK_TO_VSC_EX) };
-        // Keys the Mac has no use for, such as media keys, keep working on the PC.
-        let Some(usage) = crate::keymap::usage(event.scanCode, extended, fallback) else {
+        // Keys the host has no use for, such as media keys, keep working on the PC.
+        let Some(usage) = crate::keymap::from_windows(event.scanCode, extended, fallback) else {
             return KeyAction::Pass;
         };
         match self.held.key(usage, down) {
-            KeyUse::Mac => {}
+            KeyUse::Host => {}
             KeyUse::Shortcut(shortcut) => return KeyAction::Shortcut(shortcut),
             KeyUse::Ignore => return KeyAction::Consume,
         }

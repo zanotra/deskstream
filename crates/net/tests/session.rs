@@ -23,7 +23,7 @@ use macstream_net::{
 use macstream_proto::CloseCode;
 use macstream_proto::audio::{ClientAudio, HostAudio};
 use macstream_proto::control::{
-    Codec, CursorImage, Display, DisplayBounds, DisplayId, Machine, PairRefusal, StreamInfo,
+    Codec, CursorImage, Display, DisplayBounds, DisplayId, Machine, Os, PairRefusal, StreamInfo,
     Streaming, VideoFormat,
 };
 use macstream_proto::input::{InputEvent, MouseButton};
@@ -427,8 +427,9 @@ fn start_host(platform: FakePlatform) -> Fixture {
     let clients = PairedClients::load(dir.path().join("clients.json")).unwrap();
     let platform = Arc::new(platform);
     let host = Host::new(
-        "Test Mac".into(),
-        Some(Machine::Laptop),
+        "Test PC".into(),
+        Os::Windows,
+        Some(Machine::Tower),
         clients,
         Arc::clone(&platform) as Arc<dyn HostPlatform>,
         tokio::runtime::Handle::current(),
@@ -518,7 +519,7 @@ async fn pairing_pins_both_certificates() {
     let fixture = start_host(FakePlatform::default());
     let (client, known) = paired(&fixture).await;
     assert_eq!(known.fingerprint, fixture.host_identity.fingerprint());
-    assert_eq!(known.name, "Test Mac");
+    assert_eq!(known.name, "Test PC");
     let clients = fixture.host.paired_clients();
     assert_eq!(clients.len(), 1);
     assert_eq!(clients[0].fingerprint, client.fingerprint());
@@ -587,7 +588,7 @@ async fn unpaired_clients_get_no_session() {
     let fixture = start_host(FakePlatform::default());
     let stranger = Identity::generate().unwrap();
     let known = KnownHost {
-        name: "Test Mac".into(),
+        name: "Test PC".into(),
         address: fixture.address.clone(),
         fingerprint: fixture.host_identity.fingerprint(),
         share_clipboard: true,
@@ -624,7 +625,8 @@ async fn session_streams_frames_in_order_and_carries_input() {
     let (client, known) = paired(&fixture).await;
     let (session, incoming) = open_session(&client, &known, options()).await.unwrap();
     let mut frames = incoming.frames;
-    assert_eq!(session.host_name, "Test Mac");
+    assert_eq!(session.host_name, "Test PC");
+    assert_eq!(session.host_os, Os::Windows);
     assert_eq!(session.stream.borrow().format, VideoFormat::HevcMain444_10);
     let request = fixture.platform.requests.lock().unwrap()[0].clone();
     assert_eq!(
@@ -1182,9 +1184,10 @@ async fn presence_follows_the_session_and_measures_the_round_trip() {
     let (other, other_known) = paired(&fixture).await;
     let (mut watch, presence) = PresenceWatch::open(&client, &known).await.unwrap();
     let (mut other_watch, _) = PresenceWatch::open(&other, &other_known).await.unwrap();
-    assert_eq!(presence.host_name, "Test Mac");
+    assert_eq!(presence.host_name, "Test PC");
     assert_eq!(presence.streaming, Streaming::Nobody);
-    assert_eq!(presence.machine, Some(Machine::Laptop));
+    assert_eq!(presence.os, Os::Windows);
+    assert_eq!(presence.machine, Some(Machine::Tower));
     assert!(watch.round_trip().get() > Duration::ZERO);
 
     let (session, incoming) = open_session(&client, &known, options()).await.unwrap();

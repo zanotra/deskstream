@@ -10,11 +10,12 @@ mod platform;
 mod scale;
 
 pub use display::publish as publish_displays;
-pub use encode_test::encode_test;
+pub use encode_test::{Pattern, encode_test};
 pub use platform::WinPlatform;
 
+use macstream_proto::control::Machine;
 use windows::Win32::System::SystemInformation::{
-    ComputerNamePhysicalDnsHostname, GetComputerNameExW,
+    ComputerNamePhysicalDnsHostname, GetComputerNameExW, GetSystemFirmwareTable, RSMB,
 };
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
@@ -42,6 +43,21 @@ pub fn computer_name() -> String {
         }
     }
     "PC".to_owned()
+}
+
+/// The shape of this PC from its firmware's chassis type, None when the firmware names none.
+pub fn machine() -> Option<Machine> {
+    // SAFETY: the first call only reports the size needed; the second fills a buffer that size.
+    let raw = unsafe {
+        let size = GetSystemFirmwareTable(RSMB, 0, None);
+        let mut raw = vec![0u8; size as usize];
+        let written = GetSystemFirmwareTable(RSMB, 0, Some(&mut raw));
+        raw.truncate(written.min(size) as usize);
+        raw
+    };
+    let machine = crate::machine::from_smbios(&raw);
+    tracing::info!(smbios_bytes = raw.len(), ?machine, "this PC's chassis");
+    machine
 }
 
 /// Desktop Duplication of a display in its own pixels, and input positions in them, need the

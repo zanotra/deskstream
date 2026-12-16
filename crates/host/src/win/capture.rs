@@ -27,6 +27,7 @@ use windows_core::Interface;
 use super::display::Device;
 use super::encoder::{Encoder, InputFrame, Packet};
 use super::scale::Scaler;
+use crate::pacing::Pacer;
 use crate::pointer_shape::{self, Kind, Shape};
 use crate::stream::Settings;
 
@@ -122,13 +123,12 @@ fn run(source: &Source, duplication: Duplication, mut encoder: Encoder, stop: &A
     let mut frequency = 0;
     // SAFETY: as for the counter.
     let _ = unsafe { QueryPerformanceFrequency(&mut frequency) };
-    let interval = Duration::from_secs_f64(1.0 / f64::from(source.settings.fps.max(1)));
+    let mut pacer = Pacer::new(source.settings.fps);
     let mut scaler = Scaler::new(source.settings.width, source.settings.height);
     let mut duplication = Some(duplication.0);
     let mut pointer = Pointer::default();
     let mut pending: Option<Picture> = None;
     let mut last: Option<InputFrame> = None;
-    let mut last_sent: Option<Instant> = None;
     let mut keyframe = false;
     let codec = encoder.codec;
     let send = |packet: Packet, presented: i64| {
@@ -161,9 +161,7 @@ fn run(source: &Source, duplication: Duplication, mut encoder: Encoder, stop: &A
             }
             continue;
         };
-        let due = last_sent.map_or(Duration::ZERO, |sent| {
-            interval.saturating_sub(sent.elapsed())
-        });
+        let due = pacer.wait(Instant::now());
         // Only a picture to send makes waiting less than a poll worthwhile; a keyframe with no
         // picture yet waits for the first.
         let wait = if pending.is_some() || (keyframe && last.is_some()) {
@@ -230,7 +228,7 @@ fn run(source: &Source, duplication: Duplication, mut encoder: Encoder, stop: &A
         }
 
         keyframe |= source.sink.take_keyframe_request();
-        if last_sent.is_some_and(|sent| sent.elapsed() < interval) {
+        if !pacer.wait(Instant::now()).is_zero() {
             continue;
         }
         // The newest picture, or the last one again when only a keyframe is wanted, since a
@@ -245,7 +243,7 @@ fn run(source: &Source, duplication: Duplication, mut encoder: Encoder, stop: &A
         };
         let force = std::mem::take(&mut keyframe);
         // From the start of encoding, so the frame rate holds however long encoding takes.
-        last_sent = Some(Instant::now());
+        pacer.sent(Instant::now());
         if let Err(error) = encoder.encode(&frame, force, &mut |packet| send(packet, presented)) {
             warn!("{error}");
             source.sink.lost();

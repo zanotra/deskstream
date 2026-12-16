@@ -1,5 +1,6 @@
-//! What this PC's GPU decodes, kept between sessions: making the GPU device takes about 80 ms,
-//! longer than the handshake, and the session's hello must say what the GPU decodes.
+//! What this computer's GPU decodes, kept between sessions: making the GPU device takes about
+//! 80 ms on a PC, longer than the handshake, and the session's hello must say what the GPU
+//! decodes.
 
 use anyhow::Result;
 use macstream_proto::control::VideoFormat;
@@ -40,11 +41,15 @@ impl Decoding {
             let decodable: Vec<_> = self.formats.iter().map(|&(format, _)| format).collect();
             match wanted {
                 Some(format) => anyhow::bail!(
-                    "this PC cannot decode {} in hardware; it decodes {}",
+                    "{} cannot decode {} in hardware; it decodes {}",
+                    crate::this_computer(),
                     format.name(),
                     VideoFormat::names(&decodable)
                 ),
-                None => anyhow::bail!("this PC's GPU decodes neither HEVC nor H.264 in hardware"),
+                None => anyhow::bail!(
+                    "{}'s GPU decodes neither HEVC nor H.264 in hardware",
+                    crate::this_computer()
+                ),
             }
         }
         let limit = offered.iter().filter_map(|&&(_, limit)| limit).min();

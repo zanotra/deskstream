@@ -8,11 +8,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows_core::PCWSTR;
 
-pub struct Screen {
-    pub width: u32,
-    pub height: u32,
-    pub refresh: u32,
-}
+use crate::session::Screen;
 
 /// The primary monitor's mode in physical pixels.
 pub fn primary() -> Result<Screen> {

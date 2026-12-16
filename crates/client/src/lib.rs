@@ -1,22 +1,42 @@
-//! The macstream client: pairs with a Mac running the host, then shows its screen in a window and
-//! sends keyboard and mouse back. Sessions run on Windows; pairing and the host list work anywhere.
+//! The macstream client: pairs with a computer running the host, then shows its screen in a
+//! window and sends keyboard and mouse back. Sessions run on Windows and macOS; pairing and the
+//! host list work anywhere.
 
 pub mod annexb;
 pub mod cli;
 pub mod data;
+pub mod decode_test;
 pub mod decoding;
 pub mod displays;
 pub mod fidelity;
 pub mod geometry;
 pub mod held;
 pub mod keymap;
+#[cfg(target_os = "macos")]
+mod mac;
+#[cfg(target_os = "macos")]
+pub mod main_thread;
 pub mod periods;
 pub mod pointer;
+// Used by the Mac's display; tested everywhere.
+#[cfg(any(target_os = "macos", test))]
+mod refresh;
+pub mod render;
+pub mod session;
 pub mod sharing;
 pub mod stats;
+pub mod stop;
+pub mod wheel;
 #[cfg(windows)]
 mod win;
+pub mod yuv;
 
+#[cfg(target_os = "macos")]
+use mac as platform;
+#[cfg(windows)]
+use win as platform;
+
+use std::io::Write;
 use std::path::Path;
 use std::time::Duration;
 
@@ -36,12 +56,14 @@ pub struct View {
     pub stats: bool,
     /// End the session after this long, as a benchmark does.
     pub close_after: Option<Duration>,
-    /// Ask for this format only, instead of every one this PC can show.
+    /// Ask for this format only, instead of every one this computer can show.
     pub format: Option<VideoFormat>,
     /// Report this frame limit instead of the decoder's.
     pub max_frame_bytes: Option<u32>,
     /// The host's display to show, or None for its main one.
     pub display: Option<DisplayId>,
+    /// On a Mac, present on the display's refresh instead of as soon as a frame is drawn.
+    pub display_sync: bool,
 }
 
 pub struct Ended {
@@ -106,7 +128,7 @@ pub fn run(cli: Cli) -> Result<()> {
                 data.set_audio(&settings)?;
             }
             println!(
-                "Sessions {} the Mac's sound.",
+                "Sessions {} the host's sound.",
                 if settings.sound {
                     "play"
                 } else {
@@ -122,7 +144,7 @@ pub fn run(cli: Cli) -> Result<()> {
                 data.set_audio(&settings)?;
             }
             println!(
-                "Sessions {} this PC's microphone to the Mac.",
+                "Sessions {} this computer's microphone to the host.",
                 if settings.microphone {
                     "send"
                 } else {
@@ -188,6 +210,7 @@ pub fn run(cli: Cli) -> Result<()> {
                         format,
                         max_frame_bytes: None,
                         display,
+                        display_sync: false,
                     },
                 )
             });
@@ -211,6 +234,7 @@ pub fn run(cli: Cli) -> Result<()> {
             format,
             display,
             max_frame_bytes,
+            display_sync,
         } => {
             let known = known_host(&data, &host)?;
             let display = display
@@ -225,24 +249,10 @@ pub fn run(cli: Cli) -> Result<()> {
                     format,
                     max_frame_bytes,
                     display,
+                    display_sync,
                 },
             )?;
-            let summary = ended
-                .summary
-                .context("the benchmark lost its timings when drawing failed")?;
-            print!("{summary}");
-            if let Some(reason) = ended.reason {
-                anyhow::bail!("the session ended early: {reason}");
-            }
-            // A report from a run someone cut short would not compare with full ones.
-            anyhow::ensure!(
-                ended.timed_out,
-                "the window was closed before the benchmark's {seconds} seconds were up"
-            );
-            if let Some(path) = json {
-                write_json(&path, &summary)?;
-            }
-            Ok(())
+            report_bench(ended, seconds, json.as_deref())
         }
         Command::DecodeTest {
             file,
@@ -289,8 +299,45 @@ fn pick_display(data: &Data, host: &KnownHost, choice: &displays::Choice) -> Res
     displays::pick(&listed, choice).map_err(anyhow::Error::msg)
 }
 
-fn write_json(path: &Path, summary: &Summary) -> Result<()> {
-    let text = serde_json::to_string_pretty(summary).context("could not encode the report")?;
+/// A benchmark's saved report: the summary, and why the run ended early when it did, so a run cut
+/// short never passes for a full one.
+#[derive(Serialize)]
+struct BenchReport<'a> {
+    /// Why the run ended before its time; None when it ran all of it.
+    ended_early: Option<&'a str>,
+    #[serde(flatten)]
+    summary: &'a Summary,
+}
+
+/// Prints and saves what a benchmark measured, however it ended, then fails if it ended early.
+fn report_bench(ended: Ended, seconds: u32, json: Option<&Path>) -> Result<()> {
+    let summary = ended
+        .summary
+        .context("the benchmark lost its timings when drawing failed")?;
+    // Printing fails when stdout is gone, as after a hangup; the saved report must not depend on it.
+    let printed = write!(std::io::stdout(), "{summary}").context("could not print the report");
+    let ended_early = match ended.reason {
+        Some(reason) => Some(reason),
+        None if ended.timed_out => None,
+        None => Some("the window was closed".to_owned()),
+    };
+    if let Some(path) = json {
+        write_json(
+            path,
+            &BenchReport {
+                ended_early: ended_early.as_deref(),
+                summary: &summary,
+            },
+        )?;
+    }
+    match ended_early {
+        Some(why) => anyhow::bail!("the benchmark ended before its {seconds} seconds: {why}"),
+        None => printed,
+    }
+}
+
+fn write_json(path: &Path, report: &BenchReport) -> Result<()> {
+    let text = serde_json::to_string_pretty(report).context("could not encode the report")?;
     std::fs::write(path, text + "\n").with_context(|| format!("could not write {}", path.display()))
 }
 
@@ -303,12 +350,21 @@ fn runtime() -> Result<tokio::runtime::Runtime> {
         .context("could not start the network runtime")
 }
 
+/// "this PC" or "this Mac", for messages about the computer the client runs on.
+pub fn this_computer() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "this Mac"
+    } else {
+        "this PC"
+    }
+}
+
 fn pair(data: &Data, address: &str, pin: &[String]) -> Result<()> {
-    // The Mac shows the PIN with a space, which a shell splits into two arguments.
+    // The host shows the PIN with a space, which a shell splits into two arguments.
     let pin: macstream_net::Pin = pin
         .concat()
         .parse()
-        .context("the PIN is the six digits the Mac shows under \"Pair a Device\"")?;
+        .context("the PIN is the six digits the host shows under \"Pair a Device\"")?;
     let identity = data.identity()?;
     let host = runtime()?
         .block_on(macstream_net::pair(
@@ -325,31 +381,89 @@ fn pair(data: &Data, address: &str, pin: &[String]) -> Result<()> {
 }
 
 /// Shows a session with `host` until it ends, on the calling thread, which runs the window's
-/// message loop.
-#[cfg(windows)]
+/// event loop: the main thread on a Mac.
+#[cfg(any(windows, target_os = "macos"))]
 fn session(data: &Data, host: KnownHost, view: View) -> Result<Ended> {
-    win::connect(data, host, runtime()?, view)
+    platform::connect(data, host, runtime()?, view)
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn session(_data: &Data, _host: KnownHost, _view: View) -> Result<Ended> {
-    anyhow::bail!("sessions run on Windows; this build can only pair and list hosts")
+    anyhow::bail!("sessions run on Windows and macOS; this build can only pair and list hosts")
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn decode_test(
     file: &Path,
     codec: macstream_proto::control::Codec,
     reference: Option<&Path>,
 ) -> Result<()> {
-    win::decode_test(file, codec, reference)
+    platform::decode_test(file, codec, reference)
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn decode_test(
     _file: &Path,
     _codec: macstream_proto::control::Codec,
     _reference: Option<&Path>,
 ) -> Result<()> {
-    anyhow::bail!("decoding runs on Windows")
+    anyhow::bail!("decoding runs on Windows and macOS")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use macstream_proto::control::{DisplayId, StreamInfo, VideoFormat};
+
+    use super::*;
+    use crate::stats::{Startup, Stats};
+
+    fn ended(reason: Option<&str>, timed_out: bool) -> Ended {
+        Ended {
+            reason: reason.map(str::to_owned),
+            summary: Some(Stats::new(Startup::new(Instant::now())).summary(2_000_000, 0, None)),
+            timed_out,
+            stream: StreamInfo {
+                format: VideoFormat::HevcMain,
+                width: 1920,
+                height: 1080,
+                fps: 60,
+                display: DisplayId(1),
+            },
+        }
+    }
+
+    fn saved(path: &Path) -> serde_json::Value {
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_benchmark_cut_short_still_saves_its_numbers_and_why() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("report.json");
+        for (reason, why) in [
+            (Some("the host went away"), "the host went away"),
+            (None, "the window was closed"),
+        ] {
+            let error = report_bench(ended(reason, false), 20, Some(&path)).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!("the benchmark ended before its 20 seconds: {why}")
+            );
+            let report = saved(&path);
+            assert_eq!(report["ended_early"], why);
+            assert_eq!(report["seconds"], 2.0);
+        }
+    }
+
+    #[test]
+    fn a_full_benchmark_saves_no_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("report.json");
+        report_bench(ended(None, true), 20, Some(&path)).unwrap();
+        let report = saved(&path);
+        assert!(report["ended_early"].is_null());
+        assert_eq!(report["seconds"], 2.0);
+    }
 }

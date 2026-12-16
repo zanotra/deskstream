@@ -1,6 +1,7 @@
 # macstream
 
-Low-latency remote desktop from a Windows PC to a Mac, over a LAN or a VPN, written in Rust.
+Low-latency remote desktop from a Windows PC to a Mac, over a LAN or a VPN, written in Rust,
+with the other direction under way.
 The Mac runs a menu bar host; the PC runs a native client. They talk QUIC directly, with no
 browser, account or relay, and trust each other only after pairing with a PIN.
 
@@ -149,7 +150,9 @@ For numbers that compare between runs, play the same video full screen on the Ma
 Big Buck Bunny at 60 fps, and run `macstream bench <mac> --seconds 30 --json report.json`. It opens
 the session, closes it after the time given, and prints and saves the report: the stages, the time
 from the PC presenting a frame to its display showing it, the display's refresh rate, and how long
-each step of connecting took.
+each step of connecting took. A run that ends early, because the window was closed, the host went
+away or macstream was stopped with Ctrl+C or SIGTERM, still prints and saves what it measured, says
+why in the report's `ended_early`, and exits with an error.
 
 Sessions use the sharpest video format both machines support: HEVC 4:4:4 10-bit when they can,
 else HEVC or H.264 at 4:2:0. `--format hevc-444-10`, `hevc-444`, `hevc` or `h264` on `connect` or
@@ -169,9 +172,9 @@ Allow the port through any firewall between the two machines.
 ## Run the host on a PC
 
 The other direction is under way: `macstream-host.exe` streams a Windows PC's screen and takes
-keyboard and mouse, and the Mac client to view it comes next. It needs an NVIDIA GPU with driver
-570 or later, and runs in your session with FFmpeg's DLLs beside it (the CI artifact holds them
-all):
+keyboard and mouse, and `macstream.app` shows it on a Mac, without sound so far. The host needs
+an NVIDIA GPU with driver 570 or later, and runs in your session with FFmpeg's DLLs beside it (the
+CI artifact holds them all):
 
 ```powershell
 macstream-host.exe            # runs until stopped, listening on UDP 7420
@@ -185,6 +188,21 @@ host's program, Windows asks the first time it starts whether it may use the net
 as an administrator, or the rules Windows adds for it block the host even where the port is
 open. An allow rule for `macstream-host.exe` itself avoids the prompt. Its log is in
 `%LOCALAPPDATA%\zanotra\macstream\data\host\host.log`.
+
+On the Mac, install the client from a checkout, with the same tools as the host and the same
+signing keychain's password:
+
+```sh
+tools/install-client.sh
+~/Applications/macstream.app/Contents/MacOS/macstream pair <pc address> <PIN>
+open -a ~/Applications/macstream.app --args connect <pc address>
+```
+
+The first session asks whether macstream may find devices on the local network; allow it. With
+macstream switched on under Accessibility in System Settings > Privacy & Security, the window
+also takes system shortcuts such as Command+Tab while it is in front. Command acts as Ctrl on the
+PC, Control as the Windows key and Option as Alt; the window's own shortcuts are
+Control+Option+Shift with the keys in the table above.
 
 ## Licenses
 

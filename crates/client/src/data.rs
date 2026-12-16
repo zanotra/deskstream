@@ -17,14 +17,22 @@ pub struct Data {
 }
 
 impl Data {
-    /// `%APPDATA%\zanotra\macstream\data` on Windows, unless `dir` overrides it.
+    /// `%APPDATA%\zanotra\macstream\data` on Windows and
+    /// `~/Library/Application Support/com.zanotra.macstream/client` on a Mac, unless `dir`
+    /// overrides it.
     pub fn open(dir: Option<PathBuf>) -> Result<Self> {
         let dir = match dir {
             Some(dir) => dir,
-            None => directories::ProjectDirs::from("com", "zanotra", "macstream")
-                .context("could not find the per-user app data directory")?
-                .data_dir()
-                .to_owned(),
+            None => {
+                let dirs = directories::ProjectDirs::from("com", "zanotra", "macstream")
+                    .context("could not find the per-user app data directory")?;
+                // The Mac host keeps its own identity in the directory itself.
+                if cfg!(target_os = "macos") {
+                    dirs.data_dir().join("client")
+                } else {
+                    dirs.data_dir().to_owned()
+                }
+            }
         };
         Ok(Self { dir })
     }
@@ -79,9 +87,9 @@ const PERIODS_FILE: &str = "periods.json";
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AudioSettings {
-    /// Play the Mac's sound.
+    /// Play the host's sound.
     pub sound: bool,
-    /// Send this PC's microphone to the Mac. Off until the user turns it on, since it sends what
+    /// Send this computer's microphone to the host. Off until the user turns it on, since it sends what
     /// the room says.
     pub microphone: bool,
 }
@@ -97,6 +105,10 @@ impl Default for AudioSettings {
 
 /// The name a host shows for this client: the computer's name.
 pub fn client_name() -> String {
+    #[cfg(target_os = "macos")]
+    if let Some(name) = crate::mac::computer_name() {
+        return name;
+    }
     ["COMPUTERNAME", "HOSTNAME"]
         .iter()
         .find_map(|name| std::env::var(name).ok().filter(|value| !value.is_empty()))

@@ -6,7 +6,7 @@ use macstream_proto::control::{Codec, VideoFormat};
 
 use crate::displays::Choice;
 
-/// Remote desktop to a Mac running macstream Host.
+/// Remote desktop to a computer running macstream Host.
 #[derive(Debug, Parser)]
 #[command(name = "macstream", version)]
 pub struct Cli {
@@ -24,7 +24,7 @@ pub enum Command {
     Pair {
         /// The host's name or IP address, with an optional port.
         address: String,
-        /// The six digits, with or without the space the Mac shows them with.
+        /// The six digits, with or without the space the host shows them with.
         #[arg(required = true, num_args = 1..)]
         pin: Vec<String>,
     },
@@ -32,7 +32,8 @@ pub enum Command {
     Connect {
         /// The address used to pair, or the host's name.
         host: String,
-        /// Start with the stats overlay showing; Ctrl+Alt+Shift+S toggles it.
+        /// Start with the stats overlay showing; Ctrl+Alt+Shift+S (Control+Option+Shift+S on a
+        /// Mac) toggles it.
         #[arg(long)]
         stats: bool,
         #[arg(long, value_name = "FORMAT", help = FORMAT_HELP)]
@@ -44,7 +45,7 @@ pub enum Command {
         display: Option<Choice>,
     },
     /// Stream from a paired host for a while, then report where each frame's time went. Keep
-    /// the same thing moving on the Mac between runs, such as a video playing full screen, so
+    /// the same thing moving on the host between runs, such as a video playing full screen, so
     /// runs compare.
     Bench {
         /// The address used to pair, or the host's name.
@@ -62,6 +63,9 @@ pub enum Command {
         /// the GPU says, to try how the host handles frames too large.
         #[arg(long, value_name = "BYTES", hide = true)]
         max_frame_bytes: Option<u32>,
+        /// On a Mac, present on the display's refresh instead of as soon as a frame is drawn.
+        #[arg(long, hide = true)]
+        display_sync: bool,
     },
     /// List paired hosts.
     Hosts,
@@ -71,12 +75,15 @@ pub enum Command {
         /// The address used to pair, or the host's name.
         host: String,
     },
-    /// Show whether sessions play the Mac's sound, or turn it on or off for the sessions after
+    /// Show whether sessions play the host's sound, or turn it on or off for the sessions after
     /// this. Ctrl+Alt+Shift+M mutes the session that is open.
+    // Hidden on a Mac, whose client plays no sound yet.
+    #[command(hide = cfg!(target_os = "macos"))]
     Sound { state: Option<OnOff> },
-    /// Show whether sessions send this PC's microphone to the Mac, or turn it on or off for the
-    /// sessions after this. The Mac needs BlackHole to take it. Ctrl+Alt+Shift+N mutes it in
-    /// the session that is open.
+    /// Show whether sessions send this computer's microphone to the host, or turn it on or off
+    /// for the sessions after this. A Mac host needs BlackHole to take it. Ctrl+Alt+Shift+N
+    /// mutes it in the session that is open.
+    #[command(hide = cfg!(target_os = "macos"))]
     Microphone { state: Option<OnOff> },
     /// Show whether sessions with a paired host share the clipboard, or turn it on or off for
     /// that host. Ctrl+Alt+Shift+C turns it on or off in the session that is open.

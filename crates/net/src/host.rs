@@ -10,7 +10,7 @@ use std::time::Duration;
 use macstream_proto::audio::{AudioPacket, ClientAudio, HostAudio, MAX_PACKET_BYTES};
 use macstream_proto::control::{
     ClientHello, ClientMessage, ClientOpening, CursorImage, Datagram, Display, DisplayId,
-    HostHello, HostMessage, Machine, PairRefusal, Presence, StreamInfo, Streaming, VideoFormat,
+    HostHello, HostMessage, Machine, Os, PairRefusal, Presence, StreamInfo, Streaming, VideoFormat,
 };
 use macstream_proto::input::InputEvent;
 use macstream_proto::share::{MAX_TRANSFERS, Sharing};
@@ -182,6 +182,7 @@ impl Drop for Registration {
 
 struct Inner {
     name: String,
+    os: Os,
     machine: Option<Machine>,
     clients: Mutex<PairedClients>,
     pairing: Mutex<PairingSlot>,
@@ -216,6 +217,7 @@ impl Host {
     /// `runtime` runs the timer that closes pairing windows.
     pub fn new(
         name: String,
+        os: Os,
         machine: Option<Machine>,
         clients: PairedClients,
         platform: Arc<dyn HostPlatform>,
@@ -224,6 +226,7 @@ impl Host {
         Self {
             inner: Arc::new(Inner {
                 name,
+                os,
                 machine,
                 clients: Mutex::new(clients),
                 pairing: Mutex::new(PairingSlot::default()),
@@ -578,6 +581,7 @@ impl Inner {
                     protocol: PROTOCOL_VERSION,
                     host_name: self.name.clone(),
                     streaming: now.0.clone(),
+                    os: self.os,
                     machine: self.machine,
                     displays: now.1.clone(),
                 };
@@ -737,6 +741,7 @@ impl Inner {
             &HostHello::Accepted {
                 protocol: PROTOCOL_VERSION,
                 host_name: self.name.clone(),
+                os: self.os,
                 stream: info,
                 audio,
                 sharing: allowed,

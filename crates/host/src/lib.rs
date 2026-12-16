@@ -9,6 +9,7 @@ pub mod cursor_image;
 pub mod input_state;
 pub mod machine;
 pub mod nvenc;
+pub mod pacing;
 pub mod pointer_shape;
 pub mod sizing;
 pub mod stream;

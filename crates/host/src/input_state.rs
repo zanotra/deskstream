@@ -5,16 +5,13 @@
 
 use std::time::{Duration, Instant};
 
-use macstream_proto::input::{InputEvent, MouseButton, SCROLL_NOTCH};
+use macstream_proto::input::{InputEvent, MouseButton, POINTS_PER_NOTCH, SCROLL_NOTCH};
 use macstream_proto::keys::{self, Modifier};
 
 /// A second press within this time and distance counts as a double click. 500 ms is the macOS
 /// default; the distance is in normalized pointer units, about four points on a 1440p display.
 const DOUBLE_CLICK_TIME: Duration = Duration::from_millis(500);
 const DOUBLE_CLICK_SLOP: u16 = 200;
-
-/// Pixels scrolled per wheel notch, about what a Mac mouse wheel scrolls in a text view.
-const PIXELS_PER_NOTCH: i32 = 40;
 
 /// Modifier flags with the bit values of `CGEventFlags`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -210,8 +207,8 @@ impl InputState {
 
     fn scroll(&mut self, dx: i32, dy: i32) -> Option<Action> {
         // Keep fractions of a pixel from high-resolution wheels for the next event.
-        let total_x = self.scroll_remainder.0 + dx.saturating_mul(PIXELS_PER_NOTCH);
-        let total_y = self.scroll_remainder.1 + dy.saturating_mul(PIXELS_PER_NOTCH);
+        let total_x = self.scroll_remainder.0 + dx.saturating_mul(POINTS_PER_NOTCH);
+        let total_y = self.scroll_remainder.1 + dy.saturating_mul(POINTS_PER_NOTCH);
         self.scroll_remainder = (total_x % SCROLL_NOTCH, total_y % SCROLL_NOTCH);
         let (dx, dy) = (total_x / SCROLL_NOTCH, total_y / SCROLL_NOTCH);
         (dx != 0 || dy != 0).then(|| Action::Scroll {

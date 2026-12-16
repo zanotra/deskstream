@@ -41,8 +41,9 @@ const BLACK: [u8; 4] = [0, 0, 0, 255];
 const WHITE: [u8; 4] = [255, 255, 255, 255];
 
 /// The pointer as the client draws it, at its own size, or None when it has no visible pixel or
-/// does not fit. A pixel that inverts the screen, which a drawn image cannot do, comes out black:
-/// that keeps the text I-beam, the usual one, visible on the light backgrounds text sits on.
+/// does not fit. A pixel that inverts the screen, which a drawn image cannot do, comes out black,
+/// and the clear pixels around it white, so the text I-beam, made only of such pixels, shows on
+/// light and dark backgrounds alike.
 pub fn to_image(shape: &Shape) -> Option<CursorImage> {
     let rows = match shape.kind {
         Kind::Monochrome => shape.height / 2,
@@ -68,37 +69,52 @@ pub fn to_image(shape: &Shape) -> Option<CursorImage> {
     if pitch < min_pitch || shape.data.len() < needed {
         return None;
     }
-    let mut rgba = Vec::with_capacity(width * height * 4);
+    // None for a pixel that inverts the screen.
+    let mut pixels = Vec::with_capacity(width * height);
     for y in 0..height {
         for x in 0..width {
             let pixel = match shape.kind {
                 Kind::Monochrome => {
                     let bit = |row: usize| shape.data[row * pitch + x / 8] & (0x80 >> (x % 8)) != 0;
                     match (bit(y), bit(y + height)) {
-                        (true, false) => TRANSPARENT,
-                        (false, false) => BLACK,
-                        (false, true) => WHITE,
-                        (true, true) => BLACK,
+                        (true, false) => Some(TRANSPARENT),
+                        (false, false) => Some(BLACK),
+                        (false, true) => Some(WHITE),
+                        (true, true) => None,
                     }
                 }
                 Kind::Color => {
                     let at = y * pitch + x * 4;
                     let [b, g, r, a] = [0, 1, 2, 3].map(|i| shape.data[at + i]);
-                    [r, g, b, a]
+                    Some([r, g, b, a])
                 }
                 Kind::MaskedColor => {
                     let at = y * pitch + x * 4;
                     let [b, g, r, mask] = [0, 1, 2, 3].map(|i| shape.data[at + i]);
                     match (mask, [r, g, b]) {
-                        (0, _) => [r, g, b, 255],
+                        (0, _) => Some([r, g, b, 255]),
                         // XOR with black leaves the screen as it is.
-                        (_, [0, 0, 0]) => TRANSPARENT,
-                        _ => BLACK,
+                        (_, [0, 0, 0]) => Some(TRANSPARENT),
+                        _ => None,
                     }
                 }
             };
-            rgba.extend_from_slice(&pixel);
+            pixels.push(pixel);
         }
+    }
+    let inverts = |x: usize, y: usize| pixels[y * width + x].is_none();
+    let beside_inverting = |x: usize, y: usize| {
+        let near = |at: usize, side: usize| at.saturating_sub(1)..(at + 2).min(side);
+        near(y, height).any(|y| near(x, width).any(|x| inverts(x, y)))
+    };
+    let mut rgba = Vec::with_capacity(width * height * 4);
+    for (index, pixel) in pixels.iter().enumerate() {
+        let (x, y) = (index % width, index / width);
+        rgba.extend_from_slice(&match pixel {
+            None => BLACK,
+            Some(pixel) if pixel[3] == 0 && beside_inverting(x, y) => WHITE,
+            Some(pixel) => *pixel,
+        });
     }
     if rgba.as_chunks::<4>().0.iter().all(|pixel| pixel[3] == 0) {
         return None;
@@ -118,7 +134,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn monochrome_masks_become_black_white_and_clear() {
+    fn monochrome_masks_become_black_white_clear_or_edged() {
         // 8 pixels wide, 1 row: AND then XOR.
         let data = [0b1100_0000, 0b0110_0000];
         let image = to_image(&Shape {
@@ -133,7 +149,11 @@ mod tests {
         assert!(image.is_valid());
         assert_eq!((image.width, image.height, image.hot_x), (4, 1, 3));
         let pixels: Vec<[u8; 4]> = image.rgba.as_chunks::<4>().0.to_vec();
-        assert_eq!(pixels, [TRANSPARENT, BLACK, WHITE, BLACK]);
+        assert_eq!(
+            pixels,
+            [WHITE, BLACK, WHITE, BLACK],
+            "the clear pixel beside the inverting one edges it in white"
+        );
     }
 
     #[test]
@@ -163,7 +183,93 @@ mod tests {
             data: &data,
         })
         .unwrap();
-        assert_eq!(image.rgba, [30, 20, 10, 255, 0, 0, 0, 0, 0, 0, 0, 255]);
+        assert_eq!(
+            image.rgba,
+            [30, 20, 10, 255, 255, 255, 255, 255, 0, 0, 0, 255],
+            "the clear pixel beside the inverting one edges it"
+        );
+    }
+
+    /// The XOR rows of Windows' own text I-beam, 32 by 32, whose AND rows are all set: every
+    /// pixel it draws inverts the screen. Read from a Windows 11 PC with `GetIconInfo`.
+    const I_BEAM_XOR: [u32; 32] = [
+        0,
+        0,
+        0x01DC_0000,
+        0x0020_0000,
+        0x0020_0000,
+        0x0020_0000,
+        0x0020_0000,
+        0x0020_0000,
+        0x0020_0000,
+        0x0020_0000,
+        0x0020_0000,
+        0x0020_0000,
+        0x0020_0000,
+        0x0020_0000,
+        0x0020_0000,
+        0x0020_0000,
+        0x0020_0000,
+        0x01DC_0000,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+    ];
+
+    #[test]
+    fn the_windows_i_beam_comes_out_black_edged_in_white() {
+        let mut data = vec![0xFF; 32 * 4];
+        data.extend(I_BEAM_XOR.iter().flat_map(|row| row.to_be_bytes()));
+        let image = to_image(&Shape {
+            kind: Kind::Monochrome,
+            width: 32,
+            height: 64,
+            pitch: 4,
+            hot: (8, 9),
+            data: &data,
+        })
+        .unwrap();
+        assert_eq!(
+            (image.width, image.height, image.hot_x, image.hot_y),
+            (32, 32, 8, 9)
+        );
+        let at = |x: usize, y: usize| -> [u8; 4] {
+            image.rgba[(y * 32 + x) * 4..][..4].try_into().unwrap()
+        };
+        // The stem, and the serifs either side of it.
+        for y in 3..17 {
+            assert_eq!(at(10, y), BLACK, "stem at row {y}");
+            assert_eq!((at(9, y), at(11, y)), (WHITE, WHITE), "edge at row {y}");
+        }
+        for x in [7, 8, 9, 11, 12, 13] {
+            assert_eq!(
+                (at(x, 2), at(x, 17)),
+                (BLACK, BLACK),
+                "serifs at column {x}"
+            );
+            assert_eq!((at(x, 1), at(x, 18)), (WHITE, WHITE), "edge at column {x}");
+        }
+        assert_eq!((at(6, 2), at(14, 17)), (WHITE, WHITE), "serif ends");
+        assert_eq!(
+            (at(5, 2), at(15, 17), at(10, 20)),
+            (TRANSPARENT, TRANSPARENT, TRANSPARENT)
+        );
+        let pixels = image.rgba.as_chunks::<4>().0;
+        assert_eq!(
+            pixels.iter().filter(|pixel| **pixel == BLACK).count(),
+            14 + 2 * 6
+        );
     }
 
     #[test]

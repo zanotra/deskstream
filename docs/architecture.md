@@ -46,8 +46,9 @@ platform notes); the RTX 4090 decodes all of them through D3D11 (DXVA HEVC Main 
    service for the login and UAC screens) and a Mac client (VideoToolbox decoding, Metal). The
    protocol and `macstream-net` already run anywhere, so this is platform code only. Linux is
    left to the browser client. Done so far: the Windows host streams the PC's screen in all four
-   formats and takes keyboard and mouse (see [the Windows host](#the-windows-host)). Next: the Mac
-   client, then sound and microphone, the launcher, and the service.
+   formats and takes keyboard and mouse (see [the Windows host](#the-windows-host)), and the Mac
+   client shows it and sends the Mac's keyboard and mouse (see [the Mac client](#the-mac-client)).
+   Next: sound and microphone, the launcher, and the service.
 9. Audio both ways: the Mac's sound on the PC (a Core Audio process tap, Opus, WASAPI), and the
    PC's microphone as a microphone on the Mac, which needs a virtual audio device installed once
    with an administrator's password ([Audio](#audio)).
@@ -65,7 +66,8 @@ platform notes); the RTX 4090 decodes all of them through D3D11 (DXVA HEVC Main 
        cannot make one, and the client and launcher do not offer it there.
     3. Several displays at once: a stream per display on one connection, each in its own window
        or spread over the PC's monitors, with input going to the display under the pointer.
-    4. The Mac client switching and showing several displays, once it exists.
+    4. The Mac client switching displays during a session. It shows the one `--display` names
+       from the start, and keeps the shortcuts to itself meanwhile.
 
     Virtual displays on the Windows host are left out for now. Windows adds a monitor only
     through an Indirect Display Driver, which needs an installer run as administrator, and none
@@ -90,7 +92,7 @@ platform notes); the RTX 4090 decodes all of them through D3D11 (DXVA HEVC Main 
 | `macstream-audio` | anywhere | Opus encoding from a device at any rate, the playout that turns packets back into sound for a device on its own clock, and keeping a device's stream open as devices come and go. |
 | `macstream-host` | macOS 14.2 or later, Windows 10 or later | The host app. On the Mac: ScreenCaptureKit capture of the screen, a Core Audio process tap for the sound, VideoToolbox encoding, CGEvent input, the menu bar item and the local control socket. On Windows: Desktop Duplication capture, NVENC encoding through FFmpeg, SendInput, and the local control pipe. |
 | `macstream-ffmpeg` | Windows | Loading FFmpeg's DLLs at run time, and bindings to the parts of avcodec and avutil the client decodes and the host encodes with. |
-| `macstream-client` | Windows | The client app: FFmpeg decoding on D3D11VA, presentation, sound through WASAPI, keyboard and mouse capture. |
+| `macstream-client` | Windows, macOS | The client app. Shared: connecting, the render loop over each platform's decoder and presenter, stats, shortcuts and key mapping. On Windows: FFmpeg decoding on D3D11VA, presentation through DXGI, sound through WASAPI, keyboard and mouse capture. On a Mac: VideoToolbox decoding, Metal presentation, the AppKit window and its keyboard and mouse; no sound, shared clipboard or display switching yet. |
 | `macstream-launcher` | Windows | The launcher: a tray icon and Slint window listing paired Macs with their presence and round trip, pairing and settings. Sessions run one at a time, each as its own `macstream.exe` beside it. |
 
 `macstream-net` is where protocol behaviour lives and is tested, on loopback with a fake platform
@@ -131,14 +133,15 @@ The launcher keeps a connection open to each paired Mac, opened with `ClientOpen
 to show whether it answers and who is streaming from it.
 
 - The host replies with `Presence`: its protocol version, its name, who it is streaming to
-  (nobody, the asking client, or another client by name), what kind of Mac it is (laptop,
-  all-in-one, compact or tower), which the launcher draws beside the name, and its
-  [displays](#displays). The asking client is recognised by its certificate, so a renamed PC
-  still knows its own session. The host sends another each time the session or the displays
-  change.
-- The host reads its kind once at start: the marketing name Apple silicon keeps in the device
-  tree (`IODeviceTree:/product`, `product-name`), or on Intel the model identifier (`hw.model`).
-  A model it does not recognise sends none, and the launcher draws a plain monitor.
+  (nobody, the asking client, or another client by name), its operating system (macOS or
+  Windows), what kind of computer it is (laptop, all-in-one, compact or tower), which the
+  launcher draws beside the name, and its [displays](#displays). The asking client is
+  recognised by its certificate, so a renamed PC still knows its own session. The host sends
+  another each time the session or the displays change.
+- The host reads its kind once at start. A Mac reads the marketing name Apple silicon keeps in
+  the device tree (`IODeviceTree:/product`, `product-name`), or on Intel the model identifier
+  (`hw.model`). A PC reads the chassis type of the SMBIOS System Enclosure structure. A model or
+  chassis it does not recognise sends none, and the launcher draws a plain monitor.
 - The launcher keeps the kind each Mac last named, and the codec, size and frame rate of its last
   session from this PC, in `launcher.json`, so a card shows them before the Mac answers again.
 - Only paired clients get one. Others, and a watch whose client is unpaired later, are closed with
@@ -177,8 +180,8 @@ The host serves one person, so it bounds what strangers on the network can make 
    not list refuses the session before any capture starts.
 2. Host starts capture and encoding through `HostPlatform::start_session`, in the first format of
    the client's list it can encode, sized to fit the client's monitor, and replies
-   `HostHello::Accepted` with the format, size, frame rate and display it chose, the audio it will
-   send and take, and its displays. It wakes the Mac's display first and keeps it awake until the session ends, since a
+   `HostHello::Accepted` with its operating system, the format, size, frame rate and display it
+   chose, the audio it will send and take, and its displays. It wakes the Mac's display first and keeps it awake until the session ends, since a
    display that is off gives the capture nothing and a quiet session would otherwise let it sleep.
    One session runs at a time: a new one closes the old with `CloseCode::Replaced` and starts only
    once the old capture has stopped and its input is released.
@@ -330,7 +333,8 @@ Copying on one machine puts the copy on the other's clipboard, so a paste there 
 engine is in `macstream-net` (`share`), the same on host and client; each machine's clipboard
 plugs in through the `Clipboard` trait, which `macstream-clipboard` implements for the Mac and
 for Windows. Both hosts offer their machine's clipboard through `HostPlatform::clipboard`, and a
-Mac client will reuse the engine and the Mac layer.
+Mac client will reuse the engine and the Mac layer. Until it does, the Mac client offers no
+clipboard and allows no sharing, so its sessions share nothing.
 
 - What travels: one `ClipboardItem` per copy, holding each representation the copy had that
   both sides know: plain text (UTF-8, lines ending in `\n`), HTML (a document, as the Mac's
@@ -496,11 +500,20 @@ client splits each frame's time into capture+encode, host queue, network, transf
 decode and draw+present. Decoding returns once the GPU has the work, so GPU decode time still
 running shows up in draw+present.
 
-The total runs from the Mac's screen showing the frame to `Present` returning on the PC. DXGI's
+The total runs from the host's screen showing the frame to `Present` returning on the PC. DXGI's
 frame statistics then say when the PC's display started showing each present: the display stage
-runs from `Present` returning to that vblank, and glass to glass from the Mac's screen to the PC's.
+runs from `Present` returning to that vblank, and glass to glass from the host's screen to the PC's.
 Only presents that were still the newest on screen when the client next asked get those two, so
-they have fewer samples. The same statistics give the display's refresh rate.
+they have fewer samples. The same statistics give the display's refresh rate. On a Mac the total
+ends when the drawable is presented, and each drawable's `presentedTime` says when it reached the
+screen; a drawable replaced before it showed has none. A MacBook's built-in display gave a time
+for nearly every drawable, but the BetterDisplay virtual displays tested never gave one, so exact
+glass to glass needs the window on a physical display. Until any drawable has a time, the client
+estimates the time as the first refresh of the window's display after the GPU finished the
+drawable, from the command buffer's `GPUEndTime` and a display link on the window's view. That can
+be a refresh early or late, so the overlay and the summary mark the display and glass-to-glass
+stages with `*` and a note, and the JSON gives them `"estimated": true`. The first reported time
+replaces the estimates for the rest of the session.
 
 The report also says when each step of connecting finished, from the start: the handshake, Media
 Foundation's decoder list, the host accepting (after its capture starts), the GPU device, the
@@ -531,8 +544,14 @@ the session, which reports how it ended as one line of JSON (`connect --report`)
 the session when the launcher ends.
 
 The Windows host maps usages back to scan codes (`keys::windows_scancode`) and injects them with
-`SendInput`, so the PC's layout decides what each key types. The Mac client will send Command as
-Ctrl, so Command+C copies on the PC, Control as the Windows key and Option as Alt.
+`SendInput`, so the PC's layout decides what each key types. The Mac client maps macOS virtual
+key codes to usages (`keys::usage_from_mac_keycode`), and modifier flag changes to the side's key.
+To a Windows host it sends Command as Ctrl, so Command+C copies on the PC, Control as the Windows
+key and Option as Alt; a Mac host gets every key where it is.
+
+The client's own shortcuts are Ctrl+Alt+Shift with a key, Control+Option+Shift on a Mac keyboard,
+recognized by the keys pressed before Command and Control swap. Ctrl+Alt+Shift with C, V or X
+stays free for the clipboard.
 
 ## Coordinates
 
@@ -580,6 +599,24 @@ points. The Windows host maps them to the display's rectangle on the virtual des
   bitrate, because in constant bitrate NVENC pads every H.264 frame with filler data up to the
   bitrate (87% of a live desktop stream), which FFmpeg's setting does not stop. On the RTX 4090 a 2560x1440 HEVC 4:4:4 10-bit frame
   encodes in about 3.8 ms, and opening the encoder takes about 30 ms.
+- Desktop Duplication hands over a picture each time the screen changes, at the display's refresh
+  rate or below it. A picture goes as soon as it comes, unless it comes within 0.85 of the
+  session's frame interval of the last one sent. A screen up to 18% faster than the session then
+  waits for nothing, and a much faster one sends at most 18% more often, at up to 18% over the
+  bitrate; each frame's budget, which sets its time on the network, stays the same. Keeping to
+  the session's rate exactly means holding pictures back, whether to a full interval from the last
+  send or to a schedule advancing an interval at a time. Against a 60 fps session, modelled:
+
+  | Gap between pictures | 64 Hz animation on a 540 Hz display: wait p50 / p95 | 540 fps game: sent |
+  | --- | --- | --- |
+  | a full interval, or a schedule | 7.4 / 14.8 ms | 60 fps |
+  | 0.95 | 7.5 / 14.4 ms | 63 fps |
+  | 0.90 | 0.19 / 0.37 ms | 67 fps |
+  | 0.85 | 0 / 0 | 71 fps |
+  | 0.75 | 0 / 0 | 80 fps |
+
+  A PC whose primary display is a virtual one, as Parsec's adapter at 2560x1440 and 540 Hz stays
+  after Parsec closes, streams that display rather than a monitor.
 - Sessions start only while a display is attached to the session the host runs in. Started over
   SSH (session 0) the host pairs and answers presence, lists no displays, then refuses sessions,
   saying Windows lists no primary display. A switch to a display on another GPU opens a D3D11
@@ -595,3 +632,30 @@ points. The Windows host maps them to the display's rectangle on the virtual des
   the ones `SendInput` refuses at debug level. The service will run the host as SYSTEM on the
   input desktop to lift both.
 
+## The Mac client
+
+- VideoToolbox decodes each access unit as it arrives, synchronously and in hardware only, after
+  turning Annex B into length-prefixed units and parameter sets into a format description. A
+  keyframe whose parameter sets differ remakes the session. Left to choose, the decoder outputs
+  Apple's lossless-compressed layouts (`&8v0`, `&xv4`), which Metal cannot sample plane by plane,
+  so the client asks for the uncompressed two-plane format of the stream's chroma and bit depth
+  (`420v`, `x420`, `444v`, `x444`, or their full-range forms).
+- The offer comes from asking VideoToolbox about real streams: it answers per stream, not per
+  codec, so the client keeps the parameter sets NVENC wrote at the start of each format. 8-bit
+  4:4:4 is never offered; see the encoder's note under [Platform notes](#platform-notes).
+- Metal samples the pixel buffer's planes in place through a `CVMetalTextureCache` and converts to
+  RGB with the matrix and range the buffer's attachments give, scaled into a `CAMetalLayer`
+  letterboxed on black, presenting as soon as drawn rather than at the next refresh. On the PC's
+  1080p test streams this matches the PC client's conversion or does better on every format.
+- The window takes Command shortcuts through a local event monitor, which also catches key
+  releases AppKit drops while Command is held. With Accessibility granted, a session event tap
+  takes the keyboard first while the window is in front, so Command+Tab and Command+Space reach
+  the host; without it those stay the Mac's and the client says so.
+- The host's pointer is the window's cursor, made from the host's image at the video's scale.
+- Scrolling: a trackpad's or Magic Mouse's precise points become wheel notches at
+  `POINTS_PER_NOTCH` points each, with the remainder carried; a wheel's lines are a notch each.
+- `tools/install-client.sh` builds `macstream.app`, signed like the host so that macOS keeps its
+  Local Network and Accessibility permissions across rebuilds. Its Info.plist already says why it
+  would use the microphone (`NSMicrophoneUsageDescription`), which sending the Mac's microphone
+  will need, so the app installed now serves that too. Its data lives in
+  `~/Library/Application Support/com.zanotra.macstream/client`, apart from the host's.

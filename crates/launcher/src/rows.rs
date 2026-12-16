@@ -371,6 +371,7 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use macstream_net::identity::Fingerprint;
+    use macstream_proto::control::Os;
 
     use super::*;
 
@@ -393,6 +394,7 @@ mod tests {
             host_name: "Mac Studio".into(),
             streaming,
             displays: Vec::new(),
+            os: Os::MacOs,
             machine: Some(Machine::Compact),
         })
     }
@@ -637,6 +639,7 @@ mod tests {
                 host_name: "Mac Pro".into(),
                 streaming: Streaming::Nobody,
                 displays: Vec::new(),
+                os: Os::MacOs,
                 machine: Some(Machine::Tower),
             }),
             at(0),
