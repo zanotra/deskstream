@@ -1,0 +1,708 @@
+//! The shared clipboard, the same on host and client: each copy on one machine goes to the other
+//! on a transfer stream of its own, so a large item never holds up input on the control stream,
+//! and at a lower priority than video and control, so it never delays a frame.
+
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use macstream_proto::share::{
+    ClipboardItem, MAX_CLIPBOARD_BYTES, Sharing, TransferCode, TransferOpening,
+};
+use sha2::{Digest, Sha256};
+use tokio::sync::{oneshot, watch};
+use tracing::{info, warn};
+
+use crate::framing;
+
+/// Transfer streams go out after everything at the default priority, which video frames and the
+/// control stream keep.
+const TRANSFER_PRIORITY: i32 = -1;
+/// How long a copy that arrives as sharing starts waits for this side's clipboard to open. The
+/// other side starts sending once it hears sharing is on, which can be before this side opened.
+const OPEN_WAIT: Duration = Duration::from_secs(5);
+
+/// A machine's clipboard, as a platform offers it to sessions.
+pub trait Clipboard: Send + Sync + 'static {
+    /// Starts watching the clipboard. Every copy made from now on goes to `changes`, except
+    /// items written through the returned handle. Called on a blocking thread. The error is a
+    /// lower-case reason for the log.
+    fn open(&self, changes: ClipboardChanges) -> Result<Box<dyn LocalClipboard>, String>;
+}
+
+/// The clipboard while a session shares it. Dropping it stops watching; the drop runs on a
+/// blocking thread.
+pub trait LocalClipboard: Send + Sync {
+    /// What the clipboard holds now, or None when it holds nothing to share. Called on a
+    /// blocking thread.
+    fn read(&self) -> Option<Copied>;
+
+    /// Puts an item from the other machine on the clipboard. Called on a blocking thread.
+    fn write(&self, item: &ClipboardItem) -> Result<(), String>;
+}
+
+/// A copy someone made on this machine.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Copied {
+    Item(ClipboardItem),
+    /// Every representation it had was larger than a copy may be, so it stays here.
+    TooLarge,
+}
+
+/// Where a platform reports copies. Cheap to clone and callable from any thread; only the
+/// newest copy waiting is sent.
+#[derive(Clone, Debug)]
+pub struct ClipboardChanges {
+    tx: watch::Sender<Option<Arc<Copied>>>,
+}
+
+impl ClipboardChanges {
+    /// A sink for tests and for platforms that wrap another. Its receiver sees every copy.
+    pub fn new() -> (Self, watch::Receiver<Option<Arc<Copied>>>) {
+        let (tx, rx) = watch::channel(None);
+        (Self { tx }, rx)
+    }
+
+    /// The user copied something. An empty item is ignored.
+    pub fn copied(&self, copied: Copied) {
+        if !matches!(&copied, Copied::Item(item) if item.is_empty()) {
+            self.tx.send_replace(Some(Arc::new(copied)));
+        }
+    }
+}
+
+/// What a session shares and has shared, for the user interface and the log.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ShareStatus {
+    /// What this side allows.
+    pub mine: Sharing,
+    /// What the other side allows.
+    pub theirs: Sharing,
+    /// This machine's clipboard could not be opened, so nothing is shared whatever both allow.
+    pub unavailable: bool,
+    /// Items sent and received whole.
+    pub sent: u32,
+    pub received: u32,
+    /// Copies too large to share, even as plain text.
+    pub too_large: u32,
+}
+
+impl ShareStatus {
+    /// What the session shares now.
+    pub fn shared(&self) -> Sharing {
+        if self.unavailable {
+            return Sharing::NONE;
+        }
+        self.mine.with(self.theirs)
+    }
+}
+
+/// What this side lets the session share, as the control stream tells the other side: each
+/// change from what it last said, the hello saying the first.
+pub(crate) struct Announcements {
+    sharing: watch::Receiver<Sharing>,
+    announced: Sharing,
+}
+
+impl Announcements {
+    pub fn new(sharing: watch::Receiver<Sharing>, announced: Sharing) -> Self {
+        Self { sharing, announced }
+    }
+
+    /// The next change to say. Pending forever once the setting can no longer change.
+    pub async fn next(&mut self) -> Sharing {
+        loop {
+            if self.sharing.changed().await.is_err() {
+                return std::future::pending().await;
+            }
+            let now = *self.sharing.borrow_and_update();
+            if now != self.announced {
+                self.announced = now;
+                return now;
+            }
+        }
+    }
+}
+
+/// One side of a session's sharing.
+pub(crate) struct ShareLink {
+    pub connection: quinn::Connection,
+    pub clipboard: Option<Arc<dyn Clipboard>>,
+    pub mine: watch::Receiver<Sharing>,
+    pub theirs: watch::Receiver<Sharing>,
+    /// Sends what the clipboard holds whenever sharing starts. The client does, so what was
+    /// copied on the PC before connecting pastes on the Mac; the host only sends later copies,
+    /// or the two would swap clipboards.
+    pub sends_current: bool,
+    pub status: watch::Sender<ShareStatus>,
+}
+
+/// What both directions need: this side's clipboard, and what was last shared.
+struct State {
+    local: watch::Sender<Local>,
+    seen: Mutex<Seen>,
+    /// Held while one copy from the other side is read, decoded and written, so a peer that
+    /// opens transfers faster than they finish holds one copy's memory at a time, not one per
+    /// stream. A sender cancels its older copy, so a newer one waits only for that reset.
+    receiving: tokio::sync::Mutex<()>,
+}
+
+#[derive(Clone)]
+enum Local {
+    /// Not shared now.
+    Closed,
+    Open(Arc<dyn LocalClipboard>),
+    /// This machine has no clipboard, or it could not be opened; tried again when either side
+    /// changes what it allows.
+    Unavailable,
+}
+
+#[derive(Default)]
+struct Seen {
+    /// The digest of the item last delivered either way. A copy with the same digest is already
+    /// on both machines: it is the other's item coming back, through a clipboard manager or the
+    /// platform's own echo, and is not sent again.
+    last: Option<[u8; 32]>,
+    /// The newest item applied from the other side; an older one finishing later is dropped.
+    applied: Option<u64>,
+}
+
+impl State {
+    fn seen(&self) -> MutexGuard<'_, Seen> {
+        // Plain data: usable after a panic elsewhere.
+        self.seen
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn set(&self, next: Local) {
+        if let Local::Open(local) = self.local.send_replace(next) {
+            release(local);
+        }
+    }
+}
+
+/// Drops a clipboard handle, which stops its watcher and may wait on the watcher's thread.
+fn release(local: Arc<dyn LocalClipboard>) {
+    match tokio::runtime::Handle::try_current() {
+        Ok(runtime) => drop(runtime.spawn_blocking(move || drop(local))),
+        Err(_) => drop(local),
+    }
+}
+
+fn digest(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
+}
+
+/// Runs a session's sharing until the session ends, when the task is aborted or the connection
+/// closes.
+pub(crate) async fn run(link: ShareLink) {
+    let ShareLink {
+        connection,
+        clipboard,
+        mut mine,
+        mut theirs,
+        sends_current,
+        status,
+    } = link;
+    let state = Arc::new(State {
+        local: watch::Sender::new(if clipboard.is_some() {
+            Local::Closed
+        } else {
+            Local::Unavailable
+        }),
+        seen: Mutex::default(),
+        receiving: tokio::sync::Mutex::new(()),
+    });
+    let _closer = Closer(Arc::clone(&state));
+    let receiving = tokio::spawn(receive(
+        connection.clone(),
+        Arc::clone(&state),
+        Allowed {
+            mine: mine.clone(),
+            theirs: theirs.clone(),
+        },
+        status.clone(),
+    ));
+    let _receiving = AbortOnDrop(receiving);
+    let mut changes: Option<watch::Receiver<Option<Arc<Copied>>>> = None;
+    let mut in_flight = InFlight::default();
+    // The digest of the copy last shared before sharing stopped, kept until a newer one is.
+    // Compared only with what the clipboard holds when sharing starts again, so an unchanged
+    // clipboard does not overwrite the other machine's newer copy, while a copy made after that
+    // goes even if it is the same.
+    let mut paused: Option<[u8; 32]> = None;
+    // Whether each side's setting can still change.
+    let (mut mine_open, mut theirs_open) = (true, true);
+    loop {
+        let (wanted, theirs_now) = (*mine.borrow_and_update(), *theirs.borrow_and_update());
+        let local = state.local.borrow().clone();
+        status.send_modify(|status| {
+            status.mine = wanted;
+            status.theirs = theirs_now;
+            status.unavailable = matches!(local, Local::Unavailable);
+        });
+        let share = wanted.with(theirs_now).clipboard;
+        match (share, local, &clipboard) {
+            (true, Local::Closed, Some(clipboard)) => {
+                match open_clipboard(Arc::clone(clipboard)).await {
+                    Ok((local, rx)) => {
+                        // Either side may have stopped sharing while it opened.
+                        if !mine.borrow().with(*theirs.borrow()).clipboard {
+                            release(local);
+                            continue;
+                        }
+                        state.set(Local::Open(Arc::clone(&local)));
+                        changes = Some(rx);
+                        info!("sharing the clipboard");
+                        if sends_current {
+                            let current = tokio::task::spawn_blocking(move || local.read()).await;
+                            // Or while it was read.
+                            let still = mine.borrow().with(*theirs.borrow()).clipboard;
+                            if let (Ok(Some(current)), true) = (current, still) {
+                                let link = (&connection, &state, &status);
+                                in_flight.copied(link, &current, paused);
+                            }
+                        }
+                    }
+                    Err(reason) => {
+                        warn!(%reason, "could not open the clipboard; it is not shared");
+                        state.set(Local::Unavailable);
+                        continue;
+                    }
+                }
+            }
+            (false, Local::Open(_), _) => {
+                changes = None;
+                in_flight.cancel();
+                if let Some(last) = state.seen().last.take() {
+                    paused = Some(last);
+                }
+                state.set(Local::Closed);
+                info!("stopped sharing the clipboard");
+            }
+            _ => {}
+        }
+        let changed = tokio::select! {
+            changed = mine.changed(), if mine_open => {
+                mine_open = changed.is_ok();
+                changed.is_ok()
+            }
+            changed = theirs.changed(), if theirs_open => {
+                theirs_open = changed.is_ok();
+                changed.is_ok()
+            }
+            item = next_copy(&mut changes), if changes.is_some() => {
+                match item {
+                    Some(copied) => in_flight.copied((&connection, &state, &status), &copied, None),
+                    // The platform stopped watching; reopened when sharing next starts.
+                    None => {
+                        warn!("the clipboard stopped reporting copies");
+                        changes = None;
+                        state.set(Local::Unavailable);
+                    }
+                }
+                false
+            }
+            _ = connection.closed() => break,
+        };
+        // A change on either side retries a clipboard that could not be opened.
+        if changed && clipboard.is_some() {
+            state.local.send_if_modified(|local| {
+                let retry = matches!(local, Local::Unavailable);
+                if retry {
+                    *local = Local::Closed;
+                }
+                retry
+            });
+        }
+    }
+}
+
+/// Closes the clipboard however the session's sharing ends, aborted included.
+struct Closer(Arc<State>);
+
+impl Drop for Closer {
+    fn drop(&mut self) {
+        self.0.set(Local::Closed);
+    }
+}
+
+/// The next copy the platform reported, or None when it stopped watching.
+async fn next_copy(
+    changes: &mut Option<watch::Receiver<Option<Arc<Copied>>>>,
+) -> Option<Arc<Copied>> {
+    let changes = changes.as_mut()?;
+    loop {
+        changes.changed().await.ok()?;
+        if let Some(item) = changes.borrow_and_update().clone() {
+            return Some(item);
+        }
+    }
+}
+
+type Opened = (
+    Arc<dyn LocalClipboard>,
+    watch::Receiver<Option<Arc<Copied>>>,
+);
+
+async fn open_clipboard(clipboard: Arc<dyn Clipboard>) -> Result<Opened, String> {
+    let (changes, rx) = ClipboardChanges::new();
+    let opened = tokio::task::spawn_blocking(move || clipboard.open(changes))
+        .await
+        .map_err(|_| "opening it crashed".to_owned())??;
+    Ok((Arc::from(opened), rx))
+}
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// The copy being sent, at most one: a newer copy cancels it.
+#[derive(Default)]
+struct InFlight {
+    seq: u64,
+    /// Dropping it cancels the transfer.
+    cancel: Option<oneshot::Sender<()>>,
+}
+
+type Link<'a> = (
+    &'a quinn::Connection,
+    &'a Arc<State>,
+    &'a watch::Sender<ShareStatus>,
+);
+
+impl InFlight {
+    /// Shares a copy, cancelling the one before it: starts sending an item, unless it is what
+    /// both machines already hold or its digest is `unless`, or counts one too large.
+    fn copied(
+        &mut self,
+        (connection, state, status): Link<'_>,
+        copied: &Copied,
+        unless: Option<[u8; 32]>,
+    ) {
+        let item = match copied {
+            Copied::Item(item) => item.clone(),
+            Copied::TooLarge => {
+                // What the other machine holds is no longer the newest copy either way.
+                self.cancel();
+                warn!("a copy too large to share stays on this machine");
+                status.send_modify(|status| status.too_large += 1);
+                return;
+            }
+        };
+        self.seq += 1;
+        let (cancel, cancelled) = oneshot::channel();
+        self.cancel = Some(cancel);
+        tokio::spawn(send(
+            connection.clone(),
+            Arc::clone(state),
+            status.clone(),
+            (self.seq, unless),
+            item,
+            cancelled,
+        ));
+    }
+
+    fn cancel(&mut self) {
+        self.cancel = None;
+    }
+}
+
+/// The item's encoding to send, or None when it is too large even as plain text.
+fn encode(item: &ClipboardItem) -> Option<Vec<u8>> {
+    let fits = |item: &ClipboardItem| {
+        // The encoding is longer than its contents, so this skips encoding what cannot fit.
+        let contents = [
+            item.text.as_ref().map_or(0, String::len),
+            item.html.as_ref().map_or(0, String::len),
+            item.rtf.as_ref().map_or(0, Vec::len),
+        ];
+        if contents.iter().sum::<usize>() > MAX_CLIPBOARD_BYTES {
+            return None;
+        }
+        postcard::to_stdvec(item)
+            .ok()
+            .filter(|bytes| bytes.len() <= MAX_CLIPBOARD_BYTES)
+    };
+    fits(item).or_else(|| {
+        let plain = item.plain();
+        if plain.is_empty() { None } else { fits(&plain) }
+    })
+}
+
+async fn send(
+    connection: quinn::Connection,
+    state: Arc<State>,
+    status: watch::Sender<ShareStatus>,
+    (seq, unless): (u64, Option<[u8; 32]>),
+    item: ClipboardItem,
+    mut cancelled: oneshot::Receiver<()>,
+) {
+    let kinds = item.kinds();
+    // A sender dropped by a newer copy, or by sharing stopping, cancels; so does one dropped
+    // before this task first ran.
+    let cancelled_now = |cancelled: &mut oneshot::Receiver<()>| {
+        !matches!(
+            cancelled.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        )
+    };
+    if cancelled_now(&mut cancelled) {
+        info!(seq, "a copy was not sent: a newer one replaced it");
+        return;
+    }
+    // Encoding and hashing tens of megabytes takes milliseconds.
+    let encoded = tokio::task::spawn_blocking(move || {
+        encode(&item).map(|bytes| {
+            let hash = digest(&bytes);
+            (bytes, hash)
+        })
+    })
+    .await;
+    let Ok(encoded) = encoded else {
+        return;
+    };
+    let Some((bytes, hash)) = encoded else {
+        warn!(%kinds, "a copy too large to share stays on this machine");
+        status.send_modify(|status| status.too_large += 1);
+        return;
+    };
+    // What is sent is what the other side writes and digests, so its echo matches this.
+    if state.seen().last == Some(hash) || unless == Some(hash) {
+        info!(seq, %kinds, "not sent: the other machine already has this copy");
+        return;
+    }
+    let len = bytes.len();
+    let sending = async {
+        if cancelled_now(&mut cancelled) {
+            return None;
+        }
+        let (mut stream, _) = connection.open_bi().await.ok()?;
+        // Only fails on a stream already closed, which the writes below report.
+        let _ = stream.set_priority(TRANSFER_PRIORITY);
+        let opening = TransferOpening::Clipboard {
+            seq,
+            len: len as u32,
+        };
+        let written = async {
+            framing::send(&mut stream, &opening).await.ok()?;
+            stream.write_all(&bytes).await.ok()?;
+            stream.finish().ok()?;
+            // None once the receiver has it all, or the code it stopped the stream with.
+            stream.stopped().await.ok()
+        };
+        tokio::select! {
+            biased;
+            _ = &mut cancelled => {
+                let _ = stream.reset(quinn::VarInt::from_u32(TransferCode::Cancelled as u32));
+                None
+            }
+            outcome = written => outcome,
+        }
+    };
+    match sending.await {
+        Some(None) => {
+            // Only once delivered: a copy cancelled or refused on the way may be sent again.
+            state.seen().last = Some(hash);
+            info!(seq, %kinds, bytes = len, "clipboard sent");
+            status.send_modify(|status| status.sent += 1);
+        }
+        Some(Some(code)) => info!(seq, %kinds, %code, "the other machine refused a copy"),
+        None => info!(seq, %kinds, "a copy was not sent: newer, unshared or disconnected"),
+    }
+}
+
+/// What each side allows, as the receiving end checks it.
+#[derive(Clone)]
+struct Allowed {
+    mine: watch::Receiver<Sharing>,
+    theirs: watch::Receiver<Sharing>,
+}
+
+impl Allowed {
+    fn both(&self) -> bool {
+        self.mine.borrow().with(*self.theirs.borrow()).clipboard
+    }
+}
+
+/// Takes the other side's transfer streams for as long as the connection lasts.
+async fn receive(
+    connection: quinn::Connection,
+    state: Arc<State>,
+    allowed: Allowed,
+    status: watch::Sender<ShareStatus>,
+) {
+    while let Ok((send, recv)) = connection.accept_bi().await {
+        tokio::spawn(receive_one(
+            send,
+            recv,
+            Arc::clone(&state),
+            allowed.clone(),
+            status.clone(),
+        ));
+    }
+}
+
+/// This side's clipboard, waiting for it to open when this side shares, or None when it does
+/// not or cannot.
+async fn local_clipboard(
+    state: &State,
+    mine: &watch::Receiver<Sharing>,
+) -> Option<Arc<dyn LocalClipboard>> {
+    if !mine.borrow().clipboard {
+        return None;
+    }
+    let mut local = state.local.subscribe();
+    let settled = |local: &Local| !matches!(local, Local::Closed);
+    let opened = tokio::time::timeout(OPEN_WAIT, local.wait_for(settled)).await;
+    match &*opened.ok()?.ok()? {
+        Local::Open(local) => Some(Arc::clone(local)),
+        Local::Closed | Local::Unavailable => None,
+    }
+}
+
+async fn receive_one(
+    mut send: quinn::SendStream,
+    mut recv: quinn::RecvStream,
+    state: Arc<State>,
+    allowed: Allowed,
+    status: watch::Sender<ShareStatus>,
+) {
+    // Nothing goes back, and the stream only counts as closed once both halves are.
+    let _ = send.finish();
+    let refuse = |recv: &mut quinn::RecvStream| {
+        let _ = recv.stop(quinn::VarInt::from_u32(TransferCode::Refused as u32));
+    };
+    let opening = match framing::recv::<TransferOpening>(&mut recv).await {
+        Ok(Some(opening)) => opening,
+        Ok(None) => return,
+        Err(error) => {
+            info!(%error, "a transfer stream ended before saying what it carries");
+            return;
+        }
+    };
+    let TransferOpening::Clipboard { seq, len } = opening;
+    let len = len as usize;
+    if len > MAX_CLIPBOARD_BYTES {
+        warn!(bytes = len, "refused a copy larger than the limit");
+        refuse(&mut recv);
+        return;
+    }
+    if local_clipboard(&state, &allowed.mine).await.is_none() {
+        info!(
+            seq,
+            "refused a copy: this side does not share or its clipboard did not open"
+        );
+        refuse(&mut recv);
+        return;
+    }
+    let _turn = state.receiving.lock().await;
+    // Only this turn moves `applied`, so the check holds until the write.
+    if let Some(applied) = state.seen().applied.filter(|&applied| seq <= applied) {
+        info!(seq, applied, "refused a copy older than the one applied");
+        refuse(&mut recv);
+        return;
+    }
+    let bytes = match recv.read_to_end(len).await {
+        Ok(bytes) if bytes.len() == len => bytes,
+        Ok(_) => {
+            info!(seq, "a copy ended short");
+            return;
+        }
+        Err(error) => {
+            info!(seq, %error, "a copy was not received whole");
+            return;
+        }
+    };
+    let decoded = tokio::task::spawn_blocking(move || {
+        let item = postcard::from_bytes::<ClipboardItem>(&bytes).ok()?;
+        Some((digest(&bytes), item))
+    })
+    .await;
+    let Ok(Some((hash, item))) = decoded else {
+        warn!(
+            bytes = len,
+            "the other machine sent a copy that does not decode"
+        );
+        return;
+    };
+    // Either side may have stopped sharing while the copy arrived.
+    let Local::Open(local) = state.local.borrow().clone() else {
+        info!(
+            seq,
+            "dropped a copy: this side stopped sharing while it arrived"
+        );
+        return;
+    };
+    if !allowed.both() {
+        info!(seq, "dropped a copy: sharing stopped while it arrived");
+        return;
+    }
+    {
+        let mut seen = state.seen();
+        seen.applied = Some(seq);
+        seen.last = Some(hash);
+    }
+    let kinds = item.kinds();
+    match tokio::task::spawn_blocking(move || local.write(&item)).await {
+        Ok(Ok(())) => {
+            info!(seq, %kinds, bytes = len, "clipboard received");
+            status.send_modify(|status| status.received += 1);
+        }
+        Ok(Err(reason)) => warn!(seq, %kinds, %reason, "could not put a copy on the clipboard"),
+        Err(_) => warn!(seq, %kinds, "putting a copy on the clipboard crashed"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_copy_too_large_whole_goes_as_plain_text() {
+        let text = "a".repeat(1000);
+        let rich = ClipboardItem {
+            text: Some(text.clone()),
+            rtf: Some(vec![0; MAX_CLIPBOARD_BYTES]),
+            html: None,
+        };
+        let sent: ClipboardItem = postcard::from_bytes(&encode(&rich).unwrap()).unwrap();
+        assert_eq!(sent.text, Some(text));
+        assert!(sent.rtf.is_none());
+
+        let no_text = ClipboardItem {
+            rtf: Some(vec![0; MAX_CLIPBOARD_BYTES]),
+            ..ClipboardItem::default()
+        };
+        assert!(encode(&no_text).is_none());
+        let huge_text = ClipboardItem {
+            text: Some("a".repeat(MAX_CLIPBOARD_BYTES)),
+            ..ClipboardItem::default()
+        };
+        assert!(encode(&huge_text).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_copy_for_a_clipboard_that_cannot_open_is_refused_at_once() {
+        let state = State {
+            local: watch::Sender::new(Local::Unavailable),
+            seen: Mutex::default(),
+            receiving: tokio::sync::Mutex::new(()),
+        };
+        let (_mine, allowed) = watch::channel(Sharing { clipboard: true });
+        let start = std::time::Instant::now();
+        assert!(local_clipboard(&state, &allowed).await.is_none());
+        assert!(start.elapsed() < OPEN_WAIT / 10);
+    }
+
+    #[test]
+    fn empty_copies_are_ignored() {
+        let (changes, rx) = ClipboardChanges::new();
+        changes.copied(Copied::Item(ClipboardItem::default()));
+        assert!(rx.borrow().is_none());
+    }
+}

@@ -169,6 +169,8 @@ pub fn connect(
             max_height: screen.height,
             max_fps: screen.refresh,
             audio: offered,
+            sharing: host.sharing(),
+            clipboard: macstream_clipboard::system(),
         };
         let (session, incoming) = connected
             .start(options)
@@ -247,6 +249,7 @@ pub fn connect(
         microphone: microphone
             .as_ref()
             .map(|capture| capture.microphone().clone()),
+        sharing: session.sharing.watch(),
     };
     let outcome = window::run(&runtime, &session, device, feed, view);
     drop(microphone);

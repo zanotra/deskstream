@@ -13,6 +13,7 @@ use macstream_proto::control::{
     Machine, PairRefusal, Presence, StreamInfo, Streaming, VideoFormat,
 };
 use macstream_proto::input::InputEvent;
+use macstream_proto::share::{MAX_TRANSFERS, Sharing};
 use macstream_proto::video::FrameHeader;
 use macstream_proto::{CloseCode, PROTOCOL_VERSION};
 use tokio::runtime::Handle;
@@ -28,6 +29,7 @@ use crate::framing;
 use crate::identity::Fingerprint;
 use crate::pairing::{self, PAIRING_WINDOW, PairedPeer, PairingGate, PairingSlot, Ticket};
 use crate::pin::Pin;
+use crate::share::{self, Announcements, Clipboard, ShareLink, ShareStatus};
 use crate::store::{PairedClient, PairedClients};
 use crate::tls::peer_fingerprint;
 
@@ -108,6 +110,10 @@ pub trait HostPlatform: Send + Sync + 'static {
         cursor: CursorSink,
         sound: AudioSink,
     ) -> Result<Box<dyn PlatformSession>, String>;
+
+    /// This machine's clipboard, which sessions share while both sides allow it, or None when
+    /// the platform has none to offer.
+    fn clipboard(&self) -> Option<Arc<dyn Clipboard>>;
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -133,6 +139,8 @@ struct Active {
     connection: quinn::Connection,
     /// Closes once the session has torn down: `changed()` then returns an error.
     ended: watch::Receiver<()>,
+    /// What the host lets this session share, followed as it changes.
+    sharing: watch::Sender<Sharing>,
 }
 
 /// A session's place as the host's one active session. Dropping it tears down in order on a
@@ -236,6 +244,23 @@ impl Host {
             close(&active.connection, CloseCode::NotPaired);
         }
         Ok(removed)
+    }
+
+    /// Sets what sessions with a client share, and applies it to the client's session if it
+    /// has one. Returns whether the client is paired.
+    pub fn set_sharing(&self, fingerprint: Fingerprint, sharing: Sharing) -> Result<bool> {
+        // Under the clients lock, as `register` reads the setting, so a session starting now
+        // gets either the old setting and this change, or the new one.
+        let clients = &mut *lock(&self.inner.clients);
+        if !clients.set_sharing(fingerprint, sharing)? {
+            return Ok(false);
+        }
+        if let Some(active) = lock(&self.inner.active).as_ref()
+            && active.fingerprint == fingerprint
+        {
+            active.sharing.send_replace(sharing);
+        }
+        Ok(true)
     }
 
     /// Opens pairing for [`PAIRING_WINDOW`] and returns the PIN to show. Opening again replaces
@@ -591,7 +616,8 @@ impl Inner {
             return refuse(&connection, &mut send, reason).await;
         }
 
-        let Some((client, mut registration)) = self.register(fingerprint, &connection).await else {
+        let Some((client, mut registration, mine)) = self.register(fingerprint, &connection).await
+        else {
             close(&connection, CloseCode::NotPaired);
             return Err(NetError::Closed(CloseCode::NotPaired));
         };
@@ -652,6 +678,10 @@ impl Inner {
         // Without sound the packets are dropped before the client hears, which closes the
         // platform's sink.
         let sound_packets = audio.sound.then_some(sound_packets);
+        // Transfer streams only for a paired client in session: before this a connection may
+        // open the control stream alone.
+        connection.set_max_concurrent_bi_streams(quinn::VarInt::from_u32(1 + MAX_TRANSFERS));
+        let allowed = *mine.borrow();
         framing::send(
             &mut send,
             &HostHello::Accepted {
@@ -659,6 +689,7 @@ impl Inner {
                 host_name: self.name.clone(),
                 stream: info,
                 audio,
+                sharing: allowed,
             },
         )
         .await?;
@@ -674,7 +705,22 @@ impl Inner {
         let epoch = std::time::Instant::now();
         let (messages, messages_rx) = mpsc::channel(MESSAGE_QUEUE);
         let video = tokio::spawn(send_video(connection.clone(), frames, sink.clone(), epoch));
-        let control_out = tokio::spawn(write_control(send, cursor_updates, messages_rx));
+        let control_out = tokio::spawn(write_control(
+            send,
+            cursor_updates,
+            messages_rx,
+            Announcements::new(mine.clone(), allowed),
+        ));
+        let (theirs, theirs_rx) = watch::channel(hello.sharing);
+        let (share_status, share_status_rx) = watch::channel(ShareStatus::default());
+        let sharing = tokio::spawn(share::run(ShareLink {
+            connection: connection.clone(),
+            clipboard: self.platform.clipboard(),
+            mine,
+            theirs: theirs_rx,
+            sends_current: false,
+            status: share_status,
+        }));
         let restarting = Arc::new(tokio::sync::Mutex::new(()));
         let adapting = tokio::spawn(fit_frames_to_client(
             Arc::clone(&platform),
@@ -704,6 +750,7 @@ impl Inner {
                 epoch,
             },
             sound_on,
+            theirs,
         };
         let (result, code) = tokio::select! {
             result = read_control(&mut recv, control) => (result, CloseCode::Normal),
@@ -721,6 +768,7 @@ impl Inner {
             sound.abort();
         }
         adapting.abort();
+        sharing.abort();
         // The aborted tasks hold the platform session; once they are gone the registration holds
         // the last reference, so the capture stops on its blocking thread. A restart cannot be
         // aborted, so it is waited for.
@@ -743,6 +791,16 @@ impl Inner {
             mtu = path.current_mtu,
             "session ended"
         );
+        let shared = *share_status_rx.borrow();
+        if shared.sent + shared.received + shared.too_large > 0 {
+            info!(
+                client = %client.name,
+                sent = shared.sent,
+                received = shared.received,
+                too_large = shared.too_large,
+                "clipboard copies shared"
+            );
+        }
         result
     }
 
@@ -754,21 +812,23 @@ impl Inner {
         self: &Arc<Self>,
         fingerprint: Fingerprint,
         connection: &quinn::Connection,
-    ) -> Option<(PairedClient, Registration)> {
+    ) -> Option<(PairedClient, Registration, watch::Receiver<Sharing>)> {
         let id = self.next_session.fetch_add(1, Ordering::Relaxed);
         let (ended, ended_rx) = watch::channel(());
         // The lookup and the takeover happen under the clients lock, so an unpair either runs
         // first and refuses this session, or runs after and finds it active to close.
-        let (client, previous) = {
+        let (client, previous, sharing) = {
             let clients = lock(&self.clients);
             let client = clients.find(fingerprint)?.clone();
+            let (sharing, sharing_rx) = watch::channel(client.sharing());
             let previous = lock(&self.active).replace(Active {
                 id,
                 fingerprint,
                 connection: connection.clone(),
                 ended: ended_rx,
+                sharing,
             });
-            (client, previous)
+            (client, previous, sharing_rx)
         };
         if let Some(mut previous) = previous {
             info!("a new session replaces the current one");
@@ -782,7 +842,7 @@ impl Inner {
             platform: None,
             ended: Some(ended),
         };
-        Some((client, registration))
+        Some((client, registration, sharing))
     }
 
     fn is_active(&self, id: u64) -> bool {
@@ -939,15 +999,18 @@ struct Pongs {
 }
 
 /// The host's side of the control stream: each pointer shape the platform reports, skipping any
-/// it replaced before they went out, and `messages`.
+/// it replaced before they went out, what the host lets the session share when that changes,
+/// and `messages`.
 async fn write_control(
     mut send: quinn::SendStream,
     mut cursor: watch::Receiver<Option<CursorImage>>,
     mut messages: mpsc::Receiver<HostMessage>,
+    mut sharing: Announcements,
 ) {
     let mut shapes = true;
     loop {
         let message = tokio::select! {
+            now = sharing.next() => HostMessage::Sharing(now),
             changed = cursor.changed(), if shapes => {
                 if changed.is_err() {
                     shapes = false;
@@ -998,6 +1061,8 @@ struct Control<'a> {
     order: &'a PointerOrder,
     pongs: Pongs,
     sound_on: watch::Sender<bool>,
+    /// What the client lets the session share.
+    theirs: watch::Sender<Sharing>,
 }
 
 async fn read_control(recv: &mut quinn::RecvStream, control: Control<'_>) -> Result<()> {
@@ -1007,6 +1072,7 @@ async fn read_control(recv: &mut quinn::RecvStream, control: Control<'_>) -> Res
         order,
         pongs,
         sound_on,
+        theirs,
     } = control;
     let mut last_keyframe: Option<tokio::time::Instant> = None;
     let deferred = Arc::new(AtomicBool::new(false));
@@ -1023,6 +1089,9 @@ async fn read_control(recv: &mut quinn::RecvStream, control: Control<'_>) -> Res
             ClientMessage::Sound { on } => {
                 // Without sound in the session nothing watches this.
                 sound_on.send_replace(on);
+            }
+            ClientMessage::Sharing(sharing) => {
+                theirs.send_replace(sharing);
             }
             ClientMessage::RequestKeyframe => {
                 let now = tokio::time::Instant::now();

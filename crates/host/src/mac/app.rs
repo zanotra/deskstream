@@ -1,13 +1,18 @@
 //! The menu bar item. The menu is rebuilt each time it opens, from the host's live status, so no
 //! other thread ever touches AppKit.
 
+use std::cell::RefCell;
+
 use macstream_net::host::Host;
+use macstream_net::identity::Fingerprint;
+use macstream_proto::share::Sharing;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject, Sel};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSAlert, NSApplication, NSApplicationActivationPolicy, NSImage, NSMenu, NSMenuDelegate,
-    NSMenuItem, NSStatusBar, NSStatusItem, NSVariableStatusItemLength, NSWorkspace,
+    NSAlert, NSApplication, NSApplicationActivationPolicy, NSControlStateValueOff,
+    NSControlStateValueOn, NSImage, NSMenu, NSMenuDelegate, NSMenuItem, NSStatusBar, NSStatusItem,
+    NSVariableStatusItemLength, NSWorkspace,
 };
 use objc2_foundation::{NSObject, NSObjectProtocol, NSString, NSURL, ns_string};
 
@@ -15,6 +20,8 @@ use super::permissions;
 
 pub struct MenuIvars {
     host: Host,
+    /// The paired clients in the menu's order, so an item's tag names one.
+    clients: RefCell<Vec<(Fingerprint, bool)>>,
 }
 
 define_class!(
@@ -46,6 +53,25 @@ define_class!(
             );
         }
 
+        #[unsafe(method(toggleClipboard:))]
+        fn toggle_clipboard(&self, sender: Option<&NSMenuItem>) {
+            let Some(index) = sender.and_then(|item| usize::try_from(item.tag()).ok()) else {
+                return;
+            };
+            let Some((fingerprint, shared)) = self.ivars().clients.borrow().get(index).copied()
+            else {
+                return;
+            };
+            let sharing = Sharing { clipboard: !shared };
+            if let Err(error) = self.ivars().host.set_sharing(fingerprint, sharing) {
+                alert(
+                    self.mtm(),
+                    "Could Not Change Clipboard Sharing",
+                    &format!("{error}"),
+                );
+            }
+        }
+
         #[unsafe(method(openScreenRecording:))]
         fn open_screen_recording(&self, _sender: Option<&AnyObject>) {
             permissions::request_screen_recording();
@@ -67,7 +93,10 @@ define_class!(
 
 impl MenuController {
     fn new(mtm: MainThreadMarker, host: Host) -> Retained<Self> {
-        let this = Self::alloc(mtm).set_ivars(MenuIvars { host });
+        let this = Self::alloc(mtm).set_ivars(MenuIvars {
+            host,
+            clients: RefCell::default(),
+        });
         // SAFETY: plain NSObject initialisation.
         unsafe { msg_send![super(this), init] }
     }
@@ -109,6 +138,25 @@ impl MenuController {
             menu.addItem(&self.item("Allow Accessibility…", Some(sel!(openAccessibility:))));
         }
         menu.addItem(&self.item("Pair a Device…", Some(sel!(pairDevice:))));
+        let paired = self.ivars().host.paired_clients();
+        if !paired.is_empty() {
+            menu.addItem(&NSMenuItem::separatorItem(mtm));
+        }
+        for (index, client) in paired.iter().enumerate() {
+            let title = format!("Share Clipboard with {}", client.name);
+            let item = self.item(&title, Some(sel!(toggleClipboard:)));
+            item.setTag(index as isize);
+            item.setState(if client.share_clipboard {
+                NSControlStateValueOn
+            } else {
+                NSControlStateValueOff
+            });
+            menu.addItem(&item);
+        }
+        *self.ivars().clients.borrow_mut() = paired
+            .iter()
+            .map(|client| (client.fingerprint, client.share_clipboard))
+            .collect();
         menu.addItem(&NSMenuItem::separatorItem(mtm));
         menu.addItem(&self.item("Quit macstream Host", Some(sel!(quit:))));
     }

@@ -25,6 +25,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+macstream-clipboard.workspace = true
 macstream-ffmpeg.workspace = true
 windows = { version = "0.101", features = [
     "Win32_Foundation",

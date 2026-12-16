@@ -7,6 +7,7 @@ use macstream_proto::control::{
     StreamInfo, VideoFormat, encode_datagram,
 };
 use macstream_proto::input::InputEvent;
+use macstream_proto::share::{MAX_TRANSFERS, Sharing};
 use macstream_proto::video::{FrameHeader, HEADER_LEN, MAX_FRAME_BYTES};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -24,6 +25,7 @@ use crate::frames::{
 };
 use crate::framing;
 use crate::identity::Identity;
+use crate::share::{self, Announcements, Clipboard, ShareLink, ShareStatus};
 use crate::store::KnownHost;
 use crate::transport;
 
@@ -33,7 +35,7 @@ const FIRST_PINGS: usize = 5;
 const FIRST_PING_GAP: Duration = Duration::from_millis(50);
 const PING_INTERVAL: Duration = Duration::from_millis(500);
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct SessionOptions {
     /// The formats this machine decodes in hardware and shows, most preferred first.
     pub formats: Vec<VideoFormat>,
@@ -44,6 +46,10 @@ pub struct SessionOptions {
     /// The most bytes one encoded frame of a `max_width` by `max_height` stream may take for
     /// this machine's decoder, or None when it has no such limit.
     pub max_frame_bytes: Option<u32>,
+    /// What this client lets the session share to begin with.
+    pub sharing: Sharing,
+    /// This machine's clipboard, or None when it has none to share.
+    pub clipboard: Option<Arc<dyn Clipboard>>,
 }
 
 /// A running session. Dropping it leaves the session running until [`ClientSession::close`] or
@@ -63,7 +69,31 @@ pub struct ClientSession {
     pub audio: HostAudio,
     /// Where the microphone goes, when the host takes it.
     pub microphone: Option<MicrophoneSender>,
+    pub sharing: SharingControl,
     connection: quinn::Connection,
+}
+
+/// What the session shares: this side's say in it, and what has been shared.
+#[derive(Clone)]
+pub struct SharingControl {
+    mine: Arc<watch::Sender<Sharing>>,
+    status: watch::Receiver<ShareStatus>,
+}
+
+impl SharingControl {
+    /// Sets what this client lets the session share from now on.
+    pub fn set(&self, sharing: Sharing) {
+        self.mine.send_replace(sharing);
+    }
+
+    pub fn status(&self) -> ShareStatus {
+        *self.status.borrow()
+    }
+
+    /// The status, to wait for changes.
+    pub fn watch(&self) -> watch::Receiver<ShareStatus> {
+        self.status.clone()
+    }
 }
 
 /// What the host sends a session.
@@ -93,6 +123,7 @@ enum Outgoing {
     PointerMove { x: u16, y: u16 },
     Ping { client_us: u64 },
     Sound { on: bool },
+    Sharing(Sharing),
 }
 
 /// Sends input to the host. Callable from any thread without blocking.
@@ -150,6 +181,7 @@ impl Connected {
             max_fps: options.max_fps,
             audio: options.audio,
             max_frame_bytes: options.max_frame_bytes,
+            sharing: options.sharing,
         };
         framing::send(&mut send, &ClientOpening::Session(hello)).await?;
         let reply = match framing::recv::<HostHello>(&mut recv).await {
@@ -162,13 +194,14 @@ impl Connected {
             // A host that refuses an unpaired client closes the connection with the reason.
             Err(error) => return Err(error),
         };
-        let (host_name, stream, audio) = match reply {
+        let (host_name, stream, audio, theirs) = match reply {
             HostHello::Accepted {
                 host_name,
                 stream,
                 audio,
+                sharing,
                 ..
-            } => (crate::names::clean_name(&host_name), stream, audio),
+            } => (crate::names::clean_name(&host_name), stream, audio, sharing),
             HostHello::Refused { reason, .. } => return Err(NetError::SessionRefused(reason)),
         };
         let audio = audio.within(options.audio);
@@ -182,8 +215,31 @@ impl Connected {
         let clock = Arc::new(SessionClock::new());
         let video_bytes = Arc::new(AtomicU64::new(0));
 
-        tokio::spawn(write_control(connection.clone(), send, input_rx));
-        tokio::spawn(read_control(recv, stream_tx, cursor_tx, Arc::clone(&clock)));
+        connection.set_max_concurrent_bi_streams(quinn::VarInt::from_u32(MAX_TRANSFERS));
+        let (mine, mine_rx) = watch::channel(options.sharing);
+        let (theirs_tx, theirs_rx) = watch::channel(theirs);
+        let (share_status, share_status_rx) = watch::channel(ShareStatus::default());
+        tokio::spawn(share::run(ShareLink {
+            connection: connection.clone(),
+            clipboard: options.clipboard,
+            mine: mine_rx.clone(),
+            theirs: theirs_rx,
+            sends_current: true,
+            status: share_status,
+        }));
+        tokio::spawn(write_control(
+            connection.clone(),
+            send,
+            input_rx,
+            Announcements::new(mine_rx, options.sharing),
+        ));
+        tokio::spawn(read_control(
+            recv,
+            stream_tx,
+            cursor_tx,
+            theirs_tx,
+            Arc::clone(&clock),
+        ));
         tokio::spawn(receive_video(
             connection.clone(),
             frames_tx,
@@ -213,6 +269,10 @@ impl Connected {
                 input,
                 audio,
                 microphone,
+                sharing: SharingControl {
+                    mine: Arc::new(mine),
+                    status: share_status_rx,
+                },
                 connection,
             },
             Incoming {
@@ -267,14 +327,25 @@ async fn ping(input: InputSender, clock: Arc<SessionClock>) {
     }
 }
 
+/// The client's side of the control stream: input, keyframe requests, pings and the sound's
+/// mute from `outgoing`, and what the client lets the session share when that differs from
+/// what it last said, which the hello said first.
 async fn write_control(
     connection: quinn::Connection,
     mut send: quinn::SendStream,
     mut outgoing: mpsc::UnboundedReceiver<Outgoing>,
+    mut sharing: Announcements,
 ) {
     let mut datagrams = connection.max_datagram_size().is_some();
     let mut seq = 0u32;
-    while let Some(mut next) = outgoing.recv().await {
+    loop {
+        let mut next = tokio::select! {
+            now = sharing.next() => Outgoing::Sharing(now),
+            next = outgoing.recv() => match next {
+                Some(next) => next,
+                None => break,
+            },
+        };
         // Pointer moves queued behind each other are superseded by the last one.
         while let Outgoing::PointerMove { .. } = next {
             match outgoing.try_recv() {
@@ -332,6 +403,7 @@ async fn send_one(
         Outgoing::RequestKeyframe => ClientMessage::RequestKeyframe,
         Outgoing::Ping { client_us } => ClientMessage::Ping { client_us },
         Outgoing::Sound { on } => ClientMessage::Sound { on },
+        Outgoing::Sharing(sharing) => ClientMessage::Sharing(sharing),
     };
     match framing::send(send, &message).await {
         Ok(()) => true,
@@ -346,6 +418,7 @@ async fn read_control(
     mut recv: quinn::RecvStream,
     stream: watch::Sender<StreamInfo>,
     cursor: watch::Sender<Option<CursorImage>>,
+    sharing: watch::Sender<Sharing>,
     clock: Arc<SessionClock>,
 ) {
     loop {
@@ -362,6 +435,9 @@ async fn read_control(
             }
             Ok(Some(HostMessage::Pong { client_us, host_us })) => {
                 clock.record(client_us, host_us, clock.now_us());
+            }
+            Ok(Some(HostMessage::Sharing(allowed))) => {
+                sharing.send_replace(allowed);
             }
             Ok(None) => return,
             Err(error) => {

@@ -36,6 +36,8 @@ export struct HostRow {
     action: string,
     action-glyph: Glyph,
     can-act: bool,
+    // Whether sessions with this Mac share the clipboard.
+    share-clipboard: bool,
 }
 
 component Button inherits Rectangle {
@@ -285,7 +287,9 @@ component Field inherits VerticalLayout {
 component Toggle inherits Rectangle {
     in property <string> label;
     in property <string> explanation;
-    in-out property <bool> checked;
+    // Shown, not kept: `toggled` asks for the other state and the caller decides, so a change
+    // that is refused leaves the switch as it was.
+    in property <bool> checked;
     callback toggled(bool);
     property <bool> keyboard-focus;
 
@@ -297,8 +301,7 @@ component Toggle inherits Rectangle {
     forward-focus: focus;
 
     function flip() {
-        root.checked = !root.checked;
-        root.toggled(root.checked);
+        root.toggled(!root.checked);
     }
 
     focus := FocusScope {
@@ -367,6 +370,7 @@ component HostCard inherits Rectangle {
     callback forget();
     callback confirm-forget();
     callback cancel-forget();
+    callback share-clipboard-changed(bool);
 
     border-radius: 14px;
     border-width: 1px;
@@ -578,6 +582,19 @@ component HostCard inherits Rectangle {
                         }
                     }
                 }
+                if root.open && !root.confirming-forget: VerticalLayout {
+                    padding-top: 12px;
+                    Toggle {
+                        label: "Share clipboard";
+                        explanation: "Copy on one machine, paste on the other, from the next session.";
+                        checked: root.host.share-clipboard;
+                        toggled(on) => {
+                            if (root.selected) {
+                                root.share-clipboard-changed(on);
+                            }
+                        }
+                    }
+                }
                 if root.open && root.confirming-forget: VerticalLayout {
                     padding-top: 10px;
                     spacing: 10px;
@@ -673,6 +690,7 @@ export component Launcher inherits Window {
 
     callback act(int);
     callback forget(int);
+    callback share-clipboard-changed(int, bool);
     callback pair(string, string);
     callback dismiss-notice();
     callback show-stats-changed(bool);
@@ -813,6 +831,7 @@ export component Launcher inherits Window {
                             root.confirming-forget = false;
                             root.forget(index);
                         }
+                        share-clipboard-changed(on) => { root.share-clipboard-changed(index, on); }
                     }
                 }
             }
@@ -912,15 +931,21 @@ export component Launcher inherits Window {
             Toggle {
                 label: "Show stats";
                 explanation: "Start each session with latency and frame rate over the picture. Ctrl+Alt+Shift+S shows or hides them.";
-                checked <=> root.show-stats;
-                toggled(on) => { root.show-stats-changed(on); }
+                checked: root.show-stats;
+                toggled(on) => {
+                    root.show-stats = on;
+                    root.show-stats-changed(on);
+                }
             }
             Rule { }
             Toggle {
                 label: "Start when you sign in";
                 explanation: "Keep macstream in the tray so your Macs are a click away.";
-                checked <=> root.start-at-sign-in;
-                toggled(on) => { root.start-at-sign-in-changed(on); }
+                checked: root.start-at-sign-in;
+                toggled(on) => {
+                    root.start-at-sign-in = on;
+                    root.start-at-sign-in-changed(on);
+                }
             }
         }
         Rectangle { vertical-stretch: 1; }

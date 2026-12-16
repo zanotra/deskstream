@@ -11,6 +11,7 @@ pub mod held;
 pub mod keymap;
 pub mod periods;
 pub mod pointer;
+pub mod sharing;
 pub mod stats;
 #[cfg(windows)]
 mod win;
@@ -19,7 +20,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use macstream_net::store::{KnownHost, LookupError};
+use macstream_net::store::{KnownHost, KnownHosts, LookupError};
 use macstream_proto::control::{StreamInfo, VideoFormat};
 use serde::{Deserialize, Serialize};
 
@@ -126,6 +127,24 @@ pub fn run(cli: Cli) -> Result<()> {
             );
             Ok(())
         }
+        Command::Clipboard { host, state } => {
+            let mut hosts = data.known_hosts()?;
+            let known = find_host(&hosts, &host)?;
+            if let Some(state) = state {
+                let sharing = macstream_proto::share::Sharing {
+                    clipboard: state == cli::OnOff::On,
+                };
+                // Found in these same records, so it is there to set.
+                hosts.set_sharing(known.fingerprint, sharing)?;
+            }
+            let shared = find_host(&hosts, &host)?.share_clipboard;
+            println!(
+                "Sessions with {} {} the clipboard.",
+                known.name,
+                if shared { "share" } else { "do not share" }
+            );
+            Ok(())
+        }
         Command::Connect {
             host,
             stats,
@@ -208,7 +227,11 @@ pub fn run(cli: Cli) -> Result<()> {
 }
 
 fn known_host(data: &Data, host: &str) -> Result<KnownHost> {
-    match data.known_hosts()?.find(host) {
+    find_host(&data.known_hosts()?, host)
+}
+
+fn find_host(hosts: &KnownHosts, host: &str) -> Result<KnownHost> {
+    match hosts.find(host) {
         Ok(known) => Ok(known.clone()),
         Err(error @ LookupError::NotFound(_)) => {
             anyhow::bail!("{error}; pair with: macstream pair {host} <pin>")

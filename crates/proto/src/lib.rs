@@ -1,6 +1,6 @@
 //! Wire types shared by the macstream host and client: the messages on the control stream, the
-//! header of each video frame, audio packets, input events and the key code tables both ends
-//! translate through.
+//! header of each video frame, audio packets, input events, what the clipboard carries and the
+//! key code tables both ends translate through.
 //! Nothing here does I/O; `macstream-net` carries these over QUIC.
 
 pub mod audio;
@@ -8,6 +8,7 @@ pub mod control;
 pub mod input;
 pub mod keys;
 mod pointer;
+pub mod share;
 pub mod video;
 
 /// The ALPN both ends offer. A peer speaking another protocol fails the TLS handshake.
@@ -15,7 +16,7 @@ pub const ALPN: &[u8] = b"macstream/1";
 
 /// Bumped whenever a message or header changes shape. Hello carries it so a mismatch is reported
 /// by version instead of as a decode error.
-pub const PROTOCOL_VERSION: u32 = 6;
+pub const PROTOCOL_VERSION: u32 = 7;
 
 /// The UDP port a host listens on unless configured otherwise.
 pub const DEFAULT_PORT: u16 = 7420;

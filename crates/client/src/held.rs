@@ -6,6 +6,7 @@ use std::collections::{BTreeSet, HashSet};
 use macstream_proto::input::MouseButton;
 use macstream_proto::keys::{Modifier, modifier};
 
+const C: u16 = 0x06;
 const ENTER: u16 = 0x28;
 const M: u16 = 0x10;
 const N: u16 = 0x11;
@@ -25,6 +26,8 @@ pub enum Shortcut {
     ToggleMute,
     /// Ctrl+Alt+Shift+N, next to M.
     ToggleMicrophone,
+    /// Ctrl+Alt+Shift+C: share the clipboard in this session, or stop.
+    ToggleClipboard,
 }
 
 /// What a key event is for.
@@ -73,6 +76,7 @@ impl Held {
             S if chord => Shortcut::ToggleStats,
             M if chord => Shortcut::ToggleMute,
             N if chord => Shortcut::ToggleMicrophone,
+            C if chord => Shortcut::ToggleClipboard,
             _ => {
                 self.keys.insert(usage);
                 return KeyUse::Mac;
@@ -129,6 +133,10 @@ mod tests {
         assert_eq!(
             held.key(N, true),
             KeyUse::Shortcut(Shortcut::ToggleMicrophone)
+        );
+        assert_eq!(
+            held.key(C, true),
+            KeyUse::Shortcut(Shortcut::ToggleClipboard)
         );
         held.key(ALT_LEFT, false);
         held.key(Q, false);

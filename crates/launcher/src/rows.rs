@@ -206,6 +206,7 @@ impl HostEntry {
             action: action.into(),
             action_glyph,
             can_act: self.action().is_some(),
+            share_clipboard: self.known.share_clipboard,
             ..HostRow::default()
         };
         let (status, glyph, tone) = match &self.reach {
@@ -379,6 +380,7 @@ mod tests {
                 name: "Studio".into(),
                 address: "192.168.1.31".into(),
                 fingerprint: Fingerprint([1; 32]),
+                share_clipboard: true,
             },
             None,
             Notes::default(),

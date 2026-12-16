@@ -1,7 +1,7 @@
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use macstream_net::host::{HostPlatform, PlatformSession, StreamRequest};
-use macstream_net::{AudioSink, CursorSink, FrameSink, MicrophonePacket};
+use macstream_net::{AudioSink, Clipboard, CursorSink, FrameSink, MicrophonePacket};
 use macstream_proto::audio::HostAudio;
 use macstream_proto::control::{StreamInfo, VideoFormat};
 use macstream_proto::input::InputEvent;
@@ -181,6 +181,10 @@ impl Drop for WinSession {
 impl HostPlatform for WinPlatform {
     fn formats(&self) -> Vec<VideoFormat> {
         self.formats.clone()
+    }
+
+    fn clipboard(&self) -> Option<Arc<dyn Clipboard>> {
+        macstream_clipboard::system()
     }
 
     fn start_session(

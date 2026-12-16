@@ -10,6 +10,7 @@ publish = false
 
 [workspace.dependencies]
 macstream-audio = { path = "crates/audio" }
+macstream-clipboard = { path = "crates/clipboard" }
 macstream-ffmpeg = { path = "crates/ffmpeg" }
 macstream-net = { path = "crates/net" }
 macstream-proto = { path = "crates/proto" }
@@ -47,6 +48,10 @@ unwrap_used = "warn"
 
 # Tests and debug builds resample in real time.
 [profile.dev.package.rubato]
+opt-level = 3
+
+# Clipboard copies of tens of megabytes are hashed; unoptimised that takes seconds.
+[profile.dev.package.sha2]
 opt-level = 3
 
 [profile.release]

@@ -128,6 +128,7 @@ async fn pair_on(
                 name: host_name,
                 address: address.to_owned(),
                 fingerprint: host_fingerprint,
+                share_clipboard: true,
             })
         }
         PairResult::Confirmed { .. } => Err(NetError::HostNotAuthenticated),

@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use macstream_net::client::InputSender;
-use macstream_net::{Frames, SessionClock, VideoFrame};
+use macstream_net::{Frames, SessionClock, ShareStatus, VideoFrame};
 use macstream_proto::control::StreamInfo;
 use tokio::sync::{Notify, watch};
 use tracing::{debug, warn};
@@ -35,10 +35,13 @@ use super::microphone::Microphone;
 use super::overlay::Overlay;
 use super::sound::Sound;
 use crate::geometry::letterbox;
+use crate::sharing;
 use crate::stats::{MicrophoneState, Shown, SoundState, Startup, Stats, Summary};
 
 /// How often the overlay's numbers change, slow enough to read.
 const OVERLAY_REFRESH: Duration = Duration::from_millis(500);
+/// How long a notice, such as the clipboard starting to be shared, stays on screen.
+const NOTICE_TIME: Duration = Duration::from_secs(3);
 
 #[derive(Default)]
 struct Sizes {
@@ -118,6 +121,8 @@ pub struct Feed {
     pub startup: Startup,
     pub sound: Option<Sound>,
     pub microphone: Option<Microphone>,
+    /// What the session shares, for the overlay and notices.
+    pub sharing: watch::Receiver<ShareStatus>,
 }
 
 /// Starts the render thread, which ends with the session's timing summary.
@@ -168,6 +173,7 @@ fn render(
         startup: _,
         sound,
         microphone,
+        mut sharing,
     } = feed;
     let mut screen = Screen::new(&device, window)?;
     let codec = stream.borrow().format.codec();
@@ -184,11 +190,25 @@ fn render(
     let mut presented = 0u64;
     let mut display_times = DisplayTimes::new()?;
     let mut synced_us = 0;
+    // Counted from zero, so a copy found too large as the session started gets its notice too.
+    let mut share_status = ShareStatus {
+        too_large: 0,
+        ..*sharing.borrow_and_update()
+    };
+    let mut follows_sharing = true;
+    // A notice and when it goes, on the session clock.
+    let mut notice: Option<(String, u64)> = None;
     loop {
         let wake = runtime.block_on(async {
             tokio::select! {
                 frame = frames.recv() => Wake::Frame(frame),
                 () = shared.wake.notified() => Wake::Poke,
+                changed = sharing.changed(), if follows_sharing => {
+                    if changed.is_err() {
+                        follows_sharing = false;
+                    }
+                    Wake::Poke
+                }
                 // Keeps the overlay's numbers current while the picture stands still.
                 () = tokio::time::sleep(OVERLAY_REFRESH), if was_visible => Wake::Poke,
             }
@@ -268,24 +288,42 @@ fn render(
             }
         }
         display_times.collect(&screen.swap_chain, &clock, stats);
-        let visible = shared.stats_visible();
+        let now = clock.now_us();
+        let status = *sharing.borrow_and_update();
+        if let Some(text) = sharing::notice(&share_status, &status) {
+            notice = Some((text, now + NOTICE_TIME.as_micros() as u64));
+            overlay_written = None;
+        }
+        share_status = status;
+        if notice.as_ref().is_some_and(|(_, until)| now >= *until) {
+            notice = None;
+            overlay_written = None;
+        }
+        let stats_visible = shared.stats_visible();
+        let visible = stats_visible || notice.is_some();
         if visible != was_visible {
             was_visible = visible;
             overlay_written = None;
         }
-        let now = clock.now_us();
         let stale = overlay_written
             .is_none_or(|written: u64| now >= written + OVERLAY_REFRESH.as_micros() as u64);
-        if visible && stale {
+        if stats_visible && stale {
             let format = stream.borrow().format.name();
             let sound = sound.as_ref().map_or(SoundState::Off, Sound::state);
             let microphone = microphone
                 .as_ref()
                 .map_or(MicrophoneState::Off, Microphone::state);
             overlay_text = format!(
-                "{format}\n{}",
-                stats.overlay(now, clock.round_trip_us(), sound, microphone)
+                "{format}\n{}\n{}",
+                stats.overlay(now, clock.round_trip_us(), sound, microphone),
+                sharing::line(&share_status)
             );
+            if let Some((text, _)) = &notice {
+                overlay_text.push_str(&format!("\n\n{text}"));
+            }
+            overlay_written = Some(now);
+        } else if let Some((text, _)) = notice.as_ref().filter(|_| !stats_visible && stale) {
+            overlay_text.clone_from(text);
             overlay_written = Some(now);
         }
         if visible && overlay.is_none() {

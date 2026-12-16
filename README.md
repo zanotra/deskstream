@@ -77,6 +77,7 @@ In the session window:
 | Ctrl+Alt+Shift+S | Show or hide the stats overlay |
 | Ctrl+Alt+Shift+M | Mute or unmute the Mac's sound |
 | Ctrl+Alt+Shift+N | Mute or unmute this PC's microphone |
+| Ctrl+Alt+Shift+C | Share the clipboard in this session, or stop |
 
 The Windows key acts as Command and Alt as Option. While the window is in front it captures
 system shortcuts such as Alt+Tab, so they reach the Mac.
@@ -104,6 +105,25 @@ The Mac needs [BlackHole 2ch](https://existential.audio/blackhole/), a free virt
 installed once with an administrator's password: `brew install blackhole-2ch`. The next session
 finds it. In a call, use headphones on the PC unless the call app cancels echo, since the PC's
 speakers reach its microphone.
+
+## Clipboard
+
+Sessions share the clipboard: copy on the Mac and paste on the PC, or the other way round. Plain
+text and rich text (HTML and RTF, from browsers, Word, Pages or TextEdit) go across; images and
+files are still to come. When a session starts, what the PC's clipboard holds goes to the Mac.
+A copy over 64 MiB goes as its plain text alone, or stays where it was copied. Copies that a
+password manager marks private never leave the machine.
+
+Sharing is on for each paired machine until you turn it off, on either side:
+
+- On the PC, in the launcher's card for the Mac (from its next session), or with
+  `macstream clipboard <mac> off`; `macstream clipboard <mac>` says which it is.
+  Ctrl+Alt+Shift+C turns it off or on for the open session.
+- On the Mac, with Share Clipboard with <PC> in the menu bar item, or
+  `macstream-host clipboard <PC> off`. This applies to a session already running.
+
+macOS 26 lets macstream Host read copies without asking. If a macOS version asks whether it may
+paste from other apps, allow it, or copies made on the Mac stay there.
 
 ## Measure latency
 
@@ -146,6 +166,7 @@ all):
 macstream-host.exe            # runs until stopped, listening on UDP 7420
 macstream-host.exe pair       # in another terminal: shows a PIN for two minutes
 macstream-host.exe status     # paired clients and the current session
+macstream-host.exe clipboard <client> off   # stop sharing the clipboard with a client
 ```
 
 Allow inbound UDP 7420 in Windows Firewall for the network the PC is on. If no rule names the

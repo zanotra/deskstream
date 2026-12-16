@@ -50,8 +50,10 @@ platform notes); the RTX 4090 decodes all of them through D3D11 (DXVA HEVC Main 
    client, then sound and microphone, the launcher, and the service.
 9. Audio both ways: the Mac's sound on the PC (a Core Audio process tap, Opus, WASAPI), and the
    PC's microphone as a microphone on the Mac, which needs a virtual audio device installed once
-   with an administrator's password ([Audio](#audio)). Then clipboard, file transfer, display choice, and remote use
-   (bitrate adaptation, reconnects).
+   with an administrator's password ([Audio](#audio)).
+10. Clipboard and files (this milestone): copying on one machine fills the other's clipboard,
+    text and rich text first, then images, then files both ways ([Clipboard](#clipboard)). Then
+    display choice, and remote use (bitrate adaptation, reconnects).
 
 ## Crates
 
@@ -59,6 +61,7 @@ platform notes); the RTX 4090 decodes all of them through D3D11 (DXVA HEVC Main 
 | --- | --- | --- |
 | `macstream-proto` | anywhere | Wire types: control messages, the video frame header, audio packets, input events, key tables. No I/O. |
 | `macstream-net` | anywhere | QUIC endpoints, identities, pairing, the paired-peer stores, and both sides of a session. Platform work plugs in through `HostPlatform` and its per-client `PlatformSession` on the host, and the frame channel and `InputSender` on the client. |
+| `macstream-clipboard` | macOS, Windows | The machine's clipboard as sessions share it: the Mac's pasteboard and the Windows clipboard, watched for copies and written with the other machine's, for hosts and clients alike. |
 | `macstream-audio` | anywhere | Opus encoding from a device at any rate, the playout that turns packets back into sound for a device on its own clock, and keeping a device's stream open as devices come and go. |
 | `macstream-host` | macOS 14.2 or later, Windows 10 or later | The host app. On the Mac: ScreenCaptureKit capture of the screen, a Core Audio process tap for the sound, VideoToolbox encoding, CGEvent input, the menu bar item and the local control socket. On Windows: Desktop Duplication capture, NVENC encoding through FFmpeg, SendInput, and the local control pipe. |
 | `macstream-ffmpeg` | Windows | Loading FFmpeg's DLLs at run time, and bindings to the parts of avcodec and avutil the client decodes and the host encodes with. |
@@ -130,7 +133,8 @@ The host serves one person, so it bounds what strangers on the network can make 
 - After the handshake, paired clients go straight on. Unpaired peers can only pair; at most 4 are
   handled at once (more are closed with `CloseCode::Busy`), each within one 10-second deadline.
 - The host lets a client open one bidirectional stream and no unidirectional ones, with small
-  receive windows.
+  receive windows. Once a paired client's session starts, it may open four more bidirectional
+  streams, for [transfers](#clipboard).
 
 ## Session
 
@@ -139,7 +143,8 @@ The host serves one person, so it bounds what strangers on the network can make 
    that size may take for its decoder, and which [audio](#audio) it takes and offers. Finding
    those out needs the GPU device, which takes about 80 ms to make, longer than the handshake. So
    the client sends what it measured last time on the same adapter, driver and screen size, kept
-   in `decoding.json`, and measures again on its device thread for the next session. Only a first
+   in `decoding.json`, and measures again on its device thread for the next session. It also
+   says whether it shares the [clipboard](#clipboard). Only a first
    session, or one after a driver or screen change, waits for the device. If the host picks a
    format the GPU turns out not to decode any more, the session ends asking to connect again.
 2. Host starts capture and encoding through `HostPlatform::start_session`, in the first format of
@@ -290,6 +295,68 @@ into it through Core Audio.
 - Echo: the PC's speakers reach its microphone, so a call on the Mac hears itself unless the PC
   uses headphones or the call app cancels echo, which works when the echo comes back within its
   window.
+
+## Clipboard
+
+Copying on one machine puts the copy on the other's clipboard, so a paste there pastes it. The
+engine is in `macstream-net` (`share`), the same on host and client; each machine's clipboard
+plugs in through the `Clipboard` trait, which `macstream-clipboard` implements for the Mac and
+for Windows. Both hosts offer their machine's clipboard through `HostPlatform::clipboard`, and a
+Mac client will reuse the engine and the Mac layer.
+
+- What travels: one `ClipboardItem` per copy, holding each representation the copy had that
+  both sides know: plain text (UTF-8, lines ending in `\n`), HTML (a document, as the Mac's
+  `public.html` holds it) and RTF. The paste picks the richest its target takes, as it would
+  locally. Windows' "HTML Format" wraps the document in a header of byte offsets, which
+  `macstream-clipboard` writes and reads; its text gets `\r\n` line ends. Both platforms write
+  the richest representation first, for apps that paste the first one they know.
+- Limits: an encoded item may take 64 MiB. A larger copy goes as its plain text alone, and when
+  that is larger too it stays where it was copied; the session window says so. The platform
+  layers leave out any representation over the limit before reading it whole, and report a copy
+  left with nothing as too large.
+- Who decides: each side states what it allows, `Sharing`, and the session shares what both
+  allow. The client says in `ClientHello` and the host in `HostHello::Accepted`, and either says
+  again mid-session (`ClientMessage::Sharing`, `HostMessage::Sharing`). Sharing is on for every
+  paired machine until turned off: on the PC per Mac in the launcher's card or with
+  `macstream clipboard`, and for the open session with Ctrl+Alt+Shift+C; on the Mac per PC in
+  the menu bar item or with `macstream-host clipboard`. A change on the Mac applies to a session
+  already running. Pairing the same machine again, at any address, keeps its setting.
+- When: the clipboard is opened, and watched, only while a session shares it. When sharing
+  starts the client sends what its clipboard holds, so what was copied on the PC before
+  connecting pastes on the Mac; the host sends only later copies, or the two would swap
+  clipboards. When sharing starts again mid-session, a PC clipboard unchanged since the Mac got
+  it is not sent, so a copy made on the Mac meanwhile stays.
+- Transport: each copy is a transfer stream of its own, a bidirectional stream opened by the
+  side that copied: a `TransferOpening::Clipboard` with the item's length and a sequence number,
+  then the item in postcard. A large item never holds up input on the control stream, and
+  transfer streams have a lower priority than video and control, so their bytes go out only when
+  nothing else is waiting. A newer copy resets the stream of one still in flight, and the
+  receiver applies only the newest it has seen. It reads, decodes and writes one copy at a
+  time, so a peer opening transfers faster than they finish holds one copy's memory, not one per
+  stream. A receiver that does not share, cannot open its clipboard, gets an older copy than it
+  applied or more than the limit stops the stream. A copy that arrives as sharing starts waits
+  up to five seconds for the receiver's clipboard to open.
+- No echo: what one side writes carries a type of macstream's own (`com.zanotra.macstream.remote`
+  on the Mac, `macstream.remote` on Windows), which every other app's copy clears, so the
+  watcher never reports it as a copy. The engine also keeps the SHA-256 of the last item sent or
+  received and sends nothing with the same digest, which stops a clipboard manager copying the
+  other machine's item again from bouncing it back.
+- Privacy: copies that password managers mark private are never sent: on the Mac
+  `org.nspasteboard.ConcealedType` and `TransientType`, on Windows
+  `ExcludeClipboardContentFromMonitorProcessing`, or `CanIncludeInClipboardHistory` or
+  `CanUploadToCloudClipboard` set to 0. One of the last two that is present but unreadable also
+  keeps the copy private.
+  Logs carry what kinds an item had and its size, never its contents; a loopback test checks the
+  log of a session for what was copied.
+- Mac: macOS sends no notice when the pasteboard changes, so a thread reads its change count,
+  which reads no contents, every 250 ms, and reads the types before any data. An app copies by
+  clearing the pasteboard, which changes the count, then writing, which does not, so a change
+  that finds the pasteboard empty is looked at again.
+- Windows: a message-only window on a thread of its own hears each change
+  (`AddClipboardFormatListener`) and does the session's reads and writes, since the clipboard
+  belongs to the window that empties it. It reads a change once the clipboard has been quiet for
+  100 ms: an app copying through OLE (any .NET app) announces its copy before it flushes it, and a
+  read in between makes that app's copy fail.
 
 ## Video formats
 

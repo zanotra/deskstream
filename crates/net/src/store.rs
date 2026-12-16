@@ -8,6 +8,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+use macstream_proto::share::Sharing;
+
 use crate::identity::Fingerprint;
 
 #[derive(Debug, thiserror::Error)]
@@ -98,6 +100,23 @@ pub struct PairedClient {
     pub name: String,
     pub fingerprint: Fingerprint,
     pub paired_at: u64,
+    /// Whether sessions with this client share the clipboard, as far as the host is concerned.
+    #[serde(default = "on")]
+    pub share_clipboard: bool,
+}
+
+/// Sharing is on for a machine until someone turns it off, including for one paired before
+/// sharing existed.
+fn on() -> bool {
+    true
+}
+
+impl PairedClient {
+    pub fn sharing(&self) -> Sharing {
+        Sharing {
+            clipboard: self.share_clipboard,
+        }
+    }
 }
 
 /// The clients a host accepts sessions from.
@@ -123,16 +142,40 @@ impl PairedClients {
         &self.clients
     }
 
-    /// Records a client, replacing an earlier pairing of the same certificate.
+    /// Records a client, replacing an earlier pairing of the same certificate and keeping what
+    /// it shared.
     pub fn add(&mut self, name: String, fingerprint: Fingerprint) -> Result<(), StoreError> {
+        let share_clipboard = self
+            .find(fingerprint)
+            .is_none_or(|earlier| earlier.share_clipboard);
         let mut clients = self.clients.clone();
         clients.retain(|client| client.fingerprint != fingerprint);
         clients.push(PairedClient {
             name,
             fingerprint,
             paired_at: now_unix(),
+            share_clipboard,
         });
         replace(&self.path, &mut self.clients, clients)
+    }
+
+    /// Sets what sessions with a client share. Returns whether the client is paired.
+    pub fn set_sharing(
+        &mut self,
+        fingerprint: Fingerprint,
+        sharing: Sharing,
+    ) -> Result<bool, StoreError> {
+        if self.find(fingerprint).is_none() {
+            return Ok(false);
+        }
+        let mut clients = self.clients.clone();
+        for client in &mut clients {
+            if client.fingerprint == fingerprint {
+                client.share_clipboard = sharing.clipboard;
+            }
+        }
+        replace(&self.path, &mut self.clients, clients)?;
+        Ok(true)
     }
 
     pub fn remove(&mut self, fingerprint: Fingerprint) -> Result<bool, StoreError> {
@@ -164,6 +207,17 @@ pub struct KnownHost {
     /// What the user typed to reach it: a hostname or IP, with or without a port.
     pub address: String,
     pub fingerprint: Fingerprint,
+    /// Whether sessions with this host share the clipboard, as far as this client is concerned.
+    #[serde(default = "on")]
+    pub share_clipboard: bool,
+}
+
+impl KnownHost {
+    pub fn sharing(&self) -> Sharing {
+        Sharing {
+            clipboard: self.share_clipboard,
+        }
+    }
 }
 
 /// The hosts a client has paired with.
@@ -212,11 +266,43 @@ impl KnownHosts {
     }
 
     /// Records a host, replacing an earlier entry for the same address.
-    pub fn add(&mut self, host: KnownHost) -> Result<(), StoreError> {
+    pub fn add(&mut self, mut host: KnownHost) -> Result<(), StoreError> {
+        // Pairing the same machine again, at any address, keeps what it shared.
+        if let Some(earlier) = self
+            .hosts
+            .iter()
+            .find(|known| known.fingerprint == host.fingerprint)
+        {
+            host.share_clipboard = earlier.share_clipboard;
+        }
         let mut hosts = self.hosts.clone();
         hosts.retain(|known| !known.address.eq_ignore_ascii_case(&host.address));
         hosts.push(host);
         replace(&self.path, &mut self.hosts, hosts)
+    }
+
+    /// Sets what sessions with a host share, at every address it is paired at. Returns whether
+    /// it is paired.
+    pub fn set_sharing(
+        &mut self,
+        fingerprint: Fingerprint,
+        sharing: Sharing,
+    ) -> Result<bool, StoreError> {
+        if !self
+            .hosts
+            .iter()
+            .any(|host| host.fingerprint == fingerprint)
+        {
+            return Ok(false);
+        }
+        let mut hosts = self.hosts.clone();
+        for host in &mut hosts {
+            if host.fingerprint == fingerprint {
+                host.share_clipboard = sharing.clipboard;
+            }
+        }
+        replace(&self.path, &mut self.hosts, hosts)?;
+        Ok(true)
     }
 
     /// Forgets the host paired at `address`. Returns whether there was one.
@@ -272,6 +358,7 @@ mod tests {
                 name: "Studio Mac".into(),
                 address: "10.0.0.5".into(),
                 fingerprint: Fingerprint([1; 32]),
+                share_clipboard: true,
             })
             .unwrap();
         assert!(hosts.find("10.0.0.5").is_ok());
@@ -286,6 +373,7 @@ mod tests {
                 name: "Studio Mac".into(),
                 address: "10.0.0.6".into(),
                 fingerprint: Fingerprint([3; 32]),
+                share_clipboard: true,
             })
             .unwrap();
         assert!(
@@ -299,6 +387,73 @@ mod tests {
         assert!(hosts.remove("10.0.0.6").unwrap());
         let reloaded = KnownHosts::load(dir.path().join("hosts.json")).unwrap();
         assert!(reloaded.find("Studio Mac").is_ok(), "the other host stays");
+    }
+
+    #[test]
+    fn sharing_is_on_for_old_records_and_kept_per_machine() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("clients.json");
+        let fingerprint = Fingerprint([4; 32]);
+        // A record from before sharing existed.
+        let old = format!(
+            r#"[{{ "name": "pc", "fingerprint": {}, "paired_at": 1 }}]"#,
+            serde_json::to_string(&fingerprint).unwrap()
+        );
+        std::fs::write(&path, old).unwrap();
+        let mut clients = PairedClients::load(path.clone()).unwrap();
+        assert!(clients.find(fingerprint).unwrap().sharing().clipboard);
+        assert!(clients.set_sharing(fingerprint, Sharing::NONE).unwrap());
+        assert!(
+            !clients
+                .set_sharing(Fingerprint([5; 32]), Sharing::NONE)
+                .unwrap()
+        );
+        let reloaded = PairedClients::load(path).unwrap();
+        assert_eq!(reloaded.find(fingerprint).unwrap().sharing(), Sharing::NONE);
+        clients.add("pc".into(), fingerprint).unwrap();
+        assert_eq!(
+            clients.find(fingerprint).unwrap().sharing(),
+            Sharing::NONE,
+            "pairing again turned sharing back on"
+        );
+
+        let mut hosts = KnownHosts::load(dir.path().join("hosts.json")).unwrap();
+        hosts
+            .add(KnownHost {
+                name: "Mac".into(),
+                address: "mac.local".into(),
+                fingerprint,
+                share_clipboard: true,
+            })
+            .unwrap();
+        assert!(hosts.set_sharing(fingerprint, Sharing::NONE).unwrap());
+        assert!(
+            !hosts
+                .set_sharing(Fingerprint([5; 32]), Sharing::NONE)
+                .unwrap()
+        );
+        let reloaded = KnownHosts::load(dir.path().join("hosts.json")).unwrap();
+        assert_eq!(reloaded.find("mac.local").unwrap().sharing(), Sharing::NONE);
+        let mac = |address: &str, fingerprint| KnownHost {
+            name: "Mac".into(),
+            address: address.into(),
+            fingerprint,
+            share_clipboard: true,
+        };
+        hosts.add(mac("mac.local", fingerprint)).unwrap();
+        assert_eq!(hosts.find("mac.local").unwrap().sharing(), Sharing::NONE);
+        hosts.add(mac("10.0.0.5", fingerprint)).unwrap();
+        assert_eq!(hosts.find("10.0.0.5").unwrap().sharing(), Sharing::NONE);
+        // It holds at every address of the same machine.
+        hosts
+            .set_sharing(fingerprint, Sharing { clipboard: true })
+            .unwrap();
+        assert!(hosts.find("10.0.0.5").unwrap().sharing().clipboard);
+        assert!(hosts.find("mac.local").unwrap().sharing().clipboard);
+        hosts.set_sharing(fingerprint, Sharing::NONE).unwrap();
+        // Another machine at the address starts from the default.
+        hosts.add(mac("mac.local", Fingerprint([6; 32]))).unwrap();
+        assert!(hosts.find("mac.local").unwrap().sharing().clipboard);
     }
 
     #[cfg(unix)]

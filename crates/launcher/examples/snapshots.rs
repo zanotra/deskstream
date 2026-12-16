@@ -242,6 +242,7 @@ fn known(name: &str, address: &str) -> KnownHost {
         name: name.into(),
         address: address.into(),
         fingerprint: Fingerprint([1; 32]),
+        share_clipboard: true,
     }
 }
 

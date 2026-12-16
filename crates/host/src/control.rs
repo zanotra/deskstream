@@ -1,5 +1,5 @@
-//! The local control channel: lets `macstream-host pair`, `status` and `unpair`, run in a
-//! terminal or over SSH, talk to the host already running in the login session. One JSON request
+//! The local control channel: lets `macstream-host pair`, `status`, `unpair` and `clipboard`, run
+//! in a terminal or over SSH, talk to the host already running in the login session. One JSON request
 //! line, one JSON reply line. Only the user running the host can reach it: on macOS it is a Unix
 //! socket of mode 0600 inside a 0700 directory, on Windows a named pipe whose only access entry
 //! is that user's.
@@ -35,13 +35,23 @@ pub enum Request {
     Status,
     /// Forget a client, named or given by the start of its fingerprint.
     Unpair(String),
+    /// Whether sessions with a client share the clipboard: reports it, or sets it first.
+    Clipboard {
+        client: String,
+        share: Option<bool>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Reply {
-    Pairing { pin: Pin, valid_for_secs: u64 },
+    Pairing {
+        pin: Pin,
+        valid_for_secs: u64,
+    },
     Status(StatusReport),
     Unpaired(PairedClient),
+    /// The client as it is now, with its clipboard setting.
+    Clipboard(PairedClient),
     Error(String),
 }
 
@@ -116,12 +126,31 @@ async fn answer(
             },
             Err(message) => Reply::Error(message),
         },
+        Ok(Request::Clipboard { client, share }) => clipboard(host, &client, share),
         Err(error) => Reply::Error(format!("unknown request: {error}")),
     };
     let mut json = serde_json::to_vec(&reply).map_err(io::Error::other)?;
     json.push(b'\n');
     write.write_all(&json).await?;
     write.shutdown().await
+}
+
+fn clipboard(host: &Host, query: &str, share: Option<bool>) -> Reply {
+    let mut client = match pick(&host.paired_clients(), query) {
+        Ok(client) => client,
+        Err(message) => return Reply::Error(message),
+    };
+    if let Some(share) = share {
+        let sharing = macstream_proto::share::Sharing { clipboard: share };
+        match host.set_sharing(client.fingerprint, sharing) {
+            Ok(true) => client.share_clipboard = share,
+            Ok(false) => return Reply::Error(format!("{} is no longer paired", client.name)),
+            Err(error) => {
+                return Reply::Error(format!("could not change {}: {error}", client.name));
+            }
+        }
+    }
+    Reply::Clipboard(client)
 }
 
 /// Finds the one client a person means, by the start of a fingerprint as `status` prints it or
@@ -208,6 +237,10 @@ mod testing {
         ) -> Result<Box<dyn PlatformSession>, String> {
             Err("no capture in tests".into())
         }
+
+        fn clipboard(&self) -> Option<Arc<dyn macstream_net::Clipboard>> {
+            None
+        }
     }
 
     const CLIENT: Fingerprint = Fingerprint([7; 32]);
@@ -231,7 +264,7 @@ mod testing {
         (host, info)
     }
 
-    /// Pairs, asks for the status and unpairs through `send`, which carries one request to the
+    /// Pairs, asks for the status, turns clipboard sharing off and on and unpairs through `send`, which carries one request to the
     /// host serving `host` and returns its reply.
     pub async fn round_trip<F>(host: &Host, send: F)
     where
@@ -260,6 +293,22 @@ mod testing {
         assert_eq!(report.session, None);
         assert_eq!(report.port, 7420);
 
+        let shared = |reply: Reply| match reply {
+            Reply::Clipboard(client) => client.share_clipboard,
+            other => panic!("{other:?}"),
+        };
+        let clipboard = |share| Request::Clipboard {
+            client: "pc".into(),
+            share,
+        };
+        assert!(
+            shared(ask(clipboard(None)).await.unwrap()),
+            "on until turned off"
+        );
+        assert!(!shared(ask(clipboard(Some(false))).await.unwrap()));
+        assert!(!host.paired_clients()[0].share_clipboard);
+        assert!(shared(ask(clipboard(Some(true))).await.unwrap()));
+
         let reply = ask(Request::Unpair("PC".into())).await.unwrap();
         assert!(matches!(reply, Reply::Unpaired(client) if client.fingerprint == CLIENT));
         assert!(host.paired_clients().is_empty());
@@ -276,6 +325,7 @@ mod tests {
             name: name.into(),
             fingerprint: macstream_net::identity::Fingerprint([first; 32]),
             paired_at: 0,
+            share_clipboard: true,
         };
         let clients = [
             client("Desk", 0xab),

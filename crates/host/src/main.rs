@@ -28,6 +28,12 @@ enum Command {
     Status,
     /// Forget a paired client and end its session. Name it, or give the start of its fingerprint.
     Unpair { client: String },
+    /// Say whether sessions with a paired client share the clipboard, or turn it on or off.
+    Clipboard {
+        client: String,
+        #[arg(value_parser = ["on", "off"])]
+        state: Option<String>,
+    },
     /// Encode a moving test picture without a display or a client, and write the stream and the
     /// pictures it was made from, to check the encoder.
     #[cfg(windows)]
@@ -109,6 +115,10 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                 reference.as_deref(),
             );
         }
+        Some(Command::Clipboard { client, state }) => {
+            let share = state.map(|state| state == "on");
+            control::request(&paths.control, Request::Clipboard { client, share })?
+        }
     };
     match reply {
         Reply::Pairing {
@@ -140,11 +150,31 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                 println!("Paired clients: none");
             }
             for client in report.paired {
-                println!("Paired: {} ({})", client.name, client.fingerprint.short());
+                println!(
+                    "Paired: {} ({}), clipboard {}",
+                    client.name,
+                    client.fingerprint.short(),
+                    if client.share_clipboard {
+                        "shared"
+                    } else {
+                        "not shared"
+                    }
+                );
             }
         }
         Reply::Unpaired(client) => {
             println!("Unpaired {} ({}).", client.name, client.fingerprint.short());
+        }
+        Reply::Clipboard(client) => {
+            println!(
+                "Sessions with {} {} the clipboard.",
+                client.name,
+                if client.share_clipboard {
+                    "share"
+                } else {
+                    "do not share"
+                }
+            );
         }
         Reply::Error(message) => anyhow::bail!("the host refused the request: {message}"),
     }

@@ -1,6 +1,6 @@
 //! The macstream protocol over QUIC, independent of platform: identities and pairing, the host's
 //! accept loop and session, and the client's session. The host and client apps plug capture,
-//! encoding, decoding and input into it.
+//! encoding, decoding, input and the clipboard into it.
 
 mod audio;
 mod clock;
@@ -12,6 +12,7 @@ mod framing;
 mod names;
 mod pairing;
 mod pin;
+mod share;
 mod tls;
 
 pub mod client;
@@ -29,4 +30,5 @@ pub use frames::{EncodedFrame, FrameSink, FrameTiming, Frames, VideoFrame};
 pub use names::{MAX_NAME_CHARS, clean_name};
 pub use pairing::{MAX_PIN_FAILURES, PAIRING_WINDOW, pair};
 pub use pin::{BadPin, Pin};
+pub use share::{Clipboard, ClipboardChanges, Copied, LocalClipboard, ShareStatus};
 pub use tls::peer_fingerprint;

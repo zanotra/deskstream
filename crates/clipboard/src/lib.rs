@@ -1,0 +1,58 @@
+//! This machine's clipboard, as sessions share it: the Mac's general pasteboard or the Windows
+//! clipboard, watched for copies and written with the other machine's. Hosts and clients on
+//! either platform use the same layer; [`system`] picks this machine's.
+//!
+//! Each platform marks what it writes with a type of its own, so its watcher never reports the
+//! other machine's copy back as a new one. Copies that password managers mark private are never
+//! reported.
+
+pub mod html;
+pub mod text;
+
+#[cfg(target_os = "macos")]
+mod mac;
+#[cfg(windows)]
+mod win;
+
+use std::sync::Arc;
+
+use macstream_net::Clipboard;
+#[cfg(any(target_os = "macos", windows))]
+use macstream_net::Copied;
+#[cfg(any(target_os = "macos", windows))]
+use macstream_proto::share::ClipboardItem;
+
+#[cfg(target_os = "macos")]
+pub use mac::Pasteboard;
+
+/// What a read of someone else's copy found: its representations that fit in a copy, and
+/// whether any was left out for being larger.
+#[cfg(any(target_os = "macos", windows))]
+struct Reading {
+    item: ClipboardItem,
+    oversized: bool,
+}
+
+#[cfg(any(target_os = "macos", windows))]
+impl Reading {
+    /// What to report: nothing for a copy with nothing to share, unless it was all too large.
+    fn copied(self) -> Option<Copied> {
+        if !self.item.is_empty() {
+            Some(Copied::Item(self.item))
+        } else if self.oversized {
+            Some(Copied::TooLarge)
+        } else {
+            None
+        }
+    }
+}
+
+/// This machine's clipboard, or None on a platform macstream does not share one on.
+pub fn system() -> Option<Arc<dyn Clipboard>> {
+    #[cfg(target_os = "macos")]
+    return Some(Arc::new(mac::Pasteboard::general()));
+    #[cfg(windows)]
+    return Some(Arc::new(win::WindowsClipboard));
+    #[allow(unreachable_code)]
+    None
+}

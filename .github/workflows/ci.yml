@@ -91,12 +91,12 @@ jobs:
           targets: ${{ matrix.target }}
       - name: Keep a compile cache
         uses: zanotra/ci/actions/compile-cache@d3d9726467c1c3551d2f923ead07046b071f4efc # main
-      # The protocol crates too: their platform-specific paths (sockets, file permissions) compile
-      # differently there.
+      # The shared crates too: their platform-specific paths (sockets, file permissions, the
+      # clipboard) compile differently there.
       - name: Check warnings
         run: >-
           $CI_SLOT_VIEW bash tools/cross.sh ${{ matrix.platform }} clippy --locked
-          ${{ matrix.packages }} -p macstream-net -p macstream-proto --all-targets -- -D warnings
+          ${{ matrix.packages }} -p macstream-clipboard -p macstream-net -p macstream-proto --all-targets -- -D warnings
       - name: Build the release binaries
         run: $CI_SLOT_VIEW bash tools/cross.sh ${{ matrix.platform }} build --locked --release ${{ matrix.packages }}
       # Gathered first: an artifact keeps paths relative to the files' common folder.

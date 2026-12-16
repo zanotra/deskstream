@@ -66,6 +66,13 @@ pub enum Command {
     /// sessions after this. The Mac needs BlackHole to take it. Ctrl+Alt+Shift+N mutes it in
     /// the session that is open.
     Microphone { state: Option<OnOff> },
+    /// Show whether sessions with a paired host share the clipboard, or turn it on or off for
+    /// that host. Ctrl+Alt+Shift+C turns it on or off in the session that is open.
+    Clipboard {
+        /// The address used to pair, or the host's name.
+        host: String,
+        state: Option<OnOff>,
+    },
     /// Decode an Annex B file through the session's decoder without a window.
     #[command(hide = true)]
     DecodeTest {
@@ -225,6 +232,14 @@ mod tests {
         ));
         let cli = Cli::parse_from(["macstream", "sound"]);
         assert!(matches!(cli.command, Command::Sound { state: None }));
+        let cli = Cli::parse_from(["macstream", "clipboard", "Studio", "off"]);
+        assert!(matches!(
+            cli.command,
+            Command::Clipboard {
+                host,
+                state: Some(OnOff::Off)
+            } if host == "Studio"
+        ));
         let cli = Cli::parse_from(["macstream", "microphone", "on"]);
         assert!(matches!(
             cli.command,

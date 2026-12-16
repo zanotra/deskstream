@@ -166,6 +166,11 @@ impl HostPlatform for FilePlatform {
         vec![self.format]
     }
 
+    // A file has no clipboard to share.
+    fn clipboard(&self) -> Option<Arc<dyn macstream_net::Clipboard>> {
+        None
+    }
+
     fn start_session(
         &self,
         request: &StreamRequest,

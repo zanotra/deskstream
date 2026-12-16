@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::MAX_CONTROL_MESSAGE;
 use crate::audio::{AudioPacket, ClientAudio, HostAudio};
 use crate::input::InputEvent;
+use crate::share::Sharing;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Codec {
@@ -161,6 +162,8 @@ pub struct ClientHello {
     /// client's decoder to accept it, or None when it has no such limit. A smaller stream gets a
     /// share in proportion to its pixels.
     pub max_frame_bytes: Option<u32>,
+    /// What the client lets this session share.
+    pub sharing: Sharing,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -178,6 +181,8 @@ pub enum HostHello {
         host_name: String,
         stream: StreamInfo,
         audio: HostAudio,
+        /// What the host lets this session share; the session shares what both allow.
+        sharing: Sharing,
     },
     Refused {
         protocol: u32,
@@ -199,6 +204,8 @@ pub enum ClientMessage {
     /// Turns the host's sound on or off for the rest of the session, as the client's mute does.
     /// It starts on when the host accepted sound.
     Sound { on: bool },
+    /// What the client lets the session share from now on.
+    Sharing(Sharing),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -213,6 +220,8 @@ pub enum HostMessage {
     Cursor(Option<CursorImage>),
     /// Answers a `Ping` with the host's session clock when it was read.
     Pong { client_us: u64, host_us: u64 },
+    /// What the host lets the session share from now on.
+    Sharing(Sharing),
 }
 
 /// Pointer images larger than this, in either direction, are refused.

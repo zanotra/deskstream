@@ -17,8 +17,8 @@ use macstream_net::identity::{Fingerprint, Identity};
 use macstream_net::presence::PresenceWatch;
 use macstream_net::store::{KnownHost, PairedClients};
 use macstream_net::{
-    AudioSink, EncodedAudio, EncodedFrame, FrameSink, Frames, MicrophonePacket, NetError,
-    SoundPacket, VideoFrame, pair, transport,
+    AudioSink, Clipboard, ClipboardChanges, Copied, EncodedAudio, EncodedFrame, FrameSink, Frames,
+    LocalClipboard, MicrophonePacket, NetError, SoundPacket, VideoFrame, pair, transport,
 };
 use macstream_proto::CloseCode;
 use macstream_proto::audio::{ClientAudio, HostAudio};
@@ -26,6 +26,7 @@ use macstream_proto::control::{
     Codec, CursorImage, Machine, PairRefusal, StreamInfo, Streaming, VideoFormat,
 };
 use macstream_proto::input::{InputEvent, MouseButton};
+use macstream_proto::share::{ClipboardItem, MAX_CLIPBOARD_BYTES, Sharing};
 use tokio::sync::mpsc;
 
 const WAIT: Duration = Duration::from_secs(5);
@@ -52,6 +53,113 @@ struct FakePlatform {
     overlapped: AtomicBool,
     sinks: Mutex<Vec<FrameSink>>,
     cursors: Mutex<Vec<CursorSink>>,
+    clipboard: FakeClipboard,
+}
+
+/// A machine's clipboard in memory.
+#[derive(Clone, Default)]
+struct FakeClipboard(Arc<Board>);
+
+#[derive(Default)]
+struct Board {
+    content: Mutex<Option<ClipboardItem>>,
+    watcher: Mutex<Option<ClipboardChanges>>,
+    /// Every item the other machine put here, in order.
+    written: Mutex<Vec<ClipboardItem>>,
+    /// Handles open now.
+    open: AtomicUsize,
+    /// Reports what is written to it as a copy, as a clipboard manager that copies it again
+    /// would.
+    echoes: AtomicBool,
+    /// Takes a while to open, as a real one may.
+    slow: AtomicBool,
+    /// Cannot be opened, as when the platform refuses access.
+    broken: AtomicBool,
+}
+
+impl FakeClipboard {
+    fn echoing() -> Self {
+        let clipboard = Self::default();
+        clipboard.0.echoes.store(true, Ordering::Release);
+        clipboard
+    }
+
+    /// The user copies `text`.
+    fn copy(&self, text: &str) {
+        let item = text_item(text);
+        *self.0.content.lock().unwrap() = Some(item.clone());
+        if let Some(watcher) = &*self.0.watcher.lock().unwrap() {
+            watcher.copied(Copied::Item(item));
+        }
+    }
+
+    /// The user copies something larger than a copy may be, as the platform reports it.
+    fn copy_too_large(&self) {
+        if let Some(watcher) = &*self.0.watcher.lock().unwrap() {
+            watcher.copied(Copied::TooLarge);
+        }
+    }
+
+    fn written(&self) -> Vec<Option<String>> {
+        let written = self.0.written.lock().unwrap();
+        written.iter().map(|item| item.text.clone()).collect()
+    }
+
+    fn is_open(&self) -> bool {
+        self.0.open.load(Ordering::Acquire) > 0
+    }
+
+    fn as_dyn(&self) -> Arc<dyn Clipboard> {
+        Arc::new(self.clone())
+    }
+}
+
+fn text_item(text: &str) -> ClipboardItem {
+    ClipboardItem {
+        text: Some(text.to_owned()),
+        html: Some(format!("<p>{text}</p>")),
+        rtf: None,
+    }
+}
+
+impl Clipboard for FakeClipboard {
+    fn open(&self, changes: ClipboardChanges) -> Result<Box<dyn LocalClipboard>, String> {
+        if self.0.slow.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        if self.0.broken.load(Ordering::Acquire) {
+            return Err("broken for the test".to_owned());
+        }
+        *self.0.watcher.lock().unwrap() = Some(changes);
+        self.0.open.fetch_add(1, Ordering::AcqRel);
+        Ok(Box::new(FakeLocal(Arc::clone(&self.0))))
+    }
+}
+
+struct FakeLocal(Arc<Board>);
+
+impl LocalClipboard for FakeLocal {
+    fn read(&self) -> Option<Copied> {
+        self.0.content.lock().unwrap().clone().map(Copied::Item)
+    }
+
+    fn write(&self, item: &ClipboardItem) -> Result<(), String> {
+        *self.0.content.lock().unwrap() = Some(item.clone());
+        self.0.written.lock().unwrap().push(item.clone());
+        if self.0.echoes.load(Ordering::Acquire)
+            && let Some(watcher) = &*self.0.watcher.lock().unwrap()
+        {
+            watcher.copied(Copied::Item(item.clone()));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for FakeLocal {
+    fn drop(&mut self) {
+        *self.0.watcher.lock().unwrap() = None;
+        self.0.open.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl Default for FakePlatform {
@@ -74,6 +182,7 @@ impl Default for FakePlatform {
             overlapped: AtomicBool::default(),
             sinks: Mutex::default(),
             cursors: Mutex::default(),
+            clipboard: FakeClipboard::default(),
         }
     }
 }
@@ -228,6 +337,10 @@ impl HostPlatform for FakePlatform {
             running: Arc::clone(&self.running),
         }))
     }
+
+    fn clipboard(&self) -> Option<Arc<dyn Clipboard>> {
+        Some(self.clipboard.as_dyn())
+    }
 }
 
 struct Fixture {
@@ -275,6 +388,8 @@ fn options() -> SessionOptions {
             microphone: true,
         },
         max_frame_bytes: None,
+        sharing: Sharing { clipboard: true },
+        clipboard: None,
     }
 }
 
@@ -403,6 +518,7 @@ async fn unpaired_clients_get_no_session() {
         name: "Test Mac".into(),
         address: fixture.address.clone(),
         fingerprint: fixture.host_identity.fingerprint(),
+        share_clipboard: true,
     };
     let error = open_session(&stranger, &known, options())
         .await
@@ -1036,6 +1152,7 @@ async fn presence_reports_an_unanswered_address() {
         name: "Gone Mac".into(),
         address: silent.local_addr().unwrap().to_string(),
         fingerprint: Fingerprint([4; 32]),
+        share_clipboard: true,
     };
     let error = PresenceWatch::open(&client, &known).await.err().unwrap();
     assert!(error.is_unanswered(), "{error}");
@@ -1254,4 +1371,380 @@ async fn the_microphone_needs_both_sides() {
         }
     );
     assert!(session.microphone.is_none());
+}
+
+/// Waits until `check` holds, or fails the test saying `what` did not happen.
+async fn eventually(what: &str, check: impl Fn() -> bool) {
+    tokio::time::timeout(WAIT, async {
+        while !check() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{what} in time"));
+}
+
+/// A session where both machines have a clipboard, with `pc` as the client's.
+async fn sharing_session(
+    host: FakeClipboard,
+    pc: &FakeClipboard,
+) -> (
+    Fixture,
+    Identity,
+    KnownHost,
+    client::ClientSession,
+    client::Incoming,
+) {
+    let fixture = start_host(FakePlatform {
+        clipboard: host,
+        ..FakePlatform::default()
+    });
+    let (identity, known) = paired(&fixture).await;
+    let options = SessionOptions {
+        clipboard: Some(pc.as_dyn()),
+        ..options()
+    };
+    let (session, incoming) = open_session(&identity, &known, options).await.unwrap();
+    (fixture, identity, known, session, incoming)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn copies_reach_the_other_machine_both_ways_and_never_come_back() {
+    // Both clipboards copy again what they are given, as clipboard managers do.
+    let (mac, pc) = (FakeClipboard::echoing(), FakeClipboard::echoing());
+    pc.copy("copied on the PC before connecting");
+    mac.copy("copied on the Mac before connecting");
+    let (fixture, _identity, _known, session, _incoming) = sharing_session(mac.clone(), &pc).await;
+    eventually("the PC's clipboard reaches the Mac at the start", || {
+        mac.written() == [Some("copied on the PC before connecting".into())]
+    })
+    .await;
+
+    mac.copy("from the Mac");
+    eventually("a copy on the Mac reaches the PC", || {
+        pc.written() == [Some("from the Mac".into())]
+    })
+    .await;
+    pc.copy("from the PC");
+    eventually("a copy on the PC reaches the Mac", || {
+        mac.written().len() == 2
+    })
+    .await;
+    // A copy echoed back would have arrived by now.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(pc.written(), [Some("from the Mac".into())]);
+    assert_eq!(
+        mac.written(),
+        [
+            Some("copied on the PC before connecting".into()),
+            Some("from the PC".into())
+        ]
+    );
+    assert_eq!(
+        mac.0.written.lock().unwrap()[1],
+        text_item("from the PC"),
+        "every representation arrives"
+    );
+    let status = session.sharing.status();
+    assert_eq!((status.sent, status.received), (2, 1));
+    assert!(status.shared().clipboard);
+    session.close();
+    no_session(&fixture).await;
+    eventually("both clipboards close with the session", || {
+        !mac.is_open() && !pc.is_open()
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn either_side_can_stop_sharing_mid_session() {
+    let (mac, pc) = (FakeClipboard::default(), FakeClipboard::default());
+    let (fixture, identity, _known, session, _incoming) = sharing_session(mac.clone(), &pc).await;
+    eventually("both clipboards open", || mac.is_open() && pc.is_open()).await;
+
+    // The Mac stops sharing with this PC.
+    assert!(
+        fixture
+            .host
+            .set_sharing(identity.fingerprint(), Sharing::NONE)
+            .unwrap()
+    );
+    eventually("the PC hears the Mac stopped sharing", || {
+        !session.sharing.status().theirs.clipboard
+    })
+    .await;
+    eventually("both clipboards close", || !mac.is_open() && !pc.is_open()).await;
+    pc.copy("not for the Mac");
+    mac.copy("not for the PC");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(mac.written().is_empty() && pc.written().is_empty());
+    assert!(
+        !fixture.host.paired_clients()[0].share_clipboard,
+        "the Mac keeps the setting"
+    );
+
+    // On again: the PC sends what it holds, as at the start of a session.
+    fixture
+        .host
+        .set_sharing(identity.fingerprint(), Sharing { clipboard: true })
+        .unwrap();
+    eventually(
+        "the PC's clipboard reaches the Mac when sharing starts again",
+        || mac.written() == [Some("not for the Mac".into())],
+    )
+    .await;
+    // The PC counts a copy as the Mac's once the Mac acknowledges all of it.
+    eventually("the PC learns the Mac has it", || {
+        session.sharing.status().sent == 1
+    })
+    .await;
+
+    // The PC stops sharing for this session.
+    session.sharing.set(Sharing::NONE);
+    eventually("the Mac's clipboard closes", || !mac.is_open()).await;
+    mac.copy("still not for the PC");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(pc.written().is_empty());
+
+    // On again, twice: the PC's clipboard has not changed since the Mac got it, so the Mac keeps
+    // its newer copy; the same thing copied again is a new copy and goes.
+    for round in 0..2 {
+        if round > 0 {
+            session.sharing.set(Sharing::NONE);
+            eventually("both clipboards close", || !mac.is_open() && !pc.is_open()).await;
+        }
+        session.sharing.set(Sharing { clipboard: true });
+        eventually("both clipboards open again", || {
+            mac.is_open() && pc.is_open()
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            mac.written().len(),
+            1,
+            "an unchanged clipboard was sent again"
+        );
+    }
+    pc.copy("not for the Mac");
+    eventually("the same copy made again reaches the Mac", || {
+        mac.written().len() == 2
+    })
+    .await;
+    session.close();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_that_does_not_share_opens_no_clipboard() {
+    let (mac, pc) = (FakeClipboard::default(), FakeClipboard::default());
+    pc.copy("private");
+    let fixture = start_host(FakePlatform {
+        clipboard: mac.clone(),
+        ..FakePlatform::default()
+    });
+    let (identity, known) = paired(&fixture).await;
+    let options = SessionOptions {
+        clipboard: Some(pc.as_dyn()),
+        sharing: Sharing::NONE,
+        ..options()
+    };
+    let (session, mut incoming) = open_session(&identity, &known, options).await.unwrap();
+    next_frame(&mut incoming.frames).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!mac.is_open() && !pc.is_open());
+    assert!(mac.written().is_empty());
+    assert!(session.sharing.status().theirs.clipboard);
+    session.close();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_whose_clipboard_cannot_open_says_it_is_unavailable() {
+    let broken = FakeClipboard::default();
+    broken.0.broken.store(true, Ordering::Release);
+    for clipboard in [None, Some(broken.as_dyn())] {
+        let mac = FakeClipboard::default();
+        let fixture = start_host(FakePlatform {
+            clipboard: mac.clone(),
+            ..FakePlatform::default()
+        });
+        let (identity, known) = paired(&fixture).await;
+        let options = SessionOptions {
+            clipboard,
+            ..options()
+        };
+        let (session, mut incoming) = open_session(&identity, &known, options).await.unwrap();
+        next_frame(&mut incoming.frames).await;
+        eventually("the session says the clipboard is unavailable", || {
+            session.sharing.status().unavailable
+        })
+        .await;
+        assert_eq!(session.sharing.status().shared(), Sharing::NONE);
+        session.close();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_newest_copy_wins() {
+    let (mac, pc) = (FakeClipboard::default(), FakeClipboard::default());
+    let (_fixture, _identity, _known, session, _incoming) = sharing_session(mac.clone(), &pc).await;
+    eventually("both clipboards open", || mac.is_open() && pc.is_open()).await;
+    // Large enough that each is still in flight when the next is copied.
+    let big = "x".repeat(4 << 20);
+    for index in 0..5 {
+        pc.copy(&format!("{index}{big}"));
+    }
+    eventually("the last copy arrives", || {
+        mac.written()
+            .last()
+            .is_some_and(|text| text.as_deref().is_some_and(|text| text.starts_with('4')))
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let last = mac.written().last().cloned().flatten().unwrap();
+    assert!(
+        last.starts_with('4'),
+        "an older copy finished after the newest"
+    );
+    session.close();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_too_large_to_share_stays_put() {
+    let (mac, pc) = (FakeClipboard::default(), FakeClipboard::default());
+    let (_fixture, _identity, _known, session, _incoming) = sharing_session(mac.clone(), &pc).await;
+    eventually("both clipboards open", || mac.is_open() && pc.is_open()).await;
+    pc.copy(&"x".repeat(MAX_CLIPBOARD_BYTES));
+    eventually("the copy counts as too large", || {
+        session.sharing.status().too_large == 1
+    })
+    .await;
+    pc.copy("small");
+    eventually("the next copy still goes", || {
+        mac.written() == [Some("small".into())]
+    })
+    .await;
+    pc.copy_too_large();
+    eventually("a copy the platform found too large counts too", || {
+        session.sharing.status().too_large == 2
+    })
+    .await;
+    session.close();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_made_twice_in_a_row_still_arrives() {
+    let (mac, pc) = (FakeClipboard::default(), FakeClipboard::default());
+    let (_fixture, _identity, _known, session, _incoming) = sharing_session(mac.clone(), &pc).await;
+    eventually("both clipboards open", || mac.is_open() && pc.is_open()).await;
+    // Large enough that the first is still in flight when the second cancels it.
+    let big = "x".repeat(8 << 20);
+    pc.copy(&big);
+    pc.copy(&big);
+    eventually("the copy arrives", || mac.written().len() == 1).await;
+    session.close();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_goes_when_sharing_stops_while_the_clipboard_opens() {
+    let (mac, pc) = (FakeClipboard::default(), FakeClipboard::default());
+    pc.0.slow.store(true, Ordering::Release);
+    pc.copy("copied before connecting");
+    let (_fixture, _identity, _known, session, _incoming) = sharing_session(mac.clone(), &pc).await;
+    // The PC's clipboard takes 300 ms to open: stop sharing while it does.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    session.sharing.set(Sharing::NONE);
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert_eq!(
+        pc.0.open.load(Ordering::Acquire),
+        0,
+        "the clipboard was not closed"
+    );
+    assert!(mac.written().is_empty());
+    session.close();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_session_opens_more_than_one_stream() {
+    use macstream_proto::control::ClientOpening;
+    let fixture = start_host(FakePlatform::default());
+    let (client, _known) = paired(&fixture).await;
+    let connection = transport::connect(
+        &client,
+        &fixture.address,
+        Some(fixture.host_identity.fingerprint()),
+    )
+    .await
+    .unwrap();
+    let (mut send, _recv) = connection.open_bi().await.unwrap();
+    let opening = ClientOpening::Presence {
+        protocol: macstream_proto::PROTOCOL_VERSION,
+    };
+    send.write_all(&macstream_proto::control::encode_frame(&opening).unwrap())
+        .await
+        .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), connection.open_bi())
+            .await
+            .is_err(),
+        "a connection watching presence opens one stream"
+    );
+    connection.close(0u32.into(), b"");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_sent_as_sharing_starts_waits_for_the_clipboard_to_open() {
+    let (mac, pc) = (FakeClipboard::default(), FakeClipboard::default());
+    mac.0.slow.store(true, Ordering::Release);
+    pc.copy("sent at once");
+    let (_fixture, _identity, _known, session, _incoming) = sharing_session(mac.clone(), &pc).await;
+    eventually("the copy reaches the Mac once its clipboard opens", || {
+        mac.written() == [Some("sent at once".into())]
+    })
+    .await;
+    session.close();
+}
+
+/// Collects everything logged, at every level, from every thread.
+#[derive(Clone, Default)]
+struct Captured(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Captured {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_log_never_holds_what_was_copied() {
+    let captured = Captured::default();
+    let writer = captured.clone();
+    // Global, so tasks on every thread log here; other tests running meanwhile log here too.
+    tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_writer(move || writer.clone())
+        .init();
+    let (mac, pc) = (FakeClipboard::default(), FakeClipboard::default());
+    pc.copy("PC-SECRET-7731");
+    let (_fixture, _identity, _known, session, _incoming) = sharing_session(mac.clone(), &pc).await;
+    eventually("the PC's copy arrives", || mac.written().len() == 1).await;
+    mac.copy("MAC-SECRET-1188");
+    eventually("the Mac's copy arrives", || pc.written().len() == 1).await;
+    pc.copy(&format!(
+        "PC-SECRET-LARGE{}",
+        "x".repeat(MAX_CLIPBOARD_BYTES)
+    ));
+    eventually("the large copy is refused", || {
+        session.sharing.status().too_large == 1
+    })
+    .await;
+    session.close();
+    let log = String::from_utf8_lossy(&captured.0.lock().unwrap()).into_owned();
+    assert!(log.contains("clipboard received"), "the test saw the log");
+    for secret in ["PC-SECRET", "MAC-SECRET"] {
+        assert!(!log.contains(secret), "{secret} was logged");
+    }
 }

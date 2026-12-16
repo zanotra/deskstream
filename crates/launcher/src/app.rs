@@ -112,6 +112,9 @@ fn log_to(data: &Data) -> Result<()> {
 fn wire(window: &Launcher, tray: &Tray) {
     window.on_act(|index| with_app(move |app| app.act(index)));
     window.on_forget(|index| with_app(move |app| app.forget(index)));
+    window.on_share_clipboard_changed(|index, on| {
+        with_app(move |app| app.share_clipboard(index, on));
+    });
     window.on_pair(|address, pin| with_app(move |app| app.pair(&address, &pin)));
     window.on_dismiss_notice(|| with_app(|app| app.window.set_notice("".into())));
     window.on_show_stats_changed(|show| {
@@ -386,15 +389,46 @@ impl App {
         if self.session.is_some() {
             return;
         }
-        let Some(watched) = usize::try_from(index)
+        let Some(index) = usize::try_from(index)
             .ok()
-            .and_then(|index| self.hosts.get_mut(index))
+            .filter(|index| *index < self.hosts.len())
         else {
             return;
         };
-        if watched.entry.action() != Some(Action::Connect) {
+        if self.hosts[index].entry.action() != Some(Action::Connect) {
             return;
         }
+        // As saved now: the command line may have changed it while the launcher ran.
+        let card = &self.hosts[index].entry;
+        let (address, fingerprint, name) = (
+            card.known.address.clone(),
+            card.known.fingerprint,
+            card.name().to_owned(),
+        );
+        let stored = self.data.known_hosts().map(|known| {
+            known
+                .list()
+                .iter()
+                .find(|host| {
+                    host.address.eq_ignore_ascii_case(&address) && host.fingerprint == fingerprint
+                })
+                .map(|host| host.share_clipboard)
+        });
+        let share_clipboard = match stored {
+            Ok(Some(share_clipboard)) => share_clipboard,
+            Ok(None) => {
+                self.say(format!(
+                    "{name} was forgotten or paired again elsewhere; restart the launcher to connect."
+                ));
+                return;
+            }
+            Err(error) => {
+                self.say(rows::capitalized(&format!("{error:#}")));
+                return;
+            }
+        };
+        let watched = &mut self.hosts[index];
+        watched.entry.known.share_clipboard = share_clipboard;
         let now = SystemTime::now();
         let id = watched.id;
         let name = watched.entry.name().to_owned();
@@ -485,16 +519,19 @@ impl App {
                 return;
             }
         };
-        if let Err(error) = self
-            .data
-            .known_hosts()
-            .and_then(|mut known| Ok(known.add(host.clone())?))
-        {
-            self.window.set_pair_error(
-                rows::capitalized(&format!("could not save the pairing: {error:#}")).into(),
-            );
-            return;
-        }
+        // As saved, which keeps what an earlier pairing of the same Mac shared.
+        let host = match self.data.known_hosts().and_then(|mut known| {
+            known.add(host.clone())?;
+            Ok(known.find(&host.address)?.clone())
+        }) {
+            Ok(host) => host,
+            Err(error) => {
+                self.window.set_pair_error(
+                    rows::capitalized(&format!("could not save the pairing: {error:#}")).into(),
+                );
+                return;
+            }
+        };
         // Pairing again replaces the Mac's old card, as it replaced its entry on disk.
         self.hosts.retain(|watched| {
             !watched
@@ -510,6 +547,46 @@ impl App {
         self.window
             .set_selected(i32::try_from(self.hosts.len() - 1).unwrap_or(-1));
         self.window.set_page(Page::Hosts);
+        self.retell();
+    }
+
+    /// Sets whether sessions with a Mac share the clipboard, from its next session on.
+    fn share_clipboard(&mut self, index: i32, on: bool) {
+        let Some(index) = usize::try_from(index)
+            .ok()
+            .filter(|index| *index < self.hosts.len())
+        else {
+            return;
+        };
+        let known = &self.hosts[index].entry.known;
+        let fingerprint = known.fingerprint;
+        let sharing = macstream_proto::share::Sharing { clipboard: on };
+        match self
+            .data
+            .known_hosts()
+            .and_then(|mut hosts| Ok(hosts.set_sharing(fingerprint, sharing)?))
+        {
+            // Every card of the same Mac, as the setting follows the machine.
+            Ok(true) => {
+                for watched in &mut self.hosts {
+                    if watched.entry.known.fingerprint == fingerprint {
+                        watched.entry.known.share_clipboard = on;
+                    }
+                }
+            }
+            Ok(false) => {
+                let name = self.hosts[index].entry.known.name.clone();
+                self.say(format!(
+                    "{name} was forgotten or paired again elsewhere; restart the launcher to change it."
+                ));
+            }
+            Err(error) => {
+                let name = self.hosts[index].entry.known.name.clone();
+                self.say(rows::capitalized(&format!(
+                    "could not change clipboard sharing with {name}: {error:#}"
+                )));
+            }
+        }
         self.retell();
     }
 

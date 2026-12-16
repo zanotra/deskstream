@@ -8,9 +8,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
-use macstream_net::client::{ClientSession, InputSender};
+use macstream_net::client::{ClientSession, InputSender, SharingControl};
 use macstream_proto::control::CursorImage;
 use macstream_proto::input::{InputEvent, MouseButton};
+use macstream_proto::share::Sharing;
 use tokio::sync::watch;
 use tracing::debug;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -72,6 +73,7 @@ struct State {
     pointer_scale: f64,
     sound: Option<Sound>,
     microphone: Option<Microphone>,
+    sharing: SharingControl,
 }
 
 enum HostPointer {
@@ -137,6 +139,7 @@ pub fn run(
             pointer_scale: 0.0,
             sound: sound.clone(),
             microphone: feed.microphone.clone(),
+            sharing: session.sharing.clone(),
         })
     });
     let pointer_changes = {
@@ -377,6 +380,13 @@ fn perform(shortcut: Shortcut, hwnd: HWND) {
                     debug!(muted, "microphone toggled");
                 }
                 None => debug!("no microphone to mute"),
+            });
+        }
+        Shortcut::ToggleClipboard => {
+            // The render thread hears the change and says what it did.
+            with_state(|state| {
+                let shared = state.sharing.status().mine.clipboard;
+                state.sharing.set(Sharing { clipboard: !shared });
             });
         }
         // SAFETY: posting to our own window.

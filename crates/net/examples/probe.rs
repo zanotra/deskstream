@@ -24,6 +24,7 @@ use macstream_net::identity::Identity;
 use macstream_net::store::KnownHosts;
 use macstream_proto::audio::ClientAudio;
 use macstream_proto::control::VideoFormat;
+use macstream_proto::share::Sharing;
 
 const USAGE: &str = "usage: probe --dir <dir> pair <address> <pin>\n       probe --dir <dir> record <address> <frames> <out> [--format <id>] [--sound <wav>] [--microphone] [--seconds <n>]";
 
@@ -113,6 +114,8 @@ async fn record(
         },
         // Saves frames rather than decoding them.
         max_frame_bytes: None,
+        sharing: Sharing::NONE,
+        clipboard: None,
     };
     let started = Instant::now();
     let (session, incoming) = client::connect(identity, host)
