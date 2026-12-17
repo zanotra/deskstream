@@ -2,9 +2,13 @@
 //! on a transfer stream of its own, so a large item never holds up input on the control stream,
 //! and at a lower priority than video and control, so it never delays a frame.
 
+mod deliver;
 mod files;
 
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -12,11 +16,12 @@ use macstream_proto::share::{
     ClipboardItem, MAX_CLIPBOARD_BYTES, MAX_FILES, Sharing, TransferCode, TransferOpening,
 };
 use sha2::{Digest, Sha256};
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{info, warn};
 
 use crate::framing;
 
+pub use deliver::{FilesOutcome, Progress, ReceivedFiles};
 pub use files::RemoteFiles;
 
 /// Transfer streams go out after everything at the default priority, which video frames and the
@@ -32,6 +37,13 @@ pub trait Clipboard: Send + Sync + 'static {
     /// items written through the returned handle. Called on a blocking thread. The error is a
     /// lower-case reason for the log.
     fn open(&self, changes: ClipboardChanges) -> Result<Box<dyn LocalClipboard>, String>;
+
+    /// Marks a file received from the other machine as browsers mark downloads, so the system
+    /// warns before opening it.
+    fn mark_received(&self, path: &Path) -> io::Result<()>;
+
+    /// Bytes free for new files on the volume holding `folder`.
+    fn free_space(&self, folder: &Path) -> io::Result<u64>;
 }
 
 /// The clipboard while a session shares it. Dropping it stops watching; the drop runs on a
@@ -48,6 +60,10 @@ pub trait LocalClipboard: Send + Sync {
         item: &ClipboardItem,
         files: Option<Arc<dyn RemoteFiles>>,
     ) -> Result<(), String>;
+
+    /// Puts files and folders on this machine on the clipboard, as a copy of them in its file
+    /// manager would. Called on a blocking thread.
+    fn write_files(&self, paths: &[PathBuf]) -> Result<(), String>;
 }
 
 /// A copy someone made on this machine.
@@ -101,6 +117,15 @@ pub struct ShareStatus {
     pub received: u32,
     /// Copies too large to share, even as plain text.
     pub too_large: u32,
+    /// Files this side is sending.
+    pub sending: Option<Progress>,
+    /// Files this side is receiving.
+    pub receiving: Option<Progress>,
+    /// Times sending files ended, and how it last did.
+    pub files_sent: u32,
+    pub last_sent: Option<FilesOutcome>,
+    /// Deliveries this side received whole.
+    pub files_received: u32,
 }
 
 impl ShareStatus {
@@ -159,6 +184,18 @@ pub(crate) struct ShareLink {
     /// or the two would swap clipboards.
     pub sends_current: bool,
     pub status: watch::Sender<ShareStatus>,
+    /// Where this side keeps files the other side sends, or None to take none.
+    pub received: Option<ReceivedFiles>,
+    pub commands: mpsc::UnboundedReceiver<FilesCommand>,
+}
+
+/// What a person asks of files in a session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum FilesCommand {
+    /// Send these files and folders to the other side to keep.
+    Send(Vec<PathBuf>),
+    /// Stop sending or receiving files.
+    Cancel,
 }
 
 /// What both directions need: this side's clipboard, and what was last shared.
@@ -169,9 +206,19 @@ struct State {
     /// opens transfers faster than they finish holds one copy's memory at a time, not one per
     /// stream. A sender cancels its older copy, so a newer one waits only for that reset.
     receiving: tokio::sync::Mutex<()>,
-    /// The files of the copy this side sent last, by its number: the only ones the other side
-    /// may read.
+    /// The files of the copy this side sent last, by its number: with those of deliveries under
+    /// way, the only ones the other side may read.
     offered: Mutex<Option<(u64, Arc<files::Sources>)>>,
+    /// The files of deliveries this side is sending, by number.
+    delivering_out: Mutex<HashMap<u64, Arc<files::Sources>>>,
+    /// Numbers copies and deliveries this side sends.
+    sent_seq: AtomicU64,
+    /// Held while a delivery from the other side is kept.
+    delivering: tokio::sync::Mutex<()>,
+    /// Changes each time the person cancels files on the way.
+    cancels: watch::Sender<u64>,
+    received: Option<ReceivedFiles>,
+    clipboard: Option<Arc<dyn Clipboard>>,
 }
 
 #[derive(Clone)]
@@ -242,17 +289,51 @@ impl State {
         true
     }
 
-    /// Where the file at `index` of copy `seq` is, if this side offered it.
+    /// Where the file at `index` of copy or delivery `seq` is, if this side offered it.
     fn offered(&self, seq: u64, index: u32) -> Option<files::Source> {
-        let offered = self
-            .offered
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let (offered_seq, sources) = offered.as_ref()?;
-        if *offered_seq != seq {
-            return None;
-        }
+        let sources = {
+            let offered = self
+                .offered
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match offered.as_ref() {
+                Some((offered_seq, sources)) if *offered_seq == seq => Some(Arc::clone(sources)),
+                _ => None,
+            }
+        };
+        let sources = sources.or_else(|| {
+            let delivering = self
+                .delivering_out
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            delivering.get(&seq).cloned()
+        })?;
         sources.get(usize::try_from(index).ok()?)?.clone()
+    }
+
+    fn next_seq(&self) -> u64 {
+        self.sent_seq.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// Offers a delivery's files until the returned guard drops.
+    fn offer_delivery(&self, seq: u64, sources: Arc<files::Sources>) -> DeliveryOffer<'_> {
+        self.delivering_out
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(seq, sources);
+        DeliveryOffer(self, seq)
+    }
+}
+
+struct DeliveryOffer<'a>(&'a State, u64);
+
+impl Drop for DeliveryOffer<'_> {
+    fn drop(&mut self) {
+        self.0
+            .delivering_out
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&self.1);
     }
 }
 
@@ -278,6 +359,8 @@ pub(crate) async fn run(link: ShareLink) {
         mut theirs,
         sends_current,
         status,
+        received,
+        mut commands,
     } = link;
     let state = Arc::new(State {
         local: watch::Sender::new(if clipboard.is_some() {
@@ -288,6 +371,12 @@ pub(crate) async fn run(link: ShareLink) {
         seen: Mutex::default(),
         receiving: tokio::sync::Mutex::new(()),
         offered: Mutex::default(),
+        delivering_out: Mutex::default(),
+        sent_seq: AtomicU64::new(0),
+        delivering: tokio::sync::Mutex::new(()),
+        cancels: watch::Sender::new(0),
+        received,
+        clipboard: clipboard.clone(),
     });
     let _closer = Closer(Arc::clone(&state));
     let receiving = tokio::spawn(receive(
@@ -307,8 +396,8 @@ pub(crate) async fn run(link: ShareLink) {
     // clipboard does not overwrite the other machine's newer copy, while a copy made after that
     // goes even if it is the same.
     let mut paused: Option<[u8; 32]> = None;
-    // Whether each side's setting can still change.
-    let (mut mine_open, mut theirs_open) = (true, true);
+    // Whether each side's setting, and the person's commands, can still change.
+    let (mut mine_open, mut theirs_open, mut commands_open) = (true, true, true);
     loop {
         let (wanted, theirs_now) = (*mine.borrow_and_update(), *theirs.borrow_and_update());
         let local = state.local.borrow().clone();
@@ -379,6 +468,18 @@ pub(crate) async fn run(link: ShareLink) {
                 }
                 false
             }
+            command = commands.recv(), if commands_open => {
+                match command {
+                    Some(FilesCommand::Send(paths)) => {
+                        send_files(&connection, &state, paths, (&mine, &theirs), &status);
+                    }
+                    Some(FilesCommand::Cancel) => {
+                        state.cancels.send_modify(|cancels| *cancels += 1);
+                    }
+                    None => commands_open = false,
+                }
+                false
+            }
             _ = connection.closed() => break,
         };
         // A change on either side retries a clipboard that could not be opened.
@@ -392,6 +493,49 @@ pub(crate) async fn run(link: ShareLink) {
             });
         }
     }
+}
+
+/// Starts sending files, or says why not.
+fn send_files(
+    connection: &quinn::Connection,
+    state: &Arc<State>,
+    paths: Vec<PathBuf>,
+    (mine, theirs): (&watch::Receiver<Sharing>, &watch::Receiver<Sharing>),
+    status: &watch::Sender<ShareStatus>,
+) {
+    let refused = if !mine.borrow().with(*theirs.borrow()).clipboard {
+        Some(FilesOutcome::NotShared)
+    } else if paths.is_empty() {
+        Some(FilesOutcome::NoFiles)
+    } else if status.borrow().sending.is_some() {
+        Some(FilesOutcome::Busy)
+    } else {
+        None
+    };
+    if let Some(outcome) = refused {
+        info!(?outcome, "files were not sent");
+        status.send_modify(|status| {
+            status.files_sent += 1;
+            status.last_sent = Some(outcome);
+        });
+        return;
+    }
+    // Busy from now, before the list is made.
+    status.send_modify(|status| status.sending = Some(Progress::default()));
+    let allowed = Allowed {
+        mine: mine.clone(),
+        theirs: theirs.clone(),
+    };
+    // Subscribed now, so a cancel right after this is heard.
+    let cancels = state.cancels.subscribe();
+    tokio::spawn(deliver::send(
+        connection.clone(),
+        Arc::clone(state),
+        paths,
+        allowed,
+        status.clone(),
+        cancels,
+    ));
 }
 
 /// Closes the clipboard however the session's sharing ends, aborted included.
@@ -440,7 +584,6 @@ impl Drop for AbortOnDrop {
 /// The copy being sent, at most one: a newer copy cancels it.
 #[derive(Default)]
 struct InFlight {
-    seq: u64,
     /// Dropping it cancels the transfer.
     cancel: Option<oneshot::Sender<()>>,
 }
@@ -470,14 +613,14 @@ impl InFlight {
                 return;
             }
         };
-        self.seq += 1;
+        let seq = state.next_seq();
         let (cancel, cancelled) = oneshot::channel();
         self.cancel = Some(cancel);
         tokio::spawn(send(
             connection.clone(),
             Arc::clone(state),
             status.clone(),
-            (self.seq, unless),
+            (seq, unless),
             copied,
             cancelled,
         ));
@@ -545,13 +688,13 @@ async fn send(
         let (item, sources) = match copied {
             Copied::Item(item) => (item, None),
             Copied::Files { paths, text } => match files::list(&paths) {
-                Some((entries, sources)) if !entries.is_empty() => {
+                Some(listing) if !listing.entries.is_empty() => {
                     let item = ClipboardItem {
                         text,
-                        files: Some(entries),
+                        files: Some(listing.entries),
                         ..ClipboardItem::default()
                     };
-                    (item, Some(Arc::new(sources)))
+                    (item, Some(Arc::new(listing.sources)))
                 }
                 listed => {
                     if listed.is_none() {
@@ -727,6 +870,10 @@ async fn receive_one(
             let copy = (seq, len as usize);
             receive_item(connection, recv, copy, state, allowed, status).await;
         }
+        TransferOpening::Delivery { seq, len } => {
+            let delivery = (seq, len as usize);
+            deliver::receive(connection, send, recv, delivery, state, allowed, status).await;
+        }
         TransferOpening::File { seq, index, offset } => {
             let mut allowed = allowed;
             let source = state
@@ -863,6 +1010,12 @@ mod tests {
             seen: Mutex::default(),
             receiving: tokio::sync::Mutex::new(()),
             offered: Mutex::default(),
+            delivering_out: Mutex::default(),
+            sent_seq: AtomicU64::new(0),
+            delivering: tokio::sync::Mutex::new(()),
+            cancels: watch::Sender::new(0),
+            received: None,
+            clipboard: None,
         };
         let (_mine, allowed) = watch::channel(Sharing { clipboard: true });
         let start = std::time::Instant::now();

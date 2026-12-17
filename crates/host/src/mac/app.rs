@@ -72,6 +72,11 @@ define_class!(
             }
         }
 
+        #[unsafe(method(cancelFiles:))]
+        fn cancel_files(&self, _sender: Option<&AnyObject>) {
+            self.ivars().host.cancel_files();
+        }
+
         #[unsafe(method(openScreenRecording:))]
         fn open_screen_recording(&self, _sender: Option<&AnyObject>) {
             permissions::request_screen_recording();
@@ -130,6 +135,17 @@ impl MenuController {
             (None, None) => "Waiting for a Connection".to_owned(),
         };
         menu.addItem(&self.item(&line, None));
+        // As it stood when the menu opened: the menu is rebuilt only then.
+        if let Some(receiving) = self.ivars().host.share_status().and_then(|s| s.receiving) {
+            let files = match receiving.files {
+                0 => "Files".to_owned(),
+                1 => "1 File".to_owned(),
+                files => format!("{files} Files"),
+            };
+            let line = format!("Receiving {files}: {}%", receiving.percent());
+            menu.addItem(&self.item(&line, None));
+            menu.addItem(&self.item("Cancel Receiving Files", Some(sel!(cancelFiles:))));
+        }
         menu.addItem(&NSMenuItem::separatorItem(mtm));
         if !permissions::screen_recording_allowed() {
             menu.addItem(&self.item("Allow Screen Recording…", Some(sel!(openScreenRecording:))));

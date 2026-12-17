@@ -231,6 +231,10 @@ impl HostPlatform for FilePlatform {
         true
     }
 
+    fn received_files(&self) -> Option<macstream_net::ReceivedFiles> {
+        None
+    }
+
     fn start_session(
         &self,
         request: &StreamRequest,

@@ -3324,6 +3324,7 @@ dependencies = [
 name = "macstream-clipboard"
 version = "0.1.0"
 dependencies = [
+ "directories",
  "macstream-net",
  "macstream-proto",
  "objc2 0.6.5",

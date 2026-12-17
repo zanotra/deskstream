@@ -52,19 +52,30 @@ fn code(code: TransferCode) -> quinn::VarInt {
     quinn::VarInt::from_u32(code as u32)
 }
 
+/// Copied files and folders, as a list for the other side and where each is here.
+pub(super) struct Listing {
+    pub entries: Vec<FileEntry>,
+    pub sources: Sources,
+    /// Files and folders that could not be read, or whose names the list cannot hold.
+    pub left_out: u32,
+}
+
 /// Lists copied files and folders, each folder before what it holds. A link inside a folder is
-/// left out, so the listing never leaves the folders copied, and so are files it cannot read.
-/// None when there are more than [`MAX_FILES`].
-pub(super) fn list(paths: &[PathBuf]) -> Option<(Vec<FileEntry>, Sources)> {
+/// left out, so the listing never leaves the folders copied, and so are files it cannot read,
+/// which it counts. None when there are more than [`MAX_FILES`].
+pub(super) fn list(paths: &[PathBuf]) -> Option<Listing> {
     let mut entries = Vec::new();
     let mut sources = Vec::new();
+    let mut left_out = 0u32;
     // Taken from the end: what is on disk, where it goes in the copy, and whether it is one of
     // the copied paths, which may be a link the person chose.
-    let mut pending: Vec<(PathBuf, String, bool)> = paths
-        .iter()
-        .rev()
-        .filter_map(|path| Some((path.clone(), wire_name(path.file_name()?.to_str()?), true)))
-        .collect();
+    let mut pending: Vec<(PathBuf, String, bool)> = Vec::new();
+    for path in paths.iter().rev() {
+        match path.file_name().and_then(|name| name.to_str()) {
+            Some(name) => pending.push((path.clone(), wire_name(name), true)),
+            None => left_out += 1,
+        }
+    }
     while let Some((path, name, copied)) = pending.pop() {
         let metadata = if copied {
             std::fs::metadata(&path)
@@ -73,6 +84,7 @@ pub(super) fn list(paths: &[PathBuf]) -> Option<(Vec<FileEntry>, Sources)> {
         };
         let Ok(metadata) = metadata else {
             info!("a copied file could not be read; it is left out");
+            left_out += 1;
             continue;
         };
         if !metadata.is_dir() && !metadata.is_file() {
@@ -86,6 +98,7 @@ pub(super) fn list(paths: &[PathBuf]) -> Option<(Vec<FileEntry>, Sources)> {
                 path: name,
                 size: metadata.len(),
                 folder: false,
+                modified: metadata.modified().ok().and_then(millis),
             });
             sources.push(Some(Source {
                 path,
@@ -99,25 +112,42 @@ pub(super) fn list(paths: &[PathBuf]) -> Option<(Vec<FileEntry>, Sources)> {
             path: name.clone(),
             size: 0,
             folder: true,
+            modified: None,
         });
         sources.push(None);
         let Ok(folder) = std::fs::read_dir(&path) else {
             info!("a copied folder could not be read; it goes empty");
+            left_out += 1;
             continue;
         };
-        let mut held: Vec<(PathBuf, String)> = folder
-            .filter_map(|entry| {
-                let entry = entry.ok()?;
-                let child = entry.file_name().into_string().ok()?;
-                // Finder's own record of a folder's view, which no other system uses.
-                (child != ".DS_Store")
-                    .then(|| (entry.path(), format!("{name}/{}", wire_name(&child))))
-            })
-            .collect();
+        let mut held: Vec<(PathBuf, String)> = Vec::new();
+        for entry in folder {
+            let Some((child, path)) = entry
+                .ok()
+                .and_then(|entry| Some((entry.file_name().into_string().ok()?, entry.path())))
+            else {
+                left_out += 1;
+                continue;
+            };
+            // Finder's own record of a folder's view, which no other system uses.
+            if child != ".DS_Store" {
+                held.push((path, format!("{name}/{}", wire_name(&child))));
+            }
+        }
         held.sort_by(|a, b| b.1.cmp(&a.1));
         pending.extend(held.into_iter().map(|(path, name)| (path, name, false)));
     }
-    Some((entries, sources))
+    Some(Listing {
+        entries,
+        sources,
+        left_out,
+    })
+}
+
+/// `time` in milliseconds since the Unix epoch, as a list holds it.
+fn millis(time: SystemTime) -> Option<u64> {
+    let since = time.duration_since(std::time::UNIX_EPOCH).ok()?;
+    u64::try_from(since.as_millis()).ok()
 }
 
 /// `name` as a list may hold it: a Mac name may hold a backslash, which a receiver refuses.
@@ -363,7 +393,7 @@ impl io::Read for FileReader {
 
 /// Reads a file from the other side into `chunks`, granting credit for each chunk the reader
 /// has room for. Ends `chunks` cleanly only once the file came whole.
-async fn fetch(
+pub(super) async fn fetch(
     connection: quinn::Connection,
     opening: TransferOpening,
     chunks: mpsc::Sender<io::Result<Bytes>>,
@@ -447,7 +477,19 @@ mod tests {
         let single = dir.path().join("single.bin");
         std::fs::write(&single, [0; 10]).unwrap();
 
-        let (entries, sources) = list(&[root, single]).unwrap();
+        // A name that is not Unicode, which only Linux allows.
+        #[cfg(target_os = "linux")]
+        std::fs::write(
+            root.join(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(b"bad\xff")),
+            "x",
+        )
+        .unwrap();
+        let Listing {
+            entries,
+            sources,
+            left_out,
+        } = list(&[root, single]).unwrap();
+        assert_eq!(left_out, u32::from(cfg!(target_os = "linux")));
         let listed: Vec<(&str, u64, bool)> = entries
             .iter()
             .map(|entry| (entry.path.as_str(), entry.size, entry.folder))

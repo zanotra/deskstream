@@ -7,7 +7,7 @@
 //! reported.
 
 #[cfg(any(windows, test))]
-mod file_names;
+mod hdrop;
 pub mod html;
 pub mod image;
 pub mod text;
@@ -19,9 +19,9 @@ mod win;
 
 use std::sync::Arc;
 
-use macstream_net::Clipboard;
 #[cfg(any(target_os = "macos", windows))]
 use macstream_net::Copied;
+use macstream_net::{Clipboard, ReceivedFiles};
 #[cfg(any(target_os = "macos", windows))]
 use macstream_proto::share::ClipboardItem;
 
@@ -54,6 +54,30 @@ impl Reading {
             None
         }
     }
+}
+
+/// The most bytes one delivery of files may add up to.
+pub const LARGEST_DELIVERY: u64 = 64 << 30;
+
+/// Where files the other machine sends are kept: `macstream` in this user's Downloads folder, or
+/// None when this user has none.
+pub fn received_files() -> Option<ReceivedFiles> {
+    let downloads = directories::UserDirs::new()?.download_dir()?.to_path_buf();
+    Some(ReceivedFiles {
+        folder: downloads.join("macstream"),
+        largest: LARGEST_DELIVERY,
+    })
+}
+
+/// The files and folders copied on this machine now, as a person sends them on: none when the
+/// clipboard holds no copy of files.
+pub fn copied_files() -> Vec<std::path::PathBuf> {
+    #[cfg(target_os = "macos")]
+    return mac::copied_files();
+    #[cfg(windows)]
+    return win::copied_files();
+    #[allow(unreachable_code)]
+    Vec::new()
 }
 
 /// This machine's clipboard, or None on a platform macstream does not share one on.

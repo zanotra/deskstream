@@ -29,7 +29,9 @@ use crate::framing;
 use crate::identity::Fingerprint;
 use crate::pairing::{self, PAIRING_WINDOW, PairedPeer, PairingGate, PairingSlot, Ticket};
 use crate::pin::Pin;
-use crate::share::{self, Announcements, Clipboard, ShareLink, ShareStatus};
+use crate::share::{
+    self, Announcements, Clipboard, FilesCommand, ReceivedFiles, ShareLink, ShareStatus,
+};
 use crate::store::{PairedClient, PairedClients};
 use crate::switch::{check_target, names, show_displays};
 use crate::tls::peer_fingerprint;
@@ -139,6 +141,9 @@ pub trait HostPlatform: Send + Sync + 'static {
     /// blocking thread once the session's capture has stopped. The error is a lower-case
     /// reason for the log.
     fn lock_screen(&self) -> Result<(), String>;
+
+    /// Where files a client sends are kept, or None when the platform keeps none.
+    fn received_files(&self) -> Option<ReceivedFiles>;
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -158,6 +163,14 @@ pub struct SessionClient {
     pub fingerprint: Fingerprint,
 }
 
+/// What a session follows from the host, and what it reports to it.
+struct SessionControls {
+    /// What the host lets the session share.
+    mine: watch::Receiver<Sharing>,
+    files: mpsc::UnboundedReceiver<FilesCommand>,
+    shared: watch::Sender<ShareStatus>,
+}
+
 struct Active {
     id: u64,
     fingerprint: Fingerprint,
@@ -169,6 +182,8 @@ struct Active {
     /// Lock the screen when this session ends: as its client asked once it started, and until
     /// then as the session it replaced asked, so a takeover that fails still locks.
     lock_when_ended: bool,
+    files: mpsc::UnboundedSender<FilesCommand>,
+    shared: watch::Receiver<ShareStatus>,
 }
 
 /// A session's place as the host's one active session. Dropping it tears down in order on a
@@ -300,6 +315,20 @@ impl Host {
             close(&active.connection, CloseCode::NotPaired);
         }
         Ok(removed)
+    }
+
+    /// What the session in progress shares and has shared.
+    pub fn share_status(&self) -> Option<ShareStatus> {
+        let active = lock(&self.inner.active);
+        active.as_ref().map(|active| *active.shared.borrow())
+    }
+
+    /// Stops files on the way to or from the session's client.
+    pub fn cancel_files(&self) {
+        if let Some(active) = lock(&self.inner.active).as_ref() {
+            // Fails only once the session ended.
+            let _ = active.files.send(FilesCommand::Cancel);
+        }
     }
 
     /// Sets what sessions with a client share, and applies it to the client's session if it
@@ -693,7 +722,8 @@ impl Inner {
             }
         }
 
-        let Some((client, mut registration, mine)) = self.register(fingerprint, &connection).await
+        let Some((client, mut registration, controls)) =
+            self.register(fingerprint, &connection).await
         else {
             close(&connection, CloseCode::NotPaired);
             return Err(NetError::Closed(CloseCode::NotPaired));
@@ -764,7 +794,7 @@ impl Inner {
         // Transfer streams only for a paired client in session: before this a connection may
         // open the control stream alone.
         connection.set_max_concurrent_bi_streams(quinn::VarInt::from_u32(1 + MAX_TRANSFERS));
-        let allowed = *mine.borrow();
+        let allowed = *controls.mine.borrow();
         // Subscribed before reading, so a change from here on reaches the client too. Read
         // before sending: a guard held across the send would make the future unsendable.
         let mut display_changes = self.displays.subscribe();
@@ -802,17 +832,19 @@ impl Inner {
             cursor_updates,
             display_changes,
             messages_rx,
-            Announcements::new(mine.clone(), allowed),
+            Announcements::new(controls.mine.clone(), allowed),
         ));
         let (theirs, theirs_rx) = watch::channel(hello.sharing);
-        let (share_status, share_status_rx) = watch::channel(ShareStatus::default());
+        let share_status = controls.shared.subscribe();
         let sharing = tokio::spawn(share::run(ShareLink {
             connection: connection.clone(),
             clipboard: self.platform.clipboard(),
-            mine,
+            mine: controls.mine,
             theirs: theirs_rx,
             sends_current: false,
-            status: share_status,
+            status: controls.shared,
+            received: self.platform.received_files(),
+            commands: controls.files,
         }));
         let restarting = Arc::new(tokio::sync::Mutex::new(()));
         let (show, shows) = watch::channel(None);
@@ -907,7 +939,7 @@ impl Inner {
             mtu = path.current_mtu,
             "session ended"
         );
-        let shared = *share_status_rx.borrow();
+        let shared = *share_status.borrow();
         if shared.sent + shared.received + shared.too_large > 0 {
             info!(
                 client = %client.name,
@@ -928,7 +960,7 @@ impl Inner {
         self: &Arc<Self>,
         fingerprint: Fingerprint,
         connection: &quinn::Connection,
-    ) -> Option<(PairedClient, Registration, watch::Receiver<Sharing>)> {
+    ) -> Option<(PairedClient, Registration, SessionControls)> {
         let id = self.next_session.fetch_add(1, Ordering::Relaxed);
         let (ended, ended_rx) = watch::channel(());
         // The lookup and the takeover happen under the clients lock, so an unpair either runs
@@ -936,7 +968,9 @@ impl Inner {
         let (client, previous, sharing) = {
             let clients = lock(&self.clients);
             let client = clients.find(fingerprint)?.clone();
-            let (sharing, sharing_rx) = watch::channel(client.sharing());
+            let (sharing, mine) = watch::channel(client.sharing());
+            let (files, files_rx) = mpsc::unbounded_channel();
+            let (shared, shared_rx) = watch::channel(ShareStatus::default());
             let mut active = lock(&self.active);
             let lock_when_ended = active.as_ref().is_some_and(|active| active.lock_when_ended);
             let previous = active.replace(Active {
@@ -946,8 +980,15 @@ impl Inner {
                 ended: ended_rx,
                 sharing,
                 lock_when_ended,
+                files,
+                shared: shared_rx,
             });
-            (client, previous, sharing_rx)
+            let controls = SessionControls {
+                mine,
+                files: files_rx,
+                shared,
+            };
+            (client, previous, controls)
         };
         if let Some(mut previous) = previous {
             info!("a new session replaces the current one");

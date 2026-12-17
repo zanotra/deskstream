@@ -79,6 +79,8 @@ In the session window:
 | Ctrl+Alt+Shift+M | Mute or unmute the Mac's sound |
 | Ctrl+Alt+Shift+N | Mute or unmute this PC's microphone |
 | Ctrl+Alt+Shift+C | Share the clipboard in this session, or stop |
+| Ctrl+Alt+Shift+V | Send the files copied in Explorer to the Mac |
+| Ctrl+Alt+Shift+X | Stop sending files |
 | Ctrl+Alt+Shift+D | Show the Mac's next display |
 | Ctrl+Alt+Shift+1 to 9 | Show the Mac's display with that number |
 | Ctrl+Alt+Shift+0 | Show a display the Mac makes for the session, sized to this monitor |
@@ -157,12 +159,19 @@ speakers reach its microphone.
 Sessions share the clipboard: copy on the Mac and paste on the PC, or the other way round. Plain
 text, rich text (HTML and RTF, from browsers, Word, Pages or TextEdit) and images, such as
 screenshots, go across. Files and folders copied in Finder paste in Explorer, crossing as the
-paste reads them, while the session lasts; files from the PC to the Mac are still to come.
+paste reads them, while the session lasts.
+
+To send files and folders from the PC to the Mac, drop them on the session window, or copy them
+in Explorer and press Ctrl+Alt+Shift+V. They land in `Downloads/macstream` on the Mac, marked as
+downloaded, and go on the Mac's clipboard, so Cmd+V in Finder puts them where you want. The
+session window shows how far they got; Ctrl+Alt+Shift+X cancels, as does Cancel Receiving Files
+in the Mac's menu bar item. A send cut off by a lost connection continues where it stopped when
+you send the same files again.
 Images over 16384 pixels a side or 64 megapixels stay behind. When a session starts, what the PC's clipboard holds goes to the Mac.
 A copy over 64 MiB goes as its plain text alone, or stays where it was copied. Copies that a
 password manager marks private never leave the machine.
 
-Sharing is on until you turn it off, on either side:
+Sharing, files included, is on until you turn it off, on either side:
 
 - On the PC, for every device in the launcher's Settings, under Clipboard and files (from the next
   session), or with `macstream clipboard off`; `macstream clipboard` says which it is.

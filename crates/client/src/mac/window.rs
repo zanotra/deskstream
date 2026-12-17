@@ -418,7 +418,7 @@ impl SessionView {
             Shortcut::ToggleMute | Shortcut::ToggleMicrophone => {
                 debug!("a Mac session has no sound to mute");
             }
-            Shortcut::ToggleClipboard => {
+            Shortcut::ToggleClipboard | Shortcut::SendFiles | Shortcut::CancelFiles => {
                 debug!("a Mac session shares no clipboard");
             }
             Shortcut::NextDisplay | Shortcut::ShowDisplay(_) | Shortcut::MadeDisplay => {

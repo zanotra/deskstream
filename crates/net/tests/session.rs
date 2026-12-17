@@ -17,9 +17,9 @@ use macstream_net::identity::{Fingerprint, Identity};
 use macstream_net::presence::PresenceWatch;
 use macstream_net::store::{KnownHost, PairedClients};
 use macstream_net::{
-    AudioSink, Clipboard, ClipboardChanges, Copied, EncodedAudio, EncodedFrame, FrameSink, Frames,
-    LocalClipboard, MicrophonePacket, NetError, RemoteFiles, SoundPacket, VideoFrame, pair,
-    transport,
+    AudioSink, Clipboard, ClipboardChanges, Copied, EncodedAudio, EncodedFrame, FilesOutcome,
+    FrameSink, Frames, LocalClipboard, MicrophonePacket, NetError, ReceivedFiles, RemoteFiles,
+    SoundPacket, VideoFrame, pair, transport,
 };
 use macstream_proto::CloseCode;
 use macstream_proto::audio::{ClientAudio, HostAudio};
@@ -28,7 +28,7 @@ use macstream_proto::control::{
     SessionRequests, StreamInfo, Streaming, Target, VideoFormat, VirtualMode,
 };
 use macstream_proto::input::{InputEvent, MouseButton};
-use macstream_proto::share::{ClipboardItem, MAX_CLIPBOARD_BYTES, Sharing};
+use macstream_proto::share::{ClipboardItem, DeliveryRefusal, MAX_CLIPBOARD_BYTES, Sharing};
 use tokio::sync::mpsc;
 
 const WAIT: Duration = Duration::from_secs(5);
@@ -67,6 +67,8 @@ struct FakePlatform {
     /// Whether it can make displays, and every one it made.
     makes_displays: bool,
     made: Arc<Mutex<Vec<VirtualMode>>>,
+    /// Where it keeps files a client sends.
+    received: Option<ReceivedFiles>,
 }
 
 /// The main display, and a second one left of it, which the host lists first.
@@ -119,6 +121,11 @@ struct Board {
     slow: AtomicBool,
     /// Cannot be opened, as when the platform refuses access.
     broken: AtomicBool,
+    /// Files the other machine delivered, as marked, and each delivery as put on the clipboard.
+    marked: Mutex<Vec<std::path::PathBuf>>,
+    written_files: Mutex<Vec<Vec<std::path::PathBuf>>>,
+    /// Its disk has no room.
+    full: AtomicBool,
 }
 
 impl FakeClipboard {
@@ -203,6 +210,19 @@ impl Clipboard for FakeClipboard {
         self.0.open.fetch_add(1, Ordering::AcqRel);
         Ok(Box::new(FakeLocal(Arc::clone(&self.0), number)))
     }
+
+    fn mark_received(&self, path: &std::path::Path) -> std::io::Result<()> {
+        self.0.marked.lock().unwrap().push(path.to_path_buf());
+        Ok(())
+    }
+
+    fn free_space(&self, _folder: &std::path::Path) -> std::io::Result<u64> {
+        Ok(if self.0.full.load(Ordering::Acquire) {
+            1 << 20
+        } else {
+            1 << 50
+        })
+    }
 }
 
 /// A handle, and its number among those opened.
@@ -227,6 +247,11 @@ impl LocalClipboard for FakeLocal {
         {
             watcher.copied(Copied::Item(item.clone()));
         }
+        Ok(())
+    }
+
+    fn write_files(&self, paths: &[std::path::PathBuf]) -> Result<(), String> {
+        self.0.written_files.lock().unwrap().push(paths.to_vec());
         Ok(())
     }
 }
@@ -271,6 +296,7 @@ impl Default for FakePlatform {
             locks: AtomicUsize::default(),
             makes_displays: true,
             made: Arc::default(),
+            received: None,
         }
     }
 }
@@ -484,6 +510,10 @@ impl HostPlatform for FakePlatform {
 
     fn clipboard(&self) -> Option<Arc<dyn Clipboard>> {
         Some(self.clipboard.as_dyn())
+    }
+
+    fn received_files(&self) -> Option<ReceivedFiles> {
+        self.received.clone()
     }
 }
 
@@ -2547,4 +2577,288 @@ async fn pastes_that_stall_never_hold_up_the_video() {
     );
     drop(readers);
     session.close();
+}
+
+/// A Mac host that keeps files the PC sends in `folder`, up to `largest` bytes at once, and a PC
+/// session sharing with it.
+async fn delivering_session(
+    mac: FakeClipboard,
+    pc: &FakeClipboard,
+    folder: &std::path::Path,
+    largest: u64,
+) -> (Fixture, Identity, client::ClientSession, client::Incoming) {
+    let fixture = start_host(FakePlatform {
+        clipboard: mac.clone(),
+        received: Some(ReceivedFiles {
+            folder: folder.to_path_buf(),
+            largest,
+        }),
+        ..FakePlatform::default()
+    });
+    let (identity, known) = paired(&fixture).await;
+    let options = SessionOptions {
+        clipboard: Some(pc.as_dyn()),
+        ..options()
+    };
+    let (session, incoming) = open_session(&identity, &known, options).await.unwrap();
+    eventually("both clipboards open", || mac.is_open() && pc.is_open()).await;
+    (fixture, identity, session, incoming)
+}
+
+/// How sending files ended the `count`th time.
+async fn files_sent(session: &client::ClientSession, count: u32) -> FilesOutcome {
+    let mut status = session.sharing.watch();
+    let ended = status.wait_for(|status| status.files_sent >= count);
+    let status = tokio::time::timeout(BULK_WAIT, ended)
+        .await
+        .expect("sending files ends")
+        .unwrap();
+    status.last_sent.unwrap()
+}
+
+/// Sends `path`, and once the host has written some of it calls `cut`, then says how sending
+/// ended. A loaded machine can let the whole file through before the test looks; it is then taken
+/// away, `uncut` undoes what `cut` did, and the file goes again.
+async fn send_and_cut(
+    session: &client::ClientSession,
+    path: &std::path::Path,
+    kept: &std::path::Path,
+    sent: &mut u32,
+    cut: impl Fn(),
+    uncut: impl AsyncFn(),
+) -> FilesOutcome {
+    loop {
+        session.sharing.send_files(vec![path.to_path_buf()]);
+        *sent += 1;
+        let count = *sent;
+        let mut status = session.sharing.watch();
+        let started = status.wait_for(|status| {
+            status.files_sent >= count || status.sending.is_some_and(|sent| sent.done > 0)
+        });
+        tokio::time::timeout(BULK_WAIT, started)
+            .await
+            .expect("the files start arriving")
+            .unwrap();
+        cut();
+        let outcome = files_sent(session, count).await;
+        if outcome
+            != (FilesOutcome::Delivered {
+                files: 1,
+                pasteable: true,
+                left_out: 0,
+            })
+        {
+            return outcome;
+        }
+        std::fs::remove_file(kept).unwrap();
+        uncut().await;
+    }
+}
+
+fn unfinished(folder: &std::path::Path) -> Vec<std::path::PathBuf> {
+    match std::fs::read_dir(folder.join(".macstream-partial")) {
+        Ok(entries) => entries.map(|entry| entry.unwrap().path()).collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn files_sent_from_the_pc_are_kept_on_the_mac_and_put_on_its_clipboard() {
+    let sent = tempfile::tempdir().unwrap();
+    let trip = sent.path().join("Trip");
+    std::fs::create_dir_all(trip.join("Day 1")).unwrap();
+    let notes = trip.join("notes.txt");
+    std::fs::write(&notes, "hello").unwrap();
+    let then = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let file = std::fs::File::options().write(true).open(&notes).unwrap();
+    file.set_modified(then).unwrap();
+    let photo = patterned(&trip.join("Day 1/photo.jpg"), 3 << 20);
+    std::fs::write(sent.path().join("empty.txt"), "").unwrap();
+    let kept = tempfile::tempdir().unwrap();
+    let folder = kept.path().join("macstream");
+    // A file by that name is already there, and stays.
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("empty.txt"), "mine").unwrap();
+    let (mac, pc) = (FakeClipboard::default(), FakeClipboard::default());
+    let (_fixture, _identity, session, _incoming) =
+        delivering_session(mac.clone(), &pc, &folder, 1 << 30).await;
+
+    session
+        .sharing
+        .send_files(vec![trip, sent.path().join("empty.txt")]);
+    let delivered = FilesOutcome::Delivered {
+        files: 3,
+        pasteable: true,
+        left_out: 0,
+    };
+    assert_eq!(files_sent(&session, 1).await, delivered);
+    assert_eq!(
+        std::fs::read(folder.join("Trip/notes.txt")).unwrap(),
+        b"hello"
+    );
+    let kept_notes = std::fs::metadata(folder.join("Trip/notes.txt")).unwrap();
+    assert_eq!(kept_notes.modified().unwrap(), then);
+    assert!(std::fs::read(folder.join("Trip/Day 1/photo.jpg")).unwrap() == photo);
+    assert_eq!(std::fs::read(folder.join("empty.txt")).unwrap(), b"mine");
+    assert_eq!(std::fs::read(folder.join("empty 2.txt")).unwrap(), b"");
+    // A file is marked before it is linked into place, which keeps the mark.
+    let marked = mac.0.marked.lock().unwrap().clone();
+    let (parts, mut folders): (Vec<_>, Vec<_>) = marked
+        .into_iter()
+        .partition(|path| path.starts_with(folder.join(".macstream-partial")));
+    folders.sort();
+    assert_eq!(folders, [folder.join("Trip"), folder.join("Trip/Day 1")]);
+    assert_eq!(parts.len(), 3);
+    // On the Mac's clipboard before the PC heard they were delivered.
+    assert_eq!(
+        mac.0.written_files.lock().unwrap()[0],
+        [folder.join("Trip"), folder.join("empty 2.txt")]
+    );
+    assert!(unfinished(&folder).is_empty());
+    assert_eq!(session.sharing.status().sending, None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn files_the_mac_cannot_or_does_not_take_are_refused_whole() {
+    let sent = tempfile::tempdir().unwrap();
+    let big = sent.path().join("big.bin");
+    patterned(&big, 2 << 20);
+    let small = sent.path().join("small.txt");
+    std::fs::write(&small, "small").unwrap();
+    let kept = tempfile::tempdir().unwrap();
+    let folder = kept.path().join("macstream");
+    let (mac, pc) = (FakeClipboard::default(), FakeClipboard::default());
+    let (_fixture, _identity, session, _incoming) =
+        delivering_session(mac.clone(), &pc, &folder, 1 << 20).await;
+    let mut sent_count = 0;
+    let mut send = async |paths: Vec<std::path::PathBuf>| {
+        session.sharing.send_files(paths);
+        sent_count += 1;
+        files_sent(&session, sent_count).await
+    };
+
+    let too_large = FilesOutcome::Refused(DeliveryRefusal::TooLarge);
+    assert_eq!(send(vec![big.clone(), small.clone()]).await, too_large);
+    mac.0.full.store(true, Ordering::Release);
+    let no_space = FilesOutcome::Refused(DeliveryRefusal::NoSpace);
+    assert_eq!(send(vec![small.clone()]).await, no_space);
+    mac.0.full.store(false, Ordering::Release);
+    assert_eq!(send(vec![]).await, FilesOutcome::NoFiles);
+    assert_eq!(
+        send(vec![sent.path().join("gone")]).await,
+        FilesOutcome::Unreadable
+    );
+    session.sharing.set(Sharing::NONE);
+    assert_eq!(send(vec![small.clone()]).await, FilesOutcome::NotShared);
+    let kept: Vec<_> = std::fs::read_dir(&folder).into_iter().flatten().collect();
+    assert!(kept.len() <= 1, "only the folder for unfinished files");
+    assert!(mac.0.marked.lock().unwrap().is_empty());
+
+    // A host that keeps no files refuses them.
+    let (mac, pc) = (FakeClipboard::default(), FakeClipboard::default());
+    let (_fixture, _identity, _known, session, _incoming) = sharing_session(mac.clone(), &pc).await;
+    eventually("both clipboards open", || mac.is_open() && pc.is_open()).await;
+    session.sharing.send_files(vec![small]);
+    let not_taken = FilesOutcome::Refused(DeliveryRefusal::NotTaken);
+    assert_eq!(files_sent(&session, 1).await, not_taken);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancel_leaves_nothing_and_a_cut_delivery_continues_where_it_stopped() {
+    let sent = tempfile::tempdir().unwrap();
+    let path = sent.path().join("big.bin");
+    let big = patterned(&path, 16 << 20);
+    let kept = tempfile::tempdir().unwrap();
+    let folder = kept.path().join("macstream");
+    let (mac, pc) = (FakeClipboard::default(), FakeClipboard::default());
+    let (fixture, identity, session, _incoming) =
+        delivering_session(mac.clone(), &pc, &folder, 1 << 30).await;
+    let (on, fingerprint) = (Sharing { clipboard: true }, identity.fingerprint());
+    let shared = async |shared: bool| {
+        let mut status = session.sharing.watch();
+        let heard = status.wait_for(|status| status.shared().clipboard == shared);
+        tokio::time::timeout(WAIT, heard).await.unwrap().unwrap();
+    };
+    let mut count = 0;
+    let target = folder.join("big.bin");
+
+    let cancel = || session.sharing.cancel_files();
+    let cancelled = send_and_cut(&session, &path, &target, &mut count, cancel, async || {}).await;
+    assert_eq!(cancelled, FilesOutcome::Cancelled);
+    eventually("a cancel deletes what came", || {
+        unfinished(&folder).is_empty()
+    })
+    .await;
+    assert!(!target.exists());
+
+    // Sharing stopping on the Mac cuts the next one, which keeps what came.
+    let stop = || {
+        fixture
+            .host
+            .set_sharing(fingerprint, Sharing::NONE)
+            .unwrap();
+    };
+    let restart = async || {
+        shared(false).await;
+        fixture.host.set_sharing(fingerprint, on).unwrap();
+        shared(true).await;
+    };
+    let cut = send_and_cut(&session, &path, &target, &mut count, stop, restart).await;
+    // Whichever the PC hears first: sharing stopping, or the Mac taking no more.
+    let not_taken = FilesOutcome::Refused(DeliveryRefusal::NotTaken);
+    assert!(
+        cut == FilesOutcome::NotShared || cut == not_taken,
+        "{cut:?}"
+    );
+    assert_eq!(unfinished(&folder).len(), 1);
+    restart().await;
+
+    // So does sharing stopping on the PC, which the Mac may hear of only by the PC's stop.
+    let stop = || session.sharing.set(Sharing::NONE);
+    // The Mac hears of it on the control stream, which a delivery does not wait for.
+    let mac_shares = |shared: bool| {
+        let host = &fixture.host;
+        eventually("the Mac hears", move || {
+            host.share_status()
+                .is_some_and(|status| status.shared().clipboard == shared)
+        })
+    };
+    let restart = async || {
+        shared(false).await;
+        mac_shares(false).await;
+        session.sharing.set(on);
+        shared(true).await;
+        mac_shares(true).await;
+    };
+    let cut = send_and_cut(&session, &path, &target, &mut count, stop, restart).await;
+    assert_eq!(cut, FilesOutcome::NotShared);
+    // The PC decides before the Mac stops writing.
+    eventually("the Mac stops receiving", || {
+        fixture
+            .host
+            .share_status()
+            .is_some_and(|status| status.receiving.is_none())
+    })
+    .await;
+    let part = unfinished(&folder);
+    assert_eq!(part.len(), 1);
+    let held = std::fs::metadata(&part[0]).unwrap().len();
+    assert!(held > 0 && held < big.len() as u64, "{held} bytes kept");
+    // Marks what came, so the file kept shows it was continued rather than sent again.
+    let mut marked = std::fs::read(&part[0]).unwrap();
+    marked[0] = !big[0];
+    std::fs::write(&part[0], &marked).unwrap();
+
+    restart().await;
+    session.sharing.send_files(vec![path]);
+    let delivered = FilesOutcome::Delivered {
+        files: 1,
+        pasteable: true,
+        left_out: 0,
+    };
+    assert_eq!(files_sent(&session, count + 1).await, delivered);
+    let kept = std::fs::read(&target).unwrap();
+    assert_eq!(kept[0], !big[0]);
+    assert!(kept[1..] == big[1..]);
+    assert!(unfinished(&folder).is_empty());
 }

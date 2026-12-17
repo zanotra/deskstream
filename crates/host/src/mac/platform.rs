@@ -2,7 +2,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use macstream_net::host::{HostPlatform, PlatformSession, StreamRequest};
-use macstream_net::{AudioSink, Clipboard, CursorSink, FrameSink, MicrophonePacket};
+use macstream_net::{AudioSink, Clipboard, CursorSink, FrameSink, MicrophonePacket, ReceivedFiles};
 use macstream_proto::audio::HostAudio;
 use macstream_proto::control::{DisplayId, StreamInfo, Target, VideoFormat};
 use macstream_proto::input::InputEvent;
@@ -319,6 +319,10 @@ impl HostPlatform for MacPlatform {
 
     fn makes_displays(&self) -> bool {
         self.makes_displays
+    }
+
+    fn received_files(&self) -> Option<ReceivedFiles> {
+        macstream_clipboard::received_files()
     }
 
     fn start_session(

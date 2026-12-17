@@ -384,6 +384,35 @@ clipboard and allows no sharing, so its sessions share nothing.
   goes as its names alone. A receiver refuses a list with a path that could leave the folder it
   is pasted into (empty names, `.`, `..`, a backslash or NUL), so the Mac lists a backslash in a
   name as `_`.
+- Sending files: the PC sends files to the Mac now rather than when a paste asks, since Finder
+  does not reliably paste files another app promises. The sender lists them as for a copy and
+  opens a transfer stream with `TransferOpening::Delivery` (a sequence number shared with copies,
+  and the list's length), then the list. The receiver answers on that stream with framed
+  `DeliveryReply`s: `Progress` as it writes (the first at once, then at most every 200 ms),
+  then `Delivered`, saying whether the files are on its clipboard, or `Refused` with a reason. It fetches each file as a paste would, with
+  `TransferOpening::File` against the delivery's sequence number, so the same credit, serving
+  checks and held-back last byte apply. Only a side given a `ReceivedFiles` (a folder and the
+  largest delivery it takes) receives: the Mac host keeps them in `~/Downloads/macstream`, up to
+  64 GiB; the client refuses. It also refuses when sharing is off, or when the free space,
+  less 1 GiB, would not hold them, and takes one delivery at a time. Each file is written to
+  `.macstream-partial/` in that folder under a name digested from the sender's identity and the
+  file's path, size and modification time. Once whole it gets its modification time and the
+  platform's mark (below), then is linked into place under its own name, with " 2" and on added
+  when the name is taken; the link shares the mark, so only whole, marked files appear. Each name
+  becomes one any system can create in that folder: control characters, bidirectional marks and
+  what Windows refuses (`:`, `\`, `?` and the like) become `_`, a trailing dot or space gets a
+  `_`, and device names such as `CON` get one before them, so no name can reach outside the
+  folder on Windows either. A lost connection or sharing stopping on either side keeps the
+  partial file, and the same file sent again continues from it; a cancel on either side deletes
+  it. The sender stops the replies with `TransferCode::Cancelled` for a cancel and `Refused` when
+  sharing stops on its side, so the receiver tells the two apart before it hears of the sharing
+  change. A delivery starting deletes partial files left untouched for a week. Files and folders
+  the sender cannot read, or whose names are not Unicode, are left out, and the sender is told
+  how many.
+  Once all have arrived, the top-level files and folders go on the receiver's clipboard through
+  its clipboard handle, so they do not echo back, and a paste puts them where wanted.
+  `ShareStatus` carries what is being sent and received and how the last sending ended, for the
+  session window and the Mac's menu.
 - Limits: an encoded item may take 64 MiB. A larger copy goes as its plain text alone, and when
   that is larger too it stays where it was copied; the session window says so. The platform
   layers leave out any representation over the limit before reading it whole, and report a copy
@@ -391,10 +420,10 @@ clipboard and allows no sharing, so its sessions share nothing.
 - Who decides: each side states what it allows, `Sharing`, and the session shares what both
   allow. The client says in `ClientHello` and the host in `HostHello::Accepted`, and either says
   again mid-session (`ClientMessage::Sharing`, `HostMessage::Sharing`). Sharing is on until
-  turned off: on the PC for every device in [Settings](#settings) or with `macstream clipboard`,
-  and for the open session with Ctrl+Alt+Shift+C; on the Mac per PC in the menu bar item or with
-  `macstream-host clipboard`. A change on the Mac applies to a session already running. Pairing
-  the same PC again, at any address, keeps the Mac's setting for it.
+  turned off, files included: on the PC for every device in [Settings](#settings) or with
+  `macstream clipboard`, and for the open session with Ctrl+Alt+Shift+C; on the Mac per PC in the
+  menu bar item or with `macstream-host clipboard`. A change on the Mac applies to a session
+  already running. Pairing the same PC again, at any address, keeps the Mac's setting for it.
 - When: the clipboard is opened, and watched, only while a session shares it. When sharing
   starts the client sends what its clipboard holds, so what was copied on the PC before
   connecting pastes on the Mac; the host sends only later copies, or the two would swap
@@ -423,7 +452,13 @@ clipboard and allows no sharing, so its sessions share nothing.
   Logs carry what kinds an item had and its size, never its contents; a loopback test checks the
   log of a session for what was copied.
 - Mac: Finder's copy is read as file URLs, and goes without the file icon Finder puts beside
-  them. macOS sends no notice when the pasteboard changes, so a thread reads its change count,
+  them. Received files go on the pasteboard as Finder copies them, an item each with its file
+  URL and name, and are quarantined as a browser marks a download (`com.apple.quarantine`
+  through `NSURLQuarantinePropertiesKey`, which macOS gives the same flags as Edge's downloads,
+  with no app named),
+  so Gatekeeper checks them before they open. Free space is the volume's capacity for important
+  use, which counts what macOS would purge. The menu shows files being received, as of when it
+  opened, with Cancel. macOS sends no notice when the pasteboard changes, so a thread reads its change count,
   which reads no contents, every 250 ms, and reads the types before any data. An app copies by
   clearing the pasteboard, which changes the count, then writing, which does not, so a change
   that finds the pasteboard empty is looked at again.
@@ -436,7 +471,12 @@ clipboard and allows no sharing, so its sessions share nothing.
   `OleSetClipboard`, from a second thread, since OLE serves a paste on the thread that offered
   it and each read waits on the network. Names Windows refuses are changed (`:` and the like to
   `_`, device names such as `CON`, `CONIN$` or `COM¹` prefixed) and a path longer than `MAX_PATH` is left out. The
-  offer leaves the clipboard when the session ends, since nothing could serve it after.
+  offer leaves the clipboard when the session ends, since nothing could serve it after. Files
+  copied in Explorer are read as `CF_HDROP` only when Ctrl+Alt+Shift+V sends them, so a copy
+  alone sends nothing; the session window
+  takes dropped files (`WM_DROPFILES`) and sends them. A Windows side receiving files would put
+  them on the clipboard as `CF_HDROP` with a copy drop effect, and give each file the Mark of the
+  Web (a `Zone.Identifier` stream with `ZoneId=3`); folders carry no mark there.
 
 ## Displays
 

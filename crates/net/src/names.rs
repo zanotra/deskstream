@@ -1,6 +1,7 @@
 //! Names a peer chooses for itself, and the reasons it gives, reach terminals, menus and stored
 //! files, so they are cleaned where they arrive: no control characters (terminal escapes among them), no bidirectional
-//! overrides that could make one name read as another, and a bounded length.
+//! overrides that could make one name read as another, and a bounded length. Names of files it
+//! sends are made ones any system can create in the folder they go to.
 
 use macstream_proto::control::{Display, MAX_DISPLAYS};
 
@@ -12,8 +13,9 @@ pub const MAX_REASON_CHARS: usize = 240;
 
 const UNNAMED: &str = "Unnamed";
 
+/// The marks that reorder text, which make one name read as another (`invoice\u{202e}fdp.app`).
 fn is_bidi_control(c: char) -> bool {
-    matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 
 /// The name as this side shows and stores it.
@@ -56,6 +58,56 @@ pub fn clean_displays(mut displays: Vec<Display>) -> Vec<Display> {
     displays
 }
 
+/// `name`, one name from a path the other side listed, as any receiving system can create it
+/// and as it reads: what Windows refuses or treats as a device, which is also what would make a
+/// Windows path leave its folder (`C:`, `\`), control characters, which no folder shows, and the
+/// marks that reorder text, which make a name read as another (`invoice\u{202e}fdp.app`). The
+/// same rules on every system, so a name lands the same wherever it goes.
+pub fn file_name(name: &str) -> String {
+    let mut fixed: String = name
+        .chars()
+        .map(|c| {
+            let windows = matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*');
+            if c.is_control() || windows || is_bidi_control(c) {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    // Windows drops a trailing dot or space, which could make two names one.
+    if fixed.ends_with(['.', ' ']) {
+        fixed.push('_');
+    }
+    // Device names stay devices whatever extension follows them, and with spaces before it.
+    let stem = fixed
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches(' ');
+    if is_device(stem) {
+        fixed.insert(0, '_');
+    }
+    fixed
+}
+
+fn is_device(stem: &str) -> bool {
+    let upper = stem.to_uppercase();
+    if matches!(
+        upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) {
+        return true;
+    }
+    // COM1 to COM9 and LPT1 to LPT9, with the superscript digits Windows counts too.
+    let mut chars = upper.chars();
+    let prefix: String = chars.by_ref().take(3).collect();
+    let digit = chars.next();
+    (prefix == "COM" || prefix == "LPT")
+        && chars.next().is_none()
+        && digit.is_some_and(|digit| matches!(digit, '1'..='9' | '¹' | '²' | '³'))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -94,5 +146,61 @@ mod tests {
             MAX_REASON_CHARS
         );
         assert_eq!(clean_reason("\u{202e} "), "no reason given");
+    }
+
+    #[test]
+    fn names_any_system_refuses_or_misreads_become_ones_it_takes() {
+        let fixed = |names: &[&str]| names.iter().map(|name| file_name(name)).collect::<Vec<_>>();
+        assert_eq!(fixed(&["Photos", "a.jpg"]), ["Photos", "a.jpg"]);
+        assert_eq!(fixed(&["10:30 notes?.txt"]), ["10_30 notes_.txt"]);
+        assert_eq!(
+            fixed(&["tab\there", "a\nb\u{7f}c.txt"]),
+            ["tab_here", "a_b_c.txt"]
+        );
+        assert_eq!(fixed(&["invoice\u{202e}fdp.app"]), ["invoice_fdp.app"]);
+        assert_eq!(fixed(&["draft.", "end "]), ["draft._", "end _"]);
+        assert_eq!(
+            fixed(&["con", "Aux.txt", "lpt1.log"]),
+            ["_con", "_Aux.txt", "_lpt1.log"]
+        );
+        assert_eq!(
+            fixed(&["CON .txt", "conin$", "com².log", "NUL. "]),
+            ["_CON .txt", "_conin$", "_com².log", "_NUL. _"]
+        );
+        assert_eq!(
+            fixed(&["COM0", "console", "Grüße", "Résumé.pdf"]),
+            ["COM0", "console", "Grüße", "Résumé.pdf"]
+        );
+    }
+
+    /// On Windows a name with a drive or a root replaces the folder it is joined to.
+    #[test]
+    fn a_name_stays_one_name_in_its_folder() {
+        let folder = std::path::Path::new("received");
+        for name in [
+            r"C:x",
+            r"C:\x",
+            r"\\server\share",
+            r"\x",
+            "x:stream",
+            "a/b",
+            r"..\x",
+        ] {
+            let fixed = file_name(name);
+            assert!(
+                !fixed.contains([':', '\\', '/']),
+                "{name:?} became {fixed:?}"
+            );
+            let joined = folder.join(&fixed);
+            let components: Vec<_> = joined.components().collect();
+            assert_eq!(
+                components,
+                [
+                    std::path::Component::Normal("received".as_ref()),
+                    std::path::Component::Normal(fixed.as_ref())
+                ],
+                "{name:?}"
+            );
+        }
     }
 }

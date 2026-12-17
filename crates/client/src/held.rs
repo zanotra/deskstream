@@ -13,6 +13,8 @@ const M: u16 = 0x10;
 const N: u16 = 0x11;
 const Q: u16 = 0x14;
 const S: u16 = 0x16;
+const V: u16 = 0x19;
+const X: u16 = 0x1b;
 /// The digits 1 to 9 on the main keys, in order; 0 follows 9.
 const DIGIT_1: u16 = 0x1e;
 const DIGIT_9: u16 = 0x26;
@@ -35,6 +37,10 @@ pub enum Shortcut {
     ToggleMicrophone,
     /// Ctrl+Alt+Shift+C: share the clipboard in this session, or stop.
     ToggleClipboard,
+    /// Ctrl+Alt+Shift+V: send the files copied on this machine for the host to keep.
+    SendFiles,
+    /// Ctrl+Alt+Shift+X: stop files on the way.
+    CancelFiles,
     /// Ctrl+Alt+Shift+D: the host's next display.
     NextDisplay,
     /// Ctrl+Alt+Shift+1 to 9: the host's display with that number.
@@ -90,6 +96,8 @@ impl Held {
             M if chord => Shortcut::ToggleMute,
             N if chord => Shortcut::ToggleMicrophone,
             C if chord => Shortcut::ToggleClipboard,
+            V if chord => Shortcut::SendFiles,
+            X if chord => Shortcut::CancelFiles,
             D if chord => Shortcut::NextDisplay,
             DIGIT_1..=DIGIT_9 if chord => Shortcut::ShowDisplay((usage - DIGIT_1 + 1) as u8),
             DIGIT_0 if chord => Shortcut::MadeDisplay,
@@ -154,6 +162,8 @@ mod tests {
             held.key(C, true),
             KeyUse::Shortcut(Shortcut::ToggleClipboard)
         );
+        assert_eq!(held.key(V, true), KeyUse::Shortcut(Shortcut::SendFiles));
+        assert_eq!(held.key(X, true), KeyUse::Shortcut(Shortcut::CancelFiles));
         assert_eq!(held.key(D, true), KeyUse::Shortcut(Shortcut::NextDisplay));
         assert_eq!(
             held.key(DIGIT_1, true),

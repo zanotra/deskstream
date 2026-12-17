@@ -9,6 +9,7 @@ use macstream_proto::control::{
 use macstream_proto::input::InputEvent;
 use macstream_proto::share::{MAX_TRANSFERS, Sharing};
 use macstream_proto::video::{FrameHeader, HEADER_LEN, MAX_FRAME_BYTES};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -25,7 +26,7 @@ use crate::frames::{
 };
 use crate::framing;
 use crate::identity::Identity;
-use crate::share::{self, Announcements, Clipboard, ShareLink, ShareStatus};
+use crate::share::{self, Announcements, Clipboard, FilesCommand, ShareLink, ShareStatus};
 use crate::store::KnownHost;
 use crate::transport;
 
@@ -90,6 +91,7 @@ pub struct ClientSession {
 pub struct SharingControl {
     mine: Arc<watch::Sender<Sharing>>,
     status: watch::Receiver<ShareStatus>,
+    files: mpsc::UnboundedSender<FilesCommand>,
 }
 
 impl SharingControl {
@@ -107,6 +109,18 @@ impl SharingControl {
     /// The status, to wait for changes.
     pub fn watch(&self) -> watch::Receiver<ShareStatus> {
         self.status.clone()
+    }
+
+    /// Sends files and folders on this machine for the host to keep. How it goes shows in the
+    /// status.
+    pub fn send_files(&self, paths: Vec<PathBuf>) {
+        // Fails only once the session ended, which says enough.
+        let _ = self.files.send(FilesCommand::Send(paths));
+    }
+
+    /// Stops files on the way either way.
+    pub fn cancel_files(&self) {
+        let _ = self.files.send(FilesCommand::Cancel);
     }
 }
 
@@ -259,6 +273,7 @@ impl Connected {
         let (mine, mine_rx) = watch::channel(options.sharing);
         let (theirs_tx, theirs_rx) = watch::channel(theirs);
         let (share_status, share_status_rx) = watch::channel(ShareStatus::default());
+        let (files, files_rx) = mpsc::unbounded_channel();
         tokio::spawn(share::run(ShareLink {
             connection: connection.clone(),
             clipboard: options.clipboard,
@@ -266,6 +281,9 @@ impl Connected {
             theirs: theirs_rx,
             sends_current: true,
             status: share_status,
+            // A client keeps no files a host sends it.
+            received: None,
+            commands: files_rx,
         }));
         tokio::spawn(write_control(
             connection.clone(),
@@ -320,6 +338,7 @@ impl Connected {
                 sharing: SharingControl {
                     mine: Arc::new(mine),
                     status: share_status_rx,
+                    files,
                 },
                 connection,
             },

@@ -6,6 +6,8 @@
 mod files;
 
 use std::cell::RefCell;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
@@ -15,6 +17,7 @@ use macstream_net::{Clipboard, ClipboardChanges, Copied, LocalClipboard, RemoteF
 use macstream_proto::share::{ClipboardItem, MAX_CLIPBOARD_BYTES};
 use tracing::warn;
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows::Win32::System::DataExchange::{
     AddClipboardFormatListener, CloseClipboard, EmptyClipboard, GetClipboardData,
     IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW,
@@ -24,7 +27,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
-use windows::Win32::System::Ole::{CF_DIBV5, CF_UNICODETEXT};
+use windows::Win32::System::Ole::{CF_DIBV5, CF_HDROP, CF_UNICODETEXT, DROPEFFECT_COPY};
 use windows::Win32::UI::Shell::{
     CFSTR_FILECONTENTS, CFSTR_FILEDESCRIPTORW, CFSTR_PREFERREDDROPEFFECT,
 };
@@ -36,7 +39,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows_core::{PCWSTR, w};
 
 use crate::image::{self, Image};
-use crate::{Reading, html, text};
+use crate::{Reading, hdrop, html, text};
 
 /// The most a bitmap may take to be read: the largest image converted, with room for its header.
 const MAX_DIB_BYTES: usize = image::MAX_PIXELS as usize * 4 + 4096;
@@ -55,6 +58,14 @@ const OPEN_GAP: Duration = Duration::from_millis(10);
 pub struct WindowsClipboard;
 
 impl Clipboard for WindowsClipboard {
+    fn mark_received(&self, path: &Path) -> io::Result<()> {
+        mark_received(path)
+    }
+
+    fn free_space(&self, folder: &Path) -> io::Result<u64> {
+        free_space(folder)
+    }
+
     fn open(&self, changes: ClipboardChanges) -> Result<Box<dyn LocalClipboard>, String> {
         Ok(Box::new(Watching {
             files: Mutex::new(None),
@@ -159,6 +170,7 @@ impl<R> Drop for Worker<R> {
 enum Request {
     Read(mpsc::Sender<Option<Copied>>),
     Write(ClipboardItem, mpsc::Sender<Result<(), String>>),
+    WriteFiles(Vec<PathBuf>, mpsc::Sender<Result<(), String>>),
 }
 
 struct Watching {
@@ -201,6 +213,11 @@ impl LocalClipboard for Watching {
                 .watcher
                 .call(|reply| Request::Write(item.clone(), reply))?,
         }
+    }
+
+    fn write_files(&self, paths: &[PathBuf]) -> Result<(), String> {
+        self.watcher
+            .call(|reply| Request::WriteFiles(paths.to_vec(), reply))?
     }
 }
 
@@ -375,6 +392,9 @@ unsafe extern "system" fn window_proc(
                         }
                         Request::Write(item, reply) => {
                             let _ = reply.send(write(&context.formats, hwnd, &item));
+                        }
+                        Request::WriteFiles(paths, reply) => {
+                            let _ = reply.send(write_files(&context.formats, hwnd, &paths));
                         }
                     }
                 }
@@ -603,6 +623,53 @@ fn write(formats: &Formats, hwnd: HWND, item: &ClipboardItem) -> Result<(), Stri
     open.set(formats.marker, &[0])
 }
 
+/// The files and folders the clipboard holds a copy of, or none.
+pub fn copied_files() -> Vec<PathBuf> {
+    let Some(open) = Open::new(HWND::default()) else {
+        warn!("another app kept the clipboard open; no files were read from it");
+        return Vec::new();
+    };
+    match open.data(CF_HDROP.0.into(), MAX_CLIPBOARD_BYTES) {
+        Ok(Some(bytes)) => hdrop::paths(&bytes),
+        Ok(None) => Vec::new(),
+        Err(TooLarge) => {
+            warn!("the clipboard lists more files than are sent at once");
+            Vec::new()
+        }
+    }
+}
+
+/// Puts files on the clipboard as Explorer copies them, so a paste copies them.
+fn write_files(formats: &Formats, hwnd: HWND, paths: &[PathBuf]) -> Result<(), String> {
+    let open = Open::new(hwnd).ok_or("another app keeps the clipboard open")?;
+    // SAFETY: the clipboard is open; emptying makes this window its owner.
+    unsafe { EmptyClipboard() }
+        .map_err(|error| format!("could not empty the clipboard: {error}"))?;
+    open.set(CF_HDROP.0.into(), &hdrop::build(paths))?;
+    open.set(formats.drop_effect, &DROPEFFECT_COPY.0.to_le_bytes())?;
+    open.set(formats.marker, &[0])
+}
+
+/// Marks a received file as from the internet, as browsers do, so Windows warns before running
+/// it. Folders carry no mark on Windows; the files in them do.
+pub fn mark_received(path: &Path) -> io::Result<()> {
+    if path.is_dir() {
+        return Ok(());
+    }
+    let mut stream = path.as_os_str().to_owned();
+    stream.push(":Zone.Identifier");
+    std::fs::write(stream, "[ZoneTransfer]\r\nZoneId=3\r\n")
+}
+
+pub fn free_space(folder: &Path) -> io::Result<u64> {
+    let folder = windows_core::HSTRING::from(folder);
+    let mut free = 0u64;
+    // SAFETY: a NUL-terminated path and a valid out pointer.
+    unsafe { GetDiskFreeSpaceExW(&folder, Some(&mut free), None, None) }
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    Ok(free)
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
@@ -694,6 +761,66 @@ mod tests {
         assert_eq!(&text[..expected.len()], expected);
         assert_eq!(text::until_nul(&rtf), item.rtf.unwrap());
         drop(local);
+    }
+
+    fn received_dir(name: &str) -> (PathBuf, [PathBuf; 2]) {
+        let dir = std::env::temp_dir().join(format!("macstream-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("Trip")).unwrap();
+        std::fs::write(dir.join("notes.txt"), "hi").unwrap();
+        let paths = [dir.join("Trip"), dir.join("notes.txt")];
+        (dir, paths)
+    }
+
+    #[test]
+    fn received_files_are_marked_as_from_the_internet() {
+        let (dir, [folder, file]) = received_dir("marked");
+        WindowsClipboard.mark_received(&folder).unwrap();
+        WindowsClipboard.mark_received(&file).unwrap();
+        // A file is marked as a part, then linked into place, which keeps the mark.
+        let linked = dir.join("linked.txt");
+        std::fs::hard_link(&file, &linked).unwrap();
+        let zone = |path: &Path| {
+            let mut stream = path.as_os_str().to_owned();
+            stream.push(":Zone.Identifier");
+            std::fs::read_to_string(stream)
+        };
+        assert!(zone(&file).unwrap().contains("ZoneId=3"));
+        assert!(zone(&linked).unwrap().contains("ZoneId=3"));
+        assert!(zone(&folder).is_err(), "a folder was marked");
+        assert!(WindowsClipboard.free_space(&dir).unwrap() > 0);
+        assert!(WindowsClipboard.free_space(&dir.join("missing")).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[ignore = "uses the clipboard of the window station it runs in"]
+    fn received_files_are_put_on_the_clipboard_as_explorer_copies_them() {
+        let (dir, paths) = received_dir("written");
+        let (changes, rx) = ClipboardChanges::new();
+        let local = WindowsClipboard.open(changes).unwrap();
+        local.write_files(&paths).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!rx.has_changed().unwrap(), "our own copy was reported");
+        assert_eq!(local.read(), None, "what macstream wrote reads as its own");
+        assert_eq!(copied_files(), paths);
+        let effect = std::thread::spawn(|| {
+            let hwnd = create().unwrap();
+            let open = Open::new(hwnd).unwrap();
+            let effect = open
+                .data(Formats::register().drop_effect, 16)
+                .ok()
+                .flatten()
+                .unwrap();
+            drop(open);
+            // SAFETY: made on this thread.
+            unsafe { DestroyWindow(hwnd) }.unwrap();
+            effect
+        })
+        .join()
+        .unwrap();
+        assert_eq!(effect[..4], DROPEFFECT_COPY.0.to_le_bytes());
+        drop(local);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Formats another app adds to its copy, as `(format, bytes)`.

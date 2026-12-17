@@ -36,7 +36,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows_core::{BOOL, HRESULT, Interface, Ref, implement, w};
 
 use super::{Formats, WM_REQUEST, Window, global, message_window, pump, wide_text};
-use crate::file_names;
 
 /// The most a copy to another stream reads at once.
 const COPY_CHUNK: usize = 1 << 20;
@@ -171,7 +170,8 @@ fn descriptor(entries: &[FileEntry]) -> (Vec<u8>, Vec<Option<(u32, u64)>>) {
         let Some(names) = entry.names() else {
             continue;
         };
-        let path: Vec<u16> = file_names::windows_path(&names).encode_utf16().collect();
+        let names: Vec<String> = names.into_iter().map(macstream_net::file_name).collect();
+        let path: Vec<u16> = names.join("\\").encode_utf16().collect();
         let mut name = [0u16; 260];
         // The path and its NUL must fit in MAX_PATH.
         if path.len() >= name.len() {
@@ -645,6 +645,7 @@ mod tests {
             path: path.to_owned(),
             size: size as u64,
             folder,
+            modified: None,
         }
     }
 

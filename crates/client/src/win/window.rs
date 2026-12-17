@@ -25,6 +25,7 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetCapture, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW, ReleaseCapture, SetCapture,
 };
+use windows::Win32::UI::Shell::{DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWL_STYLE,
     GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongW,
@@ -33,10 +34,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SW_SHOW, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SetCursor,
     SetWindowLongW, SetWindowPlacement, SetWindowPos, SetWindowsHookExW, ShowWindow,
     TranslateMessage, UnhookWindowsHookEx, WA_INACTIVE, WH_KEYBOARD_LL, WINDOWPLACEMENT,
-    WM_ACTIVATE, WM_APP, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW,
-    WS_OVERLAPPEDWINDOW, XBUTTON1,
+    WM_ACTIVATE, WM_APP, WM_CLOSE, WM_DESTROY, WM_DROPFILES, WM_ERASEBKGND, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW,
+    WS_EX_ACCEPTFILES, WS_OVERLAPPEDWINDOW, XBUTTON1,
 };
 use windows_core::{HSTRING, PCWSTR, w};
 
@@ -313,7 +314,8 @@ fn create(title: &str, work_area: Rect) -> Result<HWND> {
         // Registering twice in one process fails harmlessly; the first registration stays.
         RegisterClassExW(&class);
         CreateWindowExW(
-            Default::default(),
+            // Files dropped on the window go to the host.
+            WS_EX_ACCEPTFILES,
             PCWSTR(w!("macstream.session").as_ptr()),
             &HSTRING::from(title),
             WS_OVERLAPPEDWINDOW,
@@ -327,6 +329,23 @@ fn create(title: &str, work_area: Rect) -> Result<HWND> {
             None,
         )
         .context("could not create the session window")
+    }
+}
+
+/// The paths of the files and folders in a drop.
+fn dropped(drop: HDROP) -> Vec<std::path::PathBuf> {
+    // SAFETY: index u32::MAX asks for the count; each path is read into a buffer of the length
+    // the first call says, with room for its NUL.
+    unsafe {
+        let count = DragQueryFileW(drop, u32::MAX, None);
+        (0..count)
+            .filter_map(|index| {
+                let len = DragQueryFileW(drop, index, None) as usize;
+                let mut path = vec![0u16; len + 1];
+                let read = DragQueryFileW(drop, index, Some(&mut path)) as usize;
+                String::from_utf16(&path[..read]).ok().map(Into::into)
+            })
+            .collect()
     }
 }
 
@@ -415,6 +434,16 @@ fn perform(shortcut: Shortcut, hwnd: HWND) {
                 let shared = state.sharing.status().mine.clipboard;
                 state.sharing.set(Sharing { clipboard: !shared });
             });
+        }
+        Shortcut::SendFiles => {
+            with_state(|state| {
+                let sharing = state.sharing.clone();
+                // Reading the clipboard may wait for another app; the window does not.
+                std::thread::spawn(move || sharing.send_files(macstream_clipboard::copied_files()));
+            });
+        }
+        Shortcut::CancelFiles => {
+            with_state(|state| state.sharing.cancel_files());
         }
         Shortcut::NextDisplay => {
             with_state(|state| state.show(displays::next));
@@ -614,6 +643,14 @@ unsafe extern "system" fn window_proc(
         return LRESULT(i32::from(matches!(message, WM_XBUTTONDOWN | WM_XBUTTONUP)) as isize);
     }
     match message {
+        WM_DROPFILES => {
+            let drop = HDROP(wparam.0 as *mut _);
+            let paths = dropped(drop);
+            // SAFETY: the drop Windows gave this message, freed once read.
+            unsafe { DragFinish(drop) };
+            with_state(|state| state.sharing.send_files(paths));
+            LRESULT(0)
+        }
         WM_MOUSEMOVE => {
             with_state(|state| {
                 let position = state.pointer(lparam);

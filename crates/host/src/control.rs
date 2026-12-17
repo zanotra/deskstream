@@ -249,6 +249,10 @@ mod testing {
         fn lock_screen(&self) -> Result<(), String> {
             Err("no screen in tests".into())
         }
+
+        fn received_files(&self) -> Option<macstream_net::ReceivedFiles> {
+            None
+        }
     }
 
     const CLIENT: Fingerprint = Fingerprint([7; 32]);

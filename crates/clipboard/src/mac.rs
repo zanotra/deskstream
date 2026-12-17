@@ -1,7 +1,8 @@
 //! The Mac's pasteboard. macOS says nothing when it changes, so a thread reads its change count,
 //! which costs nothing and reads no contents, four times a second.
 
-use std::path::PathBuf;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -15,7 +16,10 @@ use objc2_app_kit::{
     NSPasteboardTypeFileURL, NSPasteboardTypeHTML, NSPasteboardTypePNG, NSPasteboardTypeRTF,
     NSPasteboardTypeString, NSPasteboardTypeTIFF, NSPasteboardWriting,
 };
-use objc2_foundation::{NSArray, NSData, NSDictionary, NSString, NSURL};
+use objc2_foundation::{
+    NSArray, NSData, NSDictionary, NSError, NSNumber, NSString, NSURL,
+    NSURLQuarantinePropertiesKey, NSURLVolumeAvailableCapacityForImportantUsageKey,
+};
 use tracing::warn;
 
 use crate::Reading;
@@ -75,6 +79,51 @@ impl Clipboard for Pasteboard {
             thread: Some(thread),
         }))
     }
+
+    fn mark_received(&self, path: &Path) -> io::Result<()> {
+        autoreleasepool(|_| {
+            let url = file_url(path)?;
+            // As browsers mark a download, so macOS checks the file before opening it. The
+            // mark names no app: macOS takes no agent name here, and fills in none.
+            let properties = NSDictionary::from_slices(
+                &[&*NSString::from_str("LSQuarantineType")],
+                &[&*NSString::from_str("LSQuarantineTypeOtherDownload")],
+            );
+            // SAFETY: the quarantine key takes a dictionary of strings.
+            unsafe {
+                url.setResourceValue_forKey_error(Some(&properties), NSURLQuarantinePropertiesKey)
+            }
+            .map_err(failed)
+        })
+    }
+
+    fn free_space(&self, folder: &Path) -> io::Result<u64> {
+        autoreleasepool(|_| {
+            let url = file_url(folder)?;
+            // What macOS would free for a file the person asked for, purgeable space included.
+            let key = unsafe { NSURLVolumeAvailableCapacityForImportantUsageKey };
+            let values = url
+                .resourceValuesForKeys_error(&NSArray::from_slice(&[key]))
+                .map_err(failed)?;
+            let free = values
+                .objectForKey(key)
+                .and_then(|value| value.downcast::<NSNumber>().ok())
+                .ok_or_else(|| io::Error::other("the volume did not say its free space"))?;
+            Ok(u64::try_from(free.longLongValue()).unwrap_or(0))
+        })
+    }
+}
+
+fn file_url(path: &Path) -> io::Result<Retained<NSURL>> {
+    let path = path
+        .to_str()
+        .ok_or_else(|| io::Error::other("a path that is not UTF-8"))?;
+    Ok(NSURL::fileURLWithPath(&NSString::from_str(path)))
+}
+
+/// The error by its domain and code: its description can name the file, which is not logged.
+fn failed(error: Retained<NSError>) -> io::Error {
+    io::Error::other(format!("{} error {}", error.domain(), error.code()))
 }
 
 /// Reports each copy someone else makes after change `seen`, until `stopped` hears or loses its
@@ -125,6 +174,10 @@ impl LocalClipboard for Watching {
         _files: Option<Arc<dyn RemoteFiles>>,
     ) -> Result<(), String> {
         autoreleasepool(|_| write(&Pasteboard::board(self.name.as_deref()), item))
+    }
+
+    fn write_files(&self, paths: &[PathBuf]) -> Result<(), String> {
+        autoreleasepool(|_| write_files(&Pasteboard::board(self.name.as_deref()), paths))
     }
 }
 
@@ -299,6 +352,48 @@ fn write(board: &NSPasteboard, item: &ClipboardItem) -> Result<(), String> {
     }
 }
 
+/// The files and folders the general pasteboard holds a copy of, or none.
+pub fn copied_files() -> Vec<PathBuf> {
+    autoreleasepool(|_| {
+        let board = NSPasteboard::generalPasteboard();
+        board
+            .types()
+            .map_or_else(Vec::new, |types| files(&board, &types))
+    })
+}
+
+/// Puts files on the pasteboard as Finder copies them: an item each, with its location and name.
+fn write_files(board: &NSPasteboard, paths: &[PathBuf]) -> Result<(), String> {
+    let (file_url_type, string) = unsafe { (NSPasteboardTypeFileURL, NSPasteboardTypeString) };
+    let mut items = Vec::new();
+    for path in paths {
+        let url = file_url(path).map_err(|error| error.to_string())?;
+        let location = url
+            .absoluteString()
+            .ok_or_else(|| "a file has no URL".to_owned())?;
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default();
+        let item = NSPasteboardItem::new();
+        let set = item.setString_forType(&location, file_url_type)
+            && item.setString_forType(&NSString::from_str(name), string)
+            && item.setData_forType(&NSData::new(), &NSString::from_str(MARKER));
+        if !set {
+            return Err("the pasteboard item refused a file".to_owned());
+        }
+        items.push(ProtocolObject::from_retained(item));
+    }
+    board.clearContents();
+    let objects: Retained<NSArray<ProtocolObject<dyn NSPasteboardWriting>>> =
+        NSArray::from_retained_slice(&items);
+    if board.writeObjects(&objects) {
+        Ok(())
+    } else {
+        Err("the pasteboard refused the files".to_owned())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
@@ -391,6 +486,61 @@ mod tests {
             read.iter().map(|path| canonical(path)).collect::<Vec<_>>(),
             paths.iter().map(|path| canonical(path)).collect::<Vec<_>>()
         );
+        drop(local);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn received_files_are_quarantined_and_put_on_the_pasteboard_as_finder_would() {
+        let dir = std::env::temp_dir().join(format!("macstream-received-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("Trip")).unwrap();
+        std::fs::write(dir.join("notes.txt"), "hi").unwrap();
+        let paths = [dir.join("Trip"), dir.join("notes.txt")];
+        let scratch = Scratch::new();
+        let pasteboard = Pasteboard::named(scratch.0.clone());
+
+        let part = dir.join("part");
+        std::fs::write(&part, "hi").unwrap();
+        pasteboard.mark_received(&part).unwrap();
+        // A file is marked as a part, then linked into place, which keeps the mark.
+        std::fs::hard_link(&part, dir.join("linked.txt")).unwrap();
+        std::fs::remove_file(&part).unwrap();
+        pasteboard.mark_received(&paths[0]).unwrap();
+        for path in [&paths[0], &dir.join("linked.txt")] {
+            let read = std::process::Command::new("xattr")
+                .args(["-p", "com.apple.quarantine"])
+                .arg(path)
+                .output()
+                .unwrap();
+            assert!(read.status.success(), "{path:?} was not marked");
+        }
+        assert!(pasteboard.free_space(&dir).unwrap() > 0);
+        assert!(pasteboard.free_space(&dir.join("missing")).is_err());
+
+        let (changes, rx) = ClipboardChanges::new();
+        let local = pasteboard.open(changes).unwrap();
+        local.write_files(&paths).unwrap();
+        assert_eq!(local.read(), None, "what macstream wrote reads as its own");
+        std::thread::sleep(POLL * 3);
+        assert!(!rx.has_changed().unwrap(), "our own copy was reported");
+        let board = scratch.board();
+        let canonical = |path: &PathBuf| path.canonicalize().unwrap();
+        assert_eq!(
+            files(&board, &board.types().unwrap())
+                .iter()
+                .map(canonical)
+                .collect::<Vec<_>>(),
+            paths.iter().map(canonical).collect::<Vec<_>>()
+        );
+        let names = board.pasteboardItems().unwrap();
+        let name = |index: usize| {
+            names
+                .objectAtIndex(index)
+                .stringForType(unsafe { NSPasteboardTypeString })
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!((name(0), name(1)), ("Trip".into(), "notes.txt".into()));
         drop(local);
         std::fs::remove_dir_all(dir).unwrap();
     }

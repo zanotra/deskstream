@@ -49,6 +49,34 @@ pub enum TransferOpening {
     /// count of bytes it will take, and the other side sends no more than it was granted, then
     /// finishes its half once the file ends.
     File { seq: u64, index: u32, offset: u64 },
+    /// `len` bytes follow: a list of files and folders (`Vec<FileEntry>` in postcard) the opener
+    /// asks the other side to fetch now and keep, each with a [`TransferOpening::File`] against
+    /// `seq`. The other side answers on this stream with [`DeliveryReply`]s. Either side resets
+    /// or stops the stream with [`TransferCode::Cancelled`] to cancel.
+    Delivery { seq: u64, len: u32 },
+}
+
+/// The side keeping a delivery says how it goes, each reply framed on the delivery's stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DeliveryReply {
+    /// Bytes of the delivery's files written so far.
+    Progress { done: u64 },
+    /// Every file is there, and on this side's clipboard when `pasteable`. The last reply.
+    Delivered { pasteable: bool },
+    /// Not kept, and nothing more is fetched. The last reply.
+    Refused(DeliveryRefusal),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DeliveryRefusal {
+    /// That side does not share now, or keeps no files sent to it.
+    NotTaken,
+    /// The files add up to more than that side takes at once.
+    TooLarge,
+    /// Not enough free space there.
+    NoSpace,
+    /// A file could not be fetched or written.
+    Failed,
 }
 
 /// Why a transfer stream was reset or stopped, as its QUIC application error code.
@@ -57,7 +85,8 @@ pub enum TransferOpening {
 pub enum TransferCode {
     /// The sender has something newer, or the session stopped sharing.
     Cancelled = 1,
-    /// The receiver does not take it: sharing is off on its side, or it is too large.
+    /// The receiver does not take it: sharing is off on its side, or it is too large. A sender
+    /// stops a delivery's replies with it when sharing stops on its side.
     Refused = 2,
     /// The file asked for is not on offer, or it changed or went since it was copied.
     Unavailable = 3,
@@ -89,6 +118,8 @@ pub struct FileEntry {
     /// Bytes, for a file.
     pub size: u64,
     pub folder: bool,
+    /// When a file was last changed, in milliseconds since the Unix epoch, if its system says.
+    pub modified: Option<u64>,
 }
 
 impl FileEntry {
@@ -174,6 +205,7 @@ mod tests {
             path: path.into(),
             size: 0,
             folder: false,
+            modified: None,
         };
         assert_eq!(
             entry("Photos/2026/a.jpg").names(),
