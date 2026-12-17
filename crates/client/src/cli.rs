@@ -41,6 +41,10 @@ pub enum Command {
         /// Print how the session ended as one line of JSON on standard output, for the launcher.
         #[arg(long, hide = true)]
         report: bool,
+        /// End the session, as Ctrl+Alt+Shift+Q does, once standard input closes: how the
+        /// launcher's Disconnect asks.
+        #[arg(long, hide = true)]
+        end_with_stdin: bool,
         #[arg(long, value_name = "DISPLAY", help = DISPLAY_HELP)]
         display: Option<Choice>,
     },
@@ -164,6 +168,7 @@ pub fn launcher_session(data_dir: &Path, host: &str) -> Vec<OsString> {
         "connect".into(),
         host.into(),
         "--report".into(),
+        "--end-with-stdin".into(),
     ]
 }
 
@@ -189,8 +194,14 @@ mod tests {
         assert_eq!(cli.data_dir, Some(PathBuf::from(r"C:\data")));
         assert!(matches!(
             cli.command,
-            Command::Connect { host, stats: false, format: None, report: true, display: None }
-                if host == "10.0.0.5"
+            Command::Connect {
+                host,
+                stats: false,
+                format: None,
+                report: true,
+                end_with_stdin: true,
+                display: None,
+            } if host == "10.0.0.5"
         ));
     }
 
@@ -205,7 +216,14 @@ mod tests {
         assert_eq!(cli.data_dir, Some(PathBuf::from("x")));
         assert!(matches!(
             cli.command,
-            Command::Connect { host, stats: false, format: None, report: false, display: None } if host == "Studio"
+            Command::Connect {
+                host,
+                stats: false,
+                format: None,
+                report: false,
+                end_with_stdin: false,
+                display: None,
+            } if host == "Studio"
         ));
         let cli = Cli::parse_from(["macstream", "connect", "Studio", "--display", "2"]);
         assert!(matches!(

@@ -35,9 +35,11 @@ export struct HostRow {
     footnote: string,
     // How its last session streamed, empty until one has run.
     format: string,
-    // The primary button's label and icon, empty when the card has none.
+    // The card's button's label and icon, empty when the card has none, and whether it is the
+    // filled kind.
     action: string,
     action-glyph: Glyph,
+    action-primary: bool,
     can-act: bool,
     // What this device sets differently from every device, empty when nothing.
     overrides: string,
@@ -130,7 +132,10 @@ component HostCard inherits Rectangle {
         return ms < 100 ? ms.to-fixed(1) : ms.to-fixed(0);
     }
 
-    // Tab reaches each card and selects it, so its buttons come next; Enter connects.
+    // Tab reaches each card and selects it, so its buttons come next; Enter connects. Enter and
+    // a double-click take only the filled button's action, never Disconnect.
+    property <bool> quick-act: root.host.can-act && root.host.action-primary;
+
     focus := FocusScope {
         focus-gained(reason) => {
             root.keyboard-focus = reason == FocusReason.tab-navigation;
@@ -138,7 +143,7 @@ component HostCard inherits Rectangle {
         }
         focus-lost => { root.keyboard-focus = false; }
         key-pressed(event) => {
-            if (event.text == Key.Return && root.host.can-act) {
+            if (event.text == Key.Return && root.quick-act) {
                 root.act();
                 return accept;
             }
@@ -153,7 +158,7 @@ component HostCard inherits Rectangle {
             root.select();
         }
         double-clicked => {
-            if (root.host.can-act) {
+            if (root.quick-act) {
                 root.act();
             }
         }
@@ -320,7 +325,7 @@ component HostCard inherits Rectangle {
                         if root.host.action != "": Button {
                             text: root.host.action;
                             icon: root.host.action-glyph;
-                            primary: true;
+                            primary: root.host.action-primary;
                             enabled: root.host.can-act;
                             clicked => {
                                 if (root.selected) {

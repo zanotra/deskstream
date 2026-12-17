@@ -7,7 +7,7 @@ use std::io::{BufRead, BufReader, Read};
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::OnceLock;
 
 use anyhow::{Context, Result, bail};
@@ -21,8 +21,23 @@ use windows::Win32::System::JobObjects::{
 use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 use windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
 
-/// Runs a session with `host` until it ends, logging what `macstream.exe` logs.
-pub fn run(data_dir: &Path, host: &str) -> Result<Report> {
+/// A session's `macstream.exe`, started and not yet ended.
+pub struct Running {
+    child: Child,
+}
+
+/// Ends the session the way its Disconnect shortcut does, so the device sees an ordinary end,
+/// with its lock and kept displays as usual. Dropping it does the same.
+pub struct Disconnect(#[allow(dead_code, reason = "closed by dropping it")] ChildStdin);
+
+impl Disconnect {
+    pub fn send(self) {
+        drop(self);
+    }
+}
+
+/// Starts a session with `host`. The session reads its standard input only to see it close.
+pub fn start(data_dir: &Path, host: &str) -> Result<(Running, Disconnect)> {
     let program = std::env::current_exe()
         .context("could not find the launcher's executable")?
         .with_file_name("macstream.exe");
@@ -30,7 +45,7 @@ pub fn run(data_dir: &Path, host: &str) -> Result<Report> {
         .args(macstream_client::cli::launcher_session(data_dir, host))
         // A console program; the session's own window is all that should show.
         .creation_flags(CREATE_NO_WINDOW.0)
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -41,8 +56,8 @@ pub fn run(data_dir: &Path, host: &str) -> Result<Report> {
             .context("could not add it to the launcher's job")
     });
     if let Err(error) = assigned {
-        // Unassigned, the session outlives a launcher that quits; it still works.
-        tracing::warn!("a session will not end with the launcher: {error:#}");
+        // Unassigned, the session still ends when the launcher does, once its stdin closes.
+        tracing::warn!("{error:#}");
     }
     // The user just clicked Connect here, so this process may hand the foreground on; without
     // it the session's window could open behind the launcher, away from the keyboard.
@@ -50,39 +65,50 @@ pub fn run(data_dir: &Path, host: &str) -> Result<Report> {
     if let Err(error) = unsafe { AllowSetForegroundWindow(child.id()) } {
         tracing::debug!("could not hand the foreground to the session: {error}");
     }
+    let stdin = child
+        .stdin
+        .take()
+        .context("the session's standard input was not captured")?;
+    Ok((Running { child }, Disconnect(stdin)))
+}
 
-    let stderr = child
-        .stderr
-        .take()
-        .context("the session's log was not captured")?;
-    // Drained as it comes: a full pipe would stall the session, keyboard hook and all.
-    let log = std::thread::Builder::new()
-        .name("macstream-session-log".into())
-        .spawn(move || {
-            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                tracing::info!(target: "session", "{line}");
-            }
-        })
-        .context("could not start the session's log thread")?;
-    let mut report = String::new();
-    child
-        .stdout
-        .take()
-        .context("the session's report was not captured")?
-        .read_to_string(&mut report)
-        .context("could not read how the session ended")?;
-    let status = child.wait().context("could not wait for the session")?;
-    // The log ends with the process; a panicked thread lost only log lines.
-    let _ = log.join();
-    let report = report.trim();
-    if report.is_empty() {
-        bail!(
-            "macstream.exe ended ({status}) without saying how; the launcher's log has its output"
-        );
+impl Running {
+    /// Waits for the session to end, logging what `macstream.exe` logs.
+    pub fn wait(mut self) -> Result<Report> {
+        let child = &mut self.child;
+        let stderr = child
+            .stderr
+            .take()
+            .context("the session's log was not captured")?;
+        // Drained as it comes: a full pipe would stall the session, keyboard hook and all.
+        let log = std::thread::Builder::new()
+            .name("macstream-session-log".into())
+            .spawn(move || {
+                for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                    tracing::info!(target: "session", "{line}");
+                }
+            })
+            .context("could not start the session's log thread")?;
+        let mut report = String::new();
+        child
+            .stdout
+            .take()
+            .context("the session's report was not captured")?
+            .read_to_string(&mut report)
+            .context("could not read how the session ended")?;
+        let status = child.wait().context("could not wait for the session")?;
+        // The log ends with the process; a panicked thread lost only log lines.
+        let _ = log.join();
+        let report = report.trim();
+        if report.is_empty() {
+            bail!(
+                "macstream.exe ended ({status}) without saying how; the launcher's log has its output"
+            );
+        }
+        serde_json::from_str::<Result<Report, String>>(report)
+            .with_context(|| format!("macstream.exe ended ({status}) with an unreadable report"))?
+            .map_err(anyhow::Error::msg)
     }
-    serde_json::from_str::<Result<Report, String>>(report)
-        .with_context(|| format!("macstream.exe ended ({status}) with an unreadable report"))?
-        .map_err(anyhow::Error::msg)
 }
 
 /// The job that ends every session when the launcher's process ends, however it ends.

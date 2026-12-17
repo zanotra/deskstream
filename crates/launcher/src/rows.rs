@@ -59,6 +59,8 @@ pub enum Action {
     Connect,
     /// The device forgot this PC: pair with it again.
     PairAgain,
+    /// End the session this launcher started, as the session's own Disconnect shortcut does.
+    Disconnect,
 }
 
 /// One paired device in the launcher.
@@ -173,6 +175,8 @@ impl HostEntry {
     /// out as soon as the watch's would.
     pub fn action(&self) -> Option<Action> {
         match &self.reach {
+            _ if self.session_here => Some(Action::Disconnect),
+            // Started from a terminal, so this launcher cannot end it.
             _ if self.streaming_here() => None,
             Reach::Checking | Reach::Answering { .. } => Some(Action::Connect),
             Reach::NotPaired => Some(Action::PairAgain),
@@ -183,6 +187,7 @@ impl HostEntry {
     /// The tray menu's entry for this device.
     pub fn tray_title(&self) -> String {
         match &self.reach {
+            _ if self.session_here => format!("Disconnect from {}", self.name()),
             _ if self.streaming_here() => format!("{} (connected)", self.name()),
             Reach::Answering {
                 streaming: Streaming::Other(_),
@@ -196,6 +201,7 @@ impl HostEntry {
         let address = self.known.address.as_str();
         let (action, action_glyph) = match self.action() {
             Some(Action::PairAgain) => ("Pair again", Glyph::Link),
+            Some(Action::Disconnect) => ("Disconnect", Glyph::Power),
             // Nothing to offer while streaming here; elsewhere a disabled Connect says why.
             None if self.streaming_here() => ("", Glyph::None),
             _ => ("Connect", Glyph::Play),
@@ -219,6 +225,8 @@ impl HostEntry {
             format: self.last_stream.map(describe).unwrap_or_default().into(),
             action: action.into(),
             action_glyph,
+            // Ending a session is not what the card is for, so it asks less attention.
+            action_primary: self.action() != Some(Action::Disconnect),
             can_act: self.action().is_some(),
             overrides: self.overrides.as_str().into(),
             ..HostRow::default()
@@ -477,7 +485,7 @@ mod tests {
         // Connecting before the first answer shows the session starting, not the check.
         host.session_here = true;
         assert_eq!(host.row(at(0)).status, "CONNECTING");
-        assert_eq!(host.action(), None);
+        assert_eq!(host.action(), Some(Action::Disconnect));
         // A device that turns out not to answer cannot be connected to until it does.
         host.session_here = false;
         host.observe(Observation::Failed(timed_out()), at(5));
@@ -532,17 +540,29 @@ mod tests {
     }
 
     #[test]
-    fn this_pcs_own_session_goes_from_connecting_to_streaming() {
+    fn this_pcs_own_session_goes_from_connecting_to_streaming_and_can_be_ended() {
         let mut host = entry();
         host.observe(presence(Streaming::Nobody), at(0));
         host.session_here = true;
         assert_eq!(host.row(at(0)).status, "CONNECTING");
-        assert_eq!(host.action(), None);
+        assert_eq!(host.action(), Some(Action::Disconnect));
         host.observe(presence(Streaming::You), at(1));
         let row = host.row(at(1));
         assert_eq!(row.status, "STREAMING");
         assert_eq!(row.detail, "Streaming on this PC");
-        // No primary button: there is nothing to start.
+        assert_eq!(row.action, "Disconnect");
+        assert_eq!(row.action_glyph, Glyph::Power);
+        assert!(!row.action_primary);
+        assert!(row.can_act);
+        assert_eq!(host.tray_title(), "Disconnect from Mac Studio");
+    }
+
+    #[test]
+    fn a_session_from_a_terminal_cannot_be_ended_from_the_card() {
+        let mut host = entry();
+        host.observe(presence(Streaming::You), at(0));
+        let row = host.row(at(0));
+        assert_eq!(row.status, "STREAMING");
         assert_eq!(row.action, "");
         assert!(!row.can_act);
         assert_eq!(host.tray_title(), "Mac Studio (connected)");

@@ -211,24 +211,32 @@ pub fn run(
         end.clone(),
     )
     .context("could not start the render thread")?;
+    // As the Disconnect shortcut closes it.
+    let close = move || {
+        // SAFETY: posting to a window that may already be gone fails harmlessly.
+        let _ = unsafe {
+            PostMessageW(
+                Some(HWND(window.0 as *mut _)),
+                WM_CLOSE,
+                WPARAM(0),
+                LPARAM(0),
+            )
+        };
+    };
     let timed_out = Arc::new(AtomicBool::new(false));
     let timer = view.close_after.map(|after| {
         let timed_out = Arc::clone(&timed_out);
         runtime.spawn(async move {
             tokio::time::sleep(after).await;
             timed_out.store(true, Ordering::Release);
-            // SAFETY: posting to a window that may already be gone fails harmlessly.
-            let _ = unsafe {
-                PostMessageW(
-                    Some(HWND(window.0 as *mut _)),
-                    WM_CLOSE,
-                    WPARAM(0),
-                    LPARAM(0),
-                )
-            };
+            close();
         })
     });
 
+    if view.end_with_stdin {
+        crate::stop::on_stdin_closed(close)
+            .context("could not listen for the launcher's Disconnect")?;
+    }
     let stop = crate::stop::on_request(runtime.handle(), end.clone());
 
     // SAFETY: the hook procedure only runs on this thread, inside the message loop below.

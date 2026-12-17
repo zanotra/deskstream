@@ -201,7 +201,7 @@ fn wire(window: &Launcher, tray: &Tray) {
         slint::CloseRequestResponse::HideWindow
     });
     tray.on_open(|| with_app(App::open));
-    tray.on_connect(|index| with_app(move |app| app.connect(index)));
+    tray.on_act(|index| with_app(move |app| app.act(index)));
     tray.on_quit(|| {
         // Only fails when the loop has already stopped, which is what quitting asks for.
         let _ = slint::quit_event_loop();
@@ -224,6 +224,11 @@ fn with_app(f: impl FnOnce(&mut App) + 'static) {
 fn post(f: impl FnOnce(&mut App) + Send + 'static) {
     // Fails only once the event loop has stopped, when there is nothing left to tell.
     let _ = slint::invoke_from_event_loop(move || with_app(f));
+}
+
+struct Session {
+    /// None once Disconnect was sent, while the session ends.
+    disconnect: Option<session::Disconnect>,
 }
 
 struct App {
@@ -252,8 +257,8 @@ struct App {
     typed: Option<(String, String)>,
     hosts: Vec<Watched>,
     next_id: u64,
-    /// The device with a session running from here. One at a time: each takes the whole screen.
-    session: Option<u64>,
+    /// The session running from here. One at a time: each takes the whole screen.
+    session: Option<Session>,
     rows: Rc<VecModel<HostRow>>,
     tray_hosts: Rc<VecModel<TrayHost>>,
     /// Updated in place, so a control that changes keeps its element and animates.
@@ -430,7 +435,7 @@ impl App {
             .iter()
             .map(|watched| {
                 let mut row = watched.entry.row(now);
-                row.can_act &= !busy;
+                row.can_act &= self.may(watched.entry.action());
                 row
             })
             .collect();
@@ -438,9 +443,13 @@ impl App {
         let tray_hosts = self
             .hosts
             .iter()
-            .map(|watched| TrayHost {
-                title: watched.entry.tray_title().into(),
-                enabled: !busy && watched.entry.action() == Some(Action::Connect),
+            .map(|watched| {
+                let action = watched.entry.action();
+                TrayHost {
+                    title: watched.entry.tray_title().into(),
+                    enabled: matches!(action, Some(Action::Connect | Action::Disconnect))
+                        && self.may(action),
+                }
             })
             .collect();
         update(&self.tray_hosts, tray_hosts);
@@ -726,6 +735,17 @@ impl App {
         self.system.start_at_sign_in = system::starts_at_sign_in();
     }
 
+    /// Whether `action` can be taken now: while a session runs, only ending it, and only once.
+    fn may(&self, action: Option<Action>) -> bool {
+        match (action, &self.session) {
+            (None, _) => false,
+            (Some(Action::Disconnect), session) => session
+                .as_ref()
+                .is_some_and(|session| session.disconnect.is_some()),
+            (Some(_), session) => session.is_none(),
+        }
+    }
+
     /// Does what the card's primary button offers.
     fn act(&mut self, index: i32) {
         let Some(entry) = usize::try_from(index)
@@ -737,6 +757,7 @@ impl App {
         };
         match entry.action() {
             Some(Action::Connect) => self.connect(index),
+            Some(Action::Disconnect) => self.disconnect(),
             Some(Action::PairAgain) => {
                 self.window
                     .set_pair_address(entry.known.address.as_str().into());
@@ -792,25 +813,47 @@ impl App {
         let host = watched.entry.known.clone();
         watched.entry.session_here = true;
         watched.entry.last_used = Some(now);
-        self.session = Some(id);
         self.remembered.used(&host.address, now);
         self.window.set_notice("".into());
         self.save();
-        let data_dir = self.data.dir().to_owned();
-        let started = std::thread::Builder::new()
+        let (running, disconnect) = match session::start(self.data.dir(), &host.address) {
+            Ok(started) => started,
+            Err(error) => return self.ended(id, &name, Err(error)),
+        };
+        self.session = Some(Session {
+            disconnect: Some(disconnect),
+        });
+        let waiting = std::thread::Builder::new()
             .name("macstream-session".into())
-            .spawn(move || {
-                let ended = session::run(&data_dir, &host.address);
-                post(move |app| app.ended(id, &name, ended));
+            .spawn({
+                let name = name.clone();
+                move || {
+                    let ended = running.wait();
+                    post(move |app| app.ended(id, &name, ended));
+                }
             });
-        if let Err(error) = started {
+        if let Err(error) = waiting {
+            // Ending drops the session's Disconnect, so the session ends on its own too.
             self.ended(
                 id,
-                "",
+                &name,
                 Err(error).context("could not start the session's thread"),
             );
+            return;
         }
         self.retell();
+    }
+
+    fn disconnect(&mut self) {
+        if let Some(disconnect) = self
+            .session
+            .as_mut()
+            .and_then(|session| session.disconnect.take())
+        {
+            tracing::info!("asking the session to end");
+            disconnect.send();
+            self.retell();
+        }
     }
 
     fn ended(&mut self, id: u64, name: &str, ended: Result<Report>) {

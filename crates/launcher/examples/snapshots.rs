@@ -161,6 +161,9 @@ fn main() -> Result<()> {
     camera.advance(SETTLE);
     ui.set_selected(0);
     camera.settled("streaming")?;
+    ui.global::<Theme>().set_light(true);
+    camera.settled("light-streaming")?;
+    ui.global::<Theme>().set_light(false);
 
     let trouble = [
         in_use(now),

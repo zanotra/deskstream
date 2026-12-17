@@ -724,6 +724,11 @@ pub fn run(
             close_later(&window);
         })
     });
+    if view.end_with_stdin {
+        let window = Arc::clone(&bound_window);
+        crate::stop::on_stdin_closed(move || close_later(&window))
+            .context("could not listen for the launcher's Disconnect")?;
+    }
     let stop = crate::stop::on_request(runtime.handle(), end.clone());
 
     let keys = {

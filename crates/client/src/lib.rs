@@ -60,6 +60,8 @@ pub struct View {
     pub settings: SessionSettings,
     /// End the session after this long, as a benchmark does.
     pub close_after: Option<Duration>,
+    /// End the session as its Disconnect shortcut does once standard input closes.
+    pub end_with_stdin: bool,
     /// Report this frame limit instead of the decoder's.
     pub max_frame_bytes: Option<u32>,
     /// What to show of the host, or None for its main display.
@@ -193,6 +195,7 @@ pub fn run(cli: Cli) -> Result<()> {
             stats,
             format,
             report,
+            end_with_stdin,
             display,
         } => {
             let ended = known_host(&data, &host).and_then(|known| {
@@ -210,6 +213,7 @@ pub fn run(cli: Cli) -> Result<()> {
                     View {
                         settings,
                         close_after: None,
+                        end_with_stdin,
                         max_frame_bytes: None,
                         show,
                     },
@@ -255,6 +259,7 @@ pub fn run(cli: Cli) -> Result<()> {
                 View {
                     settings,
                     close_after: Some(Duration::from_secs(seconds.into())),
+                    end_with_stdin: false,
                     max_frame_bytes,
                     show,
                 },

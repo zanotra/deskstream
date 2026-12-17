@@ -12,7 +12,8 @@ export component Tray inherits SystemTrayIcon {
     // A session is running, and quitting would cut it off without telling the device.
     in property <bool> busy;
     callback open();
-    callback connect(int);
+    // Connects, or disconnects the device with a session from here.
+    callback act(int);
     callback quit();
 
     icon: @image-url("icon-small.svg");
@@ -28,7 +29,7 @@ export component Tray inherits SystemTrayIcon {
         for host[index] in root.hosts: MenuItem {
             title: host.title;
             enabled: host.enabled;
-            activated => { root.connect(index); }
+            activated => { root.act(index); }
         }
         MenuSeparator { }
         MenuItem {

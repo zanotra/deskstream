@@ -12,6 +12,8 @@ export component Button inherits Rectangle {
     callback clicked();
     // Windows shows the ring after keyboard use only, not after a click.
     property <bool> keyboard-focus;
+    property <duration> last-press: -3600s;
+    property <bool> second-press;
     property <color> ink: !root.enabled ? Theme.muted-fg : root.primary ? Theme.primary-fg : root.destructive ? Theme.error : Theme.fg;
 
     height: 32px;
@@ -31,8 +33,10 @@ export component Button inherits Rectangle {
         enabled: root.enabled;
         focus-gained(reason) => { root.keyboard-focus = reason == FocusReason.tab-navigation; }
         focus-lost => { root.keyboard-focus = false; }
+        // A held key presses once: a button can change what it does when pressed, as Connect
+        // turns into Disconnect.
         key-pressed(event) => {
-            if (event.text == Key.Return || event.text == " ") {
+            if (!event.repeat && (event.text == Key.Return || event.text == " ")) {
                 root.clicked();
                 return accept;
             }
@@ -43,9 +47,20 @@ export component Button inherits Rectangle {
     touch := TouchArea {
         enabled: root.enabled;
         mouse-cursor: root.enabled ? pointer : default;
+        // A double-click presses once: its second press is ignored, since a button can change
+        // what it does when pressed, as Connect turns into Disconnect. Slint counts presses, and
+        // calls clicked on the release, which a held press can delay past the double-click time.
+        pointer-event(event) => {
+            if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
+                root.second-press = animation-tick() - root.last-press < Motion.double-click;
+                root.last-press = animation-tick();
+            }
+        }
         clicked => {
-            focus.focus();
-            root.clicked();
+            if (!root.second-press) {
+                focus.focus();
+                root.clicked();
+            }
         }
     }
 
