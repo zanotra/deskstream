@@ -26,16 +26,16 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetCapture, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW, ReleaseCapture, SetCapture,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CW_USEDEFAULT, CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow,
-    DispatchMessageW, GWL_STYLE, GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW,
-    GetWindowLongW, GetWindowPlacement, HC_ACTION, HCURSOR, HTCLIENT, HWND_TOP, IDC_ARROW,
-    KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_UP, LoadCursorW, MSG, PostMessageW, PostQuitMessage,
-    RegisterClassExW, SW_SHOW, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
-    SWP_NOZORDER, SetCursor, SetWindowLongW, SetWindowPlacement, SetWindowPos, SetWindowsHookExW,
-    ShowWindow, TranslateMessage, UnhookWindowsHookEx, WA_INACTIVE, WH_KEYBOARD_LL,
-    WINDOWPLACEMENT, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW,
+    CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWL_STYLE,
+    GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongW,
+    GetWindowPlacement, HC_ACTION, HCURSOR, HTCLIENT, HWND_TOP, IDC_ARROW, KBDLLHOOKSTRUCT,
+    LLKHF_EXTENDED, LLKHF_UP, LoadCursorW, MSG, PostMessageW, PostQuitMessage, RegisterClassExW,
+    SW_SHOW, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SetCursor,
+    SetWindowLongW, SetWindowPlacement, SetWindowPos, SetWindowsHookExW, ShowWindow,
+    TranslateMessage, UnhookWindowsHookEx, WA_INACTIVE, WH_KEYBOARD_LL, WINDOWPLACEMENT,
+    WM_ACTIVATE, WM_APP, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW,
     WS_OVERLAPPEDWINDOW, XBUTTON1,
 };
 use windows_core::{HSTRING, PCWSTR, w};
@@ -125,12 +125,14 @@ fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
 }
 
 /// Shows the session until the user closes the window or the session ends.
+#[allow(clippy::too_many_arguments)]
 pub fn run(
     runtime: &tokio::runtime::Runtime,
     session: &ClientSession,
     device: Device,
     feed: Feed,
     view: View,
+    work_area: Rect,
     sound: Option<Sound>,
     microphone: Option<Microphone>,
 ) -> Result<Ended> {
@@ -139,7 +141,7 @@ pub fn run(
     if view.settings.overlay.at_start {
         shared.toggle_stats();
     }
-    let hwnd = create(&format!("{} (macstream)", session.host_name))?;
+    let hwnd = create(&format!("{} (macstream)", session.host_name), work_area)?;
     let mut client = RECT::default();
     // SAFETY: valid window and out pointer.
     unsafe { GetClientRect(hwnd, &mut client) }.context("could not size the window")?;
@@ -291,7 +293,9 @@ pub fn run(
     })
 }
 
-fn create(title: &str) -> Result<HWND> {
+/// The session window, centered in `work_area`, on the monitor it belongs to.
+fn create(title: &str, work_area: Rect) -> Result<HWND> {
+    let placed = work_area.centered(1280, 720);
     // SAFETY: the class and window are created on this thread with valid, static arguments.
     unsafe {
         let instance = GetModuleHandleW(None)?;
@@ -309,10 +313,10 @@ fn create(title: &str) -> Result<HWND> {
             PCWSTR(w!("macstream.session").as_ptr()),
             &HSTRING::from(title),
             WS_OVERLAPPEDWINDOW,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            1280,
-            720,
+            placed.left,
+            placed.top,
+            placed.width,
+            placed.height,
             None,
             None,
             Some(instance.into()),

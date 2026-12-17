@@ -1,5 +1,5 @@
-//! Where the video sits in the window, and turning window positions into the protocol's
-//! normalized pointer coordinates.
+//! Where the window opens, where the video sits in it, and turning window positions into the
+//! protocol's normalized pointer coordinates.
 
 use macstream_proto::input::POINTER_MAX;
 
@@ -23,6 +23,34 @@ impl Rect {
     pub fn contains(&self, x: i32, y: i32) -> bool {
         x >= self.left && x < self.right() && y >= self.top && y < self.bottom()
     }
+
+    /// A rectangle `width` by `height`, or as much of it as fits, centered in this one.
+    pub fn centered(&self, width: i32, height: i32) -> Rect {
+        let (width, height) = (width.min(self.width), height.min(self.height));
+        Rect {
+            left: self.left + (self.width - width) / 2,
+            top: self.top + (self.height - height) / 2,
+            width,
+            height,
+        }
+    }
+
+    /// How far a point lies outside, squared; 0 inside.
+    fn distance_squared(&self, x: i32, y: i32) -> i64 {
+        let gap =
+            |at: i32, start: i32, end: i32| i64::from((start - at).max(at - (end - 1)).max(0));
+        let (dx, dy) = (
+            gap(x, self.left, self.right()),
+            gap(y, self.top, self.bottom()),
+        );
+        dx * dx + dy * dy
+    }
+}
+
+/// Which of the displays' rectangles a point lies in, or failing that the nearest, as on an edge
+/// between two displays: the window opens on the display under the pointer.
+pub fn nearest(displays: &[Rect], x: i32, y: i32) -> Option<usize> {
+    (0..displays.len()).min_by_key(|&index| displays[index].distance_squared(x, y))
 }
 
 /// The largest rectangle of the video's aspect ratio that fits the window, centered, with black
@@ -71,6 +99,54 @@ pub fn normalize(video: Rect, x: i32, y: i32) -> (u16, u16) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const LEFT: Rect = Rect {
+        left: -1728,
+        top: 323,
+        width: 1728,
+        height: 1117,
+    };
+    const MAIN: Rect = Rect {
+        left: 0,
+        top: 0,
+        width: 2560,
+        height: 1440,
+    };
+
+    #[test]
+    fn the_window_opens_on_the_display_under_the_pointer() {
+        let displays = [MAIN, LEFT];
+        assert_eq!(nearest(&displays, 100, 100), Some(0));
+        assert_eq!(nearest(&displays, -100, 400), Some(1));
+        // On the far edge, which AppKit reports for the top row, and off every display.
+        assert_eq!(nearest(&displays, 2560, 1440), Some(0));
+        assert_eq!(
+            nearest(&displays, -100, 300),
+            Some(1),
+            "just off the left one"
+        );
+        assert_eq!(nearest(&[], 0, 0), None);
+    }
+
+    #[test]
+    fn the_window_is_centered_and_fits() {
+        assert_eq!(
+            LEFT.centered(1280, 720),
+            Rect {
+                left: -1728 + 224,
+                top: 323 + 198,
+                width: 1280,
+                height: 720
+            }
+        );
+        let small = Rect {
+            left: 10,
+            top: 20,
+            width: 1024,
+            height: 600,
+        };
+        assert_eq!(small.centered(1280, 720), small);
+    }
 
     #[test]
     fn matching_aspect_fills_the_window() {

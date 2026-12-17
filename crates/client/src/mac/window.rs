@@ -40,7 +40,7 @@ use tracing::debug;
 
 use super::render::{Layers, MacPipeline, Refreshed, overlay_layer};
 use super::tap::Tap;
-use crate::geometry::{Rect, letterbox, normalize};
+use crate::geometry::{Rect, letterbox, nearest, normalize};
 use crate::held::{Held, KeyUse, Shortcut};
 use crate::keymap::{FlagChange, from_mac_flags, mac_key_for};
 use crate::render::{self, Feed, Shared};
@@ -48,25 +48,51 @@ use crate::session::Screen;
 use crate::wheel::Wheel;
 use crate::{Ended, View};
 
-/// The main display, where the window opens.
-pub struct MainScreen {
+/// The display the window opens on: the one under the pointer, where the user is.
+pub struct SessionScreen {
+    screen: Retained<NSScreen>,
     pub size: Screen,
-    pub refresh_hz: Option<f64>,
+    refresh_hz: Option<f64>,
 }
 
-pub fn main_screen(mtm: MainThreadMarker) -> Result<MainScreen> {
-    let screen = NSScreen::mainScreen(mtm).context("macOS reports no display")?;
+pub fn pointer_screen(mtm: MainThreadMarker) -> Result<SessionScreen> {
+    let screens = NSScreen::screens(mtm).to_vec();
+    let displays: Vec<Rect> = screens
+        .iter()
+        .map(|screen| points(screen.frame()))
+        .collect();
+    let pointer = NSEvent::mouseLocation();
+    let screen = nearest(
+        &displays,
+        pointer.x.floor() as i32,
+        pointer.y.floor() as i32,
+    )
+    .map(|index| screens[index].clone())
+    .or_else(|| NSScreen::mainScreen(mtm))
+    .context("macOS reports no display")?;
     let scale = screen.backingScaleFactor();
-    let points = screen.frame().size;
+    let size = screen.frame().size;
     let fps = screen.maximumFramesPerSecond();
-    Ok(MainScreen {
+    Ok(SessionScreen {
         size: Screen {
-            width: (points.width * scale).round() as u32,
-            height: (points.height * scale).round() as u32,
+            width: (size.width * scale).round() as u32,
+            height: (size.height * scale).round() as u32,
             refresh: u32::try_from(fps).unwrap_or(60),
         },
         refresh_hz: (fps > 0).then_some(fps as f64),
+        screen,
     })
+}
+
+/// A rectangle in AppKit's screen points, whose origin is the bottom left: `top` holds its bottom
+/// edge. Placing and finding displays need no more than that.
+fn points(rect: NSRect) -> Rect {
+    Rect {
+        left: rect.origin.x.floor() as i32,
+        top: rect.origin.y.floor() as i32,
+        width: rect.size.width as i32,
+        height: rect.size.height as i32,
+    }
 }
 
 struct State {
@@ -565,7 +591,7 @@ pub fn run(
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     feed: Feed,
     view: View,
-    refresh_hz: Option<f64>,
+    screen: SessionScreen,
 ) -> Result<Ended> {
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
@@ -575,8 +601,13 @@ pub fn run(
         shared.toggle_stats();
     }
 
-    let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1280.0, 720.0));
-    // SAFETY: a standard titled window, kept by this function rather than released on close.
+    let placed = points(screen.screen.visibleFrame()).centered(1280, 720);
+    let frame = NSRect::new(
+        NSPoint::new(placed.left.into(), placed.top.into()),
+        NSSize::new(placed.width.into(), placed.height.into()),
+    );
+    // SAFETY: a standard titled window, kept by this function rather than released on close. Its
+    // frame, in screen coordinates, puts it on the session's display.
     let window = unsafe {
         NSWindow::initWithContentRect_styleMask_backing_defer(
             NSWindow::alloc(mtm),
@@ -597,7 +628,6 @@ pub fn run(
     )));
     window.setCollectionBehavior(NSWindowCollectionBehavior::FullScreenPrimary);
     window.setAcceptsMouseMovedEvents(true);
-    window.center();
     let scale = window.backingScaleFactor();
 
     let video = CAMetalLayer::new();
@@ -614,7 +644,8 @@ pub fn run(
     let overlay = overlay_layer(scale);
     video.addSublayer(&overlay);
     let refreshed = Arc::new(Refreshed::default());
-    let view_object = SessionView::new(mtm, frame, Arc::clone(&refreshed));
+    let content = NSRect::new(NSPoint::new(0.0, 0.0), frame.size);
+    let view_object = SessionView::new(mtm, content, Arc::clone(&refreshed));
     view_object.setLayer(Some(&video));
     view_object.setWantsLayer(true);
     window.setContentView(Some(&view_object));
@@ -646,7 +677,7 @@ pub fn run(
     let layers = Layers {
         video: video.clone(),
         overlay: Arc::new(MainThreadBound::new(overlay, mtm)),
-        refresh_hz,
+        refresh_hz: screen.refresh_hz,
         refreshed,
     };
     let renderer = render::spawn(

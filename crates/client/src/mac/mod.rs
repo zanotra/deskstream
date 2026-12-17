@@ -80,7 +80,7 @@ pub fn connect(
 ) -> Result<Ended> {
     let mtm = MainThreadMarker::new().context("a session runs on the main thread")?;
     let startup = Startup::new(Instant::now());
-    let screen = window::main_screen(mtm)?;
+    let screen = window::pointer_screen(mtm)?;
     let opened = session::open::<Metal>(
         data,
         &host,
@@ -111,7 +111,7 @@ pub fn connect(
         opened.device,
         feed,
         view,
-        screen.refresh_hz,
+        screen,
     );
     opened.session.close();
     runtime.shutdown_timeout(Duration::from_secs(1));

@@ -169,19 +169,19 @@ The host serves one person, so it bounds what strangers on the network can make 
 ## Session
 
 1. Client sends `ClientHello`: protocol version, the video formats it can decode and show in
-   order of preference, its monitor's size and the highest frame rate it wants (the refresh rate,
-   or the limit in [Settings](#settings) when lower), the most bytes one frame of a stream that
-   size may take for its decoder, the most bits per second it wants (`max_bitrate`, None for the
-   host's choice), which [audio](#audio) it takes and offers, and its `SessionRequests`: whether
-   to lock the screen when the session ends and how long the session may go without input. Finding
-   those out needs the GPU device, which takes about 80 ms to make, longer than the handshake. So
-   the client sends what it measured last time on the same adapter, driver and screen size, kept
-   in `decoding.json`, and measures again on its device thread for the next session. It also
-   says whether it shares the [clipboard](#clipboard). Only a first
-   session, or one after a driver or screen change, waits for the device. If the host picks a
-   format the GPU turns out not to decode any more, the session ends asking to connect again.
-   The hello also names the display to show, or none for the main one; a display the host does
-   not list refuses the session before any capture starts.
+   order of preference, the size of the monitor under the pointer, where its window opens, and the
+   highest frame rate it wants (that monitor's refresh rate, or the limit in [Settings](#settings)
+   when lower), the most bytes one frame of a stream that size may take for its decoder, the most
+   bits per second it wants (`max_bitrate`, None for the host's choice), which [audio](#audio) it
+   takes and offers, and its `SessionRequests`: whether to lock the screen when the session ends
+   and how long the session may go without input. Finding those out needs the GPU device, which
+   takes about 80 ms to make, longer than the handshake. So the client sends what it measured last
+   time on the same adapter, driver and screen size, kept in `decoding.json`, and measures again on
+   its device thread for the next session. It also says whether it shares the
+   [clipboard](#clipboard). Only a first session, or one after a driver or screen change, waits
+   for the device. If the host picks a format the GPU turns out not to decode any more, the
+   session ends asking to connect again. The hello also names the display to show, or none for
+   the main one; a display the host does not list refuses the session before any capture starts.
 2. Host starts capture and encoding through `HostPlatform::start_session`, in the first format of
    the client's list it can encode, sized to fit the client's monitor, and replies
    `HostHello::Accepted` with its operating system, the format, size, frame rate and display it

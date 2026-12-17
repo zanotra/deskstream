@@ -121,7 +121,7 @@ pub fn connect(
 ) -> Result<Ended> {
     let startup = Startup::new(Instant::now());
     window::enable_dpi_awareness();
-    let screen = monitor::primary()?;
+    let monitor = monitor::under_pointer()?;
     let settings = &view.settings;
     let verdicts = wasapi::Verdicts::load(data);
     if settings.sound.play {
@@ -133,7 +133,7 @@ pub fn connect(
         &host,
         &runtime,
         &view,
-        screen,
+        monitor.screen,
         startup,
         || {
             // Finding the devices takes milliseconds, which making the GPU device outlasts.
@@ -218,7 +218,16 @@ pub fn connect(
         sharing: Some(session.sharing.watch()),
         overlay: settings.overlay,
     };
-    let outcome = window::run(&runtime, &session, device, feed, view, sound, mic);
+    let outcome = window::run(
+        &runtime,
+        &session,
+        device,
+        feed,
+        view,
+        monitor.work_area,
+        sound,
+        mic,
+    );
     drop(microphone);
     drop(speaker);
     session.close();
