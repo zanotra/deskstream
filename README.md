@@ -105,7 +105,7 @@ A Windows host cannot make displays.
 
 ## Settings
 
-The gear at the bottom of the launcher opens Settings, in sections:
+The gear in the launcher's title bar opens Settings, in sections:
 
 - General: start at sign-in, what closing the window does, light or dark or as Windows is, and
   whether starting the launcher connects to the device used last once it answers (starting it

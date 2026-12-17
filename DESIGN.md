@@ -179,7 +179,7 @@ components:
 
 # Design System: macstream
 
-This system describes the Windows launcher as built: the window in `crates/launcher/ui/launcher.slint` with its plain controls in `controls.slint` and the settings rows in `settings.slint`, the tray icon and menu in `crates/launcher/ui/windows.slint`, the card copy and states produced by `crates/launcher/src/rows.rs`, and the settings pages' rows and copy produced by `crates/launcher/src/pages.rs`. It is a native Windows app written in Slint and drawn by Slint's software renderer, not a web page. Color tokens live in the Slint `Theme` global; values listed here that are not in `Theme` are written inline in their component and are recorded because they render.
+This system describes the Windows launcher as built: the window in `crates/launcher/ui/launcher.slint` with its plain controls in `controls.slint`, the settings rows in `settings.slint` and the title bar in `titlebar.slint`, the tray icon and menu in `crates/launcher/ui/windows.slint`, the card copy and states produced by `crates/launcher/src/rows.rs`, and the settings pages' rows and copy produced by `crates/launcher/src/pages.rs`. It is a native Windows app written in Slint and drawn by Slint's software renderer, not a web page. Color tokens live in the Slint `Theme` global; values listed here that are not in `Theme` are written inline in their component and are recorded because they render.
 
 ## Overview
 
@@ -187,7 +187,7 @@ This system describes the Windows launcher as built: the window in `crates/launc
 
 A paired device is a live instrument, not a contact. Each card leads with the device's current round trip as a reading in large mono figures beside an eight-sample sparkline, so the list answers "which one is up, and how fast" before anything is clicked. The world is graphite and chalk: a near-black ground, graphite cards drawn with one-pixel hairlines, chalk text in two strengths, and three signal colors that each mean one thing. It is the same instrument-panel language as the developer's Plant Notice client, scaled down to a 540 by 600 tray window, in dark by default and in a light inversion when Windows or the person asks for it.
 
-The launcher is small and quiet. One window, one list, one footer; settings and pairing are pages that replace the list behind a back arrow rather than dialogs or tabs. Motion is short and explains a change: a page slides in from the side it lies on, the reading rolls to each new value, the selected card opens downward, a choice's pill slides to the option chosen, hover and selection fade their colors, and the toggle knob slides. Only the loader turns continuously, and only while something is in progress. Surfaces are flat; depth is a step in gray, never a shadow.
+The launcher is small and quiet. One window with its own title bar, one list, one footer; settings and pairing are pages that replace the list behind a back arrow rather than dialogs or tabs. Motion is short and explains a change: a page slides in from the side it lies on, the reading rolls to each new value, the selected card opens downward, a choice's pill slides to the option chosen, hover and selection fade their colors, and the toggle knob slides. Only the loader turns continuously, and only while something is in progress. Surfaces are flat; depth is a step in gray, never a shadow.
 
 The system refuses the default device list: icon tiles, status dots and a Connect button on every row. Each card names its machine's shape with a bare line icon, never a tile. Only the selected card opens its second line with Forget and the primary action, and only a reading or a status chip occupies the right side, never both.
 
@@ -248,7 +248,8 @@ The light theme inverts the ramp rather than adding hues: a paper ground (`bg` #
 **Character:** Inter carries every word at a calm 14px; JetBrains Mono carries every measurement and every address, so anything a person might compare digit by digit sits on a fixed grid. Both are embedded in the binary; the app never falls back to a system face. Line heights are the fonts' own metrics; the build sets none.
 
 ### Hierarchy
-- **Headline** (Inter 600, 16px): page titles in the header ("Your devices", "Pair a device", "Settings", a section's name, a device's name) and the empty state's title.
+- **Headline** (Inter 600, 16px): the empty state's title.
+- **Bar title** (Inter 600, 13px): the page's title in the title bar ("Your devices", "Pair a device", "Settings", a section's name, a device's name), cut short with an ellipsis when the window is narrow.
 - **Title** (Inter 600, 14px): a device's name on its card (its nickname when it has one), elided when long.
 - **Body** (Inter 400, 14px): the window default. Instructions, notices, empty-state text, wrapped to the window width.
 - **Label** (Inter 500, 14px): button text, field labels, setting labels, section titles on the settings index.
@@ -265,11 +266,11 @@ The light theme inverts the ramp rather than adding hues: a paper ground (`bg` #
 
 ## Layout
 
-A single column in a resizable native window: preferred 540 by 600, wide enough that a selected card's buttons sit beside its footnote and stream line, minimum 360 by 440, with the maximize box disabled. The window title is "macstream".
+A single column in a resizable native window: preferred 540 by 600, wide enough that a selected card's buttons sit beside its footnote and stream line, minimum 360 by 440. Maximised or widened, the pages keep to a centred column at most 640px wide, so cards never stretch across the screen. The window title, for the taskbar and Alt+Tab, is "macstream".
 
-- **Header** (60px tall): 16px padding (12px below), the title at left, one optional action at right. The list page leads its title with the 22px app mark, 10px before it. Pages with a back arrow pull the left padding in to 8px so the 32px back button's icon aligns optically with the content edge.
+- **Title bar** (40px, on `bg`, in place of Windows' own): the page's way back and title at left, the page's actions as 32px icon buttons at right, then minimise, maximise and close, each 46px wide and the bar's full height. The list page leads its title with the 20px app mark at 12px from the edge; other pages lead with the back chevron at 4px. Pages start 6px below the bar.
 - **Host list**: a scrolling column with 12px side and bottom gutters and 8px between cards. When the list is taller than the window, a 3px thumb in `border-strong` appears 6px from the right edge; there is no track and no native scrollbar.
-- **Footer** (56px): a full-width hairline rule, then the device count at 16px from the left and the settings gear at the right.
+- **Footer** (56px, list page only, while any device is paired): a full-width hairline rule, then the device count at 16px from the left.
 - **Pages** (Pair a device, a settings section, a device's settings): 16px padding with no extra at the top, content aligned to the top, a purpose line in Chalk Dust first. Pair stacks with 16px gaps. Settings pages separate rows with 16px gaps and a hairline rule; a control sits in a 200px column at the right (a select fills it; a number field is a 76px box and its 32px unit), and a choice spans the row below its label. A page longer than the window scrolls with the same thumb as the list.
 - **Settings index**: one line per section (title over its current values in a few words, a forward chevron at right) with 8px side padding, then at the bottom a 56px band with the version at left and Open settings file at right.
 - **Empty state**: centered vertically with 32px padding and 12px gaps: a 152 by 76 hairline tile on Graphite Card holding a laptop and a monitor (32px, 1.5px stroke, Chalk Dust) joined by five dashes in Selected Hairline, then the title and text, and the primary Pair a device button 8px further below.
@@ -292,7 +293,7 @@ Soft rectangles at three radii: chips at 4px (nearly square, like a stamped labe
 
 Icons are Lucide's (ISC, path data taken from the lucide-icons repository, rects, circles and lines converted to path commands), drawn by one `Icon` component keyed by the `Glyph` enum as stroked Slint paths, never font glyphs: a 24-unit viewbox, a stroke of 2 units with round caps and joins, at 16px (1.33px stroke) on buttons and icon buttons and 12px (1px) in chips. The machine icon on a card is 20px at a 1.5px stroke, and the empty state's pair 32px at 1.5px. Shapes Lucide lacks are drawn in its style: the all-in-one (its monitor with an iMac's chin), the compact Mac (a low box with a slot and a light) and the app mark. The sparkline is a 1.5px stroke with round caps and joins in a 56 by 20 box.
 
-The app icon (`crates/launcher/ui/icon.svg`, rasterized to `icon.png` for the tray and window) repeats the system: a graphite tile with 14-unit corners on a 64-unit grid and a `border-strong` edge, a chalk display outline and stand, and one green play triangle. The header's app mark draws the same shapes as Slint paths at 22px.
+The app icon (`crates/launcher/ui/icon.svg`, rasterized to `icon.png` for the tray and window) repeats the system: a graphite tile with 14-unit corners on a 64-unit grid and a `border-strong` edge, a chalk display outline and stand, and one green play triangle. The title bar's app mark draws the same shapes as Slint paths at 20px.
 
 ## Motion
 
@@ -318,7 +319,7 @@ Restrained and solid; a label, led by a 16px icon in the label's color when the 
 - **Shape:** gently rounded (10px), 32px tall, sized to their label with 14px side padding (10px on the left when an icon leads, with 6px between icon and text).
 - **Icons:** Connect a play arrow, Take over a swap arrow, Pair again and Pair a link (a turning loader while pairing runs), Pair a device a plus. Cancel, the confirming Forget and Open settings file have none.
 - **Primary:** Chalk Key fill, Graphite Ink label, no border. Used for Connect, Take over, Pair again, Pair and the empty state's Pair a device.
-- **Secondary:** transparent with a 1px `border-strong` outline and Chalk White label. Used for Cancel, Open settings file and the header's Pair a device.
+- **Secondary:** transparent with a 1px `border-strong` outline and Chalk White label. Used for Cancel and Open settings file.
 - **Destructive:** the secondary shape with a coral outline (`error-border`) and coral label. Used only for confirming Forget.
 - **Hover:** primary brightens to Chalk White; secondary and destructive fill with Muted Graphite, fading over 100ms. The cursor becomes a pointer.
 - **Disabled:** Muted Graphite fill, Chalk Dust label, default cursor, not focusable. A disabled Connect stays visible so the card still says what it would do.
@@ -326,7 +327,7 @@ Restrained and solid; a label, led by a 16px icon in the label's color when the 
 
 ### Icon Buttons
 - **Style:** 32px square, transparent, a 16px icon in Chalk Dust (Refusal Coral for Dismiss, on its coral notice); Muted Graphite fill on hover.
-- **Uses:** Back (chevron), Dismiss (cross, inside a notice), Settings (gear), a selected card's Settings for this device (sliders) and Forget (trash), and a device's reset arrow beside a setting it overrides (undo, "Use the setting for every device"). Each carries an accessible label naming its action; the card's two carry a tooltip too ("Settings for this device", "Forget"), since an icon alone does not say it.
+- **Uses:** Back (chevron), the list's Pair a device (plus) and Settings (gear) in the title bar, Dismiss (cross, inside a notice), a selected card's Settings for this device (sliders) and Forget (trash), and a device's reset arrow beside a setting it overrides (undo, "Use the setting for every device"). Each carries an accessible label naming its action; the card's two carry a tooltip too ("Settings for this device", "Forget"), since an icon alone does not say it.
 - **Focus:** a 2px Focus Gray ring 2px outside at 12px radius, Tab only.
 
 ### Status Chips
@@ -358,7 +359,7 @@ The instrument. One per paired device.
 - **Style:** coral on its matched surface: `error-surface` fill, 1px `error-border`, 10px radius, 10px padding (12px on the left), Body text in Refusal Coral, wrapping.
 - **Uses:** a session that ended with a reason, shown above the list with a Dismiss icon button; a pairing failure, shown under the PIN field without one.
 
-Settings pages also show a refused value, an unreadable settings file or a file that would not open in a dismissable notice under the header.
+Settings pages also show a refused value, an unreadable settings file or a file that would not open in a dismissable notice at the top of the page.
 
 ### Settings Rows
 A Label over an optional Caption explanation at left, and one control. Each row comes from `pages.rs`, so a page lists only settings that work.
@@ -370,8 +371,8 @@ A Label over an optional Caption explanation at left, and one control. Each row 
 - **Section line:** on the index, the section's title (Label) over its values (Caption) with a forward chevron, filling with Muted Graphite on hover.
 
 ### Navigation
-- **Header:** the page title, led by the app mark on the list page and by a back chevron on every other page. The list page's header carries the secondary Pair a device button once at least one device exists; with none, the empty state's primary button is the only way in.
-- **Footer:** the count ("4 devices, 2 online", "1 device, online") and the settings gear.
+- **Title bar:** the page title, led by the app mark on the list page and by a back chevron on every other page. The list page's bar carries Pair a device (plus, once at least one device exists; with none, the empty state's primary button is the only way in) and Settings (gear). It behaves as Windows' own: the stretch between the title and the actions moves the window, a double-click there maximises, a right-click or Alt+Space opens the system menu, the edges resize, and hovering maximise offers Snap Layouts, since Windows' hit-test reports it as its own maximise button. Minimise, maximise and close are drawn in thin 1px strokes in a 10px square; under the pointer minimise and maximise take `muted`, pressed `border-strong`, and close turns Windows' red #c42b1c with a white cross. While the window is inactive the title and caption glyphs fade to `placeholder`. Every button has a screen reader name (Back, Pair a device, Settings, Minimise, Maximise or Restore, Close) and takes keyboard focus with the focus ring.
+- **Footer:** the count ("4 devices, 2 online", "1 device, online").
 
 ### Tray Icon and Menu
 A native Windows system tray icon with the app icon and the tooltip "macstream". A left click opens the window. The menu is the operating system's own: Open macstream, a separator, one entry per device by its name or nickname ("Connect to Mac Studio" when it answers or is still being checked, "Mac Studio (connected)" when streaming here, "Mac Studio (offline)" greyed out otherwise), a separator, Quit. The menu is not themed; it follows Windows.

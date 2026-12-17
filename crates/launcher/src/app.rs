@@ -23,6 +23,7 @@ use macstream_net::{NetError, Pin};
 use slint::winit_030::{WinitWindowAccessor, winit};
 use slint::{ComponentHandle, ModelRc, VecModel};
 
+use crate::frame;
 use crate::session;
 use crate::system::{self, Instance};
 
@@ -77,7 +78,11 @@ pub fn run(mut options: Options) -> Result<()> {
         .backend_name("winit".into())
         // In its theme from the first frame, so the title bar never flashes the other colour.
         .with_winit_window_attributes_hook(move |attributes| {
-            attributes.with_theme(title_bar(theme))
+            use winit::platform::windows::WindowAttributesExtWindows;
+            // Without Windows' frame the shadow and rounded corners would go too.
+            attributes
+                .with_theme(title_bar(theme))
+                .with_undecorated_shadow(true)
         })
         .select()
         .context("could not start the window system")?;
@@ -160,6 +165,32 @@ fn wire(window: &Launcher, tray: &Tray) {
     window.on_nickname_entered(|nickname| with_app(move |app| app.rename(&nickname)));
     window.on_open_settings(|| with_app(App::open_settings));
     window.on_open_settings_file(|| with_app(App::open_settings_file));
+    let ui = window.as_weak();
+    window.on_minimize(move || {
+        if let Some(ui) = ui.upgrade() {
+            ui.window().set_minimized(true);
+        }
+    });
+    let ui = window.as_weak();
+    window.on_toggle_maximize(move || {
+        if let Some(ui) = ui.upgrade() {
+            ui.window().set_maximized(!ui.window().is_maximized());
+        }
+    });
+    // As Windows' own close button would: the window's close request decides tray or quit.
+    let ui = window.as_weak();
+    window.on_close_window(move || {
+        if let Some(ui) = ui.upgrade() {
+            ui.window()
+                .dispatch_event(slint::platform::WindowEvent::CloseRequested);
+        }
+    });
+    let ui = window.as_weak();
+    window.on_bar_changed(move || {
+        if let Some(ui) = ui.upgrade() {
+            frame::remember_bar(&ui);
+        }
+    });
     window.window().on_close_requested(|| {
         with_app(|app| {
             if app.settings.general.close == Close::Quit && app.session.is_none() {
@@ -286,17 +317,17 @@ impl App {
         window.set_section_rows(ModelRc::from(Rc::clone(&section_rows)));
         window.set_device_rows(ModelRc::from(Rc::clone(&device_rows)));
         window.set_version(env!("CARGO_PKG_VERSION").into());
-        // A tray utility: maximizing would only stretch the cards across the screen. Slint turns
-        // the button back on for each resizable window it creates, after any creation hook, so
-        // it comes off once the window exists and starts receiving events.
-        window.window().on_winit_window_event(|window, event| {
-            let maximize = winit::window::WindowButtons::MAXIMIZE;
-            window.with_winit_window(|window| {
-                let buttons = window.enabled_buttons();
-                if buttons.contains(maximize) {
-                    window.set_enabled_buttons(buttons - maximize);
+        // The title bar is the launcher's own: once the window exists, Windows asks it where
+        // the bar and edges are, and it follows focus and maximising.
+        let bar = window.as_weak();
+        let installed = std::cell::Cell::new(false);
+        window.window().on_winit_window_event(move |window, event| {
+            if let Some(ui) = bar.upgrade() {
+                if !installed.replace(true) {
+                    window.with_winit_window(|window| frame::install(window, &ui));
                 }
-            });
+                frame::window_event(&ui, event);
+            }
             if matches!(event, winit::event::WindowEvent::ThemeChanged(_)) {
                 post(App::apply_theme);
             }

@@ -2,6 +2,7 @@
 //! with, whether each answers, and its round trip, and the settings sessions follow. Each session
 //! runs as its own `macstream.exe`.
 
+pub mod chrome;
 pub mod pages;
 pub mod rows;
 pub mod state;

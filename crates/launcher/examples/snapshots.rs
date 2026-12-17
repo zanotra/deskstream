@@ -14,7 +14,7 @@ use macstream_client::settings::Settings;
 use macstream_launcher::pages::{self, Change, Section, System, Target};
 use macstream_launcher::rows::{HostEntry, Observation};
 use macstream_launcher::state::{Format, Notes};
-use macstream_launcher::ui::{HostRow, Launcher, Page, SettingRow, Theme};
+use macstream_launcher::ui::{Chrome, HostRow, Launcher, Page, SettingRow, Theme};
 use macstream_launcher::update;
 use macstream_net::NetError;
 use macstream_net::identity::Fingerprint;
@@ -244,6 +244,43 @@ fn main() -> Result<()> {
     camera.settled("pairing")?;
 
     settings_pages(&camera, &list, now)?;
+    title_bar(&camera, rows(&list))?;
+    Ok(())
+}
+
+/// The title bar as Windows would show it: inactive, maximised, with Windows reporting the pointer
+/// over maximise, and with the pointer over close, in both themes.
+fn title_bar(camera: &Camera, hosts: Rc<VecModel<HostRow>>) -> Result<()> {
+    let ui = &camera.ui;
+    let chrome = ui.global::<Chrome>();
+    ui.set_page(Page::Hosts);
+    ui.set_hosts(ModelRc::from(hosts));
+    ui.set_online(4);
+    ui.set_selected(-1);
+    for (theme, light) in [("dark", false), ("light", true)] {
+        ui.global::<Theme>().set_light(light);
+        camera.settled(&format!("{theme}-bar"))?;
+        chrome.set_active(false);
+        camera.settled(&format!("{theme}-bar-inactive"))?;
+        chrome.set_active(true);
+        chrome.set_maximize_hover(true);
+        camera.settled(&format!("{theme}-bar-maximize-hover"))?;
+        chrome.set_maximize_hover(false);
+        chrome.set_maximized(true);
+        camera.settled(&format!("{theme}-bar-maximized"))?;
+        chrome.set_maximized(false);
+        let close = slint::LogicalPosition::new(540.0 - 23.0, 20.0);
+        ui.window()
+            .dispatch_event(WindowEvent::PointerMoved { position: close });
+        camera.settled(&format!("{theme}-bar-close-hover"))?;
+        ui.window().dispatch_event(WindowEvent::PointerExited);
+        camera.advance(SETTLE);
+    }
+    ui.global::<Theme>().set_light(false);
+    // Maximised or widened, the pages keep to a centred column.
+    ui.window().set_size(slint::LogicalSize::new(1000.0, 600.0));
+    camera.settled("dark-wide")?;
+    ui.window().set_size(slint::LogicalSize::new(540.0, 600.0));
     Ok(())
 }
 
