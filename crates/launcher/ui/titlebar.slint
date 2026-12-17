@@ -6,24 +6,17 @@ import { Wordmark } from "wordmark.slint";
 // What only Windows knows about the window. The app keeps it current.
 export global Chrome {
     in property <bool> active: true;
-    in property <bool> maximized;
-    // Windows tracks the pointer over the maximise button itself, so Snap Layouts open from it,
-    // and reports it here instead of to the button.
-    in property <bool> maximize-hover;
-    in property <bool> maximize-pressed;
 }
 
-enum Caption { minimize, maximize, restore, close }
+enum Caption { minimize, close }
 
 // Windows' red for a close button under the pointer, and a little lighter pressed.
 component CaptionButton inherits Rectangle {
     in property <string> label;
     in property <Caption> glyph;
-    in property <bool> reported-hover;
-    in property <bool> reported-pressed;
     callback clicked();
-    property <bool> hovered: touch.has-hover || root.reported-hover;
-    property <bool> pressed: touch.pressed || root.reported-pressed;
+    property <bool> hovered: touch.has-hover;
+    property <bool> pressed: touch.pressed;
     property <bool> keyboard-focus;
     property <bool> red: root.glyph == Caption.close && (root.hovered || root.pressed);
 
@@ -65,8 +58,6 @@ component CaptionButton inherits Rectangle {
         stroke: root.red ? #ffffff : Chrome.active ? Theme.fg : Theme.placeholder;
         stroke-width: 1px;
         commands: root.glyph == Caption.minimize ? "M0 5.5H10"
-            : root.glyph == Caption.maximize ? "M1.5 0.5h7a1 1 0 0 1 1 1v7a1 1 0 0 1-1 1h-7a1 1 0 0 1-1-1v-7a1 1 0 0 1 1-1z"
-            : root.glyph == Caption.restore ? "M1.5 2.5h5a1 1 0 0 1 1 1v5a1 1 0 0 1-1 1h-5a1 1 0 0 1-1-1v-5a1 1 0 0 1 1-1zM2.5 2.5v-1a1 1 0 0 1 1-1h5a1 1 0 0 1 1 1v5a1 1 0 0 1-1 1h-1"
             : "M0.5 0.5l9 9M9.5 0.5l-9 9";
     }
 
@@ -77,21 +68,18 @@ component CaptionButton inherits Rectangle {
 }
 
 // The window's own title bar, in place of Windows': the page's way back and title (the app's
-// wordmark on the list page), the page's actions as children, then minimise, maximise and close.
+// wordmark on the list page), the page's actions as children, then minimise and close.
 // Between the title and the actions it moves the window like Windows' own.
 export component TitleBar inherits Rectangle {
     in property <string> title;
     in property <bool> back;
     callback go-back();
     callback minimize();
-    callback toggle-maximize();
     callback close();
     // For Windows' hit-testing, which runs where Slint cannot answer: the bar moves the window
-    // from `drag-from` to `drag-to`, and the maximise button sits at `maximize-x`.
+    // from `drag-from` to `drag-to`.
     out property <length> drag-from: root.back ? title.x : 0px;
     out property <length> drag-to: actions.x;
-    out property <length> maximize-x: maximize.x + buttons.x;
-    out property <length> maximize-width: maximize.width;
 
     height: 40px;
     background: Theme.bg;
@@ -144,18 +132,11 @@ export component TitleBar inherits Rectangle {
             alignment: end;
             @children
         }
-        buttons := HorizontalLayout {
+        HorizontalLayout {
             CaptionButton {
                 label: "Minimise";
                 glyph: Caption.minimize;
                 clicked => { root.minimize(); }
-            }
-            maximize := CaptionButton {
-                label: Chrome.maximized ? "Restore" : "Maximise";
-                glyph: Chrome.maximized ? Caption.restore : Caption.maximize;
-                reported-hover: Chrome.maximize-hover;
-                reported-pressed: Chrome.maximize-pressed;
-                clicked => { root.toggle-maximize(); }
             }
             CaptionButton {
                 label: "Close";

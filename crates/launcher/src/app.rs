@@ -171,12 +171,6 @@ fn wire(window: &Launcher, tray: &Tray) {
             ui.window().set_minimized(true);
         }
     });
-    let ui = window.as_weak();
-    window.on_toggle_maximize(move || {
-        if let Some(ui) = ui.upgrade() {
-            ui.window().set_maximized(!ui.window().is_maximized());
-        }
-    });
     // As Windows' own close button would: the window's close request decides tray or quit.
     let ui = window.as_weak();
     window.on_close_window(move || {
@@ -323,7 +317,7 @@ impl App {
         window.set_device_rows(ModelRc::from(Rc::clone(&device_rows)));
         window.set_version(env!("CARGO_PKG_VERSION").into());
         // The title bar is the launcher's own: once the window exists, Windows asks it where
-        // the bar and edges are, and it follows focus and maximising.
+        // the bar and edges are, and it follows focus.
         let bar = window.as_weak();
         let installed = std::cell::Cell::new(false);
         window.window().on_winit_window_event(move |window, event| {

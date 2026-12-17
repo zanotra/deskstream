@@ -454,18 +454,14 @@ export component Launcher inherits Window {
     callback open-settings();
     callback open-settings-file();
     callback minimize();
-    callback toggle-maximize();
     callback close-window();
     // The title bar's regions, for Windows' hit-testing.
     out property <length> drag-from: bar.drag-from;
     out property <length> drag-to: bar.drag-to;
-    out property <length> maximize-x: bar.maximize-x;
-    out property <length> maximize-width: bar.maximize-width;
     out property <length> bar-height: bar.height;
     callback bar-changed();
     changed drag-from => { root.bar-changed(); }
     changed drag-to => { root.bar-changed(); }
-    changed maximize-x => { root.bar-changed(); }
 
     title: "macstream";
     no-frame: true;
@@ -534,7 +530,6 @@ export component Launcher inherits Window {
             back: root.page != Page.hosts;
             go-back => { root.go-back(); }
             minimize => { root.minimize(); }
-            toggle-maximize => { root.toggle-maximize(); }
             close => { root.close-window(); }
             if root.page == Page.hosts && root.hosts.length > 0: IconButton {
                 label: "Pair a device";
@@ -552,7 +547,7 @@ export component Launcher inherits Window {
                 }
             }
         }
-        // Maximised, the pages keep to a column, so cards do not stretch across the screen.
+        // Widened, the pages keep to a column, so cards do not stretch across the screen.
         Rectangle {
             vertical-stretch: 1;
             VerticalLayout {

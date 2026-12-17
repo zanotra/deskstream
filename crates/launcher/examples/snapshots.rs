@@ -251,8 +251,8 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-/// The title bar as Windows would show it: inactive, maximised, with Windows reporting the pointer
-/// over maximise, and with the pointer over close, in both themes.
+/// The title bar as Windows would show it: inactive, and with the pointer over close, in both
+/// themes.
 fn title_bar(camera: &Camera, hosts: Rc<VecModel<HostRow>>) -> Result<()> {
     let ui = &camera.ui;
     let chrome = ui.global::<Chrome>();
@@ -266,12 +266,6 @@ fn title_bar(camera: &Camera, hosts: Rc<VecModel<HostRow>>) -> Result<()> {
         chrome.set_active(false);
         camera.settled(&format!("{theme}-bar-inactive"))?;
         chrome.set_active(true);
-        chrome.set_maximize_hover(true);
-        camera.settled(&format!("{theme}-bar-maximize-hover"))?;
-        chrome.set_maximize_hover(false);
-        chrome.set_maximized(true);
-        camera.settled(&format!("{theme}-bar-maximized"))?;
-        chrome.set_maximized(false);
         let close = slint::LogicalPosition::new(540.0 - 23.0, 20.0);
         ui.window()
             .dispatch_event(WindowEvent::PointerMoved { position: close });
@@ -280,7 +274,7 @@ fn title_bar(camera: &Camera, hosts: Rc<VecModel<HostRow>>) -> Result<()> {
         camera.advance(SETTLE);
     }
     ui.global::<Theme>().set_light(false);
-    // Maximised or widened, the pages keep to a centred column.
+    // Widened, the pages keep to a centred column.
     ui.window().set_size(slint::LogicalSize::new(1000.0, 600.0));
     camera.settled("dark-wide")?;
     ui.window().set_size(slint::LogicalSize::new(540.0, 600.0));
