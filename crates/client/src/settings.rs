@@ -32,6 +32,7 @@ pub struct Settings {
     pub general: General,
     pub video: Video,
     pub sound: Sound,
+    pub input: Input,
     pub session: Session,
     pub overlay: Overlay,
     pub sharing: Sharing,
@@ -210,6 +211,25 @@ impl SoundDelay {
     }
 }
 
+/// How this machine's keyboard reaches the device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Input {
+    /// Swap Command and Control between a Mac and a PC, so the key under the thumb copies and
+    /// pastes on both.
+    pub swap_command_control: bool,
+}
+
+impl Default for Input {
+    /// The file is this machine's, so the default is what its client always did: a Mac's keeps
+    /// Command for copy and paste on a PC, a PC's sends each key as it sits.
+    fn default() -> Self {
+        Self {
+            swap_command_control: cfg!(target_os = "macos"),
+        }
+    }
+}
+
 /// What the device does around a session, at this machine's request.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -299,6 +319,7 @@ pub struct DeviceSettings {
     pub format: Option<Format>,
     pub bitrate: Option<Bitrate>,
     pub sound: Option<bool>,
+    pub swap_command_control: Option<bool>,
 }
 
 impl DeviceSettings {
@@ -315,6 +336,7 @@ pub struct SessionSettings {
     pub frame_rate: FrameRate,
     pub vsync: bool,
     pub sound: Sound,
+    pub swap_command_control: bool,
     pub overlay: Overlay,
     pub window: Window,
     pub sharing: share::Sharing,
@@ -353,6 +375,9 @@ impl Settings {
             frame_rate: self.video.frame_rate,
             vsync: self.video.vsync,
             sound,
+            swap_command_control: device
+                .swap_command_control
+                .unwrap_or(self.input.swap_command_control),
             overlay: self.overlay,
             window: self.window,
             sharing: share::Sharing {
@@ -590,12 +615,17 @@ mod tests {
                 format: Some(Format::Only(VideoFormat::H264)),
                 bitrate: Some(Bitrate::Limit(40)),
                 sound: Some(false),
+                swap_command_control: Some(!settings.input.swap_command_control),
             },
         );
         let studio = settings.for_device(STUDIO);
         assert_eq!(studio.format, Format::Only(VideoFormat::H264));
         assert_eq!(studio.max_bitrate(), Some(40_000_000));
         assert!(!studio.sound.play);
+        assert_ne!(
+            studio.swap_command_control,
+            settings.input.swap_command_control
+        );
         assert_eq!(studio.requests.idle_timeout_secs, Some(1_800));
         assert_eq!(settings.display_name(STUDIO, "Mac Studio"), "Studio");
 
@@ -603,6 +633,10 @@ mod tests {
         assert_eq!(other.format, Format::Auto);
         assert_eq!(other.max_bitrate(), Some(80_000_000));
         assert!(other.sound.play);
+        assert_eq!(
+            other.swap_command_control,
+            settings.input.swap_command_control
+        );
         assert_eq!(settings.display_name(Fingerprint([4; 32]), "iMac"), "iMac");
     }
 

@@ -10,7 +10,9 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use macstream_net::client::{ClientSession, InputSender, SharingControl};
-use macstream_proto::control::{CursorImage, Display, DisplayId, StreamInfo, Target, VirtualMode};
+use macstream_proto::control::{
+    CursorImage, Display, DisplayId, Os, StreamInfo, Target, VirtualMode,
+};
 use macstream_proto::input::{InputEvent, MouseButton};
 use macstream_proto::share::Sharing;
 use tokio::sync::watch;
@@ -119,6 +121,9 @@ pub fn enable_dpi_awareness() {
 struct State {
     hwnd: HWND,
     input: InputSender,
+    /// Whether Ctrl and the Windows key trade places on their way to the host, fixed for the
+    /// session so each key's release goes out as its press did.
+    swap: bool,
     shared: Arc<Shared>,
     held: Held,
     last_pointer: Option<(u16, u16)>,
@@ -208,6 +213,11 @@ pub fn run(
         *state.borrow_mut() = Some(State {
             hwnd,
             input: session.input.clone(),
+            swap: crate::keymap::swaps(
+                view.settings.swap_command_control,
+                Os::Windows,
+                session.host_os,
+            ),
             shared: Arc::clone(&shared),
             held: Held::default(),
             last_pointer: None,
@@ -772,6 +782,7 @@ impl State {
         let Some(usage) = crate::keymap::from_windows(event.scanCode, extended, fallback) else {
             return KeyAction::Pass;
         };
+        // Shortcuts go by the keys pressed, before any swap.
         match self.held.key(usage, down) {
             KeyUse::Host => {}
             KeyUse::Shortcut(shortcut) => return KeyAction::Shortcut(shortcut),
@@ -785,6 +796,7 @@ impl State {
             }
             return KeyAction::Consume;
         }
+        let usage = crate::keymap::for_host(usage, self.swap);
         self.input.send(InputEvent::Key { usage, down });
         KeyAction::Consume
     }

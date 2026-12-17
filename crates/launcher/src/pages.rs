@@ -19,16 +19,18 @@ pub enum Section {
     General,
     Video,
     Sound,
+    Input,
     Session,
     Overlay,
     Sharing,
 }
 
 impl Section {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::General,
         Self::Video,
         Self::Sound,
+        Self::Input,
         Self::Session,
         Self::Overlay,
         Self::Sharing,
@@ -39,6 +41,7 @@ impl Section {
             Self::General => "General",
             Self::Video => "Video",
             Self::Sound => "Sound",
+            Self::Input => "Keyboard",
             Self::Session => "Session",
             Self::Overlay => "Stats overlay",
             Self::Sharing => "Clipboard and files",
@@ -52,6 +55,9 @@ impl Section {
             Self::Sound => {
                 "The device's sound on this PC, and this PC's microphone on the device. Changes \
                  apply from the next session."
+            }
+            Self::Input => {
+                "How this PC's keys reach the device. Changes apply from the next session."
             }
             Self::Session => "What the device does around a session.",
             Self::Overlay => {
@@ -136,7 +142,7 @@ const CORNERS: Options<Corner> = &[
     (Corner::BottomRight, "Bottom right"),
 ];
 const DETAILS: Options<Detail> = &[(Detail::Compact, "Compact"), (Detail::Full, "Full")];
-const DEVICE_SOUND: Options<Option<bool>> =
+const DEVICE_ON_OFF: Options<Option<bool>> =
     &[(None, EVERY), (Some(true), "On"), (Some(false), "Off")];
 
 /// The index page: each section and its values in a few words.
@@ -201,6 +207,14 @@ fn summary(section: Section, settings: &Settings, system: &System) -> String {
             match settings.sound.delay {
                 SoundDelay::Lowest => "Lowest delay",
                 SoundDelay::Steadier => "Steadier",
+            }
+            .into(),
+        ],
+        Section::Input => vec![
+            if settings.input.swap_command_control {
+                "Command and Control swapped"
+            } else {
+                "Keys as they sit"
             }
             .into(),
         ],
@@ -366,6 +380,12 @@ pub fn rows(section: Section, settings: &Settings, system: &System) -> Vec<Setti
                 ),
             ]
         }
+        Section::Input => vec![toggle(
+            "swap",
+            "Swap Command and Control",
+            "On a Mac, Ctrl then acts as Command and the Windows key as Control.",
+            settings.input.swap_command_control,
+        )],
         Section::Session => vec![
             toggle(
                 "lock",
@@ -458,11 +478,26 @@ pub fn device_rows(settings: &Settings, fingerprint: Fingerprint) -> Vec<Setting
         "device-sound",
         "Device's sound",
         &every(if settings.sound.play { "on" } else { "off" }.into()),
-        DEVICE_SOUND,
+        DEVICE_ON_OFF,
         own.sound,
     );
     sound.overridden = own.sound.is_some();
-    vec![format, bitrate, sound]
+    let mut swap = choose(
+        "device-swap",
+        "Swap Command and Control",
+        &every(
+            if settings.input.swap_command_control {
+                "on"
+            } else {
+                "off"
+            }
+            .into(),
+        ),
+        DEVICE_ON_OFF,
+        own.swap_command_control,
+    );
+    swap.overridden = own.swap_command_control.is_some();
+    vec![format, bitrate, sound, swap]
 }
 
 /// Whether the row `id` is one of a device's own, from [`device_rows`].
@@ -482,6 +517,16 @@ pub fn overrides(settings: &Settings, fingerprint: Fingerprint) -> String {
     }
     if let Some(sound) = own.sound {
         parts.push(if sound { "sound on" } else { "sound off" }.into());
+    }
+    if let Some(swap) = own.swap_command_control {
+        parts.push(
+            if swap {
+                "Command and Control swapped"
+            } else {
+                "keys as they sit"
+            }
+            .into(),
+        );
     }
     if parts.is_empty() {
         return String::new();
@@ -563,6 +608,7 @@ fn apply_every(
             )?;
         }
         ("delay", Change::Chosen(index)) => settings.sound.delay = chosen(index, DELAYS)?,
+        ("swap", Change::Toggled(on)) => settings.input.swap_command_control = on,
         ("lock", Change::Toggled(on)) => settings.session.lock_when_ended = on,
         ("menu", Change::Toggled(on)) => settings.window.menu_button = on,
         ("idle", Change::Chosen(index)) => {
@@ -596,7 +642,11 @@ fn apply_device(own: &mut DeviceSettings, id: &str, change: Change) -> Result<()
             };
         }
         ("device-sound", Change::Reset) => own.sound = None,
-        ("device-sound", Change::Chosen(index)) => own.sound = chosen(index, DEVICE_SOUND)?,
+        ("device-sound", Change::Chosen(index)) => own.sound = chosen(index, DEVICE_ON_OFF)?,
+        ("device-swap", Change::Reset) => own.swap_command_control = None,
+        ("device-swap", Change::Chosen(index)) => {
+            own.swap_command_control = chosen(index, DEVICE_ON_OFF)?;
+        }
         (id, change) => return Err(format!("the setting {id} does not take {change:?}")),
     }
     Ok(())
@@ -1086,10 +1136,19 @@ mod tests {
             Change::Chosen(2),
         )
         .unwrap();
+        apply(
+            &mut settings,
+            &system,
+            device,
+            "device-swap",
+            Change::Chosen(1),
+        )
+        .unwrap();
         assert_eq!(
             overrides(&settings, STUDIO),
-            "Own settings: H.264 4:2:0, 40 Mb/s, sound off"
+            "Own settings: H.264 4:2:0, 40 Mb/s, sound off, Command and Control swapped"
         );
+        assert!(settings.for_device(STUDIO).swap_command_control);
         let rows = device_rows(&settings, STUDIO);
         assert!(rows.iter().all(|row| row.overridden));
         assert_eq!(
@@ -1097,9 +1156,24 @@ mod tests {
             "Every device: Auto format"
         );
         assert_eq!(row(&rows, "device-sound").explanation, "Every device: on");
+        // Every device's default is the client's own: on for a Mac, off for a PC.
+        let every_swap = if settings.input.swap_command_control {
+            "on"
+        } else {
+            "off"
+        };
+        assert_eq!(
+            row(&rows, "device-swap").explanation,
+            format!("Every device: {every_swap}")
+        );
         assert_eq!(rename(&mut settings, STUDIO, " Studio "), Outcome::Changed);
         assert_eq!(settings.display_name(STUDIO, "Mac Studio"), "Studio");
-        for id in ["device-format", "device-bitrate", "device-sound"] {
+        for id in [
+            "device-format",
+            "device-bitrate",
+            "device-sound",
+            "device-swap",
+        ] {
             apply(&mut settings, &system, device, id, Change::Reset).unwrap();
         }
         assert_eq!(overrides(&settings, STUDIO), "");
@@ -1150,6 +1224,7 @@ mod tests {
         let mut settings = Settings::default();
         settings.session.idle_timeout_minutes = Some(60);
         settings.video.bitrate = Bitrate::Limit(80);
+        settings.input.swap_command_control = false;
         let links = links(&settings, &system);
         let summaries: Vec<(String, String)> = links
             .iter()
@@ -1164,6 +1239,7 @@ mod tests {
                 ),
                 ("Video", "Auto format · 80 Mb/s · Display's rate"),
                 ("Sound", "Device's sound on · Microphone off · Lowest delay"),
+                ("Keyboard", "Keys as they sit"),
                 (
                     "Session",
                     "Stays unlocked · Ends after 1 hour idle · Menu button"

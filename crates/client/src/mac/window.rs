@@ -45,7 +45,7 @@ use super::tap::Tap;
 use crate::data::Data;
 use crate::geometry::{Rect, letterbox, nearest, normalize};
 use crate::held::{Held, KeyUse, Shortcut};
-use crate::keymap::{FlagChange, from_mac_flags, mac_key_for};
+use crate::keymap::{self, FlagChange, from_mac_flags};
 use crate::menu::{self, Item, Menu, Outcome};
 use crate::render::{self, Feed, Shared};
 use crate::session::{Screen, Videos};
@@ -101,7 +101,9 @@ fn points(rect: NSRect) -> Rect {
 
 struct State {
     input: InputSender,
-    host_os: Os,
+    /// Whether Command and Control trade places on their way to the host, fixed for the session
+    /// so each key's release goes out as its press did.
+    swap: bool,
     shared: Arc<Shared>,
     held: Held,
     last_pointer: Option<(u16, u16)>,
@@ -516,7 +518,7 @@ impl SessionView {
     }
 
     /// Sends a key to the host, or acts on the client's own shortcut. Shortcuts are recognized
-    /// on the keys pressed, before Command and Control swap for a Windows host.
+    /// on the keys pressed, before any swap of Command and Control.
     fn usage(&self, usage: u16, down: bool) {
         let used = self
             .with_state(|state| match state.held.key(usage, down) {
@@ -528,7 +530,7 @@ impl SessionView {
                         return key.map(KeyFor::Menu);
                     }
                     state.input.send(InputEvent::Key {
-                        usage: mac_key_for(state.host_os, usage),
+                        usage: keymap::for_host(usage, state.swap),
                         down,
                     });
                     None
@@ -783,7 +785,11 @@ pub fn run(
     window.setDelegate(Some(ProtocolObject::from_ref(&*view_object)));
     *view_object.ivars().state.borrow_mut() = Some(State {
         input: session.input.clone(),
-        host_os: session.host_os,
+        swap: keymap::swaps(
+            view.settings.swap_command_control,
+            Os::MacOs,
+            session.host_os,
+        ),
         shared: Arc::clone(&shared),
         held: Held::default(),
         last_pointer: None,

@@ -70,15 +70,24 @@ pub fn from_mac_flags(keycode: u16, flags: u64) -> Option<FlagChange> {
     Some(FlagChange::Key { usage, down })
 }
 
-/// The usage a key with `usage` sends from a Mac keyboard to a host running `host`. Keys travel
-/// by position, except that Command does on Windows what it does on a Mac, so Command sends Ctrl
-/// and Control sends the Windows key. Option is Alt either way.
-pub fn mac_key_for(host: Os, usage: u16) -> u16 {
-    match (host, usage) {
-        (Os::Windows, META_LEFT) => CONTROL_LEFT,
-        (Os::Windows, META_RIGHT) => CONTROL_RIGHT,
-        (Os::Windows, CONTROL_LEFT) => META_LEFT,
-        (Os::Windows, CONTROL_RIGHT) => META_RIGHT,
+/// Whether Command and Control trade places between a `client` keyboard and a `host`: when the
+/// setting asks and the two run different systems, as each puts the other's copy and paste key
+/// where it expects its own. Between two Macs or two PCs keys always travel as they are.
+pub fn swaps(setting: bool, client: Os, host: Os) -> bool {
+    setting && client != host
+}
+
+/// The usage a key sends to the host: the key itself, or with `swap` Ctrl for Command (the
+/// Windows key) and the other way round, each on its own side. Option is Alt either way.
+pub fn for_host(usage: u16, swap: bool) -> u16 {
+    if !swap {
+        return usage;
+    }
+    match usage {
+        META_LEFT => CONTROL_LEFT,
+        META_RIGHT => CONTROL_RIGHT,
+        CONTROL_LEFT => META_LEFT,
+        CONTROL_RIGHT => META_RIGHT,
         _ => usage,
     }
 }
@@ -189,7 +198,13 @@ mod tests {
     }
 
     #[test]
-    fn command_and_control_swap_only_for_a_windows_host() {
+    fn command_and_control_swap_only_when_asked_between_a_mac_and_a_pc() {
+        assert!(swaps(true, Os::Windows, Os::MacOs));
+        assert!(swaps(true, Os::MacOs, Os::Windows));
+        assert!(!swaps(true, Os::Windows, Os::Windows));
+        assert!(!swaps(true, Os::MacOs, Os::MacOs));
+        assert!(!swaps(false, Os::Windows, Os::MacOs));
+        assert!(!swaps(false, Os::MacOs, Os::Windows));
         for (from, to) in [
             (META_LEFT, CONTROL_LEFT),
             (META_RIGHT, CONTROL_RIGHT),
@@ -199,8 +214,8 @@ mod tests {
             (SHIFT_LEFT, SHIFT_LEFT),
             (0x04, 0x04),
         ] {
-            assert_eq!(mac_key_for(Os::Windows, from), to);
-            assert_eq!(mac_key_for(Os::MacOs, from), from);
+            assert_eq!(for_host(from, true), to);
+            assert_eq!(for_host(from, false), from);
         }
     }
 }

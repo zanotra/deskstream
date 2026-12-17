@@ -732,6 +732,13 @@ maps Windows scan codes to usages; the host maps usages to macOS virtual key cod
 modifier keys as flag changes with the combined modifier state on every event. The Mac's keyboard
 layout decides what each key types. The Windows key is Command, Alt is Option.
 
+A client keyboard and a host of different systems can trade Command and Control
+(`keymap::for_host`), each side for its own, when the client's `input.swap_command_control`
+setting or the device's override asks. Each client's default is what it always did: off on
+Windows, on on the Mac, where the settings file is the Mac's own. The session reads the setting
+once as it starts, so a key's release goes out the same way as its press; a change applies from
+the next session.
+
 The client takes keys through a low-level keyboard hook, so Windows' own shortcuts reach the Mac,
 and only while its window is in the foreground. The launcher runs each session as its own
 `macstream.exe`: on a thread of the launcher's process, the hook was never called once the
@@ -743,10 +750,10 @@ The Windows host maps usages back to scan codes (`keys::windows_scancode`) and i
 `SendInput`, so the PC's layout decides what each key types. The Mac client maps macOS virtual
 key codes to usages (`keys::usage_from_mac_keycode`), and modifier flag changes to the side's key.
 To a Windows host it sends Command as Ctrl, so Command+C copies on the PC, Control as the Windows
-key and Option as Alt; a Mac host gets every key where it is.
+key and Option as Alt, unless the swap is off; a Mac host gets every key where it is.
 
 The client's own shortcuts are Ctrl+Alt+Shift with a key, Control+Option+Shift on a Mac keyboard,
-recognized by the keys pressed before Command and Control swap. Ctrl+Alt+Shift with C, V or X
+recognized by the keys pressed before any swap of Command and Control. Ctrl+Alt+Shift with C, V or X
 stays free for the clipboard.
 
 ## Coordinates

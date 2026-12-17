@@ -757,17 +757,19 @@ export component Launcher inherits Window {
                                 dismissed => { root.page-notice = ""; }
                             }
                         }
-                        VerticalLayout {
-                            padding: 8px;
-                            padding-top: 0px;
-                            spacing: 1px;
-                            alignment: start;
-                            for link[index] in root.sections: SectionLine {
-                                link: link;
-                                clicked => { root.open-section(index); }
+                        // A short window scrolls the sections, keeping the footer in view.
+                        Scroll {
+                            VerticalLayout {
+                                padding: 8px;
+                                padding-top: 0px;
+                                spacing: 1px;
+                                alignment: start;
+                                for link[index] in root.sections: SectionLine {
+                                    link: link;
+                                    clicked => { root.open-section(index); }
+                                }
                             }
                         }
-                        Rectangle { vertical-stretch: 1; }
                         HorizontalLayout {
                             padding: 12px;
                             padding-left: 16px;

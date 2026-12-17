@@ -95,8 +95,10 @@ between its items, Enter or Space chooses one, and Esc closes the display list, 
 Changing the video restarts the Mac's stream in the new format. Screen readers do not see the menu
 yet.
 
-The Windows key acts as Command and Alt as Option. While the window is in front it captures
-system shortcuts such as Alt+Tab, so they reach the Mac.
+The Windows key acts as Command and Alt as Option. With Swap Command and Control on, under
+Keyboard in Settings, Ctrl acts as Command instead, so Ctrl+C copies on the Mac, and the Windows
+key as Control. The shortcuts above stay on Ctrl+Alt+Shift either way. While the window is in
+front it captures system shortcuts such as Alt+Tab, so they reach the Mac.
 
 On a Mac host, the pointer changes shape and web links react to hover only over the app in
 front: macOS sends hover to the active app alone. Over a window of another app the pointer stays an
@@ -131,6 +133,8 @@ The gear in the launcher's title bar opens Settings, in sections:
   to a refresh more delay.
 - Sound: the device's sound and the speaker it plays on, this PC's microphone and which one, and
   Steadier sound, 20 ms later, for Wi-Fi.
+- Keyboard: swap Command and Control, so Ctrl acts as Command on a Mac and the Windows key as
+  Control. It is off until you turn it on.
 - Session: lock the device when a session ends (a Mac host does; a Windows host not yet), end
   a session after 15 minutes to an hour without input, and whether the session menu's button
   shows (Ctrl+Alt+Shift+Space opens the menu either way).
@@ -138,8 +142,8 @@ The gear in the launcher's title bar opens Settings, in sections:
   over the picture when the network or this PC is in trouble, even with the overlay hidden.
 - Clipboard and files: whether sessions share the [clipboard](#clipboard).
 
-The sliders button on a device's card gives it a nickname and a format, bitrate limit or sound of
-its own; the card then says what differs, and the arrow beside a setting puts it back. Changes
+The sliders button on a device's card gives it a nickname and a format, bitrate limit, sound or
+Command and Control swap of its own; the card then says what differs, and the arrow beside a setting puts it back. Changes
 apply from the next session. Forgetting a device forgets its own settings too.
 
 Everything lives in one `settings.json` beside the client's identity, which Open settings file
@@ -266,8 +270,11 @@ open -a ~/Applications/macstream.app --args connect <pc address>
 The first session asks whether macstream may find devices on the local network; allow it. With
 macstream switched on under Accessibility in System Settings > Privacy & Security, the window
 also takes system shortcuts such as Command+Tab while it is in front. Command acts as Ctrl on the
-PC, Control as the Windows key and Option as Alt; the window's own shortcuts are
-Control+Option+Shift with the keys in the table above.
+PC, so Command+C copies there, Control as the Windows key and Option as Alt. That is the Mac's
+`swap_command_control` setting under `input` in its `settings.json`, on unless you turn it off;
+off, each key sends the one in its place, Command the Windows key and Control Ctrl. A device's
+entry under `devices` can set it for that device alone. The window's own shortcuts are
+Control+Option+Shift with the keys in the table above, whichever way the keys go.
 
 ## Licenses
 
