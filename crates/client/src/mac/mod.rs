@@ -106,8 +106,8 @@ pub fn connect(
         sharing: None,
         overlay: view.settings.overlay,
         offers: crate::menu::Offers {
-            // A Mac session keeps the display it started on.
-            displays: false,
+            displays: true,
+            // A Mac session does not ask for a made display.
             new_display: false,
         },
         refused: opened.session.refused.clone(),

@@ -15,7 +15,7 @@ use anyhow::{Context, Result};
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, MainThreadBound};
 use macstream_net::client::{ClientSession, InputSender};
-use macstream_proto::control::{CursorImage, Os};
+use macstream_proto::control::{CursorImage, Display, DisplayId, Os, StreamInfo, Target};
 use macstream_proto::input::{InputEvent, MouseButton};
 use macstream_proto::keys::{CAPS_LOCK, usage_from_mac_keycode};
 use objc2::rc::Retained;
@@ -43,6 +43,7 @@ use super::cursor::{around, cursor, invisible_cursor};
 use super::render::{Layers, MacPipeline, OVERLAY_LAYERS, Refreshed, overlay_layer};
 use super::tap::Tap;
 use crate::data::Data;
+use crate::displays;
 use crate::geometry::{Rect, letterbox, nearest, normalize};
 use crate::held::{Held, KeyUse, Shortcut};
 use crate::keymap::{self, FlagChange, from_mac_flags};
@@ -114,9 +115,23 @@ struct State {
     pointer_scale: f64,
     /// Where the session menu's button is kept when it is dragged.
     data: Data,
+    /// The host's displays and the stream, for switching between them.
+    displays: watch::Receiver<Vec<Display>>,
+    stream: watch::Receiver<StreamInfo>,
 }
 
 impl State {
+    /// Asks the host to show the display `choose` picks from its displays and the one shown
+    /// now. The window follows when the host's stream changes. Even the display shown now is
+    /// asked for, since it replaces an earlier ask the host may not have carried out yet.
+    fn show(&self, choose: impl FnOnce(&[Display], DisplayId) -> Option<DisplayId>) {
+        let current = self.stream.borrow().display;
+        match choose(&self.displays.borrow(), current) {
+            Some(display) => self.input.show(Target::Display(display)),
+            None => debug!("the host has no such display"),
+        }
+    }
+
     /// Runs `change` on the session menu. Opening the menu releases what the host holds, since
     /// keys and clicks go to the menu while it is open; closing it keeps what was pressed
     /// meanwhile from the host, which never saw it pressed. Also says whether where this Mac's
@@ -553,7 +568,9 @@ impl SessionView {
     /// Does what the session menu's `item` stands for.
     fn act(&self, item: Item) {
         match item {
-            Item::Display(_) => debug!("a Mac session keeps the display it started on"),
+            Item::Display(display) => {
+                self.with_state(|state| state.show(|_, _| Some(display)));
+            }
             Item::NewDisplay => self.perform(Shortcut::MadeDisplay),
             // The menu opens and closes its own list.
             Item::Displays => {}
@@ -585,8 +602,16 @@ impl SessionView {
             Shortcut::ToggleClipboard | Shortcut::SendFiles | Shortcut::CancelFiles => {
                 debug!("a Mac session shares no clipboard");
             }
-            Shortcut::NextDisplay | Shortcut::ShowDisplay(_) | Shortcut::MadeDisplay => {
-                debug!("a Mac session keeps the display it started on");
+            Shortcut::MadeDisplay => {
+                debug!("a Mac session does not ask for a made display");
+            }
+            Shortcut::NextDisplay => {
+                self.with_state(|state| state.show(displays::next));
+            }
+            Shortcut::ShowDisplay(number) => {
+                self.with_state(|state| {
+                    state.show(|displays, _| displays::numbered_at(displays, number.into()));
+                });
             }
             Shortcut::Disconnect => {
                 if let Some(window) = window {
@@ -798,6 +823,8 @@ pub fn run(
         cursor: invisible_cursor(),
         pointer_scale: 0.0,
         data: data.clone(),
+        displays: session.displays.clone(),
+        stream: session.stream.clone(),
     });
     // Says when the pointer leaves the view, which the menu's button fades on.
     // SAFETY: the view owns the area and outlives it; no user info is given.

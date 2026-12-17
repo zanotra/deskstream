@@ -67,8 +67,8 @@ platform notes); the RTX 4090 decodes all of them through D3D11 (DXVA HEVC Main 
        cannot make one, and the client does not offer it there.
     3. Several displays at once: a stream per display on one connection, each in its own window
        or spread over the PC's monitors, with input going to the display under the pointer.
-    4. The Mac client switching displays during a session. It shows the one `--display` names
-       from the start, and keeps the shortcuts to itself meanwhile.
+    4. The Mac client switching displays during a session, with the same shortcuts held as
+       Control+Option+Shift. Done.
 
     Virtual displays on the Windows host are left out for now. Windows adds a monitor only
     through an Indirect Display Driver, which needs an installer run as administrator, and none
@@ -663,11 +663,10 @@ panel into one more bitmap over the picture only when what they show changes.
 - Nothing the button or the open panel takes reaches the host, and opening the panel releases what
   the host holds, as losing focus does. Keys held as the panel opens or closes stay on the client
   until they are let go, and a release of a mouse button the host holds always reaches it.
-- The panel names the device and the stream, then a dropdown of the displays (Windows only until
-  the Mac client switches displays), the video choice, the toggles and Disconnect. The dropdown's
-  field shows the display shown and its place among them; it unrolls its list inline, with New
-  last when the host makes displays, and the panel keeps its place as it grows. Esc closes the
-  list before the panel. Toggles do what their shortcuts do; a display or video choice and
+- The panel names the device and the stream, then a dropdown of the displays, the video choice,
+  the toggles and Disconnect. The dropdown's field shows the display shown and its place among
+  them; it unrolls its list inline, with New last on the Windows client when the host makes
+  displays, and the panel keeps its place as it grows. Esc closes the list before the panel. Toggles do what their shortcuts do; a display or video choice and
   Disconnect close the panel.
 - The video choice sends `ClientMessage::Formats` with the formats this client offers for that
   preset, and is offered only when the two would start with different formats on this machine.
@@ -855,6 +854,8 @@ points. The Windows host maps them to the display's rectangle on the virtual des
   takes the keyboard first while the window is in front, so Command+Tab and Command+Space reach
   the host; without it those stay the Mac's and the client says so.
 - The host's pointer is the window's cursor, made from the host's image at the video's scale.
+- Switching the host's display keeps the window where and how big it is; the new display is
+  letterboxed in it, as a resize would.
 - Scrolling: a trackpad's or Magic Mouse's precise points become wheel notches at
   `POINTS_PER_NOTCH` points each, with the remainder carried; a wheel's lines are a notch each.
 - `tools/install-client.sh` builds `macstream.app`, signed like the host so that macOS keeps its
