@@ -20,7 +20,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetCapture, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW, ReleaseCapture, SetCapture,
@@ -31,13 +31,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongW,
     GetWindowPlacement, HC_ACTION, HCURSOR, HTCLIENT, HWND_TOP, IDC_ARROW, KBDLLHOOKSTRUCT,
     LLKHF_EXTENDED, LLKHF_UP, LoadCursorW, LoadIconW, MSG, PostMessageW, PostQuitMessage,
-    RegisterClassExW, SW_SHOW, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
-    SWP_NOZORDER, SetCursor, SetWindowLongW, SetWindowPlacement, SetWindowPos, SetWindowsHookExW,
-    ShowWindow, TranslateMessage, UnhookWindowsHookEx, WA_INACTIVE, WH_KEYBOARD_LL,
-    WINDOWPLACEMENT, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_DESTROY, WM_DROPFILES, WM_ERASEBKGND,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_XBUTTONDOWN,
-    WM_XBUTTONUP, WNDCLASSEXW, WS_EX_ACCEPTFILES, WS_OVERLAPPEDWINDOW, XBUTTON1,
+    RegisterClassExW, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
+    SWP_NOSIZE, SWP_NOZORDER, SetCursor, SetWindowLongW, SetWindowPlacement, SetWindowPos,
+    SetWindowsHookExW, ShowWindow, TranslateMessage, UnhookWindowsHookEx, WA_INACTIVE,
+    WH_KEYBOARD_LL, WINDOWPLACEMENT, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_DESTROY, WM_DPICHANGED,
+    WM_DROPFILES, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
+    WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
+    WM_SIZE, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WS_EX_ACCEPTFILES, WS_OVERLAPPEDWINDOW,
+    XBUTTON1,
 };
 use windows_core::{HSTRING, PCWSTR, w};
 
@@ -69,6 +70,13 @@ fn pointer_changed(window: WindowHandle) {
             LPARAM(0),
         )
     };
+}
+
+/// The window's pixels per DIP, from its display's scale.
+fn scale(hwnd: HWND) -> f32 {
+    // SAFETY: plain call; it gives 0 for a window that is gone.
+    let dpi = unsafe { GetDpiForWindow(hwnd) };
+    if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 }
 }
 
 pub fn enable_dpi_awareness() {
@@ -149,7 +157,7 @@ pub fn run(
     let mut client = RECT::default();
     // SAFETY: valid window and out pointer.
     unsafe { GetClientRect(hwnd, &mut client) }.context("could not size the window")?;
-    shared.set_window_size((client.right as u32, client.bottom as u32));
+    shared.set_window((client.right as u32, client.bottom as u32), scale(hwnd));
     let window = WindowHandle(hwnd.0 as isize);
     STATE.with(|state| {
         *state.borrow_mut() = Some(State {
@@ -201,8 +209,8 @@ pub fn run(
     };
     let renderer = render::spawn(
         {
-            let (vsync, corner) = (view.settings.vsync, view.settings.overlay.corner);
-            move |codec| WinPipeline::new(device, window, codec, vsync, corner)
+            let vsync = view.settings.vsync;
+            move |codec| WinPipeline::new(device, window, codec, vsync)
         },
         runtime.handle().clone(),
         feed,
@@ -709,8 +717,35 @@ unsafe extern "system" fn window_proc(
         WM_SIZE => {
             let (width, height) = (lparam.0 as u16 as u32, (lparam.0 >> 16) as u16 as u32);
             with_state(|state| {
-                state.shared.set_window_size((width, height));
+                state.shared.set_window((width, height), scale(state.hwnd));
                 state.update_pointer();
+            });
+            LRESULT(0)
+        }
+        WM_DPICHANGED => {
+            // A window keeps its size in pixels on a display of another scale unless it takes
+            // the size Windows suggests; a fullscreen one already fills its display.
+            if with_state(|state| state.windowed.is_none()) == Some(true) {
+                // SAFETY: lparam points to the suggested window rectangle for the new scale.
+                let suggested = unsafe { *(lparam.0 as *const RECT) };
+                // SAFETY: plain call on our own window; resizing sends WM_SIZE, outside the
+                // state's borrow.
+                let _ = unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        None,
+                        suggested.left,
+                        suggested.top,
+                        suggested.right - suggested.left,
+                        suggested.bottom - suggested.top,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    )
+                };
+            }
+            // The size may not have changed, so the scale is set here too.
+            with_state(|state| {
+                let size = state.shared.window_size();
+                state.shared.set_window(size, scale(state.hwnd));
             });
             LRESULT(0)
         }

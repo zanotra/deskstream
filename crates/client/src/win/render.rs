@@ -26,8 +26,8 @@ use super::d3d::Device;
 use super::decoder::{Decoder, Picture};
 use super::overlay::Overlay;
 use crate::geometry::letterbox;
+use crate::overlay::Image;
 use crate::render::Pipeline;
-use crate::settings::Corner;
 use crate::stats::{ScreenTime, Shown, Stats};
 
 /// A window handle the render thread may use. DXGI allows presenting to a window from any thread.
@@ -41,20 +41,12 @@ pub struct WinPipeline {
     converter: Converter,
     /// Made when first shown, so it never delays the first picture.
     overlay: Option<Overlay>,
-    corner: Corner,
     display_times: DisplayTimes,
 }
 
 impl WinPipeline {
-    /// Presents on the display's refresh with `vsync`, else at once, and puts the overlay in
-    /// `corner`.
-    pub fn new(
-        device: Device,
-        window: WindowHandle,
-        codec: Codec,
-        vsync: bool,
-        corner: Corner,
-    ) -> Result<Self> {
+    /// Presents on the display's refresh with `vsync`, else at once.
+    pub fn new(device: Device, window: WindowHandle, codec: Codec, vsync: bool) -> Result<Self> {
         let screen = Screen::new(&device, window, vsync)?;
         let decoder = Decoder::new(&device.device, codec)?;
         let converter = Converter::new(&device.device, &device.context)?;
@@ -63,7 +55,6 @@ impl WinPipeline {
             decoder,
             converter,
             overlay: None,
-            corner,
             display_times: DisplayTimes::new()?,
             device,
         })
@@ -105,10 +96,10 @@ impl Pipeline for WinPipeline {
         &mut self,
         window: (u32, u32),
         picture: Option<&Picture>,
-        overlay: Option<&str>,
+        overlay: Option<&Image>,
     ) -> Result<bool> {
         if overlay.is_some() && self.overlay.is_none() {
-            self.overlay = Some(Overlay::new(&self.device, self.corner)?);
+            self.overlay = Some(Overlay::new(&self.device)?);
         }
         let overlay = self.overlay.as_mut().zip(overlay);
         self.screen
@@ -195,7 +186,7 @@ impl Screen {
         window: (u32, u32),
         picture: Option<&Picture>,
         converter: &mut Converter,
-        overlay: Option<(&mut Overlay, &str)>,
+        overlay: Option<(&mut Overlay, &Image)>,
     ) -> Result<bool> {
         if window.0 == 0 || window.1 == 0 {
             return Ok(false);
@@ -234,8 +225,8 @@ impl Screen {
             );
             converter.draw(picture, &view, self.size, dest)?;
             drop(view);
-            if let Some((overlay, text)) = overlay {
-                overlay.draw(&back, self.size, text)?;
+            if let Some((overlay, image)) = overlay {
+                overlay.draw(&back, image)?;
             }
             // On the refresh, the present waits for it and cannot tear; at once, it shows as
             // soon as it can, tearing where the display allows.

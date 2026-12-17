@@ -204,6 +204,7 @@ pub fn connect(
         .as_ref()
         .map(|capture| capture.microphone().clone());
     let feed = Feed {
+        host_name: session.host_name.clone(),
         frames: incoming.frames,
         input: session.input.clone(),
         clock: Arc::clone(&session.clock),

@@ -448,7 +448,8 @@ impl SessionView {
 
     fn resized(&self) {
         let size = self.pixel_size();
-        self.with_state(|state| state.shared.set_window_size(size));
+        let scale = self.scale() as f32;
+        self.with_state(|state| state.shared.set_window(size, scale));
         self.update_pointer();
     }
 
@@ -641,7 +642,7 @@ pub fn run(
     video.setBackgroundColor(Some(&CGColor::new_generic_gray(0.0, 1.0)));
     // Sublayers from the top left; the video's own contents keep their orientation.
     video.setGeometryFlipped(true);
-    let overlay = overlay_layer(scale);
+    let overlay = overlay_layer();
     video.addSublayer(&overlay);
     let refreshed = Arc::new(Refreshed::default());
     let content = NSRect::new(NSPoint::new(0.0, 0.0), frame.size);
@@ -661,7 +662,7 @@ pub fn run(
         cursor: invisible_cursor(),
         pointer_scale: 0.0,
     });
-    shared.set_window_size(view_object.pixel_size());
+    shared.set_window(view_object.pixel_size(), scale as f32);
 
     let bound_window = Arc::new(MainThreadBound::new(window.clone(), mtm));
     let bound_view = Arc::new(MainThreadBound::new(view_object.clone(), mtm));
@@ -681,10 +682,7 @@ pub fn run(
         refreshed,
     };
     let renderer = render::spawn(
-        {
-            let corner = view.settings.overlay.corner;
-            move |codec| MacPipeline::new(&device, layers, codec, corner)
-        },
+        move |codec| MacPipeline::new(&device, layers, codec),
         runtime.handle().clone(),
         feed,
         Arc::clone(&shared),

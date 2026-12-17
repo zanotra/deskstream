@@ -1,56 +1,59 @@
 //! What the session window says about the shared clipboard: a line in the stats overlay, and a
 //! brief notice when sharing starts or stops, a copy is too large to share, or files go to the
-//! Mac.
+//! device. They name the device, never a platform.
 
 use macstream_net::{FilesOutcome, ShareStatus};
 use macstream_proto::share::DeliveryRefusal;
 
-/// The stats overlay's line for the clipboard.
-pub fn line(status: &ShareStatus) -> &'static str {
+/// The stats overlay's line for the clipboard shared with `host`, the device's name.
+pub fn line(status: &ShareStatus, host: &str) -> String {
+    let here = crate::this_computer();
     if status.shared().clipboard {
-        "clipboard shared"
+        "Clipboard shared".to_owned()
     } else if status.unavailable {
-        "clipboard unavailable on this PC"
+        format!("Clipboard unavailable on {here}")
     } else if !status.mine.clipboard {
-        "clipboard off on this PC"
+        format!("Clipboard off on {here}")
     } else {
-        "clipboard off on the Mac"
+        format!("Clipboard off on {host}")
     }
 }
 
-/// What to tell the user when the status changes from `before` to `now`, if anything.
-pub fn notice(before: &ShareStatus, now: &ShareStatus) -> Option<String> {
+/// What to tell the user when the status changes from `before` to `now`, if anything; `host` is
+/// the device's name.
+pub fn notice(before: &ShareStatus, now: &ShareStatus, host: &str) -> Option<String> {
     if now.files_sent > before.files_sent {
-        return now.last_sent.map(ended);
+        return now.last_sent.map(|outcome| ended(outcome, host));
     }
     if let Some(sending) = now.sending
         && before.sending.map(|before| before.percent()) != Some(sending.percent())
     {
         return Some(match sending.files {
             // Still listing them.
-            0 => "Sending files to the Mac (Ctrl+Alt+Shift+X cancels)".to_owned(),
+            0 => format!("Sending files to {host} (Ctrl+Alt+Shift+X cancels)"),
             files => format!(
-                "Sending {} to the Mac: {}% (Ctrl+Alt+Shift+X cancels)",
+                "Sending {} to {host}: {}% (Ctrl+Alt+Shift+X cancels)",
                 count(files),
                 sending.percent()
             ),
         });
     }
     if now.too_large > before.too_large {
-        return Some("That copy is too large to share with the Mac".to_owned());
+        return Some(format!("That copy is too large to share with {host}"));
     }
     let (was, is) = (before.shared().clipboard, now.shared().clipboard);
     if was == is && before.mine == now.mine {
         return None;
     }
+    let here = crate::this_computer();
     Some(if is {
-        "Clipboard shared with the Mac".to_owned()
+        format!("Clipboard shared with {host}")
     } else if now.unavailable {
-        "The clipboard could not be shared on this PC".to_owned()
+        format!("The clipboard could not be shared on {here}")
     } else if !now.mine.clipboard {
         "Clipboard not shared (Ctrl+Alt+Shift+C shares it)".to_owned()
     } else {
-        "The Mac stopped sharing its clipboard".to_owned()
+        format!("{host} stopped sharing its clipboard")
     })
 }
 
@@ -61,15 +64,15 @@ fn count(files: u32) -> String {
     }
 }
 
-/// What to say when sending files ended.
-fn ended(outcome: FilesOutcome) -> String {
+/// What to say when sending files to `host` ended.
+fn ended(outcome: FilesOutcome, host: &str) -> String {
     match outcome {
         FilesOutcome::Delivered {
             files,
             pasteable,
             left_out,
         } => {
-            let mut notice = format!("{} in Downloads/macstream on the Mac", count(files));
+            let mut notice = format!("{} in Downloads/macstream on {host}", count(files));
             if pasteable {
                 notice.push_str(", ready to paste");
             }
@@ -79,16 +82,16 @@ fn ended(outcome: FilesOutcome) -> String {
             notice
         }
         FilesOutcome::Refused(DeliveryRefusal::TooLarge) => {
-            "Those files are more than the Mac takes at once".to_owned()
+            format!("Those files are more than {host} takes at once")
         }
         FilesOutcome::Refused(DeliveryRefusal::NoSpace) => {
-            "The Mac has no room for those files".to_owned()
+            format!("{host} has no room for those files")
         }
         FilesOutcome::Refused(DeliveryRefusal::NotTaken) => {
-            "The Mac does not take files now".to_owned()
+            format!("{host} does not take files now")
         }
         FilesOutcome::Refused(DeliveryRefusal::Failed) | FilesOutcome::Failed => {
-            "Not all the files reached the Mac".to_owned()
+            format!("Not all the files reached {host}")
         }
         FilesOutcome::Cancelled => "Sending files cancelled".to_owned(),
         FilesOutcome::NotShared => {
@@ -107,6 +110,7 @@ mod tests {
     use super::*;
 
     const ON: Sharing = Sharing { clipboard: true };
+    const HOST: &str = "Mac Studio";
 
     fn status(mine: Sharing, theirs: Sharing) -> ShareStatus {
         ShareStatus {
@@ -118,40 +122,52 @@ mod tests {
 
     #[test]
     fn the_line_says_which_side_turned_sharing_off() {
-        assert_eq!(line(&status(ON, ON)), "clipboard shared");
-        assert_eq!(line(&status(Sharing::NONE, ON)), "clipboard off on this PC");
-        assert_eq!(line(&status(ON, Sharing::NONE)), "clipboard off on the Mac");
+        assert_eq!(line(&status(ON, ON), HOST), "Clipboard shared");
+        assert_eq!(
+            line(&status(Sharing::NONE, ON), HOST),
+            format!("Clipboard off on {}", crate::this_computer())
+        );
+        assert_eq!(
+            line(&status(ON, Sharing::NONE), HOST),
+            "Clipboard off on Mac Studio"
+        );
         let broken = ShareStatus {
             unavailable: true,
             ..status(ON, ON)
         };
-        assert_eq!(line(&broken), "clipboard unavailable on this PC");
+        assert_eq!(
+            line(&broken, HOST),
+            format!("Clipboard unavailable on {}", crate::this_computer())
+        );
     }
 
     #[test]
     fn notices_come_with_changes_only() {
         let shared = status(ON, ON);
-        assert_eq!(notice(&shared, &shared), None);
+        assert_eq!(notice(&shared, &shared, HOST), None);
         assert_eq!(
-            notice(&shared, &status(Sharing::NONE, ON)).as_deref(),
+            notice(&shared, &status(Sharing::NONE, ON), HOST).as_deref(),
             Some("Clipboard not shared (Ctrl+Alt+Shift+C shares it)")
         );
         assert_eq!(
-            notice(&shared, &status(ON, Sharing::NONE)).as_deref(),
-            Some("The Mac stopped sharing its clipboard")
+            notice(&shared, &status(ON, Sharing::NONE), HOST).as_deref(),
+            Some("Mac Studio stopped sharing its clipboard")
         );
         assert_eq!(
-            notice(&status(Sharing::NONE, ON), &shared).as_deref(),
-            Some("Clipboard shared with the Mac")
+            notice(&status(Sharing::NONE, ON), &shared, HOST).as_deref(),
+            Some("Clipboard shared with Mac Studio")
         );
         // Counting copies is no news.
         let busier = ShareStatus { sent: 3, ..shared };
-        assert_eq!(notice(&shared, &busier), None);
+        assert_eq!(notice(&shared, &busier, HOST), None);
         let refused = ShareStatus {
             too_large: 1,
             ..shared
         };
-        assert!(notice(&shared, &refused).unwrap().contains("too large"));
+        assert!(
+            notice(&shared, &refused, HOST).as_deref()
+                == Some("That copy is too large to share with Mac Studio")
+        );
     }
 
     #[test]
@@ -162,7 +178,7 @@ mod tests {
             ..shared
         };
         assert!(
-            notice(&shared, &listing)
+            notice(&shared, &listing, HOST)
                 .unwrap()
                 .starts_with("Sending files")
         );
@@ -175,8 +191,8 @@ mod tests {
             ..shared
         };
         assert_eq!(
-            notice(&listing, &half).as_deref(),
-            Some("Sending 3 files to the Mac: 50% (Ctrl+Alt+Shift+X cancels)")
+            notice(&listing, &half, HOST).as_deref(),
+            Some("Sending 3 files to Mac Studio: 50% (Ctrl+Alt+Shift+X cancels)")
         );
         // Bytes within the same percent are no news.
         let a_little_more = ShareStatus {
@@ -186,7 +202,7 @@ mod tests {
             }),
             ..shared
         };
-        assert_eq!(notice(&half, &a_little_more), None);
+        assert_eq!(notice(&half, &a_little_more, HOST), None);
         let delivered = ShareStatus {
             files_sent: 1,
             last_sent: Some(FilesOutcome::Delivered {
@@ -197,8 +213,8 @@ mod tests {
             ..shared
         };
         assert_eq!(
-            notice(&half, &delivered).as_deref(),
-            Some("1 file in Downloads/macstream on the Mac, ready to paste")
+            notice(&half, &delivered, HOST).as_deref(),
+            Some("1 file in Downloads/macstream on Mac Studio, ready to paste")
         );
         let partly = ShareStatus {
             files_sent: 2,
@@ -210,14 +226,14 @@ mod tests {
             ..shared
         };
         assert_eq!(
-            notice(&delivered, &partly).as_deref(),
-            Some("3 files in Downloads/macstream on the Mac; 1 could not be read here")
+            notice(&delivered, &partly, HOST).as_deref(),
+            Some("3 files in Downloads/macstream on Mac Studio; 1 could not be read here")
         );
         let refused = ShareStatus {
             files_sent: 3,
             last_sent: Some(FilesOutcome::Refused(DeliveryRefusal::NoSpace)),
             ..delivered
         };
-        assert!(notice(&partly, &refused).unwrap().contains("no room"));
+        assert!(notice(&partly, &refused, HOST).unwrap().contains("no room"));
     }
 }

@@ -242,7 +242,7 @@ The light theme inverts the ramp rather than adding hues: a paper ground (`bg` #
 
 ## Typography
 
-**Body Font:** Inter (Regular 400, Medium 500, SemiBold 600, bundled in `crates/launcher/ui/fonts/` under the OFL)
+**Body Font:** Inter (Regular 400, Medium 500, SemiBold 600, bundled in `assets/fonts/` under the OFL)
 **Reading Font:** JetBrains Mono (Regular 400, SemiBold 600, bundled likewise)
 
 **Character:** Inter carries every word at a calm 14px; JetBrains Mono carries every measurement and every address, so anything a person might compare digit by digit sits on a fixed grid. Both are embedded in the binary; the app never falls back to a system face. Line heights are the fonts' own metrics; the build sets none.
@@ -377,6 +377,13 @@ A Label over an optional Caption explanation at left, and one control. Each row 
 
 ### Tray Icon and Menu
 A native Windows system tray icon with the app icon and the tooltip "macstream". A left click opens the window. The menu is the operating system's own: Open macstream, a separator, one entry per device by its name or nickname ("Connect to Mac Studio" when it answers or is still being checked, "Mac Studio (connected)" when streaming here, "Mac Studio (offline)" greyed out otherwise), a separator, Quit. The menu is not themed; it follows Windows.
+
+### Session Overlay
+Cards over the picture in the corner Settings name, always dark whatever the theme, since they sit on someone's screen. Each is an opaque Graphite Card with a 1px `border-strong` hairline, 10px radius, 8px from the window's edges and 6px apart; sizes are in points on the Mac and DIPs on Windows, so both clients draw them the same size to the eye. Words are Inter at 12px, measurements JetBrains Mono, with the round trip in its health hue.
+- **Compact:** one 30px strip: the display (Medium) and "1 of 2" in Chalk Dust, the format in Mono, then fps, Mb/s, total and round trip as a figure and its unit, and a clipboard glyph while sharing.
+- **Full:** a 268px card: the display line, format and size, the rates, then a rule, the stages as label and right-aligned figure (Total and Glass to glass in Medium and Mono SemiBold), the dropped counts and the estimate's footnote, then a rule, the sound, microphone and clipboard.
+- **Notices:** one 32px line at 13px with a 14px glyph. A warning is the amber triple; a clipboard notice is a Graphite Card and names the device ("Clipboard shared with Mac Studio").
+The stats card stays nearest its corner, with notices stacked away from it.
 
 ## Do's and Don'ts
 

@@ -14,6 +14,7 @@ use macstream_proto::control::{Codec, Display, StreamInfo};
 use tokio::sync::{Notify, watch};
 use tracing::{debug, warn};
 
+use crate::overlay::{self, Painter};
 use crate::settings;
 use crate::sharing;
 use crate::stats::{MicrophoneState, Shown, SoundState, Startup, Stats, Summary, Warning};
@@ -43,7 +44,7 @@ pub trait Pipeline {
         &mut self,
         window: (u32, u32),
         picture: Option<&Self::Picture>,
-        overlay: Option<&str>,
+        overlay: Option<&overlay::Image>,
     ) -> Result<bool>;
     /// Notes the frame just presented, to learn when the screen shows it.
     fn presented(&mut self, shown: Shown);
@@ -79,6 +80,8 @@ impl Audio for Silent {
 #[derive(Default)]
 struct Sizes {
     window: (u32, u32),
+    /// The window's pixels per Windows DIP or Mac point.
+    scale: f32,
     video: (u32, u32),
     quit: bool,
 }
@@ -96,6 +99,7 @@ impl Shared {
         Self {
             sizes: Mutex::new(Sizes {
                 video,
+                scale: 1.0,
                 ..Sizes::default()
             }),
             stats_visible: AtomicBool::new(false),
@@ -119,14 +123,21 @@ impl Shared {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// The window's drawable size, in pixels.
-    pub fn set_window_size(&self, size: (u32, u32)) {
-        self.sizes().window = size;
+    /// The window's drawable size, in pixels, and its pixels per Windows DIP or Mac point.
+    pub fn set_window(&self, size: (u32, u32), scale: f32) {
+        let mut sizes = self.sizes();
+        sizes.window = size;
+        sizes.scale = scale;
+        drop(sizes);
         self.wake.notify_one();
     }
 
     pub fn window_size(&self) -> (u32, u32) {
         self.sizes().window
+    }
+
+    fn scale(&self) -> f32 {
+        self.sizes().scale
     }
 
     pub fn video_size(&self) -> (u32, u32) {
@@ -141,6 +152,8 @@ impl Shared {
 
 /// What the render thread needs from the session.
 pub struct Feed {
+    /// The host's name, for notices about it.
+    pub host_name: String,
     pub frames: Frames,
     pub input: InputSender,
     pub clock: Arc<SessionClock>,
@@ -218,6 +231,7 @@ fn render<P: Pipeline>(
     stats: &mut Stats,
 ) -> Result<()> {
     let Feed {
+        host_name,
         mut frames,
         input,
         clock,
@@ -229,7 +243,12 @@ fn render<P: Pipeline>(
         mut sharing,
         overlay: shown,
     } = feed;
-    let mut overlay_text = String::new();
+    let mut painter = Painter::new();
+    let mut content = overlay::Content::default();
+    // The overlay drawn from `content`, and the window size and scale it was drawn for; None
+    // after the content changed.
+    let mut image: Option<overlay::Image> = None;
+    let mut painted_for = None;
     let mut overlay_written = None;
     let mut was_visible = false;
     // Whether the last picture presented carried the overlay.
@@ -342,7 +361,7 @@ fn render<P: Pipeline>(
         let now = clock.now_us();
         if let (Some(sharing), Some(before)) = (&mut sharing, &mut share_status) {
             let status = *sharing.borrow_and_update();
-            if let Some(text) = sharing::notice(before, &status) {
+            if let Some(text) = sharing::notice(before, &status, &host_name) {
                 notice = Some((text, now + NOTICE_TIME.as_micros() as u64));
                 overlay_written = None;
             }
@@ -368,53 +387,43 @@ fn render<P: Pipeline>(
                 .then(|| stats.trouble(now, round_trip_us, info.fps))
                 .flatten();
             let warned = warning.update(now, trouble);
-            overlay_text.clear();
-            if let Some(warned) = warned {
-                overlay_text.push_str(warned);
-            }
-            if stats_shown {
-                let separator = if shown.detail == settings::Detail::Compact {
-                    "  "
-                } else {
-                    "\n"
-                };
-                if !overlay_text.is_empty() {
-                    overlay_text.push('\n');
-                }
-                overlay_text.push_str(info.format.name());
-                if let Some(display) = crate::displays::label(&displays.borrow(), info.display) {
-                    overlay_text.push_str(", ");
-                    overlay_text.push_str(&display);
-                }
-                overlay_text.push_str(separator);
-                overlay_text.push_str(&stats.overlay(
-                    now,
-                    round_trip_us,
-                    audio.sound(),
-                    audio.microphone(),
-                    shown.detail,
-                ));
-                if let Some(status) = &share_status {
-                    overlay_text.push_str(separator);
-                    overlay_text.push_str(sharing::line(status));
-                }
-            }
-            if let Some((text, _)) = &notice {
-                if !overlay_text.is_empty() {
-                    overlay_text.push_str("\n\n");
-                }
-                overlay_text.push_str(text);
+            let said = overlay::Content {
+                warning: warned.map(str::to_owned),
+                stats: stats_shown.then(|| {
+                    overlay_stats(
+                        stats.reading(now),
+                        round_trip_us,
+                        &info,
+                        &displays.borrow(),
+                        audio.as_ref(),
+                        share_status
+                            .as_ref()
+                            .map(|status| (status, host_name.as_str())),
+                        shown.detail,
+                    )
+                }),
+                notice: notice.as_ref().map(|(text, _)| text.clone()),
+            };
+            if said != content {
+                content = said;
+                painted_for = None;
             }
             overlay_written = Some(now);
         }
-        let visible = !overlay_text.is_empty() && (was_visible || warning.showing());
+        let window = shared.window_size();
+        let scale = shared.scale();
+        if painted_for != Some((window, scale.to_bits())) {
+            image = painter.paint(&content, shown.corner, window, scale);
+            painted_for = Some((window, scale.to_bits()));
+        }
+        let visible = image.is_some() && (was_visible || warning.showing());
         if refresh && !visible && !overlay_drawn {
             // Nothing to draw over a picture that has not changed.
             continue;
         }
         overlay_drawn = visible;
-        let overlay = visible.then_some(overlay_text.as_str());
-        if pipeline.present(shared.window_size(), last.as_ref(), overlay)? {
+        let overlay = image.as_ref().filter(|_| visible);
+        if pipeline.present(window, last.as_ref(), overlay)? {
             presented += 1;
             if presented == 1 {
                 stats.startup.first_picture_ms = stats.startup.at(Instant::now());
@@ -441,4 +450,33 @@ fn render<P: Pipeline>(
     stats.display_hz = pipeline.refresh_hz();
     debug!(presented, "render thread finished");
     Ok(())
+}
+
+/// The overlay's stats: the last second's `reading`, the stream and the display it shows, sound,
+/// the microphone and, when it is shared, the clipboard with the host it is shared with.
+fn overlay_stats(
+    reading: crate::stats::Reading,
+    round_trip_us: Option<u64>,
+    info: &StreamInfo,
+    displays: &[Display],
+    audio: &dyn Audio,
+    sharing: Option<(&ShareStatus, &str)>,
+    detail: settings::Detail,
+) -> overlay::Stats {
+    let display = displays
+        .iter()
+        .position(|listed| listed.id == info.display)
+        .map(|at| (displays[at].name.clone(), at + 1, displays.len()));
+    overlay::Stats {
+        detail,
+        display,
+        format: info.format.name(),
+        size: (info.width, info.height),
+        reading,
+        round_trip_ms: round_trip_us.map(|us| us as f64 / 1000.0),
+        sound: audio.sound(),
+        microphone: audio.microphone(),
+        clipboard: sharing
+            .map(|(status, host)| (status.shared().clipboard, sharing::line(status, host))),
+    }
 }

@@ -10,8 +10,6 @@ use macstream_audio::PlayoutStats;
 use macstream_net::FrameTiming;
 use serde::Serialize;
 
-use crate::settings::Detail;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stage {
     /// From the time macOS stamps the frame with, when the host's own screen shows it, to the
@@ -409,71 +407,27 @@ impl Stats {
         (latest, before)
     }
 
-    /// The overlay's text. In full: rates and the median of each stage over the last second,
-    /// then sound and the microphone. Compact: one line of rates, total and round trip.
-    pub fn overlay(
-        &self,
-        now_us: u64,
-        round_trip_us: Option<u64>,
-        sound: SoundState,
-        microphone: MicrophoneState,
-        detail: Detail,
-    ) -> String {
+    /// The last second for the overlay: its rates, each stage's median, and the frames dropped
+    /// so far.
+    pub fn reading(&self, now_us: u64) -> Reading {
         let recent = self.recent_stages(now_us);
         // Bytes received in the last second, idle time included: everything after the last
         // arrival before it, or after the session started.
         let (latest, before) = self.recent_totals(now_us);
-        let span = now_us.min(RECENT_US);
-        let rates = format!(
-            "{} fps  {:.1} Mb/s",
-            recent.len(),
-            megabits(latest.video_bytes - before.video_bytes, span),
-        );
-        let round_trip = round_trip_us.map_or("-".to_owned(), |us| format!("{:.1} ms", ms(us)));
-        if detail == Detail::Compact {
-            let total = median(&recent, Stage::Total as usize)
-                .map_or("-".to_owned(), |us| format!("{:.1} ms", ms(us)));
-            return format!("{rates}  total {total}  round trip {round_trip}");
-        }
-        let mut text = format!("{rates}  round trip {round_trip}\n");
-        let estimated = self.estimated();
-        for (index, stage) in Stage::ALL.iter().enumerate() {
-            let median =
-                median(&recent, index).map_or("-".to_owned(), |us| format!("{:5.1} ms", ms(us)));
-            let name = label(stage.name(), estimated && stage.on_screen());
-            text.push_str(&format!("{name:<15} {median}\n"));
-        }
-        if estimated {
-            text.push_str(ESTIMATED_NOTE);
-            text.push('\n');
-        }
-        text.push_str(&format!(
-            "dropped  host {}  here {}\n",
-            self.host_dropped,
-            self.dropped_by_client()
-        ));
-        text.push_str(&match sound {
-            SoundState::Off => "sound off".to_owned(),
-            SoundState::Muted => "sound muted".to_owned(),
-            SoundState::NoDevice => "sound waiting for an output device".to_owned(),
-            SoundState::Playing(stats) => format!(
-                "{:<15} {}  queued {:.1} ms  lost {}  ran dry {}",
-                "sound",
-                stats
-                    .latency_us
-                    .map_or("-".to_owned(), |us| format!("{:5.1} ms", ms(us))),
-                stats.queued_us as f64 / 1000.0,
-                stats.concealed,
-                stats.underruns
+        Reading {
+            fps: recent.len(),
+            megabits: megabits(
+                latest.video_bytes - before.video_bytes,
+                now_us.min(RECENT_US),
             ),
-        });
-        text.push_str(match microphone {
-            MicrophoneState::Off => "\nmicrophone off",
-            MicrophoneState::Muted => "\nmicrophone muted",
-            MicrophoneState::NoDevice => "\nmicrophone waiting for an input device",
-            MicrophoneState::On => "\nmicrophone on",
-        });
-        text
+            stages: Stage::ALL
+                .iter()
+                .enumerate()
+                .map(|(index, stage)| (*stage, median(&recent, index).map(ms)))
+                .collect(),
+            estimated: self.estimated(),
+            dropped: (u64::from(self.host_dropped), self.dropped_by_client()),
+        }
     }
 
     /// What is going wrong in the last second, in words for the picture: the network losing
@@ -562,8 +516,27 @@ fn median(stages: &[&Stages], index: usize) -> Option<u64> {
     values.get(values.len() / 2).copied()
 }
 
+/// The last second of a session, for the overlay.
+#[derive(PartialEq)]
+pub struct Reading {
+    pub fps: usize,
+    pub megabits: f64,
+    /// Each stage's median, in milliseconds, in `Stage::ALL`'s order.
+    pub stages: Vec<(Stage, Option<f64>)>,
+    /// The screen's stages are estimated from its refreshes.
+    pub estimated: bool,
+    /// Frames dropped on the host and here.
+    pub dropped: (u64, u64),
+}
+
+impl Reading {
+    pub fn stage(&self, stage: Stage) -> Option<f64> {
+        self.stages[stage as usize].1
+    }
+}
+
 /// What the session's sound is doing, for the overlay.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum SoundState {
     /// The session has no sound: it is turned off here, or the host sends none.
     Off,
@@ -913,14 +886,11 @@ mod tests {
         assert_eq!((display.stage, display.samples), ("display", 1));
         assert!((display.p50_ms - 0.9).abs() < 0.005, "{display:?}");
         assert!((glass.p50_ms - 11.5).abs() < 0.05, "{glass:?}");
-        let text = stats.overlay(
-            frame.presented_us,
-            None,
-            SoundState::Off,
-            MicrophoneState::Off,
-            Detail::Full,
+        let display = stats.reading(frame.presented_us).stage(Stage::Display);
+        assert!(
+            display.is_some_and(|ms| (ms - 0.9).abs() < 0.05),
+            "{display:?}"
         );
-        assert!(text.contains("display           0.9 ms"), "{text}");
     }
 
     #[test]
@@ -940,15 +910,13 @@ mod tests {
         assert!(text.contains("\ndisplay*            2.00"), "{text}");
         assert!(text.contains("\nglass to glass*"), "{text}");
         assert!(text.contains(ESTIMATED_NOTE), "{text}");
-        let overlay = stats.overlay(
-            first.presented_us,
-            None,
-            SoundState::Off,
-            MicrophoneState::Off,
-            Detail::Full,
+        let reading = stats.reading(first.presented_us);
+        assert!(reading.estimated);
+        let display = reading.stage(Stage::Display);
+        assert!(
+            display.is_some_and(|ms| (ms - 2.0).abs() < 0.05),
+            "{display:?}"
         );
-        assert!(overlay.contains("display*          2.0 ms"), "{overlay}");
-        assert!(overlay.contains(ESTIMATED_NOTE), "{overlay}");
 
         let (_, second) = shown(2, Some(0));
         stats.shown(&second);
@@ -961,15 +929,13 @@ mod tests {
         assert!(!display.estimated, "{display:?}");
         assert_eq!(display.samples, 1, "only the reported time counts");
         assert!((display.p50_ms - 0.9).abs() < 0.005, "{display:?}");
-        let overlay = stats.overlay(
-            third.presented_us,
-            None,
-            SoundState::Off,
-            MicrophoneState::Off,
-            Detail::Full,
+        let reading = stats.reading(third.presented_us);
+        assert!(!reading.estimated);
+        let display = reading.stage(Stage::Display);
+        assert!(
+            display.is_some_and(|ms| (ms - 0.9).abs() < 0.05),
+            "{display:?}"
         );
-        assert!(overlay.contains("display           0.9 ms"), "{overlay}");
-        assert!(!overlay.contains('*'), "{overlay}");
     }
 
     #[test]
@@ -990,48 +956,11 @@ mod tests {
         let timing = FrameTiming::default();
         stats.arrived(0, false, &timing, 2_000_000, 50_000);
         stats.arrived(1, false, &timing, 2_020_000, 100_000);
-        assert!(
-            stats
-                .overlay(
-                    2_500_000,
-                    None,
-                    SoundState::Off,
-                    MicrophoneState::Off,
-                    Detail::Full
-                )
-                .starts_with("0 fps  0.8 Mb/s")
-        );
-        assert!(
-            stats
-                .overlay(
-                    3_500_000,
-                    None,
-                    SoundState::Off,
-                    MicrophoneState::Off,
-                    Detail::Full
-                )
-                .starts_with("0 fps  0.0 Mb/s")
-        );
+        let rate = |stats: &Stats, now_us| format!("{:.1}", stats.reading(now_us).megabits);
+        assert_eq!(rate(&stats, 2_500_000), "0.8");
+        assert_eq!(rate(&stats, 3_500_000), "0.0");
         stats.arrived(2, false, &timing, 3_600_000, 150_000);
-        assert!(
-            stats
-                .overlay(
-                    3_700_000,
-                    None,
-                    SoundState::Off,
-                    MicrophoneState::Off,
-                    Detail::Full
-                )
-                .starts_with("0 fps  0.4 Mb/s"),
-            "{}",
-            stats.overlay(
-                3_700_000,
-                None,
-                SoundState::Off,
-                MicrophoneState::Off,
-                Detail::Full
-            )
-        );
+        assert_eq!(rate(&stats, 3_700_000), "0.4");
     }
 
     #[test]
@@ -1051,58 +980,23 @@ mod tests {
             frames.push(frame);
         }
         let now = 119 * 16_667 + 3_400;
-        let text = stats.overlay(
-            now,
-            Some(600),
-            SoundState::Muted,
-            MicrophoneState::Off,
-            Detail::Full,
-        );
-        assert!(
-            text.starts_with("60 fps  24.0 Mb/s  round trip 0.6 ms"),
-            "{text}"
-        );
-        assert!(text.contains("total            10.6 ms"), "{text}");
-        assert!(text.ends_with("\nsound muted\nmicrophone off"), "{text}");
-        assert_eq!(stats.recent_total_us(now), Some(10_600));
-        let compact = stats.overlay(
-            now,
-            Some(600),
-            SoundState::Muted,
-            MicrophoneState::Off,
-            Detail::Compact,
-        );
+        let reading = stats.reading(now);
         assert_eq!(
-            compact,
-            "60 fps  24.0 Mb/s  total 10.6 ms  round trip 0.6 ms"
+            (reading.fps, format!("{:.1}", reading.megabits)),
+            (60, "24.0".to_owned())
         );
+        let total = reading.stage(Stage::Total);
+        assert!(
+            total.is_some_and(|ms| (ms - 10.6).abs() < 0.05),
+            "{total:?}"
+        );
+        assert_eq!(stats.recent_total_us(now), Some(10_600));
         assert_eq!(stats.recent_total_us(now + 2 * RECENT_US), None);
         // Once the display reports, sound waits for the screen rather than for presenting.
         for frame in &frames {
             stats.displayed(frame, frame.presented_us + 5_000, ScreenTime::Reported);
         }
         assert_eq!(stats.recent_total_us(now), Some(15_600));
-
-        let playing = PlayoutStats {
-            latency_us: Some(31_250),
-            queued_us: 3_400,
-            concealed: 2,
-            underruns: 1,
-            ..PlayoutStats::default()
-        };
-        let text = stats.overlay(
-            now,
-            Some(600),
-            SoundState::Playing(playing),
-            MicrophoneState::On,
-            Detail::Full,
-        );
-        assert!(
-            text.ends_with(
-                "\nsound            31.2 ms  queued 3.4 ms  lost 2  ran dry 1\nmicrophone on"
-            ),
-            "{text}"
-        );
     }
 
     #[test]

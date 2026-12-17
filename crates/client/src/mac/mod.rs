@@ -93,6 +93,7 @@ pub fn connect(
         None,
     )?;
     let feed = Feed {
+        host_name: opened.session.host_name.clone(),
         frames: opened.incoming.frames,
         input: opened.session.input.clone(),
         clock: std::sync::Arc::clone(&opened.session.clock),

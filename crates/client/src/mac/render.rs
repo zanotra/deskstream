@@ -14,27 +14,31 @@ use macstream_proto::control::Codec;
 use objc2::MainThreadMarker;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::ProtocolObject;
-use objc2_core_foundation::{CGRect, CGSize};
-use objc2_foundation::NSString;
+use objc2_core_foundation::CFRetained;
+use objc2_core_foundation::{CFData, CFType, CGPoint, CGRect, CGSize};
+use objc2_core_graphics::{
+    CGBitmapInfo, CGColorRenderingIntent, CGColorSpace, CGDataProvider, CGImage, CGImageAlphaInfo,
+    kCGColorSpaceSRGB,
+};
 use objc2_metal::{MTLCommandBuffer, MTLCommandQueue, MTLDrawable};
 use objc2_quartz_core::{
-    CACurrentMediaTime, CAMetalDrawable, CAMetalLayer, CATextLayer, CATransaction,
+    CACurrentMediaTime, CALayer, CAMetalDrawable, CAMetalLayer, CATransaction,
 };
 
-use tracing::info;
+use tracing::{info, warn};
 
 use super::convert::{Converter, Device};
 use super::decoder::{Decoder, Picture};
+use crate::overlay;
 use crate::refresh::Refreshes;
 use crate::render::Pipeline;
-use crate::settings::Corner;
 use crate::stats::{ScreenTime, Shown, Stats};
 
 /// The window's layers, which the window makes on the main thread and the render thread draws
 /// into.
 pub struct Layers {
     pub video: Retained<CAMetalLayer>,
-    pub overlay: Arc<MainThreadBound<Retained<CATextLayer>>>,
+    pub overlay: Arc<MainThreadBound<Retained<CALayer>>>,
     /// The display's refresh rate as macOS reports it.
     pub refresh_hz: Option<f64>,
     pub refreshed: Arc<Refreshed>,
@@ -69,20 +73,13 @@ impl Refreshed {
 // overlay is only touched on the main thread through its MainThreadBound.
 unsafe impl Send for Layers {}
 
-/// The overlay's height per line, width per character (Menlo's advance at 12 points) and margin,
-/// in points.
-const LINE: f64 = 15.0;
-const COLUMN: f64 = 7.2;
-const MARGIN: f64 = 8.0;
-
 pub struct MacPipeline {
     decoder: Decoder,
     converter: Converter,
     layers: Layers,
     drawable_size: (u32, u32),
-    corner: Corner,
-    /// The overlay's text and the window size it was placed for, while it shows.
-    overlay_shown: Option<(String, (u32, u32))>,
+    /// The version of the overlay the layer shows, or None while it is hidden.
+    overlay_shown: Option<u64>,
     /// The drawable each frame went out in, oldest first, until the screen shows it.
     on_the_way: VecDeque<(u64, Shown)>,
     reports: Arc<Mutex<Reports>>,
@@ -162,14 +159,12 @@ impl MacPipeline {
     /// A handful covers any delay the display adds.
     const KEPT: usize = 8;
 
-    /// Puts the overlay in `corner`.
-    pub fn new(device: &Device, layers: Layers, codec: Codec, corner: Corner) -> Result<Self> {
+    pub fn new(device: &Device, layers: Layers, codec: Codec) -> Result<Self> {
         Ok(Self {
             decoder: Decoder::new(codec),
             converter: Converter::new(device)?,
             layers,
             drawable_size: (0, 0),
-            corner,
             overlay_shown: None,
             on_the_way: VecDeque::with_capacity(Self::KEPT),
             reports: Arc::default(),
@@ -178,59 +173,58 @@ impl MacPipeline {
         })
     }
 
-    /// Shows `text` in the overlay's corner of a window of `window` pixels, or hides it, on the
-    /// main thread.
-    fn show_overlay(&mut self, window: (u32, u32), text: Option<&str>) {
-        let shown = text.map(|text| (text, window));
-        if self
-            .overlay_shown
-            .as_ref()
-            .map(|(text, at)| (text.as_str(), *at))
-            == shown
-        {
+    /// Shows the overlay's drawing, or hides it, on the main thread.
+    fn show_overlay(&mut self, image: Option<&overlay::Image>) {
+        let version = image.map(|image| image.version);
+        if version == self.overlay_shown {
             return;
         }
-        self.overlay_shown = shown.map(|(text, at)| (text.to_owned(), at));
-        let overlay = Arc::clone(&self.layers.overlay);
-        let text = text.map(str::to_owned);
-        let corner = self.corner;
+        self.overlay_shown = version;
+        let layer = Arc::clone(&self.layers.overlay);
+        let image = image.map(|image| {
+            (
+                image.pixels.clone(),
+                (image.width, image.height),
+                (image.x, image.y),
+                f64::from(image.scale),
+            )
+        });
         DispatchQueue::main().exec_async(move || {
             let Some(mtm) = MainThreadMarker::new() else {
                 return;
             };
-            let layer = overlay.get(mtm);
+            let layer = layer.get(mtm);
             CATransaction::begin();
-            // Without this the text fades between values.
+            // Without this the drawing fades between versions.
             CATransaction::setDisableActions(true);
-            match &text {
-                Some(text) => {
-                    let lines = text.lines().count() as f64;
-                    let columns = text.lines().map(|line| line.chars().count()).max();
-                    let mut frame = layer.frame();
-                    frame.size.height = lines * LINE + MARGIN;
-                    frame.size.width = columns.unwrap_or(0) as f64 * COLUMN + MARGIN;
+            let shown = image.and_then(|(pixels, size, at, scale)| {
+                let made = bitmap(&pixels, size);
+                if made.is_none() {
+                    warn!(
+                        "the overlay's {}x{} drawing made no CGImage",
+                        size.0, size.1
+                    );
+                }
+                Some((made?, size, at, scale))
+            });
+            match shown {
+                Some((bitmap, (width, height), (x, y), scale)) => {
                     // The video layer is flipped, so y counts down from the top.
-                    if let Some(window) = layer.superlayer() {
-                        let bounds = window.bounds();
-                        frame.origin.x = match corner {
-                            Corner::TopLeft | Corner::BottomLeft => MARGIN,
-                            Corner::TopRight | Corner::BottomRight => {
-                                (bounds.size.width - frame.size.width - MARGIN).max(0.0)
-                            }
-                        };
-                        frame.origin.y = match corner {
-                            Corner::TopLeft | Corner::TopRight => MARGIN,
-                            Corner::BottomLeft | Corner::BottomRight => {
-                                (bounds.size.height - frame.size.height - MARGIN).max(0.0)
-                            }
-                        };
-                    }
-                    layer.setFrame(frame);
-                    // SAFETY: a text layer takes an NSString.
-                    unsafe { layer.setString(Some(&NSString::from_str(text))) };
+                    layer.setContentsScale(scale);
+                    layer.setFrame(CGRect::new(
+                        CGPoint::new(f64::from(x) / scale, f64::from(y) / scale),
+                        CGSize::new(f64::from(width) / scale, f64::from(height) / scale),
+                    ));
+                    let contents: &CFType = &bitmap;
+                    // SAFETY: a layer's contents may be a CGImage.
+                    unsafe { layer.setContents(Some(contents.as_ref())) };
                     layer.setHidden(false);
                 }
-                None => layer.setHidden(true),
+                None => {
+                    layer.setHidden(true);
+                    // SAFETY: no contents is valid.
+                    unsafe { layer.setContents(None) };
+                }
             }
             CATransaction::commit();
         });
@@ -241,9 +235,9 @@ impl MacPipeline {
         &mut self,
         window: (u32, u32),
         picture: Option<&Picture>,
-        overlay: Option<&str>,
+        overlay: Option<&overlay::Image>,
     ) -> Result<bool> {
-        self.show_overlay(window, overlay);
+        self.show_overlay(overlay);
         if window.0 == 0 || window.1 == 0 {
             return Ok(false);
         }
@@ -352,7 +346,7 @@ impl Pipeline for MacPipeline {
         &mut self,
         window: (u32, u32),
         picture: Option<&Picture>,
-        overlay: Option<&str>,
+        overlay: Option<&overlay::Image>,
     ) -> Result<bool> {
         // The render thread has no pool of its own, so Metal's autoreleased objects, the
         // drawable among them, would pile up until the session ends.
@@ -400,28 +394,33 @@ impl Pipeline for MacPipeline {
     }
 }
 
-/// The overlay's layer: monospaced white text on translucent black, placed in its corner of a
-/// layer with flipped geometry when shown, hidden until then.
-pub fn overlay_layer(scale: f64) -> Retained<CATextLayer> {
-    let layer = CATextLayer::new();
-    // SAFETY: a text layer takes a font name as its font.
-    unsafe {
-        layer.setFont(Some(&objc2_core_foundation::CFString::from_static_str(
-            "Menlo",
-        )))
-    };
-    layer.setFontSize(12.0);
-    layer.setForegroundColor(Some(&objc2_core_graphics::CGColor::new_generic_gray(
-        1.0, 1.0,
-    )));
-    layer.setBackgroundColor(Some(&objc2_core_graphics::CGColor::new_generic_gray(
-        0.0, 0.6,
-    )));
-    layer.setContentsScale(scale);
-    layer.setFrame(CGRect::new(
-        objc2_core_foundation::CGPoint::new(MARGIN, MARGIN),
-        CGSize::new(420.0, LINE),
-    ));
+/// The overlay's layer, hidden until there is a drawing.
+pub fn overlay_layer() -> Retained<CALayer> {
+    let layer = CALayer::new();
     layer.setHidden(true);
     layer
+}
+
+/// A CGImage of premultiplied RGBA `pixels`, `size` pixels wide and high.
+fn bitmap(pixels: &[u8], (width, height): (u32, u32)) -> Option<CFRetained<CGImage>> {
+    // SAFETY: the name is a constant CoreGraphics defines.
+    let space = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB }))?;
+    let provider = CGDataProvider::with_cf_data(Some(&CFData::from_bytes(pixels)))?;
+    // SAFETY: the provider holds height rows of width RGBA pixels, and a null decode array means
+    // none.
+    unsafe {
+        CGImage::new(
+            width as usize,
+            height as usize,
+            8,
+            32,
+            width as usize * 4,
+            Some(&space),
+            CGBitmapInfo(CGImageAlphaInfo::PremultipliedLast.0),
+            Some(&provider),
+            std::ptr::null(),
+            false,
+            CGColorRenderingIntent::RenderingIntentDefault,
+        )
+    }
 }

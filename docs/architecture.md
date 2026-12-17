@@ -26,8 +26,10 @@ platform notes); the RTX 4090 decodes all of them through D3D11 (DXVA HEVC Main 
 3. Measurement: clock sync over the control stream, per-stage timings in the
    frame header and the client, a stats overlay, and a repeatable benchmark run.
 4. Launcher: a Slint window and tray icon on the PC for paired hosts, whether
-   each answers and its round trip, pairing and settings, so nothing needs a terminal. The session window stays raw Win32 and Direct3D, and overlays on it are drawn with
-   Direct2D, because a UI toolkit in the video path costs a copy or a frame.
+   each answers and its round trip, pairing and settings, so nothing needs a terminal. The session window stays raw Win32 and Direct3D, because a UI toolkit in the video path
+   costs a copy or a frame. Its overlay is painted in software by code both clients share, with the
+   launcher's fonts, only when what it says changes, and each client lays the bitmap over the
+   picture: Direct2D on Windows, a Core Animation layer on the Mac.
 5. Browser client: WebTransport and WebCodecs, Chromium first, as the nothing-to-install option.
    It starts with a spike on how a browser can trust the host over HTTPS on a LAN, which decides
    how smooth this can be. The native client stays the fast path.
