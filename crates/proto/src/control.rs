@@ -378,6 +378,11 @@ pub enum ClientMessage {
     /// made before. The host answers with `StreamChanged`, or with `ShowRefused` and the stream
     /// as it was.
     Show(Target),
+    /// The formats the client wants from now on, most preferred first, as in its hello. The host
+    /// restarts the stream in the first of them it can encode, at the bitrate it has, and answers
+    /// with `StreamChanged`, or with `FormatsRefused` and the stream as it was. A stream already
+    /// in that format is left alone.
+    Formats(Vec<VideoFormat>),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -390,6 +395,9 @@ pub enum HostMessage {
     Displays(Vec<Display>),
     /// The host could not show `target`, for a lower-case reason; the stream carries on.
     ShowRefused { target: Target, reason: String },
+    /// The host could not stream any of the formats the client asked for, for a lower-case
+    /// reason; the stream carries on.
+    FormatsRefused { reason: String },
     /// The host's pointer changed shape, or None when it is hidden. The host leaves the pointer
     /// out of the video and the client draws it as its own, so it moves without waiting for a
     /// frame.

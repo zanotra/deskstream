@@ -38,7 +38,8 @@ use crate::stats::{ScreenTime, Shown, Stats};
 /// into.
 pub struct Layers {
     pub video: Retained<CAMetalLayer>,
-    pub overlay: Arc<MainThreadBound<Retained<CALayer>>>,
+    /// Layers for the overlay and the session menu, bottom first, each showing one drawing.
+    pub overlays: Arc<MainThreadBound<Vec<Retained<CALayer>>>>,
     /// The display's refresh rate as macOS reports it.
     pub refresh_hz: Option<f64>,
     pub refreshed: Arc<Refreshed>,
@@ -78,8 +79,9 @@ pub struct MacPipeline {
     converter: Converter,
     layers: Layers,
     drawable_size: (u32, u32),
-    /// The version of the overlay the layer shows, or None while it is hidden.
-    overlay_shown: Option<u64>,
+    /// The version and opacity of the drawing each overlay layer shows, or None while it is
+    /// hidden.
+    overlays_shown: [Option<(u64, f32)>; OVERLAY_LAYERS],
     /// The drawable each frame went out in, oldest first, until the screen shows it.
     on_the_way: VecDeque<(u64, Shown)>,
     reports: Arc<Mutex<Reports>>,
@@ -165,7 +167,7 @@ impl MacPipeline {
             converter: Converter::new(device)?,
             layers,
             drawable_size: (0, 0),
-            overlay_shown: None,
+            overlays_shown: [None; OVERLAY_LAYERS],
             on_the_way: VecDeque::with_capacity(Self::KEPT),
             reports: Arc::default(),
             last_drawable: None,
@@ -173,57 +175,46 @@ impl MacPipeline {
         })
     }
 
-    /// Shows the overlay's drawing, or hides it, on the main thread.
-    fn show_overlay(&mut self, image: Option<&overlay::Image>) {
-        let version = image.map(|image| image.version);
-        if version == self.overlay_shown {
+    /// Shows the overlay's and the menu's drawings, bottom first, on the main thread.
+    fn show_overlays(&mut self, images: &[&overlay::Image]) {
+        let mut changes = Vec::new();
+        for (slot, shown) in self.overlays_shown.iter_mut().enumerate() {
+            let image = images.get(slot);
+            let wanted = image.map(|image| (image.version, image.opacity));
+            if wanted == *shown {
+                continue;
+            }
+            let change = match image {
+                None => Change::Hide,
+                Some(image) if shown.is_some_and(|(version, _)| version == image.version) => {
+                    Change::Opacity(image.opacity)
+                }
+                Some(image) => Change::Show {
+                    pixels: image.pixels.clone(),
+                    size: (image.width, image.height),
+                    at: (image.x, image.y),
+                    scale: f64::from(image.scale),
+                    opacity: image.opacity,
+                },
+            };
+            *shown = wanted;
+            changes.push((slot, change));
+        }
+        if changes.is_empty() {
             return;
         }
-        self.overlay_shown = version;
-        let layer = Arc::clone(&self.layers.overlay);
-        let image = image.map(|image| {
-            (
-                image.pixels.clone(),
-                (image.width, image.height),
-                (image.x, image.y),
-                f64::from(image.scale),
-            )
-        });
+        let layers = Arc::clone(&self.layers.overlays);
         DispatchQueue::main().exec_async(move || {
             let Some(mtm) = MainThreadMarker::new() else {
                 return;
             };
-            let layer = layer.get(mtm);
+            let layers = layers.get(mtm);
             CATransaction::begin();
-            // Without this the drawing fades between versions.
+            // Without this the drawing fades between versions; the menu's fade is drawn here.
             CATransaction::setDisableActions(true);
-            let shown = image.and_then(|(pixels, size, at, scale)| {
-                let made = bitmap(&pixels, size);
-                if made.is_none() {
-                    warn!(
-                        "the overlay's {}x{} drawing made no CGImage",
-                        size.0, size.1
-                    );
-                }
-                Some((made?, size, at, scale))
-            });
-            match shown {
-                Some((bitmap, (width, height), (x, y), scale)) => {
-                    // The video layer is flipped, so y counts down from the top.
-                    layer.setContentsScale(scale);
-                    layer.setFrame(CGRect::new(
-                        CGPoint::new(f64::from(x) / scale, f64::from(y) / scale),
-                        CGSize::new(f64::from(width) / scale, f64::from(height) / scale),
-                    ));
-                    let contents: &CFType = &bitmap;
-                    // SAFETY: a layer's contents may be a CGImage.
-                    unsafe { layer.setContents(Some(contents.as_ref())) };
-                    layer.setHidden(false);
-                }
-                None => {
-                    layer.setHidden(true);
-                    // SAFETY: no contents is valid.
-                    unsafe { layer.setContents(None) };
+            for (slot, change) in changes {
+                if let Some(layer) = layers.get(slot) {
+                    change.apply(layer);
                 }
             }
             CATransaction::commit();
@@ -235,9 +226,9 @@ impl MacPipeline {
         &mut self,
         window: (u32, u32),
         picture: Option<&Picture>,
-        overlay: Option<&overlay::Image>,
+        overlays: &[&overlay::Image],
     ) -> Result<bool> {
-        self.show_overlay(overlay);
+        self.show_overlays(overlays);
         if window.0 == 0 || window.1 == 0 {
             return Ok(false);
         }
@@ -346,11 +337,11 @@ impl Pipeline for MacPipeline {
         &mut self,
         window: (u32, u32),
         picture: Option<&Picture>,
-        overlay: Option<&overlay::Image>,
+        overlays: &[&overlay::Image],
     ) -> Result<bool> {
         // The render thread has no pool of its own, so Metal's autoreleased objects, the
         // drawable among them, would pile up until the session ends.
-        autoreleasepool(|_| self.draw(window, picture, overlay))
+        autoreleasepool(|_| self.draw(window, picture, overlays))
     }
 
     fn presented(&mut self, shown: Shown) {
@@ -394,11 +385,67 @@ impl Pipeline for MacPipeline {
     }
 }
 
-/// The overlay's layer, hidden until there is a drawing.
+/// The overlay and the session menu.
+pub const OVERLAY_LAYERS: usize = 2;
+
+/// A layer for a drawing over the video, hidden until there is one.
 pub fn overlay_layer() -> Retained<CALayer> {
     let layer = CALayer::new();
     layer.setHidden(true);
     layer
+}
+
+/// What changes in one overlay layer.
+enum Change {
+    Hide,
+    Opacity(f32),
+    Show {
+        pixels: Vec<u8>,
+        size: (u32, u32),
+        at: (i32, i32),
+        scale: f64,
+        opacity: f32,
+    },
+}
+
+impl Change {
+    fn apply(self, layer: &CALayer) {
+        match self {
+            Self::Hide => {
+                layer.setHidden(true);
+                // SAFETY: no contents is valid.
+                unsafe { layer.setContents(None) };
+            }
+            Self::Opacity(opacity) => layer.setOpacity(opacity),
+            Self::Show {
+                pixels,
+                size,
+                at,
+                scale,
+                opacity,
+            } => {
+                let Some(bitmap) = bitmap(&pixels, size) else {
+                    warn!(
+                        "the overlay's {}x{} drawing made no CGImage",
+                        size.0, size.1
+                    );
+                    layer.setHidden(true);
+                    return;
+                };
+                // The video layer is flipped, so y counts down from the top.
+                layer.setContentsScale(scale);
+                layer.setFrame(CGRect::new(
+                    CGPoint::new(f64::from(at.0) / scale, f64::from(at.1) / scale),
+                    CGSize::new(f64::from(size.0) / scale, f64::from(size.1) / scale),
+                ));
+                let contents: &CFType = &bitmap;
+                // SAFETY: a layer's contents may be a CGImage.
+                unsafe { layer.setContents(Some(contents.as_ref())) };
+                layer.setOpacity(opacity);
+                layer.setHidden(false);
+            }
+        }
+    }
 }
 
 /// A CGImage of premultiplied RGBA `pixels`, `size` pixels wide and high.

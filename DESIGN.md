@@ -385,6 +385,11 @@ Cards over the picture in the corner Settings name, always dark whatever the the
 - **Notices:** one 32px line at 13px with a 14px glyph. A warning is the amber triple; a clipboard notice is a Graphite Card and names the device ("Clipboard shared with Mac Studio").
 The stats card stays nearest its corner, with notices stacked away from it.
 
+### Session Menu
+The session's controls over the picture, always dark like the overlay and drawn by the same code on both clients, in the same units.
+- **Button:** a 28px Graphite Card square, 10px radius, `border-strong` hairline, holding the app mark at 18px. It sits top centre, 8px from the edges, until dragged. It rests at 30% opacity and comes to full within 96px of the pointer over 120ms, easing out; at once under reduced motion. Hover or drag fills it `muted`; dragging or open turns its hairline `selected-border`.
+- **Panel:** 312px wide, 14px radius, 8px from the button (below it, or above when there is no room). The device's name in Inter SemiBold 14px and the stream in JetBrains Mono 12px Chalk Dust, a rule, then labelled groups. Display is the launcher's select at full width: a 32px `field-surface` field with a 10px radius, a `border-strong` hairline (`focus` while open or focused), a 16px monitor glyph, the display's name at 14px, its place ("1 of 3") in JetBrains Mono 12px Chalk Dust and a chevron. It unrolls its list inline below, pushing the rows down: a `card` box with a `border-strong` hairline and a 10px radius, padded 4px, 32px options with a 7px radius, a check in the shown display's glyph slot, and, after a rule, New display with a plus when the device makes displays. Each option leaves its right end free for an action of its own. Video is Quality or Low latency as two segments in a `field-surface` well, the chosen one filled `muted`. Then the toggles as 32px rows: a 16px Lucide glyph, the label at 14px, the shortcut's key in Chalk Dust and a 36px switch (on is `primary` with a `primary-fg` knob). Hovered rows take a `chip-neutral-surface` fill inset 4px; the keyboard's place is a `focus` hairline. Disconnect is an outlined 10px-radius button beside a one-line note of the shortcut chord.
+
 ## Do's and Don'ts
 
 ### Do:

@@ -35,6 +35,7 @@ pub struct Settings {
     pub session: Session,
     pub overlay: Overlay,
     pub sharing: Sharing,
+    pub window: Window,
     /// What differs for each paired device, by its certificate, so pairing it again at another
     /// address keeps it.
     pub devices: BTreeMap<Fingerprint, DeviceSettings>,
@@ -257,6 +258,26 @@ pub enum Detail {
     Full,
 }
 
+/// The session window.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Window {
+    /// Show the session menu's button over the picture.
+    pub menu_button: bool,
+    /// Where the button's centre sits, as a fraction of the window's width and height; None
+    /// for the top centre. A session writes it when the button is dragged.
+    pub menu_button_at: Option<(f32, f32)>,
+}
+
+impl Default for Window {
+    fn default() -> Self {
+        Self {
+            menu_button: true,
+            menu_button_at: None,
+        }
+    }
+}
+
 /// What sessions share with the device.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -287,7 +308,7 @@ impl DeviceSettings {
 }
 
 /// Everything a session with one device follows, its overrides applied.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SessionSettings {
     pub format: Format,
     pub bitrate: Bitrate,
@@ -295,6 +316,7 @@ pub struct SessionSettings {
     pub vsync: bool,
     pub sound: Sound,
     pub overlay: Overlay,
+    pub window: Window,
     pub sharing: share::Sharing,
     pub requests: SessionRequests,
 }
@@ -332,6 +354,7 @@ impl Settings {
             vsync: self.video.vsync,
             sound,
             overlay: self.overlay,
+            window: self.window,
             sharing: share::Sharing {
                 clipboard: self.sharing.clipboard,
             },

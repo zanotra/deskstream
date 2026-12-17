@@ -3,6 +3,7 @@
 
 mod cf;
 mod convert;
+mod cursor;
 mod decoder;
 mod probe;
 mod render;
@@ -104,6 +105,12 @@ pub fn connect(
         audio: Box::new(Silent),
         sharing: None,
         overlay: view.settings.overlay,
+        offers: crate::menu::Offers {
+            // A Mac session keeps the display it started on.
+            displays: false,
+            new_display: false,
+        },
+        refused: opened.session.refused.clone(),
     };
     let outcome = window::run(
         mtm,
@@ -113,6 +120,8 @@ pub fn connect(
         feed,
         view,
         screen,
+        opened.videos,
+        data,
     );
     opened.session.close();
     runtime.shutdown_timeout(Duration::from_secs(1));

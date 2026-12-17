@@ -23,7 +23,7 @@ use tracing::{debug, info, warn};
 use crate::audio::{AudioSink, EncodedAudio, MicrophonePacket, send_audio};
 use crate::cursor::CursorSink;
 use crate::error::{NetError, Result};
-use crate::fit::fit_frames_to_client;
+use crate::fit::{Adapting, adapt_stream};
 use crate::frames::{EncodedFrame, FrameSink, HOST_QUEUE};
 use crate::framing;
 use crate::identity::Fingerprint;
@@ -858,13 +858,18 @@ impl Inner {
             self.platform.makes_displays(),
             messages.clone(),
         ));
-        let adapting = tokio::spawn(fit_frames_to_client(
-            Arc::clone(&platform),
-            Arc::clone(&restarting),
-            sink.clone(),
-            formats,
-            info,
-            messages.clone(),
+        let (formats_tx, formats_rx) = watch::channel(None);
+        let adapting = tokio::spawn(adapt_stream(
+            Adapting {
+                platform: Arc::clone(&platform),
+                restarting: Arc::clone(&restarting),
+                sink: sink.clone(),
+                encodable,
+                formats,
+                stream: info,
+                messages: messages.clone(),
+            },
+            formats_rx,
         ));
         let order = Arc::new(PointerOrder::default());
         let activity = Arc::new(Activity::default());
@@ -891,6 +896,7 @@ impl Inner {
             sound_on,
             theirs,
             show,
+            formats: formats_tx,
         };
         let idle_timeout = hello
             .requests
@@ -1035,7 +1041,7 @@ impl Inner {
 }
 
 /// The formats in both lists, in the client's order of preference.
-fn common_formats(client: &[VideoFormat], host: &[VideoFormat]) -> Vec<VideoFormat> {
+pub(crate) fn common_formats(client: &[VideoFormat], host: &[VideoFormat]) -> Vec<VideoFormat> {
     let mut common: Vec<VideoFormat> = Vec::new();
     for format in client {
         if host.contains(format) && !common.contains(format) {
@@ -1251,6 +1257,8 @@ struct Control<'a> {
     theirs: watch::Sender<Sharing>,
     /// What the client asked to see last, which [`show_displays`] moves the stream to.
     show: watch::Sender<Option<Target>>,
+    /// The formats the client asked for last, which [`adapt_stream`] restarts the stream in.
+    formats: watch::Sender<Option<Vec<VideoFormat>>>,
 }
 
 /// When the client last sent input, for its idle timeout.
@@ -1300,6 +1308,7 @@ async fn read_control(recv: &mut quinn::RecvStream, control: Control<'_>) -> Res
         sound_on,
         theirs,
         show,
+        formats,
     } = control;
     let mut last_keyframe: Option<tokio::time::Instant> = None;
     let deferred = Arc::new(AtomicBool::new(false));
@@ -1326,6 +1335,9 @@ async fn read_control(recv: &mut quinn::RecvStream, control: Control<'_>) -> Res
             }
             ClientMessage::Show(target) => {
                 show.send_replace(Some(target));
+            }
+            ClientMessage::Formats(wanted) => {
+                formats.send_replace(Some(wanted));
             }
             ClientMessage::RequestKeyframe => {
                 let now = tokio::time::Instant::now();

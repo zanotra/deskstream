@@ -1,6 +1,6 @@
-//! The overlay drawn over the video with Direct2D, straight onto the swap chain's buffer, so
-//! showing it costs no extra copy or frame, and leaves the window one swap chain that can still
-//! flip straight to the display.
+//! The overlay and the session menu drawn over the video with Direct2D, straight onto the swap
+//! chain's buffer, so showing them costs no extra copy or frame, and leaves the window one swap
+//! chain that can still flip straight to the display.
 
 use anyhow::{Context, Result};
 use windows::Win32::Graphics::Direct2D::Common::{
@@ -25,8 +25,8 @@ use crate::overlay::Image;
 
 pub struct Overlay {
     context: ID2D1DeviceContext,
-    /// The last image uploaded, by its version.
-    uploaded: Option<(u64, ID2D1Bitmap1)>,
+    /// The images last drawn, uploaded, by version.
+    uploaded: Vec<(u64, ID2D1Bitmap1)>,
 }
 
 impl Overlay {
@@ -46,48 +46,30 @@ impl Overlay {
                 .context("could not create a Direct2D context")?;
             Ok(Self {
                 context,
-                uploaded: None,
+                uploaded: Vec::new(),
             })
         }
     }
 
-    /// Draws `image` at its place on `target`, a swap chain buffer, pixel for pixel.
-    pub fn draw(&mut self, target: &ID3D11Texture2D, image: &Image) -> Result<()> {
-        // SAFETY: COM calls on live interfaces. The new bitmap copies the image's pixels, which
-        // outlive the call; the target bitmap wraps the buffer only while drawing, and the
-        // target is cleared before the buffer is presented or resized.
-        unsafe {
-            if self
+    /// Draws `images` in order at their places on `target`, a swap chain buffer, pixel for
+    /// pixel.
+    pub fn draw(&mut self, target: &ID3D11Texture2D, images: &[&Image]) -> Result<()> {
+        // Uploads stay while their image is drawn; a new version replaces its old one.
+        self.uploaded
+            .retain(|(version, _)| images.iter().any(|image| image.version == *version));
+        for image in images {
+            if !self
                 .uploaded
-                .as_ref()
-                .is_none_or(|(version, _)| *version != image.version)
+                .iter()
+                .any(|(version, _)| *version == image.version)
             {
-                let bitmap = self
-                    .context
-                    .CreateBitmap(
-                        D2D_SIZE_U {
-                            width: image.width,
-                            height: image.height,
-                        },
-                        Some(image.pixels.as_ptr().cast()),
-                        image.width * 4,
-                        &D2D1_BITMAP_PROPERTIES1 {
-                            pixelFormat: D2D1_PIXEL_FORMAT {
-                                format: DXGI_FORMAT_R8G8B8A8_UNORM,
-                                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                            },
-                            dpiX: 96.0,
-                            dpiY: 96.0,
-                            bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
-                            colorContext: std::mem::ManuallyDrop::new(None),
-                        },
-                    )
-                    .context("could not upload the overlay")?;
-                self.uploaded = Some((image.version, bitmap));
+                let bitmap = self.upload(image)?;
+                self.uploaded.push((image.version, bitmap));
             }
-            let Some((_, bitmap)) = &self.uploaded else {
-                return Ok(());
-            };
+        }
+        // SAFETY: COM calls on live interfaces. The target bitmap wraps the buffer only while
+        // drawing, and the target is cleared before the buffer is presented or resized.
+        unsafe {
             let surface: IDXGISurface = target.cast()?;
             let target = self.context.CreateBitmapFromDxgiSurface(
                 &surface,
@@ -104,23 +86,58 @@ impl Overlay {
             )?;
             self.context.SetTarget(&target);
             self.context.BeginDraw();
-            let (left, top) = (image.x as f32, image.y as f32);
-            self.context.DrawBitmap(
-                bitmap,
-                Some(&D2D_RECT_F {
-                    left,
-                    top,
-                    right: left + image.width as f32,
-                    bottom: top + image.height as f32,
-                }),
-                1.0,
-                D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
-                None,
-                None,
-            );
+            for image in images {
+                let Some((_, bitmap)) = self
+                    .uploaded
+                    .iter()
+                    .find(|(version, _)| *version == image.version)
+                else {
+                    continue;
+                };
+                let (left, top) = (image.x as f32, image.y as f32);
+                self.context.DrawBitmap(
+                    bitmap,
+                    Some(&D2D_RECT_F {
+                        left,
+                        top,
+                        right: left + image.width as f32,
+                        bottom: top + image.height as f32,
+                    }),
+                    image.opacity,
+                    D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                    None,
+                    None,
+                );
+            }
             let drawn = self.context.EndDraw(None, None);
             self.context.SetTarget(None);
             drawn.context("could not draw the overlay")
+        }
+    }
+
+    fn upload(&self, image: &Image) -> Result<ID2D1Bitmap1> {
+        // SAFETY: the new bitmap copies the image's pixels, which outlive the call.
+        unsafe {
+            self.context
+                .CreateBitmap(
+                    D2D_SIZE_U {
+                        width: image.width,
+                        height: image.height,
+                    },
+                    Some(image.pixels.as_ptr().cast()),
+                    image.width * 4,
+                    &D2D1_BITMAP_PROPERTIES1 {
+                        pixelFormat: D2D1_PIXEL_FORMAT {
+                            format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                        },
+                        dpiX: 96.0,
+                        dpiY: 96.0,
+                        bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+                        colorContext: std::mem::ManuallyDrop::new(None),
+                    },
+                )
+                .context("could not upload the overlay")
         }
     }
 }

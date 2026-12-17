@@ -215,6 +215,12 @@ fn summary(section: Section, settings: &Settings, system: &System) -> String {
                 None => "No idle timeout".into(),
                 Some(minutes) => format!("Ends after {} idle", minutes_name(minutes)),
             },
+            if settings.window.menu_button {
+                "Menu button"
+            } else {
+                "No menu button"
+            }
+            .into(),
         ],
         Section::Overlay => vec![
             if settings.overlay.at_start {
@@ -373,6 +379,13 @@ pub fn rows(section: Section, settings: &Settings, system: &System) -> Vec<Setti
                 "After this long without a key press, click or pointer move.",
                 IDLE_MINUTES,
                 settings.session.idle_timeout_minutes,
+            ),
+            toggle(
+                "menu",
+                "Session menu button",
+                "A small button at the top of the session window opens its controls. \
+                 Ctrl+Alt+Shift+Space opens them too.",
+                settings.window.menu_button,
             ),
         ],
         Section::Overlay => vec![
@@ -551,6 +564,7 @@ fn apply_every(
         }
         ("delay", Change::Chosen(index)) => settings.sound.delay = chosen(index, DELAYS)?,
         ("lock", Change::Toggled(on)) => settings.session.lock_when_ended = on,
+        ("menu", Change::Toggled(on)) => settings.window.menu_button = on,
         ("idle", Change::Chosen(index)) => {
             settings.session.idle_timeout_minutes = chosen(index, IDLE_MINUTES)?;
         }
@@ -1150,7 +1164,10 @@ mod tests {
                 ),
                 ("Video", "Auto format · 80 Mb/s · Display's rate"),
                 ("Sound", "Device's sound on · Microphone off · Lowest delay"),
-                ("Session", "Stays unlocked · Ends after 1 hour idle"),
+                (
+                    "Session",
+                    "Stays unlocked · Ends after 1 hour idle · Menu button"
+                ),
                 ("Stats overlay", "Hidden at start · Top left · Full"),
                 ("Clipboard and files", "Clipboard shared"),
             ]

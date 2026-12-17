@@ -13,6 +13,7 @@ const M: u16 = 0x10;
 const N: u16 = 0x11;
 const Q: u16 = 0x14;
 const S: u16 = 0x16;
+const SPACE: u16 = 0x2c;
 const V: u16 = 0x19;
 const X: u16 = 0x1b;
 /// The digits 1 to 9 on the main keys, in order; 0 follows 9.
@@ -47,6 +48,8 @@ pub enum Shortcut {
     ShowDisplay(u8),
     /// Ctrl+Alt+Shift+0: a display the host makes for the session, sized to this monitor.
     MadeDisplay,
+    /// Ctrl+Alt+Shift+Space: open the session menu, or close it.
+    Menu,
 }
 
 /// What a key event is for.
@@ -87,7 +90,13 @@ impl Held {
         if self.keys.contains(&usage) {
             return KeyUse::Host;
         }
-        let held = |wanted| self.keys.iter().any(|&key| modifier(key) == Some(wanted));
+        // Modifiers kept from the host still make the chord, so a second Ctrl+Alt+Shift+Space
+        // closes the menu the first opened.
+        let held = |wanted| {
+            (self.keys.iter())
+                .chain(&self.shortcut_keys)
+                .any(|&key| modifier(key) == Some(wanted))
+        };
         let chord = held(Modifier::Control) && held(Modifier::Option) && held(Modifier::Shift);
         let shortcut = match usage {
             ENTER if chord => Shortcut::ToggleFullscreen,
@@ -101,6 +110,7 @@ impl Held {
             D if chord => Shortcut::NextDisplay,
             DIGIT_1..=DIGIT_9 if chord => Shortcut::ShowDisplay((usage - DIGIT_1 + 1) as u8),
             DIGIT_0 if chord => Shortcut::MadeDisplay,
+            SPACE if chord => Shortcut::Menu,
             _ => {
                 self.keys.insert(usage);
                 return KeyUse::Host;
@@ -110,15 +120,28 @@ impl Held {
         KeyUse::Shortcut(shortcut)
     }
 
-    /// Records a button event and says whether any button is still down, which decides mouse
-    /// capture.
-    pub fn button(&mut self, button: MouseButton, down: bool) -> bool {
+    pub fn button(&mut self, button: MouseButton, down: bool) {
         if down {
             self.buttons.insert(button);
         } else {
             self.buttons.remove(&button);
         }
+    }
+
+    pub fn holds(&self, button: MouseButton) -> bool {
+        self.buttons.contains(&button)
+    }
+
+    /// Whether any button is down, which decides mouse capture.
+    pub fn any_button(&self) -> bool {
         !self.buttons.is_empty()
+    }
+
+    /// Keeps the keys held now from the host until they are let go, as a shortcut's are, and
+    /// forgets the buttons: the menu took them, and the host never saw them pressed.
+    pub fn keep_from_host(&mut self) {
+        self.shortcut_keys.append(&mut self.keys);
+        self.buttons.clear();
     }
 
     /// Forgets everything held, after the host was told to release it.
@@ -177,9 +200,31 @@ mod tests {
             held.key(DIGIT_0, true),
             KeyUse::Shortcut(Shortcut::MadeDisplay)
         );
+        assert_eq!(held.key(SPACE, true), KeyUse::Shortcut(Shortcut::Menu));
         held.key(ALT_LEFT, false);
         held.key(Q, false);
         assert_eq!(held.key(Q, true), KeyUse::Host);
+    }
+
+    #[test]
+    fn keys_the_menu_took_stay_from_the_host_until_let_go() {
+        let mut held = Held::default();
+        for key in [CONTROL_LEFT, ALT_LEFT, SHIFT_LEFT] {
+            held.key(key, true);
+        }
+        assert_eq!(held.key(SPACE, true), KeyUse::Shortcut(Shortcut::Menu));
+        held.keep_from_host();
+        held.key(SPACE, false);
+        assert_eq!(
+            held.key(SPACE, true),
+            KeyUse::Shortcut(Shortcut::Menu),
+            "the chord still held closes it"
+        );
+        const ESCAPE: u16 = 0x29;
+        held.key(ESCAPE, true);
+        held.keep_from_host();
+        assert_eq!(held.key(ESCAPE, false), KeyUse::Ignore);
+        assert_eq!(held.key(CONTROL_LEFT, false), KeyUse::Ignore);
     }
 
     #[test]
@@ -213,10 +258,13 @@ mod tests {
     #[test]
     fn buttons_report_whether_any_is_down() {
         let mut held = Held::default();
-        assert!(held.button(MouseButton::Left, true));
-        assert!(held.button(MouseButton::Right, true));
-        assert!(held.button(MouseButton::Left, false));
-        assert!(!held.button(MouseButton::Right, false));
+        held.button(MouseButton::Left, true);
+        held.button(MouseButton::Right, true);
+        held.button(MouseButton::Left, false);
+        assert!(held.any_button());
+        assert!(held.holds(MouseButton::Right) && !held.holds(MouseButton::Left));
+        held.button(MouseButton::Right, false);
+        assert!(!held.any_button());
     }
 
     #[test]

@@ -29,7 +29,8 @@ platform notes); the RTX 4090 decodes all of them through D3D11 (DXVA HEVC Main 
    each answers and its round trip, pairing and settings, so nothing needs a terminal. The session window stays raw Win32 and Direct3D, because a UI toolkit in the video path
    costs a copy or a frame. Its overlay is painted in software by code both clients share, with the
    launcher's fonts, only when what it says changes, and each client lays the bitmap over the
-   picture: Direct2D on Windows, a Core Animation layer on the Mac.
+   picture: Direct2D on Windows, a Core Animation layer on the Mac. The [session
+   menu](#session-menu) is painted and laid over the same way.
 5. Browser client: WebTransport and WebCodecs, Chromium first, as the nothing-to-install option.
    It starts with a spike on how a browser can trust the host over HTTPS on a LAN, which decides
    how smooth this can be. The native client stays the fast path.
@@ -605,6 +606,11 @@ of dense coloured text reached 1.66, which no picture of that size could decode.
   frame already arriving or a stream that failed to stop, so no frame of the old format follows. The Mac's sound has a tap of its own and plays on
   through it. The client's FFmpeg decoder follows the switch at the
   new keyframe's parameter sets, and the stats overlay names the format being sent.
+- The client can ask for other formats mid-session with `ClientMessage::Formats`, a list most
+  preferred first as in its hello. The same task that fits frames to the client restarts the
+  stream in the first of them the host encodes, keeping the bitrate divisor it reached, and
+  answers with `StreamChanged`, or with `FormatsRefused` and a reason while the stream carries
+  on. A stream already in that format is left alone. Later fitting falls back within the new list.
 
 ## Settings
 
@@ -624,7 +630,9 @@ pages and the command line (`macstream sound`, `macstream microphone`, `macstrea
   microphone (by WASAPI endpoint id, falling back to the default while the chosen one is
   missing and moving back when it returns), the sound delay (Steadier keeps 20 ms more than the
   3 ms margin queued), the stats overlay's corner and detail, the warnings, clipboard sharing,
-  and the lock and idle requests. `--stats` and `--format` override the file for one run; a benchmark runs with the
+  the lock and idle requests, and whether the session menu's button shows. The session writes
+  one value itself: where its menu's button was dragged, as a fraction of the window, loading
+  the file again first so nothing else changes. `--stats` and `--format` override the file for one run; a benchmark runs with the
   defaults so runs on any PC compare.
 - Warnings name trouble over the picture even with the overlay hidden: frames lost on the
   network or dropped by the host (3 or more in a second), a round trip of 40 ms or more, frames
@@ -636,6 +644,40 @@ pages and the command line (`macstream sound`, `macstream microphone`, `macstrea
   (shared only if every paired device had it on), then deletes `audio.json`. Opening the paired
   devices makes the settings file first, since writing them drops their old per-device field.
 - Starting at sign-in stays in Windows' Run key, which is what Windows reads.
+
+## Session menu
+
+A button over the picture opens a panel of the session's controls (`macstream_client::menu`). The
+menu's state, layout and what pointer and keys do to it are shared code with unit tests; each
+window routes its events there before the host's, and the render thread paints the button and
+panel into one more bitmap over the picture only when what they show changes.
+
+- The button rests at 30% opacity and fades to full within 96 units of the pointer, over 120 ms
+  (at once when the system asks for less motion: Windows' animation effects off, or Reduce motion
+  on the Mac). The fade wakes the render thread every 16 ms while it runs, and nothing else does
+  while the button is still.
+- A click on the button or Ctrl+Alt+Shift+Space opens the panel: below the button, above it near
+  the window's bottom, and over it when neither side has room. With the button turned off in the
+  settings only the shortcut opens it, and the button shows while the panel is open. A press that
+  moves 4 units drags the button instead, and its place is saved on release.
+- Nothing the button or the open panel takes reaches the host, and opening the panel releases what
+  the host holds, as losing focus does. Keys held as the panel opens or closes stay on the client
+  until they are let go, and a release of a mouse button the host holds always reaches it.
+- The panel names the device and the stream, then a dropdown of the displays (Windows only until
+  the Mac client switches displays), the video choice, the toggles and Disconnect. The dropdown's
+  field shows the display shown and its place among them; it unrolls its list inline, with New
+  last when the host makes displays, and the panel keeps its place as it grows. Esc closes the
+  list before the panel. Toggles do what their shortcuts do; a display or video choice and
+  Disconnect close the panel.
+- The video choice sends `ClientMessage::Formats` with the formats this client offers for that
+  preset, and is offered only when the two would start with different formats on this machine.
+  The choice marked is the one whose first format the stream has, so it shows the stream as it is
+  after a refusal or a fallback. The host tries the formats in order and stops without a restart
+  at the one the stream has, saying why any before it failed. A refusal of the formats, or of a
+  display, shows as a notice over the picture.
+- Known gap: the panel is a bitmap, so it has no UI Automation or NSAccessibility tree and screen
+  readers do not see it. Every item has a shortcut except the displays by name and the video
+  choice.
 
 ## Measurement
 

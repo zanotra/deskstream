@@ -16,6 +16,7 @@ pub mod keymap;
 mod mac;
 #[cfg(target_os = "macos")]
 pub mod main_thread;
+pub mod menu;
 pub mod overlay;
 pub mod periods;
 pub mod pointer;

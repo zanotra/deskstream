@@ -9,6 +9,7 @@ use std::cell::RefCell;
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use anyhow::{Context, Result};
 use block2::RcBlock;
@@ -23,10 +24,10 @@ use objc2::{
     AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel,
 };
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSBitmapFormat,
-    NSBitmapImageRep, NSCursor, NSDeviceRGBColorSpace, NSEvent, NSEventMask, NSEventModifierFlags,
-    NSEventType, NSImage, NSScreen, NSWindow, NSWindowCollectionBehavior, NSWindowDelegate,
-    NSWindowStyleMask,
+    NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSCursor, NSEvent,
+    NSEventMask, NSEventModifierFlags, NSEventType, NSScreen, NSTrackingArea,
+    NSTrackingAreaOptions, NSWindow, NSWindowCollectionBehavior, NSWindowDelegate,
+    NSWindowStyleMask, NSWorkspace,
 };
 use objc2_core_graphics::CGColor;
 use objc2_foundation::{
@@ -36,15 +37,18 @@ use objc2_foundation::{
 use objc2_metal::{MTLDevice, MTLPixelFormat};
 use objc2_quartz_core::{CADisplayLink, CAMetalLayer};
 use tokio::sync::watch;
-use tracing::debug;
+use tracing::{debug, warn};
 
-use super::render::{Layers, MacPipeline, Refreshed, overlay_layer};
+use super::cursor::{around, cursor, invisible_cursor};
+use super::render::{Layers, MacPipeline, OVERLAY_LAYERS, Refreshed, overlay_layer};
 use super::tap::Tap;
+use crate::data::Data;
 use crate::geometry::{Rect, letterbox, nearest, normalize};
 use crate::held::{Held, KeyUse, Shortcut};
 use crate::keymap::{FlagChange, from_mac_flags, mac_key_for};
+use crate::menu::{self, Item, Menu, Outcome};
 use crate::render::{self, Feed, Shared};
-use crate::session::Screen;
+use crate::session::{Screen, Videos};
 use crate::wheel::Wheel;
 use crate::{Ended, View};
 
@@ -106,6 +110,39 @@ struct State {
     /// The host's pointer at `pointer_scale` window pixels per video pixel.
     cursor: Retained<NSCursor>,
     pointer_scale: f64,
+    /// Where the session menu's button is kept when it is dragged.
+    data: Data,
+}
+
+impl State {
+    /// Runs `change` on the session menu. Opening the menu releases what the host holds, since
+    /// keys and clicks go to the menu while it is open; closing it keeps what was pressed
+    /// meanwhile from the host, which never saw it pressed. Also says whether where this Mac's
+    /// arrow shows changed.
+    fn menu<R>(&mut self, change: impl FnOnce(&mut Menu, (f32, f32)) -> R) -> (R, bool) {
+        let arrow = |menu: &Menu, window| (menu.is_open(), menu.pressed(), menu.button(window));
+        let (before, result, after) = self.shared.with_menu(|menu, window| {
+            let before = arrow(menu, window);
+            let result = change(menu, window);
+            (before, result, arrow(menu, window))
+        });
+        match (before.0, after.0) {
+            (false, true) => {
+                self.input.send(InputEvent::ReleaseAll);
+                self.held.keep_from_host();
+                self.wheel.reset();
+            }
+            (true, false) => self.held.keep_from_host(),
+            _ => {}
+        }
+        (result, before != after)
+    }
+
+    fn release_all(&mut self) {
+        self.input.send(InputEvent::ReleaseAll);
+        self.held.clear();
+        self.wheel.reset();
+    }
 }
 
 pub struct ViewIvars {
@@ -195,6 +232,11 @@ define_class!(
             self.scrolled(event);
         }
 
+        #[unsafe(method(mouseExited:))]
+        fn mouse_exited(&self, _event: &NSEvent) {
+            self.menu(|menu, window| menu.left(window, Instant::now()));
+        }
+
         // The display link's callback, on each refresh of the window's display.
         #[unsafe(method(displayRefreshed:))]
         fn display_refreshed(&self, link: &CADisplayLink) {
@@ -203,11 +245,33 @@ define_class!(
                 .record(link.timestamp(), link.targetTimestamp());
         }
 
+        // The host's pointer over the video, and this Mac's arrow elsewhere: on the menu's
+        // button, and everywhere while the menu is open or its button is pressed.
         #[unsafe(method(resetCursorRects))]
         fn reset_cursor_rects(&self) {
-            let cursor = self.with_state(|state| state.cursor.clone());
-            if let Some(cursor) = cursor {
-                self.addCursorRect_cursor(self.video_points(), &cursor);
+            let found = self.with_state(|state| {
+                let menu = state.shared.with_menu(|menu, window| {
+                    let arrow = menu.is_open() || menu.pressed();
+                    (arrow, menu.shows().then(|| menu.button(window)))
+                });
+                (state.cursor.clone(), menu)
+            });
+            let Some((cursor, menu)) = found else {
+                return;
+            };
+            let video = self.video_points();
+            match menu {
+                (true, _) => {}
+                (false, Some(button)) => {
+                    let button = NSRect::new(
+                        NSPoint::new(button.x.into(), button.y.into()),
+                        NSSize::new(button.width.into(), button.height.into()),
+                    );
+                    for part in around(video, button) {
+                        self.addCursorRect_cursor(part, &cursor);
+                    }
+                }
+                (false, None) => self.addCursorRect_cursor(video, &cursor),
             }
         }
     }
@@ -239,7 +303,18 @@ define_class!(
 
         #[unsafe(method(windowDidResignKey:))]
         fn window_did_resign_key(&self, _notification: &NSNotification) {
+            self.menu(|menu, _| menu.close());
             self.release_all();
+        }
+
+        #[unsafe(method(windowDidEnterFullScreen:))]
+        fn window_did_enter_full_screen(&self, _notification: &NSNotification) {
+            self.with_state(|state| state.shared.set_fullscreen(true));
+        }
+
+        #[unsafe(method(windowDidExitFullScreen:))]
+        fn window_did_exit_full_screen(&self, _notification: &NSNotification) {
+            self.with_state(|state| state.shared.set_fullscreen(false));
         }
 
         #[unsafe(method(windowDidResize:))]
@@ -268,6 +343,25 @@ impl SessionView {
     /// not make them; a re-entrant call finds the state busy and does nothing.
     fn with_state<R>(&self, f: impl FnOnce(&mut State) -> R) -> Option<R> {
         self.ivars().state.try_borrow_mut().ok()?.as_mut().map(f)
+    }
+
+    /// Runs `change` on the session menu, and has AppKit ask again where the arrow shows when
+    /// that changed.
+    fn menu<R>(&self, change: impl FnOnce(&mut Menu, (f32, f32)) -> R) -> Option<R> {
+        let (result, arrow_moved) = self.with_state(|state| state.menu(change))?;
+        if arrow_moved && let Some(window) = self.window() {
+            window.invalidateCursorRectsForView(self);
+        }
+        Some(result)
+    }
+
+    /// The event's place in the view, in points from the top left: the menu's units.
+    fn units(&self, event: &NSEvent) -> menu::Point {
+        let point = self.convertPoint_fromView(event.locationInWindow(), None);
+        menu::Point {
+            x: point.x as f32,
+            y: point.y as f32,
+        }
     }
 
     fn scale(&self) -> f64 {
@@ -318,6 +412,12 @@ impl SessionView {
     }
 
     fn moved(&self, event: &NSEvent) {
+        let point = self.units(event);
+        let now = Instant::now();
+        let outcome = self.menu(|menu, window| menu.moved(point, window, now));
+        if outcome.is_some_and(|outcome| outcome != Outcome::Host) {
+            return;
+        }
         let position = self.position(event);
         self.with_state(|state| {
             if state.last_pointer != Some(position) {
@@ -339,21 +439,53 @@ impl SessionView {
             4 => MouseButton::Forward,
             _ => return,
         };
-        let (x, y) = self.position(event);
-        self.with_state(|state| {
-            state.input.send(InputEvent::Button {
-                button: which,
-                down,
-                x,
-                y,
-            });
-            // AppKit keeps sending a drag to this view outside the window, so the answer is only
-            // kept for the record.
-            state.held.button(which, down);
-        });
+        let point = self.units(event);
+        let now = Instant::now();
+        // A release of a button the host holds is the host's, wherever it happens.
+        let hosts = !down && self.with_state(|state| state.held.holds(which)) == Some(true);
+        let outcome = if hosts {
+            Outcome::Host
+        } else {
+            self.menu(|menu, window| match which {
+                MouseButton::Left => menu.click(point, down, window, now),
+                _ => menu.other(point, window),
+            })
+            .unwrap_or(Outcome::Host)
+        };
+        match outcome {
+            Outcome::Host => {
+                let (x, y) = self.position(event);
+                self.with_state(|state| {
+                    // A release the host never saw pressed, since the menu took the press,
+                    // stays here.
+                    if down || state.held.holds(which) {
+                        state.input.send(InputEvent::Button {
+                            button: which,
+                            down,
+                            x,
+                            y,
+                        });
+                        state.held.button(which, down);
+                    }
+                });
+            }
+            Outcome::Taken => {}
+            Outcome::Act(item) => self.act(item),
+            Outcome::Placed(at) => {
+                let data = self.with_state(|state| state.data.clone());
+                if let Some(Err(error)) = data.map(|data| data.set_menu_button_at(at)) {
+                    warn!("could not keep the menu button's place: {error:#}");
+                }
+            }
+        }
     }
 
     fn scrolled(&self, event: &NSEvent) {
+        let point = self.units(event);
+        let taken = self.menu(|menu, window| menu.other(point, window));
+        if taken.is_some_and(|outcome| outcome != Outcome::Host) {
+            return;
+        }
         let precise = event.hasPreciseScrollingDeltas();
         let (dx, dy) = (event.scrollingDeltaX(), event.scrollingDeltaY());
         self.with_state(|state| {
@@ -386,21 +518,51 @@ impl SessionView {
     /// Sends a key to the host, or acts on the client's own shortcut. Shortcuts are recognized
     /// on the keys pressed, before Command and Control swap for a Windows host.
     fn usage(&self, usage: u16, down: bool) {
-        let shortcut = self
+        let used = self
             .with_state(|state| match state.held.key(usage, down) {
                 KeyUse::Host => {
+                    let open = state.shared.with_menu(|menu, _| menu.is_open());
+                    // An open menu takes every key, using the ones it moves with.
+                    if open {
+                        let key = menu::Key::from_usage(usage).filter(|_| down);
+                        return key.map(KeyFor::Menu);
+                    }
                     state.input.send(InputEvent::Key {
                         usage: mac_key_for(state.host_os, usage),
                         down,
                     });
                     None
                 }
-                KeyUse::Shortcut(shortcut) => Some(shortcut),
+                KeyUse::Shortcut(shortcut) => Some(KeyFor::Shortcut(shortcut)),
                 KeyUse::Ignore => None,
             })
             .flatten();
-        if let Some(shortcut) = shortcut {
-            self.perform(shortcut);
+        match used {
+            Some(KeyFor::Shortcut(shortcut)) => self.perform(shortcut),
+            Some(KeyFor::Menu(key)) => {
+                if let Some(Outcome::Act(item)) = self.menu(|menu, _| menu.key(key)) {
+                    self.act(item);
+                }
+            }
+            None => {}
+        }
+    }
+
+    /// Does what the session menu's `item` stands for.
+    fn act(&self, item: Item) {
+        match item {
+            Item::Display(_) => debug!("a Mac session keeps the display it started on"),
+            Item::NewDisplay => self.perform(Shortcut::MadeDisplay),
+            // The menu opens and closes its own list.
+            Item::Displays => {}
+            Item::Video(video) => {
+                self.with_state(|state| match state.shared.video_formats(video) {
+                    Some(formats) => state.input.formats(formats),
+                    None => debug!("this session has no choice of video"),
+                });
+            }
+            Item::Toggle(toggle) => self.perform(toggle.shortcut()),
+            Item::Disconnect => self.perform(Shortcut::Disconnect),
         }
     }
 
@@ -429,6 +591,9 @@ impl SessionView {
                     window.close();
                 }
             }
+            Shortcut::Menu => {
+                self.menu(|menu, _| menu.toggle());
+            }
         }
     }
 
@@ -439,11 +604,7 @@ impl SessionView {
     }
 
     fn release_all(&self) {
-        self.with_state(|state| {
-            state.input.send(InputEvent::ReleaseAll);
-            state.held.clear();
-            state.wheel.reset();
-        });
+        self.with_state(State::release_all);
     }
 
     fn resized(&self) {
@@ -495,67 +656,26 @@ impl SessionView {
                 && inside.x < video.origin.x + video.size.width
                 && inside.y >= video.origin.y
                 && inside.y < video.origin.y + video.size.height;
-            if window.isKeyWindow() && over_video {
+            let point = menu::Point {
+                x: inside.x as f32,
+                y: inside.y as f32,
+            };
+            let arrow = self.with_state(|state| {
+                state
+                    .shared
+                    .with_menu(|menu, window| menu.arrow(point, window))
+            }) == Some(true);
+            if window.isKeyWindow() && over_video && !arrow {
                 cursor.set();
             }
         }
     }
 }
 
-/// The host's pointer as a cursor at `factor` window pixels per pointer pixel, on a display of
-/// `backing` pixels per point.
-fn cursor(image: &CursorImage, factor: f64, backing: f64) -> Option<Retained<NSCursor>> {
-    let scaled = image.scaled(factor);
-    let (width, height) = (usize::from(scaled.width), usize::from(scaled.height));
-    if width == 0 || height == 0 || scaled.rgba.len() != width * height * 4 {
-        return None;
-    }
-    // SAFETY: null planes make the rep allocate its own buffer of the size given, which is then
-    // filled row by row from the image; the colour space name is a framework constant.
-    let rep = unsafe {
-        let rep = NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bitmapFormat_bytesPerRow_bitsPerPixel(
-            NSBitmapImageRep::alloc(),
-            ptr::null_mut(),
-            width as isize,
-            height as isize,
-            8,
-            4,
-            true,
-            false,
-            NSDeviceRGBColorSpace,
-            NSBitmapFormat::AlphaNonpremultiplied,
-            (width * 4) as isize,
-            32,
-        )?;
-        let pixels = NonNull::new(rep.bitmapData())?;
-        ptr::copy_nonoverlapping(scaled.rgba.as_ptr(), pixels.as_ptr(), scaled.rgba.len());
-        rep
-    };
-    let points = NSSize::new(width as f64 / backing, height as f64 / backing);
-    rep.setSize(points);
-    let picture = NSImage::initWithSize(NSImage::alloc(), points);
-    picture.addRepresentation(&rep);
-    let hot = NSPoint::new(
-        f64::from(scaled.hot_x) / backing,
-        f64::from(scaled.hot_y) / backing,
-    );
-    Some(NSCursor::initWithImage_hotSpot(
-        NSCursor::alloc(),
-        &picture,
-        hot,
-    ))
-}
-
-/// A cursor that shows nothing, for when the host hides its pointer.
-fn invisible_cursor() -> Retained<NSCursor> {
-    let clear = CursorImage {
-        width: 1,
-        height: 1,
-        hot_x: 0,
-        hot_y: 0,
-        rgba: vec![0; 4],
-    };
-    cursor(&clear, 1.0, 1.0).unwrap_or_else(NSCursor::arrowCursor)
+/// What a key that is not the host's is for.
+enum KeyFor {
+    Shortcut(Shortcut),
+    Menu(menu::Key),
 }
 
 /// How the session ended, from whichever thread learns it first.
@@ -593,11 +713,19 @@ pub fn run(
     feed: Feed,
     view: View,
     screen: SessionScreen,
+    videos: Option<Videos>,
+    data: &Data,
 ) -> Result<Ended> {
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
     let stream = *feed.stream.borrow();
-    let shared = Arc::new(Shared::new((stream.width, stream.height)));
+    let window_settings = view.settings.window;
+    let menu = Menu::new(
+        window_settings.menu_button_at,
+        window_settings.menu_button,
+        NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion(),
+    );
+    let shared = Arc::new(Shared::new((stream.width, stream.height), menu, videos));
     if view.settings.overlay.at_start {
         shared.toggle_stats();
     }
@@ -642,8 +770,10 @@ pub fn run(
     video.setBackgroundColor(Some(&CGColor::new_generic_gray(0.0, 1.0)));
     // Sublayers from the top left; the video's own contents keep their orientation.
     video.setGeometryFlipped(true);
-    let overlay = overlay_layer();
-    video.addSublayer(&overlay);
+    let overlays: Vec<_> = (0..OVERLAY_LAYERS).map(|_| overlay_layer()).collect();
+    for overlay in &overlays {
+        video.addSublayer(overlay);
+    }
     let refreshed = Arc::new(Refreshed::default());
     let content = NSRect::new(NSPoint::new(0.0, 0.0), frame.size);
     let view_object = SessionView::new(mtm, content, Arc::clone(&refreshed));
@@ -661,7 +791,22 @@ pub fn run(
         host_pointer: session.cursor.clone(),
         cursor: invisible_cursor(),
         pointer_scale: 0.0,
+        data: data.clone(),
     });
+    // Says when the pointer leaves the view, which the menu's button fades on.
+    // SAFETY: the view owns the area and outlives it; no user info is given.
+    let tracking = unsafe {
+        NSTrackingArea::initWithRect_options_owner_userInfo(
+            NSTrackingArea::alloc(),
+            NSRect::ZERO,
+            NSTrackingAreaOptions::MouseEnteredAndExited
+                | NSTrackingAreaOptions::ActiveAlways
+                | NSTrackingAreaOptions::InVisibleRect,
+            Some(&view_object),
+            None,
+        )
+    };
+    view_object.addTrackingArea(&tracking);
     shared.set_window(view_object.pixel_size(), scale as f32);
 
     let bound_window = Arc::new(MainThreadBound::new(window.clone(), mtm));
@@ -677,7 +822,7 @@ pub fn run(
     };
     let layers = Layers {
         video: video.clone(),
-        overlay: Arc::new(MainThreadBound::new(overlay, mtm)),
+        overlays: Arc::new(MainThreadBound::new(overlays, mtm)),
         refresh_hz: screen.refresh_hz,
         refreshed,
     };

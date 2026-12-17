@@ -96,12 +96,16 @@ impl Pipeline for WinPipeline {
         &mut self,
         window: (u32, u32),
         picture: Option<&Picture>,
-        overlay: Option<&Image>,
+        overlays: &[&Image],
     ) -> Result<bool> {
-        if overlay.is_some() && self.overlay.is_none() {
+        if !overlays.is_empty() && self.overlay.is_none() {
             self.overlay = Some(Overlay::new(&self.device)?);
         }
-        let overlay = self.overlay.as_mut().zip(overlay);
+        let overlay = self
+            .overlay
+            .as_mut()
+            .filter(|_| !overlays.is_empty())
+            .map(|overlay| (overlay, overlays));
         self.screen
             .present(window, picture, &mut self.converter, overlay)
     }
@@ -186,7 +190,7 @@ impl Screen {
         window: (u32, u32),
         picture: Option<&Picture>,
         converter: &mut Converter,
-        overlay: Option<(&mut Overlay, &Image)>,
+        overlay: Option<(&mut Overlay, &[&Image])>,
     ) -> Result<bool> {
         if window.0 == 0 || window.1 == 0 {
             return Ok(false);
@@ -225,8 +229,8 @@ impl Screen {
             );
             converter.draw(picture, &view, self.size, dest)?;
             drop(view);
-            if let Some((overlay, image)) = overlay {
-                overlay.draw(&back, image)?;
+            if let Some((overlay, images)) = overlay {
+                overlay.draw(&back, images)?;
             }
             // On the refresh, the present waits for it and cannot tear; at once, it shows as
             // soon as it can, tearing where the display allows.

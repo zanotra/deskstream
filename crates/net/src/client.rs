@@ -66,8 +66,9 @@ pub struct ClientSession {
     pub stream: watch::Receiver<StreamInfo>,
     /// The host's displays, in the order it numbers them.
     pub displays: watch::Receiver<Vec<Display>>,
-    /// Why the host last could not show a display that was asked for.
-    pub show_refused: watch::Receiver<Option<String>>,
+    /// Why the host last could not do what was asked of it: show a display, or stream in the
+    /// formats asked for.
+    pub refused: watch::Receiver<Option<String>>,
     /// Whether the host can make a display for the session, [`Target::Virtual`].
     pub makes_displays: bool,
     /// The host's pointer to draw over the video, or None to show none: either it is hidden,
@@ -153,6 +154,7 @@ enum Outgoing {
     Sound { on: bool },
     Sharing(Sharing),
     Show(Target),
+    Formats(Vec<VideoFormat>),
 }
 
 /// Sends input to the host. Callable from any thread without blocking.
@@ -184,6 +186,11 @@ impl InputSender {
     /// Asks the host to show another of its displays, or one made for the session.
     pub fn show(&self, target: Target) {
         let _ = self.tx.send(Outgoing::Show(target));
+    }
+
+    /// Asks the host to stream in the first of `formats` it can, most preferred first.
+    pub fn formats(&self, formats: Vec<VideoFormat>) {
+        let _ = self.tx.send(Outgoing::Formats(formats));
     }
 }
 
@@ -296,7 +303,7 @@ impl Connected {
             Control {
                 stream: stream_tx,
                 displays: displays_tx,
-                show_refused: refused_tx,
+                refused: refused_tx,
                 cursor: cursor_tx,
                 sharing: theirs_tx,
                 clock: Arc::clone(&clock),
@@ -327,7 +334,7 @@ impl Connected {
                 host_os,
                 stream: stream_rx,
                 displays: displays_rx,
-                show_refused: refused_rx,
+                refused: refused_rx,
                 makes_displays,
                 cursor: cursor_rx,
                 clock,
@@ -472,6 +479,7 @@ async fn send_one(
         Outgoing::Sound { on } => ClientMessage::Sound { on },
         Outgoing::Sharing(sharing) => ClientMessage::Sharing(sharing),
         Outgoing::Show(target) => ClientMessage::Show(target),
+        Outgoing::Formats(formats) => ClientMessage::Formats(formats),
     };
     match framing::send(send, &message).await {
         Ok(()) => true,
@@ -486,7 +494,7 @@ async fn send_one(
 struct Control {
     stream: watch::Sender<StreamInfo>,
     displays: watch::Sender<Vec<Display>>,
-    show_refused: watch::Sender<Option<String>>,
+    refused: watch::Sender<Option<String>>,
     cursor: watch::Sender<Option<CursorImage>>,
     sharing: watch::Sender<Sharing>,
     clock: Arc<SessionClock>,
@@ -496,7 +504,7 @@ async fn read_control(mut recv: quinn::RecvStream, control: Control) {
     let Control {
         stream,
         displays,
-        show_refused,
+        refused,
         cursor,
         sharing,
         clock,
@@ -509,13 +517,15 @@ async fn read_control(mut recv: quinn::RecvStream, control: Control) {
             Ok(Some(HostMessage::Displays(listed))) => {
                 displays.send_replace(crate::names::clean_displays(listed));
             }
-            Ok(Some(HostMessage::ShowRefused {
-                target: refused,
-                reason,
-            })) => {
+            Ok(Some(HostMessage::ShowRefused { target, reason })) => {
                 let reason = crate::names::clean_reason(&reason);
-                warn!(target = ?refused, %reason, "the host could not show the display");
-                show_refused.send_replace(Some(reason));
+                warn!(?target, %reason, "the host could not show the display");
+                refused.send_replace(Some(reason));
+            }
+            Ok(Some(HostMessage::FormatsRefused { reason })) => {
+                let reason = crate::names::clean_reason(&reason);
+                warn!(%reason, "the host could not stream the formats asked for");
+                refused.send_replace(Some(reason));
             }
             Ok(Some(HostMessage::Cursor(image))) => {
                 if image.as_ref().is_some_and(|image| !image.is_valid()) {

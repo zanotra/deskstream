@@ -1186,6 +1186,75 @@ async fn keyframes_still_too_large_switch_full_chroma_to_4_2_0() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_session_changes_format_when_the_client_asks() {
+    let platform = FakePlatform {
+        encodes: Some(vec![VideoFormat::HevcMain444_10, VideoFormat::HevcMain]),
+        ..FakePlatform::default()
+    };
+    let fixture = start_host(platform);
+    let (client, known) = paired(&fixture).await;
+    let (mut session, incoming) = open_session(&client, &known, options()).await.unwrap();
+    let mut frames = incoming.frames;
+    next_frame(&mut frames).await;
+    assert_eq!(session.stream.borrow().format, VideoFormat::HevcMain444_10);
+
+    session
+        .input
+        .formats(vec![VideoFormat::H264, VideoFormat::HevcMain]);
+    tokio::time::timeout(
+        WAIT,
+        session
+            .stream
+            .wait_for(|stream| stream.format == VideoFormat::HevcMain),
+    )
+    .await
+    .expect("the stream moves to the first format the host encodes")
+    .unwrap();
+    tokio::time::timeout(WAIT, async {
+        while next_frame(&mut frames).await.codec != Codec::Hevc {}
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        *fixture.platform.restarts.lock().unwrap(),
+        [(VideoFormat::HevcMain, 1)]
+    );
+
+    let mut refused = session.refused.clone();
+    refused.mark_unchanged();
+    session.input.formats(vec![VideoFormat::H264]);
+    tokio::time::timeout(WAIT, refused.changed())
+        .await
+        .expect("the host says it could not")
+        .unwrap();
+    assert!(
+        refused
+            .borrow()
+            .as_deref()
+            .unwrap()
+            .contains("asked for H.264 4:2:0"),
+        "{:?}",
+        refused.borrow()
+    );
+    assert_eq!(session.stream.borrow().format, VideoFormat::HevcMain);
+
+    // Asking for the format it has, first, restarts nothing.
+    session.input.formats(vec![VideoFormat::HevcMain]);
+    session.input.formats(VideoFormat::ALL.to_vec());
+    tokio::time::timeout(
+        WAIT,
+        session
+            .stream
+            .wait_for(|stream| stream.format == VideoFormat::HevcMain444_10),
+    )
+    .await
+    .expect("the stream moves back")
+    .unwrap();
+    assert_eq!(fixture.platform.restarts.lock().unwrap().len(), 2);
+    session.close();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn keyframes_too_large_at_every_setting_are_retried() {
     // Every setting is tried and too large; the next keyframe, of a simpler picture, fits.
     static KEYFRAMES: AtomicUsize = AtomicUsize::new(0);
@@ -2182,7 +2251,7 @@ async fn a_session_shows_the_display_asked_for_and_switches_between_them() {
 
     session.input.show(Target::Display(LEFT));
     shows(&session, LEFT).await;
-    assert!(session.show_refused.borrow().is_none());
+    assert!(session.refused.borrow().is_none());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2210,7 +2279,7 @@ async fn a_display_the_host_does_not_list_is_refused() {
     let (session, incoming) = open_session(&client, &known, options()).await.unwrap();
     let mut frames = incoming.frames;
     next_frame(&mut frames).await;
-    let mut refused = session.show_refused.clone();
+    let mut refused = session.refused.clone();
     for display in [missing, LEFT] {
         refused.mark_unchanged();
         session.input.show(Target::Display(display));
@@ -2261,7 +2330,7 @@ const SIZED: VirtualMode = VirtualMode {
 
 /// Waits for the host to refuse the latest ask to show something.
 async fn refused(session: &client::ClientSession, ask: Target) -> String {
-    let mut refused = session.show_refused.clone();
+    let mut refused = session.refused.clone();
     refused.mark_unchanged();
     session.input.show(ask);
     tokio::time::timeout(WAIT, refused.changed())

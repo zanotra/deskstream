@@ -62,6 +62,13 @@ impl Data {
         settings::save(&self.dir, settings)
     }
 
+    /// Keeps where the session menu's button was dragged to, as a fraction of the window.
+    pub fn set_menu_button_at(&self, at: (f32, f32)) -> Result<()> {
+        let mut settings = self.settings()?;
+        settings.window.menu_button_at = Some(at);
+        self.set_settings(&settings)
+    }
+
     pub fn settings_path(&self) -> PathBuf {
         self.dir.join(settings::FILE)
     }

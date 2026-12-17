@@ -15,6 +15,7 @@ use super::Color;
 pub enum Face {
     Regular,
     Medium,
+    SemiBold,
     Mono,
     MonoSemiBold,
 }
@@ -24,6 +25,7 @@ impl Face {
         match self {
             Self::Regular => include_bytes!("../../../../assets/fonts/Inter-Regular.ttf"),
             Self::Medium => include_bytes!("../../../../assets/fonts/Inter-Medium.ttf"),
+            Self::SemiBold => include_bytes!("../../../../assets/fonts/Inter-SemiBold.ttf"),
             Self::Mono => include_bytes!("../../../../assets/fonts/JetBrainsMono-Regular.ttf"),
             Self::MonoSemiBold => {
                 include_bytes!("../../../../assets/fonts/JetBrainsMono-SemiBold.ttf")

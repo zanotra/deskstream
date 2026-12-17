@@ -5,7 +5,10 @@
 //! size.
 
 mod icons;
+mod menu;
 mod text;
+
+pub use menu::View as MenuView;
 
 use tiny_skia::{Paint, PathBuilder, Pixmap, Rect, Stroke, Transform};
 
@@ -85,6 +88,8 @@ pub struct Image {
     pub y: i32,
     /// Pixels per unit it was drawn at.
     pub scale: f32,
+    /// How opaque to show it, from 0 to 1.
+    pub opacity: f32,
     /// Changes with each drawing, so a client uploads it once.
     pub version: u64,
 }
@@ -189,6 +194,7 @@ impl Painter {
             x,
             y,
             scale,
+            opacity: 1.0,
             version: self.version,
         })
     }

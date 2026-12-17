@@ -156,6 +156,7 @@ pub fn connect(
         incoming,
         device,
         offered,
+        videos,
         startup,
     } = opened;
     // The window thread is single-threaded COM, which clipboard and drag and drop will need.
@@ -203,6 +204,12 @@ pub fn connect(
     let mic = microphone
         .as_ref()
         .map(|capture| capture.microphone().clone());
+    let made = session.makes_displays.then(|| {
+        crate::displays::sized_to(
+            (monitor.screen.width, monitor.screen.height),
+            monitor.screen.refresh,
+        )
+    });
     let feed = Feed {
         host_name: session.host_name.clone(),
         frames: incoming.frames,
@@ -218,13 +225,12 @@ pub fn connect(
         }),
         sharing: Some(session.sharing.watch()),
         overlay: settings.overlay,
+        offers: crate::menu::Offers {
+            displays: true,
+            new_display: made.is_some(),
+        },
+        refused: session.refused.clone(),
     };
-    let made = session.makes_displays.then(|| {
-        crate::displays::sized_to(
-            (monitor.screen.width, monitor.screen.height),
-            monitor.screen.refresh,
-        )
-    });
     let outcome = window::run(
         &runtime,
         &session,
@@ -235,6 +241,8 @@ pub fn connect(
         sound,
         mic,
         made,
+        videos,
+        data,
     );
     drop(microphone);
     drop(speaker);

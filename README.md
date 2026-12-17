@@ -84,6 +84,16 @@ In the session window:
 | Ctrl+Alt+Shift+D | Show the Mac's next display |
 | Ctrl+Alt+Shift+1 to 9 | Show the Mac's display with that number |
 | Ctrl+Alt+Shift+0 | Show a display the Mac makes for the session, sized to this monitor |
+| Ctrl+Alt+Shift+Space | Open or close the session menu |
+
+The small button at the top of the session window, faint until the pointer comes near, opens the
+session menu: a list of the Mac's displays with a New one it makes for the session, Highest quality
+or Lowest latency, fullscreen, the stats overlay, sound, the microphone, the clipboard and
+Disconnect. Each toggle names its shortcut's key. Drag the button to move it; it stays there in
+later sessions. While the menu is open, clicks and keys go to it, not the Mac: the arrow keys move
+between its items, Enter or Space chooses one, and Esc closes the display list, then the menu.
+Changing the video restarts the Mac's stream in the new format. Screen readers do not see the menu
+yet.
 
 The Windows key acts as Command and Alt as Option. While the window is in front it captures
 system shortcuts such as Alt+Tab, so they reach the Mac.
@@ -116,8 +126,9 @@ The gear in the launcher's title bar opens Settings, in sections:
   to a refresh more delay.
 - Sound: the device's sound and the speaker it plays on, this PC's microphone and which one, and
   Steadier sound, 20 ms later, for Wi-Fi.
-- Session: lock the device when a session ends (a Mac host does; a Windows host not yet), and end
-  a session after 15 minutes to an hour without input.
+- Session: lock the device when a session ends (a Mac host does; a Windows host not yet), end
+  a session after 15 minutes to an hour without input, and whether the session menu's button
+  shows (Ctrl+Alt+Shift+Space opens the menu either way).
 - Stats overlay: show it at the start of each session, its corner, Compact or Full, and warnings
   over the picture when the network or this PC is in trouble, even with the overlay hidden.
 - Clipboard and files: whether sessions share the [clipboard](#clipboard).

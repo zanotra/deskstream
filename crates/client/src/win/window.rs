@@ -6,6 +6,7 @@
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use anyhow::{Context, Result};
 use macstream_net::client::{ClientSession, InputSender, SharingControl};
@@ -13,7 +14,7 @@ use macstream_proto::control::{CursorImage, Display, DisplayId, StreamInfo, Targ
 use macstream_proto::input::{InputEvent, MouseButton};
 use macstream_proto::share::Sharing;
 use tokio::sync::watch;
-use tracing::debug;
+use tracing::{debug, warn};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromWindow, ScreenToClient,
@@ -23,7 +24,8 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetCapture, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW, ReleaseCapture, SetCapture,
+    GetCapture, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW, ReleaseCapture, SetCapture, TME_LEAVE,
+    TRACKMOUSEEVENT, TrackMouseEvent,
 };
 use windows::Win32::UI::Shell::{DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -31,14 +33,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongW,
     GetWindowPlacement, HC_ACTION, HCURSOR, HTCLIENT, HWND_TOP, IDC_ARROW, KBDLLHOOKSTRUCT,
     LLKHF_EXTENDED, LLKHF_UP, LoadCursorW, LoadIconW, MSG, PostMessageW, PostQuitMessage,
-    RegisterClassExW, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
-    SWP_NOSIZE, SWP_NOZORDER, SetCursor, SetWindowLongW, SetWindowPlacement, SetWindowPos,
-    SetWindowsHookExW, ShowWindow, TranslateMessage, UnhookWindowsHookEx, WA_INACTIVE,
-    WH_KEYBOARD_LL, WINDOWPLACEMENT, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_DESTROY, WM_DPICHANGED,
-    WM_DROPFILES, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
-    WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
-    WM_SIZE, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WS_EX_ACCEPTFILES, WS_OVERLAPPEDWINDOW,
-    XBUTTON1,
+    RegisterClassExW, SPI_GETCLIENTAREAANIMATION, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    SetCursor, SetWindowLongW, SetWindowPlacement, SetWindowPos, SetWindowsHookExW, ShowWindow,
+    SystemParametersInfoW, TranslateMessage, UnhookWindowsHookEx, WA_INACTIVE, WH_KEYBOARD_LL,
+    WINDOWPLACEMENT, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES,
+    WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE,
+    WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WS_EX_ACCEPTFILES, WS_OVERLAPPEDWINDOW, XBUTTON1,
 };
 use windows_core::{HSTRING, PCWSTR, w};
 
@@ -47,17 +49,23 @@ use super::d3d::Device;
 use super::microphone::Microphone;
 use super::render::{WinPipeline, WindowHandle};
 use super::sound::Sound;
+use crate::data::Data;
 use crate::displays;
 use crate::geometry::{Rect, letterbox, normalize};
 use crate::held::{Held, KeyUse, Shortcut};
+use crate::menu::{self, Item, Menu, Outcome};
 use crate::pointer;
 use crate::render::{self, Feed, Shared};
+use crate::session::Videos;
 use crate::{Ended, View};
 
 /// Posted by other threads when the session ends without the user closing the window.
 const WM_SESSION_ENDED: u32 = WM_APP + 1;
 /// Posted when the host's pointer changes shape or hides, or the video changes size.
 const WM_POINTER_CHANGED: u32 = WM_APP + 2;
+/// The pointer left the window. The windows crate has it only with the large common controls
+/// feature.
+const WM_MOUSELEAVE: u32 = 0x02a3;
 
 /// Tells the window to remake the host's pointer, from any thread.
 fn pointer_changed(window: WindowHandle) {
@@ -77,6 +85,30 @@ fn scale(hwnd: HWND) -> f32 {
     // SAFETY: plain call; it gives 0 for a window that is gone.
     let dpi = unsafe { GetDpiForWindow(hwnd) };
     if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 }
+}
+
+/// Whether Settings > Accessibility > Visual effects > Animation effects is off.
+fn reduced_motion() -> bool {
+    let mut on = windows_core::BOOL(1);
+    // SAFETY: the setting is a BOOL written to the pointer given.
+    let read = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some((&raw mut on).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    // Unreadable means an unusual Windows; animating is its default.
+    read.is_ok() && !on.as_bool()
+}
+
+/// Where a mouse message's `lparam` puts the pointer, in the window's pixels.
+fn client(lparam: LPARAM) -> (i32, i32) {
+    (
+        lparam.0 as u16 as i16 as i32,
+        (lparam.0 >> 16) as u16 as i16 as i32,
+    )
 }
 
 pub fn enable_dpi_awareness() {
@@ -103,6 +135,11 @@ struct State {
     stream: watch::Receiver<StreamInfo>,
     /// The display Ctrl+Alt+Shift+0 asks the host to make, when it can make one.
     made: Option<VirtualMode>,
+    /// Where the session menu's button is kept when it is dragged.
+    data: Data,
+    /// Whether Windows will say when the pointer leaves the window, which the menu's button
+    /// fades on.
+    leave_tracked: bool,
 }
 
 enum HostPointer {
@@ -147,9 +184,17 @@ pub fn run(
     sound: Option<Sound>,
     microphone: Option<Microphone>,
     made: Option<VirtualMode>,
+    videos: Option<Videos>,
+    data: &Data,
 ) -> Result<Ended> {
     let stream = *feed.stream.borrow();
-    let shared = Arc::new(Shared::new((stream.width, stream.height)));
+    let window_settings = view.settings.window;
+    let menu = Menu::new(
+        window_settings.menu_button_at,
+        window_settings.menu_button,
+        reduced_motion(),
+    );
+    let shared = Arc::new(Shared::new((stream.width, stream.height), menu, videos));
     if view.settings.overlay.at_start {
         shared.toggle_stats();
     }
@@ -176,6 +221,8 @@ pub fn run(
             displays: session.displays.clone(),
             stream: session.stream.clone(),
             made,
+            data: data.clone(),
+            leave_tracked: false,
         })
     });
     let pointer_changes = {
@@ -425,6 +472,7 @@ fn toggle_fullscreen(hwnd: HWND) {
             }
         }
     }
+    with_state(|state| state.shared.set_fullscreen(state.windowed.is_some()));
 }
 
 fn perform(shortcut: Shortcut, hwnd: HWND) {
@@ -486,6 +534,34 @@ fn perform(shortcut: Shortcut, hwnd: HWND) {
         Shortcut::Disconnect => {
             let _ = unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
         }
+        Shortcut::Menu => {
+            with_state(|state| state.menu(|menu, _| menu.toggle()));
+        }
+    }
+}
+
+/// Does what the session menu's `item` stands for. Like [`perform`], it runs outside the
+/// window state, since some of it sends messages.
+fn act(item: Item, hwnd: HWND) {
+    match item {
+        Item::Display(display) => {
+            with_state(|state| state.show(|_, _| Some(display)));
+        }
+        Item::NewDisplay => perform(Shortcut::MadeDisplay, hwnd),
+        // The menu opens and closes its own list.
+        Item::Displays => {}
+        Item::Video(video) => {
+            with_state(|state| match state.shared.video_formats(video) {
+                Some(formats) => state.input.formats(formats),
+                None => debug!("this session has no choice of video"),
+            });
+        }
+        Item::Toggle(toggle) => {
+            perform(toggle.shortcut(), hwnd);
+            // The open panel shows the new state; sound and the microphone wake nothing else.
+            with_state(|state| state.shared.wake.notify_one());
+        }
+        Item::Disconnect => perform(Shortcut::Disconnect, hwnd),
     }
 }
 
@@ -495,23 +571,139 @@ impl State {
         letterbox(window.0, window.1, video.0, video.1)
     }
 
-    fn pointer(&mut self, lparam: LPARAM) -> (u16, u16) {
-        let (x, y) = (
-            lparam.0 as u16 as i16 as i32,
-            (lparam.0 >> 16) as u16 as i16 as i32,
-        );
-        normalize(self.video_rect(), x, y)
+    /// Runs `change` on the session menu. Opening the menu releases what the host holds, since
+    /// keys and clicks go to the menu while it is open; closing it keeps what was pressed
+    /// meanwhile from the host, which never saw it pressed.
+    fn menu<R>(&mut self, change: impl FnOnce(&mut Menu, (f32, f32)) -> R) -> R {
+        let (was_open, result, open) = self.shared.with_menu(|menu, window| {
+            let was_open = menu.is_open();
+            let result = change(menu, window);
+            (was_open, result, menu.is_open())
+        });
+        match (was_open, open) {
+            (false, true) => {
+                self.input.send(InputEvent::ReleaseAll);
+                self.held.keep_from_host();
+            }
+            (true, false) => self.held.keep_from_host(),
+            _ => {}
+        }
+        result
     }
 
-    /// Whether the pointer shown now belongs to the host: over the video, or dragging from it.
-    fn over_video(&self) -> bool {
+    fn menu_open(&self) -> bool {
+        self.shared.with_menu(|menu, _| menu.is_open())
+    }
+
+    /// Where the pointer is now, in the window's pixels.
+    fn cursor_in_window(&self) -> Option<(i32, i32)> {
         let mut point = POINT::default();
-        // SAFETY: plain queries with a valid out pointer; none of them sends messages.
+        // SAFETY: plain queries with a valid out pointer; neither sends messages.
         unsafe {
-            GetCapture() == self.hwnd
-                || (GetCursorPos(&mut point).is_ok()
-                    && ScreenToClient(self.hwnd, &mut point).as_bool()
-                    && self.video_rect().contains(point.x, point.y))
+            (GetCursorPos(&mut point).is_ok() && ScreenToClient(self.hwnd, &mut point).as_bool())
+                .then_some((point.x, point.y))
+        }
+    }
+
+    /// Whether the pointer shown now belongs to the host: over the video, or dragging from it,
+    /// and not on the session menu.
+    fn hosts_pointer(&self) -> bool {
+        let at = self.cursor_in_window();
+        let on_menu = at.is_some_and(|at| {
+            let point = self.shared.units(at);
+            self.shared
+                .with_menu(|menu, window| menu.arrow(point, window))
+        });
+        // SAFETY: plain query.
+        let dragging = unsafe { GetCapture() } == self.hwnd && !self.held_menu_press();
+        !on_menu && (dragging || at.is_some_and(|(x, y)| self.video_rect().contains(x, y)))
+    }
+
+    fn held_menu_press(&self) -> bool {
+        self.shared.with_menu(|menu, _| menu.pressed())
+    }
+
+    /// A button went down or up at `at`, in the window's pixels: the menu's, or the host's.
+    /// Returns whether to keep the mouse captured, and what the menu chose, if anything.
+    fn button(&mut self, which: MouseButton, down: bool, at: (i32, i32)) -> (bool, Option<Item>) {
+        let point = self.shared.units(at);
+        let now = Instant::now();
+        // A release of a button the host holds is the host's, wherever it happens.
+        let outcome = if !down && self.held.holds(which) {
+            Outcome::Host
+        } else {
+            self.menu(|menu, window| match which {
+                MouseButton::Left => menu.click(point, down, window, now),
+                _ => menu.other(point, window),
+            })
+        };
+        let chosen = match outcome {
+            // A release the host never saw pressed, since the menu took the press, stays here.
+            Outcome::Host if down || self.held.holds(which) => {
+                let (x, y) = normalize(self.video_rect(), at.0, at.1);
+                self.input.send(InputEvent::Button {
+                    button: which,
+                    down,
+                    x,
+                    y,
+                });
+                self.held.button(which, down);
+                None
+            }
+            Outcome::Host | Outcome::Taken => None,
+            Outcome::Act(item) => Some(item),
+            Outcome::Placed(at) => {
+                if let Err(error) = self.data.set_menu_button_at(at) {
+                    warn!("could not keep the menu button's place: {error:#}");
+                }
+                None
+            }
+        };
+        (self.held.any_button() || self.held_menu_press(), chosen)
+    }
+
+    /// The pointer moved to `at`, in the window's pixels.
+    fn moved(&mut self, at: (i32, i32)) {
+        if !self.leave_tracked {
+            let mut track = TRACKMOUSEEVENT {
+                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: self.hwnd,
+                dwHoverTime: 0,
+            };
+            // SAFETY: a valid structure for our own window; WM_MOUSELEAVE is posted, not sent.
+            self.leave_tracked = unsafe { TrackMouseEvent(&mut track) }.is_ok();
+        }
+        let point = self.shared.units(at);
+        let now = Instant::now();
+        if self.menu(|menu, window| menu.moved(point, window, now)) != Outcome::Host {
+            return;
+        }
+        let position = normalize(self.video_rect(), at.0, at.1);
+        if self.last_pointer != Some(position) {
+            self.last_pointer = Some(position);
+            self.input.send(InputEvent::PointerMove {
+                x: position.0,
+                y: position.1,
+            });
+        }
+    }
+
+    /// Whether the wheel turning with the pointer at `at`, in the window's pixels, is the menu's.
+    fn wheel_taken(&self, at: (i32, i32)) -> bool {
+        let point = self.shared.units(at);
+        self.shared
+            .with_menu(|menu, window| menu.other(point, window))
+            != Outcome::Host
+    }
+
+    /// The pointer to show: the host's, or this PC's arrow off the video and on the menu.
+    fn cursor(&self) -> Option<HCURSOR> {
+        if self.hosts_pointer() {
+            self.shown_pointer.handle()
+        } else {
+            // SAFETY: loads a shared system cursor.
+            unsafe { LoadCursorW(None, IDC_ARROW) }.ok()
         }
     }
 
@@ -544,7 +736,7 @@ impl State {
             },
         };
         // Show the new cursor before the old one is destroyed.
-        if self.over_video() {
+        if self.hosts_pointer() {
             // SAFETY: plain call with a live cursor or none.
             unsafe { SetCursor(next.handle()) };
         }
@@ -585,6 +777,14 @@ impl State {
             KeyUse::Shortcut(shortcut) => return KeyAction::Shortcut(shortcut),
             KeyUse::Ignore => return KeyAction::Consume,
         }
+        // An open menu takes every key, using the ones it moves with.
+        if self.menu_open() {
+            let key = menu::Key::from_usage(usage).filter(|_| down);
+            if let Some(Outcome::Act(item)) = key.map(|key| self.menu(|menu, _| menu.key(key))) {
+                return KeyAction::Menu(item);
+            }
+            return KeyAction::Consume;
+        }
         self.input.send(InputEvent::Key { usage, down });
         KeyAction::Consume
     }
@@ -594,6 +794,7 @@ enum KeyAction {
     Pass,
     Consume,
     Shortcut(Shortcut),
+    Menu(Item),
 }
 
 unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -604,6 +805,10 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
             Some((KeyAction::Consume, _)) => return LRESULT(1),
             Some((KeyAction::Shortcut(shortcut), hwnd)) => {
                 perform(shortcut, hwnd);
+                return LRESULT(1);
+            }
+            Some((KeyAction::Menu(item), hwnd)) => {
+                act(item, hwnd);
                 return LRESULT(1);
             }
             _ => {}
@@ -640,27 +845,21 @@ unsafe extern "system" fn window_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     if let Some((which, down)) = button(message, wparam) {
-        let any_down = with_state(|state| {
-            let (x, y) = state.pointer(lparam);
-            state.input.send(InputEvent::Button {
-                button: which,
-                down,
-                x,
-                y,
-            });
-            state.held.button(which, down)
-        });
+        let pressed = with_state(|state| state.button(which, down, client(lparam)));
         // SAFETY: capture keeps a drag going outside the window; both calls are on our window.
         unsafe {
-            match any_down {
-                Some(true) => {
+            match pressed {
+                Some((true, _)) => {
                     SetCapture(hwnd);
                 }
-                Some(false) => {
+                Some((false, _)) => {
                     let _ = ReleaseCapture();
                 }
                 None => {}
             }
+        }
+        if let Some((_, Some(item))) = pressed {
+            act(item, hwnd);
         }
         // X buttons report having handled the message by returning TRUE.
         return LRESULT(i32::from(matches!(message, WM_XBUTTONDOWN | WM_XBUTTONUP)) as isize);
@@ -675,15 +874,13 @@ unsafe extern "system" fn window_proc(
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
+            with_state(|state| state.moved(client(lparam)));
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
             with_state(|state| {
-                let position = state.pointer(lparam);
-                if state.last_pointer != Some(position) {
-                    state.last_pointer = Some(position);
-                    state.input.send(InputEvent::PointerMove {
-                        x: position.0,
-                        y: position.1,
-                    });
-                }
+                state.leave_tracked = false;
+                state.menu(|menu, window| menu.left(window, Instant::now()));
             });
             LRESULT(0)
         }
@@ -694,18 +891,22 @@ unsafe extern "system" fn window_proc(
             } else {
                 (delta, 0)
             };
-            with_state(|state| state.input.send(InputEvent::Scroll { dx, dy }));
+            with_state(|state| {
+                // The wheel's place is on the screen.
+                let mut at = POINT {
+                    x: client(lparam).0,
+                    y: client(lparam).1,
+                };
+                // SAFETY: plain conversion on our own window; it sends no messages.
+                let mapped = unsafe { ScreenToClient(state.hwnd, &mut at) }.as_bool();
+                if !(mapped && state.wheel_taken((at.x, at.y))) {
+                    state.input.send(InputEvent::Scroll { dx, dy });
+                }
+            });
             LRESULT(0)
         }
         WM_SETCURSOR if (lparam.0 & 0xffff) as u32 == HTCLIENT => {
-            let cursor = with_state(|state| {
-                if state.over_video() {
-                    state.shown_pointer.handle()
-                } else {
-                    // SAFETY: loads a shared system cursor.
-                    unsafe { LoadCursorW(None, IDC_ARROW) }.ok()
-                }
-            });
+            let cursor = with_state(|state| state.cursor());
             // SAFETY: plain call with a live cursor or none.
             unsafe { SetCursor(cursor.flatten()) };
             LRESULT(1)
@@ -751,7 +952,10 @@ unsafe extern "system" fn window_proc(
         }
         WM_ACTIVATE => {
             if wparam.0 as u16 as u32 == WA_INACTIVE {
-                with_state(State::release_all);
+                with_state(|state| {
+                    state.menu(|menu, _| menu.close());
+                    state.release_all();
+                });
             }
             LRESULT(0)
         }

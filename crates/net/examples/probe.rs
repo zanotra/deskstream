@@ -269,7 +269,7 @@ async fn record(
         } else {
             "now on"
         };
-        let refused = session.show_refused.borrow().clone();
+        let refused = session.refused.borrow().clone();
         println!(
             "asked for {wanted}; {outcome} display {}: {}x{}; {arrived}{}",
             stream.display.0,

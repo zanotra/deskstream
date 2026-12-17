@@ -10,11 +10,13 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use macstream_net::client::InputSender;
 use macstream_net::{Frames, SessionClock, ShareStatus, VideoFrame};
-use macstream_proto::control::{Codec, Display, StreamInfo};
+use macstream_proto::control::{Codec, Display, StreamInfo, VideoFormat};
 use tokio::sync::{Notify, watch};
 use tracing::{debug, warn};
 
+use crate::menu::{self, Menu};
 use crate::overlay::{self, Painter};
+use crate::session::Videos;
 use crate::settings;
 use crate::sharing;
 use crate::stats::{MicrophoneState, Shown, SoundState, Startup, Stats, Summary, Warning};
@@ -44,7 +46,7 @@ pub trait Pipeline {
         &mut self,
         window: (u32, u32),
         picture: Option<&Self::Picture>,
-        overlay: Option<&overlay::Image>,
+        overlays: &[&overlay::Image],
     ) -> Result<bool>;
     /// Notes the frame just presented, to learn when the screen shows it.
     fn presented(&mut self, shown: Shown);
@@ -87,24 +89,82 @@ struct Sizes {
 }
 
 /// What the window thread and the render thread share: the window's size, the video's size for
-/// mapping the pointer, and a wake-up for anything but a new frame.
+/// mapping the pointer, the session menu, and a wake-up for anything but a new frame.
 pub struct Shared {
     sizes: Mutex<Sizes>,
     stats_visible: AtomicBool,
+    fullscreen: AtomicBool,
+    /// The formats for each video choice in the menu, when there is a choice.
+    videos: Option<Videos>,
+    menu: Mutex<Menu>,
     pub wake: Notify,
 }
 
 impl Shared {
-    pub fn new(video: (u32, u32)) -> Self {
+    pub fn new(video_size: (u32, u32), menu: Menu, videos: Option<Videos>) -> Self {
         Self {
             sizes: Mutex::new(Sizes {
-                video,
+                video: video_size,
                 scale: 1.0,
                 ..Sizes::default()
             }),
             stats_visible: AtomicBool::new(false),
+            fullscreen: AtomicBool::new(false),
+            videos,
+            menu: Mutex::new(menu),
             wake: Notify::new(),
         }
+    }
+
+    /// Runs `change` on the menu with the window's size in units, then fades the button to
+    /// suit, and wakes the render thread when what the menu shows changed.
+    pub fn with_menu<R>(&self, change: impl FnOnce(&mut Menu, (f32, f32)) -> R) -> R {
+        let window = self.window_units();
+        let mut menu = self.menu();
+        let before = menu.seen(window);
+        let result = change(&mut menu, window);
+        menu.refade(window, Instant::now());
+        let changed = menu.seen(window) != before;
+        drop(menu);
+        if changed {
+            self.wake.notify_one();
+        }
+        result
+    }
+
+    fn menu(&self) -> std::sync::MutexGuard<'_, Menu> {
+        self.menu
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// The window's size in units: Windows DIPs or Mac points.
+    fn window_units(&self) -> (f32, f32) {
+        let sizes = self.sizes();
+        (
+            sizes.window.0 as f32 / sizes.scale,
+            sizes.window.1 as f32 / sizes.scale,
+        )
+    }
+
+    /// A point in the window's pixels, in units.
+    pub fn units(&self, (x, y): (i32, i32)) -> menu::Point {
+        let scale = self.sizes().scale;
+        menu::Point {
+            x: x as f32 / scale,
+            y: y as f32 / scale,
+        }
+    }
+
+    pub fn set_fullscreen(&self, fullscreen: bool) {
+        self.fullscreen.store(fullscreen, Ordering::Release);
+        self.wake.notify_one();
+    }
+
+    /// The formats to ask the host for to stream `video`; None when the session has no choice
+    /// of video.
+    pub fn video_formats(&self, video: menu::Video) -> Option<Vec<VideoFormat>> {
+        Some(self.videos.as_ref()?.formats(video))
     }
 
     pub fn toggle_stats(&self) {
@@ -170,6 +230,10 @@ pub struct Feed {
     pub sharing: Option<watch::Receiver<ShareStatus>>,
     /// What the overlay shows, and whether warnings show without it.
     pub overlay: settings::Overlay,
+    /// The displays the session menu offers.
+    pub offers: menu::Offers,
+    /// Why the host last could not switch the display or the video.
+    pub refused: watch::Receiver<Option<String>>,
 }
 
 /// Starts the render thread, which makes its pipeline with `make` and ends with the session's
@@ -212,12 +276,12 @@ enum Wake {
     Refresh,
 }
 
-/// The next change of what the session shares, or never when nothing is followed.
-async fn changed(
-    sharing: &mut Option<watch::Receiver<ShareStatus>>,
+/// The next change `receiver` sees, or never when there is nothing to follow.
+async fn changed<T>(
+    receiver: &mut Option<watch::Receiver<T>>,
 ) -> Result<(), watch::error::RecvError> {
-    match sharing {
-        Some(sharing) => sharing.changed().await,
+    match receiver {
+        Some(receiver) => receiver.changed().await,
         None => std::future::pending().await,
     }
 }
@@ -242,13 +306,19 @@ fn render<P: Pipeline>(
         audio,
         mut sharing,
         overlay: shown,
+        offers,
+        refused,
     } = feed;
+    let mut refused = Some(refused);
     let mut painter = Painter::new();
     let mut content = overlay::Content::default();
     // The overlay drawn from `content`, and the window size and scale it was drawn for; None
     // after the content changed.
     let mut image: Option<overlay::Image> = None;
     let mut painted_for = None;
+    let mut menu_painted: Option<MenuPainted> = None;
+    // When the button's fade under way ends.
+    let mut fading: Option<Instant> = None;
     let mut overlay_written = None;
     let mut was_visible = false;
     // Whether the last picture presented carried the overlay.
@@ -276,11 +346,19 @@ fn render<P: Pipeline>(
                     }
                     Wake::Poke
                 }
+                changed = changed(&mut refused) => {
+                    if changed.is_err() {
+                        refused = None;
+                    }
+                    Wake::Poke
+                }
                 // Keeps the overlay's numbers current while the picture stands still, and looks
                 // for trouble then too, since a still desktop sends no frames to look on.
                 () = tokio::time::sleep(OVERLAY_REFRESH), if was_visible || shown.warnings => {
                     Wake::Refresh
                 }
+                // Each step of the button's fade.
+                () = tokio::time::sleep(FADE_STEP), if fading.is_some() => Wake::Poke,
             }
         });
         if shared.sizes().quit {
@@ -367,6 +445,19 @@ fn render<P: Pipeline>(
             }
             *before = status;
         }
+        let refusal = match &mut refused {
+            Some(refused) if refused.has_changed().unwrap_or(false) => {
+                refused.borrow_and_update().clone()
+            }
+            _ => None,
+        };
+        if let Some(reason) = refusal {
+            notice = Some((
+                format!("{host_name} could not switch: {reason}"),
+                now + NOTICE_TIME.as_micros() as u64,
+            ));
+            overlay_written = None;
+        }
         if notice.as_ref().is_some_and(|(_, until)| now >= *until) {
             notice = None;
             overlay_written = None;
@@ -417,13 +508,43 @@ fn render<P: Pipeline>(
             painted_for = Some((window, scale.to_bits()));
         }
         let visible = image.is_some() && (was_visible || warning.showing());
-        if refresh && !visible && !overlay_drawn {
+        let menu_before = menu_painted.as_ref().map(MenuPainted::shown);
+        {
+            let menu = &mut *shared.menu();
+            let status = || {
+                menu_status(
+                    &host_name,
+                    &stream.borrow(),
+                    &displays.borrow(),
+                    offers,
+                    shared,
+                    audio.as_ref(),
+                    share_status.as_ref(),
+                )
+            };
+            let painted = MenuPainted::paint(
+                menu_painted.take(),
+                menu,
+                status,
+                &mut painter,
+                (window, scale),
+            );
+            fading = menu.fading_until(Instant::now());
+            menu_painted = Some(painted);
+        }
+        let menu_changed = menu_painted.as_ref().map(MenuPainted::shown) != menu_before;
+        if refresh && !visible && !overlay_drawn && !menu_changed {
             // Nothing to draw over a picture that has not changed.
             continue;
         }
         overlay_drawn = visible;
-        let overlay = image.as_ref().filter(|_| visible);
-        if pipeline.present(window, last.as_ref(), overlay)? {
+        let overlays: Vec<&overlay::Image> = image
+            .as_ref()
+            .filter(|_| visible)
+            .into_iter()
+            .chain(menu_painted.as_ref().and_then(|menu| menu.image.as_ref()))
+            .collect();
+        if pipeline.present(window, last.as_ref(), &overlays)? {
             presented += 1;
             if presented == 1 {
                 stats.startup.first_picture_ms = stats.startup.at(Instant::now());
@@ -450,6 +571,144 @@ fn render<P: Pipeline>(
     stats.display_hz = pipeline.refresh_hz();
     debug!(presented, "render thread finished");
     Ok(())
+}
+
+/// How often the button's fade is drawn: about each refresh of a 60 Hz display.
+const FADE_STEP: Duration = Duration::from_millis(16);
+
+/// The menu as last painted, to paint it again only when it changes.
+struct MenuPainted {
+    view: (
+        menu::Rect,
+        menu::Looks,
+        Option<(menu::Point, menu::Layout, menu::Status)>,
+    ),
+    window: ((u32, u32), u32),
+    image: Option<overlay::Image>,
+}
+
+impl MenuPainted {
+    /// Paints `menu` in a window of `window` pixels at `scale` pixels per unit, unless `last`
+    /// painted the same, or nothing while it shows nothing. Tells the menu where its panel is,
+    /// for the pointer to find.
+    fn paint(
+        last: Option<Self>,
+        menu: &mut Menu,
+        status: impl FnOnce() -> menu::Status,
+        painter: &mut Painter,
+        (window, scale): ((u32, u32), f32),
+    ) -> Self {
+        let units = (window.0 as f32 / scale, window.1 as f32 / scale);
+        let button = menu.button(units);
+        let panel = menu.is_open().then(|| {
+            let status = status();
+            let layout = menu::Layout::new(&status, menu.list_open());
+            let at = menu.place_panel(units, &layout);
+            menu.painted(at, layout.clone());
+            (at, layout, status)
+        });
+        let view = (button, menu.looks(units), panel);
+        let window = (window, scale.to_bits());
+        let mut painted = match last {
+            Some(last) if last.view == view && last.window == window => last,
+            _ => {
+                let (button, looks, panel) = &view;
+                let image = menu
+                    .shows()
+                    .then(|| {
+                        painter.paint_menu(
+                            &overlay::MenuView {
+                                button: *button,
+                                looks: *looks,
+                                panel: panel
+                                    .as_ref()
+                                    .map(|(at, layout, status)| (*at, layout, status)),
+                            },
+                            scale,
+                        )
+                    })
+                    .flatten();
+                Self {
+                    view,
+                    window,
+                    image,
+                }
+            }
+        };
+        if let Some(image) = &mut painted.image {
+            image.opacity = menu.opacity(Instant::now());
+        }
+        painted
+    }
+
+    /// What the window shows of the menu: the drawing and its opacity, to tell a change.
+    fn shown(&self) -> Option<(u64, u32)> {
+        self.image
+            .as_ref()
+            .map(|image| (image.version, image.opacity.to_bits()))
+    }
+}
+
+/// What the menu offers now: the device, its stream and displays, the video choice, and the
+/// toggles the session has.
+fn menu_status(
+    host: &str,
+    info: &StreamInfo,
+    displays: &[Display],
+    offers: menu::Offers,
+    shared: &Shared,
+    audio: &dyn Audio,
+    sharing: Option<&ShareStatus>,
+) -> menu::Status {
+    use menu::Toggle;
+    let mut toggles = vec![
+        (
+            Toggle::Fullscreen,
+            shared.fullscreen.load(Ordering::Acquire),
+        ),
+        (Toggle::Stats, shared.stats_visible()),
+    ];
+    match audio.sound() {
+        SoundState::Off => {}
+        sound => toggles.push((Toggle::Sound, !matches!(sound, SoundState::Muted))),
+    }
+    match audio.microphone() {
+        MicrophoneState::Off => {}
+        microphone => toggles.push((
+            Toggle::Microphone,
+            !matches!(microphone, MicrophoneState::Muted),
+        )),
+    }
+    if let Some(status) = sharing {
+        toggles.push((Toggle::Clipboard, status.mine.clipboard));
+    }
+    // One display and none to make leave nothing to choose.
+    let choose = offers.displays && (displays.len() > 1 || offers.new_display);
+    menu::Status {
+        host: host.to_owned(),
+        stream: format!(
+            "{} \u{b7} {}\u{d7}{} \u{b7} {} fps",
+            info.format.name(),
+            info.width,
+            info.height,
+            info.fps
+        ),
+        displays: if choose {
+            displays
+                .iter()
+                .map(|display| (display.id, display.name.clone()))
+                .collect()
+        } else {
+            Vec::new()
+        },
+        shown: Some(info.display),
+        new_display: offers.new_display,
+        video: shared
+            .videos
+            .as_ref()
+            .map(|videos| videos.in_use(info.format)),
+        toggles,
+    }
 }
 
 /// The overlay's stats: the last second's `reading`, the stream and the display it shows, sound,

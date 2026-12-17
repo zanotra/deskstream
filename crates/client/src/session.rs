@@ -12,6 +12,7 @@ use macstream_net::Clipboard;
 use macstream_net::client::{ClientSession, Incoming, SessionOptions};
 use macstream_net::store::KnownHost;
 use macstream_proto::audio::ClientAudio;
+use macstream_proto::control::VideoFormat;
 use macstream_proto::share::Sharing;
 
 use crate::data::Data;
@@ -46,7 +47,51 @@ pub struct Opened<D> {
     pub device: D,
     /// The audio this client offered, which the host may have taken less of.
     pub offered: ClientAudio,
+    /// The formats to ask for to change the video mid-session, when there is a choice.
+    pub videos: Option<Videos>,
     pub startup: Startup,
+}
+
+/// The formats this client offers for each video choice in the session menu.
+#[derive(Clone, Debug)]
+pub struct Videos {
+    pub quality: Vec<VideoFormat>,
+    pub latency: Vec<VideoFormat>,
+}
+
+impl Videos {
+    /// None when both choices would ask for the same format first, which leaves no choice.
+    fn offered(decoding: &Decoding) -> Option<Self> {
+        use crate::settings::Preset;
+        let formats = |preset: Preset| {
+            let (format, _) = preset.video()?;
+            decoding
+                .offer(format.only())
+                .ok()
+                .map(|(formats, _)| formats)
+        };
+        let (quality, latency) = (formats(Preset::Quality)?, formats(Preset::Latency)?);
+        (quality.first() != latency.first()).then_some(Self { quality, latency })
+    }
+
+    /// The choice a stream in `format` is in: the one whose favourite it is. None when it is
+    /// neither's, such as a 4:2:0 stream only a format chosen in the settings asks for.
+    pub fn in_use(&self, format: VideoFormat) -> Option<crate::menu::Video> {
+        if self.quality.first() == Some(&format) {
+            Some(crate::menu::Video::Quality)
+        } else if self.latency.first() == Some(&format) {
+            Some(crate::menu::Video::Latency)
+        } else {
+            None
+        }
+    }
+
+    pub fn formats(&self, video: crate::menu::Video) -> Vec<VideoFormat> {
+        match video {
+            crate::menu::Video::Quality => self.quality.clone(),
+            crate::menu::Video::Latency => self.latency.clone(),
+        }
+    }
 }
 
 /// Connects to `host` and starts a session for `screen`. `audio` says what sound this client
@@ -187,6 +232,7 @@ pub fn open<G: Gpu>(
         stream.fps
     );
     Ok(Opened {
+        videos: Videos::offered(&measured),
         session,
         incoming,
         device,
