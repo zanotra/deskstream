@@ -30,14 +30,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWL_STYLE,
     GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongW,
     GetWindowPlacement, HC_ACTION, HCURSOR, HTCLIENT, HWND_TOP, IDC_ARROW, KBDLLHOOKSTRUCT,
-    LLKHF_EXTENDED, LLKHF_UP, LoadCursorW, MSG, PostMessageW, PostQuitMessage, RegisterClassExW,
-    SW_SHOW, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SetCursor,
-    SetWindowLongW, SetWindowPlacement, SetWindowPos, SetWindowsHookExW, ShowWindow,
-    TranslateMessage, UnhookWindowsHookEx, WA_INACTIVE, WH_KEYBOARD_LL, WINDOWPLACEMENT,
-    WM_ACTIVATE, WM_APP, WM_CLOSE, WM_DESTROY, WM_DROPFILES, WM_ERASEBKGND, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW,
-    WS_EX_ACCEPTFILES, WS_OVERLAPPEDWINDOW, XBUTTON1,
+    LLKHF_EXTENDED, LLKHF_UP, LoadCursorW, LoadIconW, MSG, PostMessageW, PostQuitMessage,
+    RegisterClassExW, SW_SHOW, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
+    SWP_NOZORDER, SetCursor, SetWindowLongW, SetWindowPlacement, SetWindowPos, SetWindowsHookExW,
+    ShowWindow, TranslateMessage, UnhookWindowsHookEx, WA_INACTIVE, WH_KEYBOARD_LL,
+    WINDOWPLACEMENT, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_DESTROY, WM_DROPFILES, WM_ERASEBKGND,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_XBUTTONDOWN,
+    WM_XBUTTONUP, WNDCLASSEXW, WS_EX_ACCEPTFILES, WS_OVERLAPPEDWINDOW, XBUTTON1,
 };
 use windows_core::{HSTRING, PCWSTR, w};
 
@@ -308,6 +308,13 @@ fn create(title: &str, work_area: Rect) -> Result<HWND> {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(window_proc),
             hInstance: instance.into(),
+            // winresource assigns the app icon group ID 1. Windows picks its small icon
+            // from the same group when hIconSm is empty.
+            hIcon: LoadIconW(
+                Some(instance.into()),
+                PCWSTR(std::ptr::without_provenance(1)),
+            )
+            .context("could not load the session icon from resource 1")?,
             lpszClassName: w!("macstream.session"),
             ..Default::default()
         };

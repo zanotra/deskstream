@@ -28,6 +28,8 @@ cat >"$app/Contents/Info.plist" <<PLIST
 	<string>$app_name</string>
 	<key>CFBundleExecutable</key>
 	<string>$executable</string>
+	<key>CFBundleIconFile</key>
+	<string>macstream.icns</string>
 	<key>CFBundleIdentifier</key>
 	<string>$bundle_id</string>
 	<key>CFBundleInfoDictionaryVersion</key>

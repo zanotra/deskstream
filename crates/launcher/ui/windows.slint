@@ -14,10 +14,8 @@ export component Tray inherits SystemTrayIcon {
     callback open();
     callback connect(int);
     callback quit();
-    // The window shares it; only this build can decode images.
-    out property <image> app-icon: @image-url("icon.png");
 
-    icon: root.app-icon;
+    icon: @image-url("icon-small.svg");
     tooltip: "macstream";
     clicked => { root.open(); }
 

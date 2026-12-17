@@ -100,6 +100,13 @@ windows)
 	WRAPPER
 	chmod +x "$XWIN_CACHE_DIR/bin/clang"
 	ln -s clang "$XWIN_CACHE_DIR/bin/clang-cl"
+	# winresource takes the path of a single executable. Use the pinned Zig resource compiler.
+	export RC_PATH="$XWIN_CACHE_DIR/bin/rc"
+	cat >"$RC_PATH" <<-WRAPPER
+	#!/bin/sh
+	exec "$zig_dir/zig" rc "\$@"
+	WRAPPER
+	chmod +x "$RC_PATH"
 	export PATH="$XWIN_CACHE_DIR/bin:$PATH"
 	# The llvm-ar cargo-xwin runs as llvm-lib.
 	rustup component add llvm-tools >/dev/null

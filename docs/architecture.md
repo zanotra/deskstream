@@ -91,6 +91,7 @@ platform notes); the RTX 4090 decodes all of them through D3D11 (DXVA HEVC Main 
 | `macstream-host` | macOS 14.2 or later, Windows 10 or later | The host app. On the Mac: ScreenCaptureKit capture of the screen, a Core Audio process tap for the sound, VideoToolbox encoding, CGEvent input, the menu bar item and the local control socket. On Windows: Desktop Duplication capture, NVENC encoding through FFmpeg, SendInput, and the local control pipe. |
 | `macstream-ffmpeg` | Windows | Loading FFmpeg's DLLs at run time, and bindings to the parts of avcodec and avutil the client decodes and the host encodes with. |
 | `macstream-client` | Windows, macOS | The client app. Shared: connecting, the render loop over each platform's decoder and presenter, stats, shortcuts and key mapping. On Windows: FFmpeg decoding on D3D11VA, presentation through DXGI, sound through WASAPI, keyboard and mouse capture. On a Mac: VideoToolbox decoding, Metal presentation, the AppKit window and its keyboard and mouse; no sound, shared clipboard or display switching yet. |
+| `macstream-app-icon` | build hosts | Renders the Shared pixel artwork into the Windows icon resource, the Mac `.icns` and the menu bar template. |
 | `macstream-launcher` | Windows | The launcher: a tray icon and Slint window listing paired Macs with their presence and round trip, pairing and settings. Sessions run one at a time, each as its own `macstream.exe` beside it. |
 
 `macstream-net` is where protocol behaviour lives and is tested, on loopback with a fake platform

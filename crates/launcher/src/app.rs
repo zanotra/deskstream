@@ -338,7 +338,6 @@ impl App {
             .window()
             .set_size(slint::LogicalSize::new(540.0, 600.0));
         tray.set_hosts(ModelRc::from(Rc::clone(&tray_hosts)));
-        window.set_window_icon(tray.get_app_icon());
         let mut app = Self {
             window,
             tray,

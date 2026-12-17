@@ -725,7 +725,7 @@
     "rules": [
       {
         "name": "The One Meaning Rule",
-        "body": "Green means a healthy reading, amber means in use or attention, coral means refused or failed. A reading takes the hue of its health by the same meaning: slow is attention, too slow is a failure of the link. A hue never decorates, and a state never borrows another state's hue. The app mark's green play triangle is the one exception, carried over from the app icon.",
+        "body": "Green means a healthy reading, amber means in use or attention, coral means refused or failed. A reading takes the hue of its health by the same meaning: slow is attention, too slow is a failure of the link. A hue never decorates, and a state never borrows another state's hue. The app mark's shared green pixel is the one exception. It stays green regardless of device status.",
         "section": "colors"
       },
       {

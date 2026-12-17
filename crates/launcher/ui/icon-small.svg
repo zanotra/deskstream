@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <!-- The tray rasterizes at intrinsic size, so keep the 16px grid at 4x for high DPI. -->
+  <rect width="64" height="64" rx="14" fill="#171717"/>
+  <g id="mark">
+    <path d="M28 12H16a4 4 0 0 0-4 4v24a4 4 0 0 0 4 4h4m16 8h12a4 4 0 0 0 4-4V24a4 4 0 0 0-4-4h-4" fill="none" stroke="#fafafa" stroke-width="8" stroke-linecap="round"/>
+    <rect x="24" y="24" width="16" height="16" rx="4" fill="#4fbf86"/>
+  </g>
+</svg>

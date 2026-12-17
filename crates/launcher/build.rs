@@ -1,6 +1,8 @@
 fn main() {
     // The tray only exists on Windows; elsewhere the window alone builds, for tests and snapshots.
     let root = if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        macstream_app_icon::windows("macstream-launcher", "macstream launcher")
+            .expect("could not embed the launcher icon");
         "ui/windows.slint"
     } else {
         "ui/launcher.slint"

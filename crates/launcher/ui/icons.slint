@@ -90,37 +90,9 @@ export component Icon {
     }
 }
 
-// The app icon's display, stand and play mark, from icon.svg's 64-unit grid.
-export component AppMark inherits Rectangle {
+export component AppMark inherits Image {
     in property <length> size: 22px;
-    property <length> stroke: root.size * 4.5 / 64;
-
     width: root.size;
     height: root.size;
-    border-radius: root.size * 14 / 64;
-    border-width: 1px;
-    border-color: Theme.border-strong;
-    background: Theme.card;
-
-    Path {
-        x: -root.stroke / 2;
-        y: -root.stroke / 2;
-        width: root.size + root.stroke;
-        height: root.size + root.stroke;
-        viewbox-width: 64;
-        viewbox-height: 64;
-        stroke: Theme.primary;
-        stroke-width: root.stroke;
-        stroke-line-cap: round;
-        stroke-line-join: round;
-        commands: "M17 16h30a4 4 0 0 1 4 4v18a4 4 0 0 1-4 4H17a4 4 0 0 1-4-4V20a4 4 0 0 1 4-4zM24 50h16";
-    }
-    Path {
-        width: root.size;
-        height: root.size;
-        viewbox-width: 64;
-        viewbox-height: 64;
-        fill: Theme.ok;
-        commands: "M28 24.5l9 4.5-9 4.5z";
-    }
+    source: @image-url("icon-small.svg");
 }

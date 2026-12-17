@@ -9,6 +9,7 @@ rust-version = "1.100"
 publish = false
 
 [workspace.dependencies]
+macstream-app-icon = { path = "crates/app-icon" }
 macstream-audio = { path = "crates/audio" }
 macstream-clipboard = { path = "crates/clipboard" }
 macstream-ffmpeg = { path = "crates/ffmpeg" }

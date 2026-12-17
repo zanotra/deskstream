@@ -431,8 +431,6 @@ export component Launcher inherits Window {
     in property <string> device-name;
     in-out property <string> device-nickname;
     in property <[SettingRow]> device-rows;
-    // Decoding images needs the Windows backend, so the Windows build passes the icon in.
-    in property <image> window-icon;
 
     callback act(int);
     callback forget(int);
@@ -466,7 +464,8 @@ export component Launcher inherits Window {
 
     title: "macstream";
     no-frame: true;
-    icon: root.window-icon;
+    // On Windows this is the window's only icon, shown at taskbar sizes, so it takes the small drawing.
+    icon: @image-url("icon-small.svg");
     background: Theme.bg;
     default-font-family: "Inter";
     default-font-size: 14px;

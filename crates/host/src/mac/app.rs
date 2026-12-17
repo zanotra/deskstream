@@ -8,13 +8,15 @@ use macstream_net::identity::Fingerprint;
 use macstream_proto::share::Sharing;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject, Sel};
-use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+use objc2::{
+    AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel,
+};
 use objc2_app_kit::{
     NSAlert, NSApplication, NSApplicationActivationPolicy, NSControlStateValueOff,
     NSControlStateValueOn, NSImage, NSMenu, NSMenuDelegate, NSMenuItem, NSStatusBar, NSStatusItem,
     NSVariableStatusItemLength, NSWorkspace,
 };
-use objc2_foundation::{NSObject, NSObjectProtocol, NSString, NSURL, ns_string};
+use objc2_foundation::{NSData, NSObject, NSObjectProtocol, NSSize, NSString, NSURL, ns_string};
 
 use super::{display, permissions};
 
@@ -211,16 +213,15 @@ pub fn run(mtm: MainThreadMarker, host: Host) {
     let item: Retained<NSStatusItem> =
         NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
     if let Some(button) = item.button(mtm) {
-        let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(
-            ns_string!("display"),
-            Some(ns_string!("macstream Host")),
-        );
-        match image {
-            Some(image) => {
-                image.setTemplate(true);
-                button.setImage(Some(&image));
-            }
-            None => button.setTitle(ns_string!("macstream")),
+        let data = NSData::with_bytes(include_bytes!(concat!(env!("OUT_DIR"), "/menu.png")));
+        if let Some(image) = NSImage::initWithData(NSImage::alloc(), &data) {
+            image.setSize(NSSize::new(18.0, 18.0));
+            image.setTemplate(true);
+            image.setAccessibilityDescription(Some(ns_string!("macstream Host")));
+            button.setImage(Some(&image));
+        } else {
+            tracing::warn!("could not decode the embedded menu.png, using the app name");
+            button.setTitle(ns_string!("macstream"));
         }
     }
     item.setMenu(Some(&menu));

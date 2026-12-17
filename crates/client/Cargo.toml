@@ -66,6 +66,9 @@ wasapi = "0.28"
 [lints]
 workspace = true
 
+[build-dependencies]
+macstream-app-icon.workspace = true
+
 [dev-dependencies]
 bytes.workspace = true
 tempfile = "3"

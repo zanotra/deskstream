@@ -55,7 +55,8 @@ app="$stage/$app_name.app"
 build_app() {
 	echo "$tool: building $package $version"
 	(cd "$repo" && cargo build --release --locked -p "$package")
-	mkdir -p "$app/Contents/MacOS"
+	mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+	(cd "$repo" && cargo run --locked --release -p macstream-app-icon -- "$app/Contents/Resources/macstream.icns")
 	cp "$target_dir/release/$executable" "$app/Contents/MacOS/$executable"
 }
 

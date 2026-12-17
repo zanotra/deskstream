@@ -17,14 +17,14 @@ macstream-net.workspace = true
 macstream-proto.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-slint = { version = "1.19.1", default-features = false, features = ["std", "compat-1-2", "renderer-software", "software-renderer-path", "image-default-formats"] }
+slint = { version = "1.19.1", default-features = false, features = ["std", "compat-1-2", "renderer-software", "software-renderer-path"] }
 tokio.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 clap.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
-slint = { version = "1.19.1", default-features = false, features = ["std", "compat-1-2", "renderer-software", "software-renderer-path", "image-default-formats", "backend-winit", "system-tray", "accessibility", "unstable-winit-030"] }
+slint = { version = "1.19.1", default-features = false, features = ["std", "compat-1-2", "renderer-software", "software-renderer-path", "backend-winit", "system-tray", "accessibility", "unstable-winit-030"] }
 windows = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
@@ -39,7 +39,12 @@ windows = { version = "0.101", features = [
 ] }
 windows-core = "0.101"
 
+# The headless snapshot renderer has no window backend to turn on SVG decoding.
+[target.'cfg(not(windows))'.dependencies]
+i-slint-core = { version = "1.19.1", default-features = false, features = ["image-decoders", "svg"] }
+
 [build-dependencies]
+macstream-app-icon.workspace = true
 slint-build = "1.19.1"
 
 [dev-dependencies]
