@@ -1,6 +1,7 @@
 import { Theme, Motion } from "theme.slint";
 import { Glyph, AppMark } from "icons.slint";
 import { IconButton } from "controls.slint";
+import { Wordmark } from "wordmark.slint";
 
 // What only Windows knows about the window. The app keeps it current.
 export global Chrome {
@@ -75,9 +76,9 @@ component CaptionButton inherits Rectangle {
     }
 }
 
-// The window's own title bar, in place of Windows': the page's way back and title, the page's
-// actions as children, then minimise, maximise and close. Between the title and the actions it
-// moves the window like Windows' own.
+// The window's own title bar, in place of Windows': the page's way back and title (the app's
+// wordmark on the list page), the page's actions as children, then minimise, maximise and close.
+// Between the title and the actions it moves the window like Windows' own.
 export component TitleBar inherits Rectangle {
     in property <string> title;
     in property <bool> back;
@@ -109,6 +110,21 @@ export component TitleBar inherits Rectangle {
         if !root.back: AppMark {
             y: (parent.height - self.height) / 2;
             size: 20px;
+        }
+        // The app's name, in its own letters, where the list page would have a title.
+        // The layout gives it the room left once the buttons have theirs, so a narrow window
+        // shrinks the name rather than push Close out of the window.
+        if !root.back: Rectangle {
+            min-width: 0px;
+            preferred-width: 18px * name.aspect;
+            max-width: self.preferred-width;
+
+            name := Wordmark {
+                x: 0px;
+                y: (parent.height - self.height) / 2 - self.lift;
+                size: min(18px, parent.width / self.aspect);
+                ink: Chrome.active ? Theme.fg : Theme.placeholder;
+            }
         }
         title := Text {
             horizontal-stretch: 1;

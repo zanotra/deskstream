@@ -249,7 +249,8 @@ The light theme inverts the ramp rather than adding hues: a paper ground (`bg` #
 
 ### Hierarchy
 - **Headline** (Inter 600, 16px): the empty state's title.
-- **Bar title** (Inter 600, 13px): the page's title in the title bar ("Your devices", "Pair a device", "Settings", a section's name, a device's name), cut short with an ellipsis when the window is narrow.
+- **Bar title** (Inter 600, 13px): the page's title in the title bar ("Pair a device", "Settings", a section's name, a device's name), cut short with an ellipsis when the window is narrow.
+- **Wordmark** (Syne 700 at 18px, drawn as one Slint path in `wordmark.slint`): the app's name in the list page's title bar. `tools/wordmark.py` generates it from the font, so only the name's shapes ship, never the font; changing the name or the font is one run of the script. Its lowercase centres on the app mark, and it fades with the title when the window is inactive.
 - **Title** (Inter 600, 14px): a device's name on its card (its nickname when it has one), elided when long.
 - **Body** (Inter 400, 14px): the window default. Instructions, notices, empty-state text, wrapped to the window width.
 - **Label** (Inter 500, 14px): button text, field labels, setting labels, section titles on the settings index.
@@ -371,7 +372,7 @@ A Label over an optional Caption explanation at left, and one control. Each row 
 - **Section line:** on the index, the section's title (Label) over its values (Caption) with a forward chevron, filling with Muted Graphite on hover.
 
 ### Navigation
-- **Title bar:** the page title, led by the app mark on the list page and by a back chevron on every other page. The list page's bar carries Pair a device (plus, once at least one device exists; with none, the empty state's primary button is the only way in) and Settings (gear). It behaves as Windows' own: the stretch between the title and the actions moves the window, a double-click there maximises, a right-click or Alt+Space opens the system menu, the edges resize, and hovering maximise offers Snap Layouts, since Windows' hit-test reports it as its own maximise button. Minimise, maximise and close are drawn in thin 1px strokes in a 10px square; under the pointer minimise and maximise take `muted`, pressed `border-strong`, and close turns Windows' red #c42b1c with a white cross. While the window is inactive the title and caption glyphs fade to `placeholder`. Every button has a screen reader name (Back, Pair a device, Settings, Minimise, Maximise or Restore, Close) and takes keyboard focus with the focus ring.
+- **Title bar:** the app mark and the wordmark on the list page; the back chevron and the page title on every other page. The list page's bar carries Pair a device (plus, once at least one device exists; with none, the empty state's primary button is the only way in) and Settings (gear). It behaves as Windows' own: the stretch between the title and the actions moves the window, a double-click there maximises, a right-click or Alt+Space opens the system menu, the edges resize, and hovering maximise offers Snap Layouts, since Windows' hit-test reports it as its own maximise button. Minimise, maximise and close are drawn in thin 1px strokes in a 10px square; under the pointer minimise and maximise take `muted`, pressed `border-strong`, and close turns Windows' red #c42b1c with a white cross. While the window is inactive the title and caption glyphs fade to `placeholder`. Every button has a screen reader name (Back, Pair a device, Settings, Minimise, Maximise or Restore, Close) and takes keyboard focus with the focus ring.
 - **Footer:** the count ("4 devices, 2 online", "1 device, online").
 
 ### Tray Icon and Menu

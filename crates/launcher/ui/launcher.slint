@@ -522,7 +522,7 @@ export component Launcher inherits Window {
 
     VerticalLayout {
         bar := TitleBar {
-            title: root.page == Page.hosts ? "Your devices"
+            title: root.page == Page.hosts ? ""
                 : root.page == Page.pair ? "Pair a device"
                 : root.page == Page.settings ? "Settings"
                 : root.page == Page.section ? root.section-title
