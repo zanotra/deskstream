@@ -2,11 +2,12 @@
 //!
 //!     cargo run -p macstream-net --example probe -- --dir <dir> pair <address> <pin>
 //!     cargo run -p macstream-net --example probe -- --dir <dir> displays <address>
-//!     cargo run -p macstream-net --example probe -- --dir <dir> record <address> <frames> <out> [--format <id>] [--display <id>] [--show <id>] [--sound <wav>] [--microphone] [--seconds <n>]
+//!     cargo run -p macstream-net --example probe -- --dir <dir> record <address> <frames> <out> [--format <id>] [--display <id or shape>] [--show <id or shape>] [--sound <wav>] [--microphone] [--seconds <n>]
 //!
 //! `displays` lists the host's displays by id. `record --display` streams that display instead of
 //! the main one, and `--show` switches to another halfway through the frames, reporting how long
-//! the host took from the ask to the new display's first keyframe.
+//! the host took from the ask to the new display's first keyframe. Either takes a shape such as
+//! `1280x720@120,hidpi` instead of an id, for a display the host makes for the session.
 //! The identity and known hosts live in `--dir`, so the probe never touches a real client's data.
 //! `record` writes the Annex B stream as received, ready for ffprobe or a decoder test, and stops
 //! after `<frames>`, or after `--seconds` when the screen is too still to send that many. With
@@ -28,10 +29,10 @@ use macstream_net::identity::Identity;
 use macstream_net::presence::PresenceWatch;
 use macstream_net::store::KnownHosts;
 use macstream_proto::audio::ClientAudio;
-use macstream_proto::control::{DisplayId, SessionRequests, VideoFormat};
+use macstream_proto::control::{DisplayId, SessionRequests, Target, VideoFormat, VirtualMode};
 use macstream_proto::share::Sharing;
 
-const USAGE: &str = "usage: probe --dir <dir> pair <address> <pin>\n       probe --dir <dir> displays <address>\n       probe --dir <dir> record <address> <frames> <out> [--format <id>] [--display <id>] [--show <id>] [--sound <wav>] [--microphone] [--seconds <n>]";
+const USAGE: &str = "usage: probe --dir <dir> pair <address> <pin>\n       probe --dir <dir> displays <address>\n       probe --dir <dir> record <address> <frames> <out> [--format <id>] [--display <id or shape>] [--show <id or shape>] [--sound <wav>] [--microphone] [--seconds <n>]";
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -59,18 +60,22 @@ async fn run(mut args: Vec<String>) -> Result<(), String> {
         .transpose()?
         .map(Duration::from_secs);
     let sound = take_option(&mut args, "--sound").map(PathBuf::from);
-    let display_id = |id: String| {
-        id.parse::<u32>()
-            .map(DisplayId)
-            .map_err(|_| "a display is the number `displays` lists")
+    let target = |text: String| match text.parse::<u32>() {
+        Ok(id) => Ok(Target::Display(DisplayId(id))),
+        Err(_) => text
+            .parse::<VirtualMode>()
+            .map(Target::Virtual)
+            .map_err(|_| {
+                format!(
+                    "{text:?} is neither an id `displays` lists nor a shape like 1280x720@120,hidpi"
+                )
+            }),
     };
     let displays = Displays {
         first: take_option(&mut args, "--display")
-            .map(display_id)
+            .map(target)
             .transpose()?,
-        then: take_option(&mut args, "--show")
-            .map(display_id)
-            .transpose()?,
+        then: take_option(&mut args, "--show").map(target).transpose()?,
     };
     let dir = take_option(&mut args, "--dir").ok_or(USAGE)?;
     let dir = PathBuf::from(dir);
@@ -106,6 +111,12 @@ async fn run(mut args: Vec<String>) -> Result<(), String> {
                     if display.main { ", main" } else { "" }
                 );
             }
+            let makes = if presence.makes_displays {
+                "can"
+            } else {
+                "cannot"
+            };
+            println!("the host {makes} make a display for a session");
             Ok(())
         }
         ["record", address, frames, out] => {
@@ -158,7 +169,7 @@ async fn record(
         max_frame_bytes: None,
         sharing: Sharing::NONE,
         clipboard: None,
-        display: displays.first,
+        show: displays.first,
         max_bitrate: None,
         requests: SessionRequests::default(),
     };
@@ -181,6 +192,7 @@ async fn record(
         .map(|_| listen(incoming.sound, Arc::clone(&session.clock)));
     let speaking = session.microphone.clone().map(speak);
     let stream = *session.stream.borrow();
+    let first_display = stream.display;
     println!(
         "session with {}: {} {}x{} at {} fps of display {}",
         session.host_name,
@@ -223,10 +235,10 @@ async fn record(
         queue_us.push(frame.timing.queue_us);
         host_dropped = frame.timing.host_dropped;
         data.extend_from_slice(&frame.data);
-        if let Some(display) = displays.then {
+        if let Some(target) = displays.then {
             match &mut switch {
                 None if sends.len() >= until.frames / 2 => {
-                    session.input.show(display);
+                    session.input.show(target);
                     switch = Some((Instant::now(), None));
                 }
                 // The first keyframe after the ask. Frames of the old display can still be in
@@ -247,15 +259,19 @@ async fn record(
                 took.as_secs_f64() * 1000.0
             )
         });
-        let wanted = displays.then.map_or(0, |display| display.0);
-        let outcome = if stream.display.0 == wanted {
-            "switched to"
+        let wanted = match displays.then {
+            Some(Target::Display(id)) => format!("display {}", id.0),
+            Some(Target::Virtual(mode)) => format!("a display made {mode}"),
+            None => unreachable!("a switch is only asked for with --show"),
+        };
+        let outcome = if stream.display == first_display {
+            "still on"
         } else {
-            "did not switch; still on"
+            "now on"
         };
         let refused = session.show_refused.borrow().clone();
         println!(
-            "asked for display {wanted}, {outcome} display {}: {}x{}; {arrived}{}",
+            "asked for {wanted}; {outcome} display {}: {}x{}; {arrived}{}",
             stream.display.0,
             stream.width,
             stream.height,
@@ -315,8 +331,8 @@ fn percentiles(mut micros: Vec<u32>) -> String {
 
 /// Which displays `record` shows: the first from the start, the other halfway.
 struct Displays {
-    first: Option<DisplayId>,
-    then: Option<DisplayId>,
+    first: Option<Target>,
+    then: Option<Target>,
 }
 
 /// When `record` stops.

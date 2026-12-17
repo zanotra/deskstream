@@ -154,7 +154,7 @@ fn run(source: &Source, duplication: Duplication, mut encoder: Encoder, stop: &A
                 }
                 Err(error) if super::display::find(Some(source.settings.display)).is_err() => {
                     warn!("the display is gone: {error}");
-                    source.sink.capture_stopped();
+                    source.sink.display_gone();
                     break;
                 }
                 Err(error) => tracing::debug!("{error}"),

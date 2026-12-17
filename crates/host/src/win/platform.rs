@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use macstream_net::host::{HostPlatform, PlatformSession, StreamRequest};
 use macstream_net::{AudioSink, Clipboard, CursorSink, FrameSink, MicrophonePacket};
 use macstream_proto::audio::HostAudio;
-use macstream_proto::control::{DisplayId, StreamInfo, VideoFormat};
+use macstream_proto::control::{DisplayId, StreamInfo, Target, VideoFormat};
 use macstream_proto::input::InputEvent;
 use tracing::info;
 
@@ -210,8 +210,8 @@ impl PlatformSession for WinSession {
         Ok(source.settings.info(format))
     }
 
-    fn show(&self, wanted: DisplayId) -> Result<StreamInfo, String> {
-        let screen = display::find(Some(wanted))?;
+    fn show(&self, target: Target) -> Result<StreamInfo, String> {
+        let screen = display::find(Some(listed(target)?))?;
         let mut running = self.running();
         let (format, divisor) = (running.format, running.bitrate_divisor);
         let old = &running.source;
@@ -243,6 +243,15 @@ impl Drop for WinSession {
     }
 }
 
+/// The monitor `target` names. Windows hosts show their own monitors only, so the host never
+/// asks this platform to make a display.
+fn listed(target: Target) -> Result<DisplayId, String> {
+    match target {
+        Target::Display(id) => Ok(id),
+        Target::Virtual(_) => Err("this host cannot make a display for a session".to_owned()),
+    }
+}
+
 impl HostPlatform for WinPlatform {
     fn formats(&self) -> Vec<VideoFormat> {
         self.formats.clone()
@@ -256,6 +265,10 @@ impl HostPlatform for WinPlatform {
         Err("the Windows host cannot lock the screen yet".to_owned())
     }
 
+    fn makes_displays(&self) -> bool {
+        false
+    }
+
     fn start_session(
         &self,
         request: &StreamRequest,
@@ -263,7 +276,7 @@ impl HostPlatform for WinPlatform {
         cursor: CursorSink,
         _sound: AudioSink,
     ) -> Result<Box<dyn PlatformSession>, String> {
-        let screen = display::find(request.display)?;
+        let screen = display::find(request.show.map(listed).transpose()?)?;
         let source = Arc::new(source(&screen, request, self.bitrate, sink, cursor)?);
         let settings = &source.settings;
         source.sink.begin_stream(settings.width, settings.height);

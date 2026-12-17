@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use macstream_proto::control::{Display, DisplayId, HostMessage};
+use macstream_proto::control::{Display, HostMessage, Target};
 use tokio::sync::{Mutex, mpsc, watch};
 use tracing::{info, warn};
 
@@ -35,27 +35,24 @@ pub(crate) async fn exclusive<T: Send + 'static>(
 pub(crate) async fn show_displays(
     platform: Arc<dyn PlatformSession>,
     changing: Arc<Mutex<()>>,
-    mut shows: watch::Receiver<Option<DisplayId>>,
+    mut shows: watch::Receiver<Option<Target>>,
     displays: watch::Receiver<Vec<Display>>,
+    makes_displays: bool,
     messages: mpsc::Sender<HostMessage>,
 ) {
     while shows.changed().await.is_ok() {
         let Some(wanted) = *shows.borrow_and_update() else {
             continue;
         };
-        let listed = displays.borrow().iter().any(|listed| listed.id == wanted);
-        let shown = if listed {
-            exclusive(&platform, &changing, move |platform| {
-                if platform.info().display == wanted {
-                    Ok(None)
-                } else {
-                    platform.show(wanted).map(Some)
-                }
+        let checked = check_target(&wanted, &displays.borrow(), makes_displays);
+        let shown = match checked {
+            Ok(()) => exclusive(&platform, &changing, move |platform| match wanted {
+                Target::Display(id) if platform.info().display == id => Ok(None),
+                _ => platform.show(wanted).map(Some),
             })
             .await
-            .unwrap_or_else(|| Err("the switch panicked".to_owned()))
-        } else {
-            Err("the host has no such display".to_owned())
+            .unwrap_or_else(|| Err("the switch panicked".to_owned())),
+            Err(reason) => Err(reason),
         };
         let message = match shown {
             Ok(None) => continue,
@@ -69,9 +66,9 @@ pub(crate) async fn show_displays(
                 HostMessage::StreamChanged(info)
             }
             Err(reason) => {
-                warn!(display = wanted.0, %reason, "could not show the display");
+                warn!(target = ?wanted, %reason, "could not show the display");
                 HostMessage::ShowRefused {
-                    display: wanted,
+                    target: wanted,
                     reason,
                 }
             }
@@ -80,4 +77,36 @@ pub(crate) async fn show_displays(
             return;
         }
     }
+}
+
+/// Whether a session may show `target`, or why not, in lower case.
+pub(crate) fn check_target(
+    target: &Target,
+    displays: &[Display],
+    makes_displays: bool,
+) -> Result<(), String> {
+    match target {
+        Target::Display(id) if displays.iter().any(|listed| listed.id == *id) => Ok(()),
+        Target::Display(id) => Err(format!(
+            "the host has no display {}; it has {}",
+            id.0,
+            names(displays)
+        )),
+        Target::Virtual(_) if !makes_displays => {
+            Err("this host cannot make a display for a session".to_owned())
+        }
+        Target::Virtual(mode) => mode.check(),
+    }
+}
+
+/// The displays by name and id, as one phrase.
+pub(crate) fn names(displays: &[Display]) -> String {
+    if displays.is_empty() {
+        return "no displays".to_owned();
+    }
+    let names: Vec<String> = displays
+        .iter()
+        .map(|display| format!("{} ({})", display.name, display.id.0))
+        .collect();
+    names.join(", ")
 }

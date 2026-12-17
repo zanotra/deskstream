@@ -16,6 +16,7 @@ const S: u16 = 0x16;
 /// The digits 1 to 9 on the main keys, in order; 0 follows 9.
 const DIGIT_1: u16 = 0x1e;
 const DIGIT_9: u16 = 0x26;
+const DIGIT_0: u16 = 0x27;
 
 /// Shortcuts the client keeps for itself instead of sending to the host. Each is a key with
 /// Ctrl+Alt+Shift held, which on a Mac keyboard are Control+Option+Shift, whatever the keys send
@@ -38,6 +39,8 @@ pub enum Shortcut {
     NextDisplay,
     /// Ctrl+Alt+Shift+1 to 9: the host's display with that number.
     ShowDisplay(u8),
+    /// Ctrl+Alt+Shift+0: a display the host makes for the session, sized to this monitor.
+    MadeDisplay,
 }
 
 /// What a key event is for.
@@ -89,6 +92,7 @@ impl Held {
             C if chord => Shortcut::ToggleClipboard,
             D if chord => Shortcut::NextDisplay,
             DIGIT_1..=DIGIT_9 if chord => Shortcut::ShowDisplay((usage - DIGIT_1 + 1) as u8),
+            DIGIT_0 if chord => Shortcut::MadeDisplay,
             _ => {
                 self.keys.insert(usage);
                 return KeyUse::Host;
@@ -159,7 +163,10 @@ mod tests {
             held.key(DIGIT_9, true),
             KeyUse::Shortcut(Shortcut::ShowDisplay(9))
         );
-        assert_eq!(held.key(DIGIT_9 + 1, true), KeyUse::Host, "0 is not taken");
+        assert_eq!(
+            held.key(DIGIT_0, true),
+            KeyUse::Shortcut(Shortcut::MadeDisplay)
+        );
         held.key(ALT_LEFT, false);
         held.key(Q, false);
         assert_eq!(held.key(Q, true), KeyUse::Host);

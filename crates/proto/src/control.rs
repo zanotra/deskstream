@@ -125,6 +125,8 @@ pub struct Presence {
     pub machine: Option<Machine>,
     /// The displays a session can show, in the host's order.
     pub displays: Vec<Display>,
+    /// Whether the host can make a display for a session: [`Target::Virtual`].
+    pub makes_displays: bool,
 }
 
 /// The most displays a host lists. More are left out, last in the host's order first.
@@ -150,6 +152,96 @@ pub struct Display {
     /// The display with the menu bar or the taskbar, which a session shows unless asked
     /// otherwise.
     pub main: bool,
+}
+
+/// What a session shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Target {
+    /// One of the displays the host lists.
+    Display(DisplayId),
+    /// A display the host makes for this session alone and removes when the session ends, so
+    /// the client gets a desktop of its own shape. Only from a host that `makes_displays`; a
+    /// session keeps one such display at a time.
+    Virtual(VirtualMode),
+}
+
+/// The shape of a display made for a session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VirtualMode {
+    /// The desktop's size in the host's units: points on the Mac.
+    pub width: u32,
+    pub height: u32,
+    pub refresh_hz: u32,
+    /// Two pixels per point, as on a Retina display, so text stays sharp.
+    pub hidpi: bool,
+}
+
+/// The fewest and most pixels a made display may have in each direction, and its refresh rates.
+pub const VIRTUAL_PIXELS_MIN: (u32, u32) = (640, 480);
+pub const VIRTUAL_PIXELS_MAX: (u32, u32) = (7680, 4320);
+pub const VIRTUAL_REFRESH_HZ: std::ops::RangeInclusive<u32> = 24..=240;
+
+impl VirtualMode {
+    pub fn pixels(&self) -> (u32, u32) {
+        let scale = if self.hidpi { 2 } else { 1 };
+        (
+            self.width.saturating_mul(scale),
+            self.height.saturating_mul(scale),
+        )
+    }
+
+    /// Whether a host makes a display of this shape, or why not, in lower case.
+    pub fn check(&self) -> Result<(), String> {
+        let (width, height) = self.pixels();
+        let (min, max) = (VIRTUAL_PIXELS_MIN, VIRTUAL_PIXELS_MAX);
+        if width < min.0 || height < min.1 || width > max.0 || height > max.1 {
+            return Err(format!(
+                "a made display has {}x{} to {}x{} pixels, not {width}x{height}",
+                min.0, min.1, max.0, max.1
+            ));
+        }
+        if !VIRTUAL_REFRESH_HZ.contains(&self.refresh_hz) {
+            return Err(format!(
+                "a made display refreshes {} to {} times a second, not {}",
+                VIRTUAL_REFRESH_HZ.start(),
+                VIRTUAL_REFRESH_HZ.end(),
+                self.refresh_hz
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Reads `<width>x<height>@<hz>`, with `,hidpi` after for two pixels per point, as in
+/// `1280x720@120,hidpi`.
+impl std::str::FromStr for VirtualMode {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let wrong = || format!("{text:?} is not <width>x<height>@<hz>, with ,hidpi after or not");
+        let (shape, hidpi) = match text.trim().strip_suffix(",hidpi") {
+            Some(shape) => (shape, true),
+            None => (text.trim(), false),
+        };
+        let (size, refresh_hz) = shape.split_once('@').ok_or_else(wrong)?;
+        let (width, height) = size.split_once('x').ok_or_else(wrong)?;
+        Ok(Self {
+            width: width.parse().map_err(|_| wrong())?,
+            height: height.parse().map_err(|_| wrong())?,
+            refresh_hz: refresh_hz.parse().map_err(|_| wrong())?,
+            hidpi,
+        })
+    }
+}
+
+impl std::fmt::Display for VirtualMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}x{}@{}", self.width, self.height, self.refresh_hz)?;
+        if self.hidpi {
+            f.write_str(",hidpi")?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -218,8 +310,8 @@ pub struct ClientHello {
     pub max_frame_bytes: Option<u32>,
     /// What the client lets this session share.
     pub sharing: Sharing,
-    /// The display to show, or None for the host's main display.
-    pub display: Option<DisplayId>,
+    /// What to show, or None for the host's main display.
+    pub show: Option<Target>,
     /// The most bits per second the video may take, below what the host would choose.
     pub max_bitrate: Option<u32>,
     /// What the host does around this session at the client's request.
@@ -257,6 +349,8 @@ pub enum HostHello {
         sharing: Sharing,
         /// The displays the client can switch between, in the host's order.
         displays: Vec<Display>,
+        /// Whether the client may ask for [`Target::Virtual`].
+        makes_displays: bool,
     },
     Refused {
         protocol: u32,
@@ -280,9 +374,10 @@ pub enum ClientMessage {
     Sound { on: bool },
     /// What the client lets the session share from now on.
     Sharing(Sharing),
-    /// Shows another of the host's displays. The host answers with `StreamChanged`, or with
-    /// `ShowRefused` and the stream as it was.
-    Show { display: DisplayId },
+    /// Shows another of the host's displays, or one made for the session, which replaces any
+    /// made before. The host answers with `StreamChanged`, or with `ShowRefused` and the stream
+    /// as it was.
+    Show(Target),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -293,8 +388,8 @@ pub enum HostMessage {
     StreamChanged(StreamInfo),
     /// The host's displays changed: one was connected, removed or rearranged.
     Displays(Vec<Display>),
-    /// The host could not show `display`, for a lower-case reason; the stream carries on.
-    ShowRefused { display: DisplayId, reason: String },
+    /// The host could not show `target`, for a lower-case reason; the stream carries on.
+    ShowRefused { target: Target, reason: String },
     /// The host's pointer changed shape, or None when it is hidden. The host leaves the pointer
     /// out of the video and the client draws it as its own, so it moves without waiting for a
     /// frame.
@@ -475,6 +570,27 @@ mod tests {
         for image in broken {
             assert!(!image.is_valid(), "{image:?}");
         }
+    }
+
+    #[test]
+    fn made_display_shapes_read_back_as_written_and_keep_to_the_limits() {
+        let mode: VirtualMode = "1280x720@120,hidpi".parse().unwrap();
+        assert_eq!(mode.pixels(), (2560, 1440));
+        assert_eq!(mode.to_string(), "1280x720@120,hidpi");
+        assert_eq!(mode.check(), Ok(()));
+        for wrong in ["1280x720", "1280@120", "ax720@60", "1280x720@60,retina"] {
+            assert!(wrong.parse::<VirtualMode>().is_err(), "{wrong}");
+        }
+        let too_big: VirtualMode = "3841x2160@60,hidpi".parse().unwrap();
+        assert!(too_big.check().is_err());
+        let too_small: VirtualMode = "639x480@60".parse().unwrap();
+        assert!(too_small.check().is_err());
+        let too_slow: VirtualMode = "1920x1080@23".parse().unwrap();
+        assert!(too_slow.check().is_err());
+        assert_eq!(
+            "7680x4320@240".parse::<VirtualMode>().unwrap().check(),
+            Ok(())
+        );
     }
 
     #[test]

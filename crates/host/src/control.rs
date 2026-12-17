@@ -228,6 +228,10 @@ mod testing {
             Vec::new()
         }
 
+        fn makes_displays(&self) -> bool {
+            false
+        }
+
         fn start_session(
             &self,
             _: &StreamRequest,

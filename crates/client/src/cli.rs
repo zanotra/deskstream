@@ -108,7 +108,9 @@ pub enum Command {
 }
 
 const DISPLAY_HELP: &str = "Show this display of the host instead of its main one: its number, from 1 left to right as \
-     `macstream displays` lists them, or its name";
+     `macstream displays` lists them, or its name. `virtual` asks the host to make a display for \
+     the session sized to this PC's monitor, and `virtual=1280x720@120,hidpi` one of that size in \
+     points, at that rate, at two pixels per point or not";
 
 const FORMAT_HELP: &str = "Ask for this video format only, instead of the best both machines can do: hevc-444-10, \
      hevc-444, hevc or h264";

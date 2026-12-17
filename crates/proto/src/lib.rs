@@ -16,7 +16,7 @@ pub const ALPN: &[u8] = b"macstream/1";
 
 /// Bumped whenever a message or header changes shape. Hello carries it so a mismatch is reported
 /// by version instead of as a decode error.
-pub const PROTOCOL_VERSION: u32 = 11;
+pub const PROTOCOL_VERSION: u32 = 12;
 
 /// The UDP port a host listens on unless configured otherwise.
 pub const DEFAULT_PORT: u16 = 7420;
@@ -47,6 +47,8 @@ pub enum CloseCode {
     CaptureStopped = 9,
     /// The client sent no input for as long as it asked the host to wait.
     Idle = 10,
+    /// The display the session showed went away: unplugged, or made for the session and lost.
+    DisplayGone = 11,
 }
 
 impl CloseCode {
@@ -63,6 +65,7 @@ impl CloseCode {
             8 => Self::Busy,
             9 => Self::CaptureStopped,
             10 => Self::Idle,
+            11 => Self::DisplayGone,
             _ => return None,
         })
     }
@@ -81,6 +84,7 @@ impl CloseCode {
             Self::Busy => "the host is busy with other connections; try again shortly",
             Self::CaptureStopped => "the Mac stopped sharing its screen",
             Self::Idle => "there was no keyboard or mouse input for the idle time set in Settings",
+            Self::DisplayGone => "the display the session showed went away",
         }
     }
 }

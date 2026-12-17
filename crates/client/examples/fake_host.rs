@@ -1,6 +1,7 @@
 //! A stand-in host for testing the client without a Mac: streams the pictures of an Annex B file
 //! at a fixed rate, in a loop, with a 440 Hz tone as its sound, and prints the input it receives.
-//! It lists two displays, both showing the file, so switching between them can be tried.
+//! It lists two displays, both showing the file, and makes a third on asking, so switching
+//! between them can be tried.
 //! It plays the client's microphone to a stand-in device read every 10 ms, and says when the
 //! session ends how late the microphone played and what pitch it heard.
 //!
@@ -30,11 +31,13 @@ use macstream_net::{
 };
 use macstream_proto::audio::HostAudio;
 use macstream_proto::control::{
-    Codec, Display, DisplayBounds, DisplayId, Machine, Os, StreamInfo, VideoFormat,
+    Codec, Display, DisplayBounds, DisplayId, Machine, Os, StreamInfo, Target, VideoFormat,
 };
 use macstream_proto::input::InputEvent;
 
 const FPS: u32 = 60;
+/// The display a session asks to be made shows the file too, under this id it never lists.
+const MADE: DisplayId = DisplayId(100);
 
 struct FilePlatform {
     units: Arc<Vec<(Bytes, bool)>>,
@@ -73,7 +76,14 @@ impl PlatformSession for FileSession {
         Err("a file cannot be encoded again".to_owned())
     }
 
-    fn show(&self, display: DisplayId) -> Result<StreamInfo, String> {
+    fn show(&self, target: Target) -> Result<StreamInfo, String> {
+        let display = match target {
+            Target::Display(display) => display,
+            Target::Virtual(mode) => {
+                println!("making a display {mode}");
+                MADE
+            }
+        };
         println!("showing display {}", display.0);
         let mut info = self.info();
         info.display = display;
@@ -217,6 +227,10 @@ impl HostPlatform for FilePlatform {
         Ok(())
     }
 
+    fn makes_displays(&self) -> bool {
+        true
+    }
+
     fn start_session(
         &self,
         request: &StreamRequest,
@@ -276,7 +290,11 @@ impl HostPlatform for FilePlatform {
                 width: self.size.0,
                 height: self.size.1,
                 fps: FPS,
-                display: request.display.unwrap_or(DisplayId(1)),
+                display: match request.show {
+                    Some(Target::Display(display)) => display,
+                    Some(Target::Virtual(_)) => MADE,
+                    None => DisplayId(1),
+                },
             }),
             sink: streaming,
             audio: HostAudio {

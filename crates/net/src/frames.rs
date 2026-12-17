@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use bytes::Bytes;
+use macstream_proto::CloseCode;
 use macstream_proto::control::Codec;
 use tokio::sync::{Notify, mpsc};
 
@@ -38,6 +39,8 @@ struct SinkState {
     dropped: AtomicU32,
     /// The capture stopped for good; holds its signal until the session waits for it.
     stopped: Notify,
+    /// It stopped because its display went away.
+    display_gone: AtomicBool,
     /// The client's decoder limit as bytes for a picture of so many pixels, and what that
     /// leaves one frame of the picture size the encoder last reported, `usize::MAX` for none.
     client_limit: Option<(u64, u64)>,
@@ -75,6 +78,7 @@ impl FrameSink {
             keyframe_wanted: AtomicBool::new(true),
             dropped: AtomicU32::new(0),
             stopped: Notify::new(),
+            display_gone: AtomicBool::new(false),
             client_limit: client_limit.map(|(bytes, pixels)| (u64::from(bytes), pixels.max(1))),
             frame_limit: AtomicUsize::new(usize::MAX),
             oversized: AtomicUsize::new(0),
@@ -152,8 +156,20 @@ impl FrameSink {
         self.state.stopped.notify_one();
     }
 
-    pub(crate) async fn stopped(&self) {
+    /// Reports that the display the capture showed went away, which ends the session.
+    pub fn display_gone(&self) {
+        self.state.display_gone.store(true, Ordering::Release);
+        self.state.stopped.notify_one();
+    }
+
+    /// Waits for the capture to stop and says why.
+    pub(crate) async fn stopped(&self) -> CloseCode {
         self.state.stopped.notified().await;
+        if self.state.display_gone.load(Ordering::Acquire) {
+            CloseCode::DisplayGone
+        } else {
+            CloseCode::CaptureStopped
+        }
     }
 
     /// Waits for a frame too large for the client and returns its size.

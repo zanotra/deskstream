@@ -92,6 +92,8 @@ pub fn first_encoder<E>(
 
 #[cfg(test)]
 mod tests {
+    use macstream_net::host::SessionClient;
+    use macstream_net::identity::Fingerprint;
     use macstream_proto::audio::ClientAudio;
 
     use super::*;
@@ -103,7 +105,11 @@ mod tests {
             max_height: max.1,
             max_fps: fps,
             audio: ClientAudio::default(),
-            display: None,
+            show: None,
+            client: SessionClient {
+                name: "PC".into(),
+                fingerprint: Fingerprint([7; 32]),
+            },
             max_bitrate: None,
         }
     }

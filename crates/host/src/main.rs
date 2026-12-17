@@ -34,6 +34,18 @@ enum Command {
         #[arg(value_parser = ["on", "off"])]
         state: Option<String>,
     },
+    /// Make a display of this shape and keep it until stdin closes. The host runs this itself
+    /// for each display it makes for a session.
+    #[cfg(target_os = "macos")]
+    #[command(hide = true)]
+    MakeDisplay {
+        /// <width>x<height>@<hz>, in points, with ",hidpi" for two pixels per point.
+        mode: macstream_proto::control::VirtualMode,
+        #[arg(long)]
+        serial: u32,
+        #[arg(long)]
+        name: String,
+    },
     /// Encode a moving test picture without a display or a client, and write the stream and the
     /// pictures it was made from, to check the encoder.
     #[cfg(windows)]
@@ -90,6 +102,11 @@ fn run(_cli: Cli) -> anyhow::Result<()> {
 fn run(cli: Cli) -> anyhow::Result<()> {
     use macstream_host::control::{self, Reply, Request};
 
+    #[cfg(target_os = "macos")]
+    if let Some(Command::MakeDisplay { mode, serial, name }) = &cli.command {
+        let Err(error) = macstream_host::mac::serve_made_display(*mode, *serial, name);
+        anyhow::bail!(error);
+    }
     let paths = host::paths()?;
     let reply = match cli.command {
         None => return host::run(&paths, cli.port, cli.name, cli.bitrate_mbps),
@@ -98,6 +115,8 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         Some(Command::Unpair { client }) => {
             control::request(&paths.control, Request::Unpair(client))?
         }
+        #[cfg(target_os = "macos")]
+        Some(Command::MakeDisplay { .. }) => unreachable!("handled before the paths"),
         #[cfg(windows)]
         Some(Command::EncodeTest {
             format,

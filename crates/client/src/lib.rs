@@ -46,7 +46,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use macstream_net::presence::PresenceWatch;
 use macstream_net::store::{KnownHost, LookupError};
-use macstream_proto::control::{Display, DisplayId, StreamInfo};
+use macstream_proto::control::{Presence, StreamInfo};
 use serde::{Deserialize, Serialize};
 
 use crate::cli::{Cli, Command};
@@ -62,8 +62,8 @@ pub struct View {
     pub close_after: Option<Duration>,
     /// Report this frame limit instead of the decoder's.
     pub max_frame_bytes: Option<u32>,
-    /// The host's display to show, or None for its main one.
-    pub display: Option<DisplayId>,
+    /// What to show of the host, or None for its main display.
+    pub show: Option<displays::Wanted>,
 }
 
 pub struct Ended {
@@ -162,11 +162,11 @@ pub fn run(cli: Cli) -> Result<()> {
         }
         Command::Displays { host } => {
             let known = known_host(&data, &host)?;
-            let displays = host_displays(&data, &known)?;
-            if displays.is_empty() {
+            let presence = host_presence(&data, &known)?;
+            if presence.displays.is_empty() {
                 println!("{} lists no displays.", known.name);
             }
-            for (at, display) in displays.iter().enumerate() {
+            for (at, display) in presence.displays.iter().enumerate() {
                 println!(
                     "{}  {}  {}x{} at {} Hz{}",
                     at + 1,
@@ -176,6 +176,9 @@ pub fn run(cli: Cli) -> Result<()> {
                     display.refresh_hz,
                     if display.main { ", main" } else { "" }
                 );
+            }
+            if presence.makes_displays {
+                println!("It can also make a display for a session: --display virtual.");
             }
             Ok(())
         }
@@ -193,7 +196,7 @@ pub fn run(cli: Cli) -> Result<()> {
             display,
         } => {
             let ended = known_host(&data, &host).and_then(|known| {
-                let display = display
+                let show = display
                     .map(|choice| pick_display(&data, &known, &choice))
                     .transpose()?;
                 let mut settings = data.settings()?.for_device(known.fingerprint);
@@ -208,7 +211,7 @@ pub fn run(cli: Cli) -> Result<()> {
                         settings,
                         close_after: None,
                         max_frame_bytes: None,
-                        display,
+                        show,
                     },
                 )
             });
@@ -235,7 +238,7 @@ pub fn run(cli: Cli) -> Result<()> {
             display_sync,
         } => {
             let known = known_host(&data, &host)?;
-            let display = display
+            let show = display
                 .map(|choice| pick_display(&data, &known, &choice))
                 .transpose()?;
             // The defaults rather than the person's settings, so runs on any PC compare, but
@@ -253,7 +256,7 @@ pub fn run(cli: Cli) -> Result<()> {
                     settings,
                     close_after: Some(Duration::from_secs(seconds.into())),
                     max_frame_bytes,
-                    display,
+                    show,
                 },
             )?;
             report_bench(ended, seconds, json.as_deref())
@@ -297,20 +300,24 @@ fn known_host(data: &Data, host: &str) -> Result<KnownHost> {
     }
 }
 
-/// The displays `host` lists, asked for without starting a session.
-fn host_displays(data: &Data, host: &KnownHost) -> Result<Vec<Display>> {
+/// What `host` says of itself, its displays among it, asked for without starting a session.
+fn host_presence(data: &Data, host: &KnownHost) -> Result<Presence> {
     let identity = data.identity()?;
     let (_watch, presence) = runtime()?
         .block_on(PresenceWatch::open(&identity, host))
         .with_context(|| format!("could not ask {} for its displays", host.name))?;
-    Ok(presence.displays)
+    Ok(presence)
 }
 
-/// The display of `host` that `choice` names, looked up before the session starts so the host
-/// starts its capture on it.
-fn pick_display(data: &Data, host: &KnownHost, choice: &displays::Choice) -> Result<DisplayId> {
-    let listed = host_displays(data, host)?;
-    displays::pick(&listed, choice).map_err(anyhow::Error::msg)
+/// What of `host` `choice` names, looked up before the session starts so the host starts its
+/// capture on it.
+fn pick_display(
+    data: &Data,
+    host: &KnownHost,
+    choice: &displays::Choice,
+) -> Result<displays::Wanted> {
+    let presence = host_presence(data, host)?;
+    displays::pick(&presence.displays, presence.makes_displays, choice).map_err(anyhow::Error::msg)
 }
 
 /// A benchmark's saved report: the summary, and why the run ended early when it did, so a run cut

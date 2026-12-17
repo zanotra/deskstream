@@ -409,6 +409,7 @@ mod tests {
             streaming,
             displays: Vec::new(),
             os: Os::MacOs,
+            makes_displays: false,
             machine: Some(Machine::Compact),
         })
     }
@@ -667,6 +668,7 @@ mod tests {
                 streaming: Streaming::Nobody,
                 displays: Vec::new(),
                 os: Os::MacOs,
+                makes_displays: false,
                 machine: Some(Machine::Tower),
             }),
             at(0),

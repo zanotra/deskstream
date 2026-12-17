@@ -51,7 +51,7 @@ impl Display {
 
 /// The displays showing a picture of their own: online and not mirroring another. Online rather
 /// than active, which leaves out a sleeping display that a session would wake.
-fn shown() -> Vec<CGDirectDisplayID> {
+pub(super) fn shown() -> Vec<CGDirectDisplayID> {
     let mut ids = [0; MAX_ONLINE];
     let mut count = 0;
     // SAFETY: the buffer holds MAX_ONLINE ids and the count is a valid out pointer.
@@ -65,6 +65,11 @@ fn shown() -> Vec<CGDirectDisplayID> {
         .copied()
         .filter(|&id| CGDisplayMirrorsDisplay(id) == kCGNullDirectDisplay)
         .collect()
+}
+
+/// Whether macOS lists `id` among the displays a session can show.
+pub fn is_online(id: CGDirectDisplayID) -> bool {
+    shown().contains(&id)
 }
 
 /// The display a session shows: `wanted` while it is still shown, else the main display.
@@ -88,6 +93,9 @@ fn list(mtm: MainThreadMarker) -> Vec<control::Display> {
     let names = names(mtm);
     shown()
         .into_iter()
+        // A session reaches the display made for it as `Target::Virtual`; listed, another
+        // client could pick it and so end the session it belongs to.
+        .filter(|&id| !super::made::is_made(id))
         .map(|id| {
             let display = Display::read(id);
             let bounds = CGDisplayBounds(id);

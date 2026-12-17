@@ -29,6 +29,7 @@ const START_TIMEOUT: Duration = Duration::from_secs(5);
 const STOP_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub struct OutputIvars {
+    display: CGDirectDisplayID,
     encoder: Arc<Encoder>,
     sink: FrameSink,
     /// Set as the capture is dropped. A stream that failed to stop keeps calling, and what it
@@ -81,19 +82,25 @@ define_class!(
         /// Someone stopped sharing from the menu bar, the display went away, or capture failed.
         #[unsafe(method(stream:didStopWithError:))]
         fn stream_did_stop(&self, _stream: &SCStream, error: &NSError) {
-            let closed = self.ivars().closed();
+            let ivars = self.ivars();
+            let closed = ivars.closed();
             if *closed {
                 return;
             }
-            warn!(error = %error.localizedDescription(), "the capture stopped");
-            self.ivars().sink.capture_stopped();
+            warn!(error = %error.localizedDescription(), display = ivars.display, "the capture stopped");
+            if super::display::is_online(ivars.display) {
+                ivars.sink.capture_stopped();
+            } else {
+                ivars.sink.display_gone();
+            }
         }
     }
 );
 
 impl CaptureOutput {
-    fn new(encoder: Arc<Encoder>, sink: FrameSink) -> Retained<Self> {
+    fn new(display: CGDirectDisplayID, encoder: Arc<Encoder>, sink: FrameSink) -> Retained<Self> {
         let this = Self::alloc().set_ivars(OutputIvars {
+            display,
             encoder,
             sink,
             closed: Mutex::new(false),
@@ -216,7 +223,7 @@ pub fn start(
         config.setQueueDepth(3);
         config.setShowsCursor(shows_cursor);
 
-        let output = CaptureOutput::new(encoder, sink);
+        let output = CaptureOutput::new(display, encoder, sink);
         // `Capture` keeps `output` alive for as long as the stream can call it.
         let stream = SCStream::initWithFilter_configuration_delegate(
             SCStream::alloc(),

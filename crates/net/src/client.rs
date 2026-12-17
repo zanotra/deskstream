@@ -3,8 +3,8 @@
 
 use macstream_proto::audio::{ClientAudio, HostAudio, MAX_PACKET_BYTES};
 use macstream_proto::control::{
-    ClientHello, ClientMessage, ClientOpening, CursorImage, Datagram, Display, DisplayId,
-    HostHello, HostMessage, Os, SessionRequests, StreamInfo, VideoFormat, encode_datagram,
+    ClientHello, ClientMessage, ClientOpening, CursorImage, Datagram, Display, HostHello,
+    HostMessage, Os, SessionRequests, StreamInfo, Target, VideoFormat, encode_datagram,
 };
 use macstream_proto::input::InputEvent;
 use macstream_proto::share::{MAX_TRANSFERS, Sharing};
@@ -50,8 +50,8 @@ pub struct SessionOptions {
     pub sharing: Sharing,
     /// This machine's clipboard, or None when it has none to share.
     pub clipboard: Option<Arc<dyn Clipboard>>,
-    /// The host's display to show, or None for its main display.
-    pub display: Option<DisplayId>,
+    /// What to show, or None for the host's main display.
+    pub show: Option<Target>,
     /// The most bits per second the video may take, or None for what the host chooses.
     pub max_bitrate: Option<u32>,
     pub requests: SessionRequests,
@@ -67,6 +67,8 @@ pub struct ClientSession {
     pub displays: watch::Receiver<Vec<Display>>,
     /// Why the host last could not show a display that was asked for.
     pub show_refused: watch::Receiver<Option<String>>,
+    /// Whether the host can make a display for the session, [`Target::Virtual`].
+    pub makes_displays: bool,
     /// The host's pointer to draw over the video, or None to show none: either it is hidden,
     /// or the host draws it into the video itself and never sends one.
     pub cursor: watch::Receiver<Option<CursorImage>>,
@@ -134,7 +136,7 @@ enum Outgoing {
     Ping { client_us: u64 },
     Sound { on: bool },
     Sharing(Sharing),
-    Show(DisplayId),
+    Show(Target),
 }
 
 /// Sends input to the host. Callable from any thread without blocking.
@@ -163,9 +165,9 @@ impl InputSender {
         let _ = self.tx.send(Outgoing::Sound { on });
     }
 
-    /// Asks the host to show another of its displays.
-    pub fn show(&self, display: DisplayId) {
-        let _ = self.tx.send(Outgoing::Show(display));
+    /// Asks the host to show another of its displays, or one made for the session.
+    pub fn show(&self, target: Target) {
+        let _ = self.tx.send(Outgoing::Show(target));
     }
 }
 
@@ -198,7 +200,7 @@ impl Connected {
             audio: options.audio,
             max_frame_bytes: options.max_frame_bytes,
             sharing: options.sharing,
-            display: options.display,
+            show: options.show,
             max_bitrate: options.max_bitrate,
             requests: options.requests,
         };
@@ -213,7 +215,7 @@ impl Connected {
             // A host that refuses an unpaired client closes the connection with the reason.
             Err(error) => return Err(error),
         };
-        let (host_name, host_os, stream, audio, displays, theirs) = match reply {
+        let (host_name, host_os, stream, audio, displays, makes_displays, theirs) = match reply {
             HostHello::Accepted {
                 host_name,
                 os,
@@ -221,6 +223,7 @@ impl Connected {
                 audio,
                 displays,
                 sharing,
+                makes_displays,
                 ..
             } => (
                 crate::names::clean_name(&host_name),
@@ -228,6 +231,7 @@ impl Connected {
                 stream,
                 audio,
                 crate::names::clean_displays(displays),
+                makes_displays,
                 sharing,
             ),
             HostHello::Refused { reason, .. } => {
@@ -304,6 +308,7 @@ impl Connected {
                 stream: stream_rx,
                 displays: displays_rx,
                 show_refused: refused_rx,
+                makes_displays,
                 cursor: cursor_rx,
                 clock,
                 video_bytes,
@@ -445,7 +450,7 @@ async fn send_one(
         Outgoing::Ping { client_us } => ClientMessage::Ping { client_us },
         Outgoing::Sound { on } => ClientMessage::Sound { on },
         Outgoing::Sharing(sharing) => ClientMessage::Sharing(sharing),
-        Outgoing::Show(display) => ClientMessage::Show { display },
+        Outgoing::Show(target) => ClientMessage::Show(target),
     };
     match framing::send(send, &message).await {
         Ok(()) => true,
@@ -484,11 +489,11 @@ async fn read_control(mut recv: quinn::RecvStream, control: Control) {
                 displays.send_replace(crate::names::clean_displays(listed));
             }
             Ok(Some(HostMessage::ShowRefused {
-                display: refused,
+                target: refused,
                 reason,
             })) => {
                 let reason = crate::names::clean_reason(&reason);
-                warn!(display = refused.0, %reason, "the host could not show the display");
+                warn!(target = ?refused, %reason, "the host could not show the display");
                 show_refused.send_replace(Some(reason));
             }
             Ok(Some(HostMessage::Cursor(image))) => {

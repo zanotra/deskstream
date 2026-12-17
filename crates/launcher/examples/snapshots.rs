@@ -426,6 +426,7 @@ fn presence(name: &str, streaming: Streaming, machine: Machine) -> Observation {
         os: Os::MacOs,
         machine: Some(machine),
         displays: Vec::new(),
+        makes_displays: false,
     })
 }
 

@@ -421,7 +421,7 @@ impl SessionView {
             Shortcut::ToggleClipboard => {
                 debug!("a Mac session shares no clipboard");
             }
-            Shortcut::NextDisplay | Shortcut::ShowDisplay(_) => {
+            Shortcut::NextDisplay | Shortcut::ShowDisplay(_) | Shortcut::MadeDisplay => {
                 debug!("a Mac session keeps the display it started on");
             }
             Shortcut::Disconnect => {

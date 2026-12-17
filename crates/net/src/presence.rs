@@ -155,6 +155,7 @@ mod tests {
             os: Os::MacOs,
             machine: None,
             displays: Vec::new(),
+            makes_displays: false,
         };
         let read = read_first(&encode_frame(&current).unwrap()[4..]).unwrap();
         assert_eq!(read.host_name, clean_name(&current.host_name));

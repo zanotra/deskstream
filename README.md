@@ -81,6 +81,7 @@ In the session window:
 | Ctrl+Alt+Shift+C | Share the clipboard in this session, or stop |
 | Ctrl+Alt+Shift+D | Show the Mac's next display |
 | Ctrl+Alt+Shift+1 to 9 | Show the Mac's display with that number |
+| Ctrl+Alt+Shift+0 | Show a display the Mac makes for the session, sized to this monitor |
 
 The Windows key acts as Command and Alt as Option. While the window is in front it captures
 system shortcuts such as Alt+Tab, so they reach the Mac.
@@ -92,6 +93,13 @@ left to right as the Mac arranges them, and `macstream connect <mac> --display <
 starts on another one (`bench` takes `--display` too). Within a session, Ctrl+Alt+Shift+D moves to the next display and
 Ctrl+Alt+Shift+1 to 9 to the one with that number; the stats overlay names the display shown.
 Virtual displays, from BetterDisplay for example, count like any other.
+
+The Mac can also make a display for the session alone, which goes when the session ends:
+`--display virtual` makes one with as many points as the PC's monitor has pixels, at its refresh
+rate and two pixels per point, and `--display virtual=1920x1080@120` (add `,hidpi` for two pixels
+per point) one of that shape. Ctrl+Alt+Shift+0 asks for the monitor-sized one mid-session, and
+Ctrl+Alt+Shift+D or a number goes back to the Mac's own displays, which are numbered without it.
+A Windows host cannot make displays.
 
 ## Settings
 

@@ -218,6 +218,12 @@ pub fn connect(
         sharing: Some(session.sharing.watch()),
         overlay: settings.overlay,
     };
+    let made = session.makes_displays.then(|| {
+        crate::displays::sized_to(
+            (monitor.screen.width, monitor.screen.height),
+            monitor.screen.refresh,
+        )
+    });
     let outcome = window::run(
         &runtime,
         &session,
@@ -227,6 +233,7 @@ pub fn connect(
         monitor.work_area,
         sound,
         mic,
+        made,
     );
     drop(microphone);
     drop(speaker);

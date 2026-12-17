@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 use macstream_net::client::{ClientSession, InputSender, SharingControl};
-use macstream_proto::control::{CursorImage, Display, DisplayId, StreamInfo};
+use macstream_proto::control::{CursorImage, Display, DisplayId, StreamInfo, Target, VirtualMode};
 use macstream_proto::input::{InputEvent, MouseButton};
 use macstream_proto::share::Sharing;
 use tokio::sync::watch;
@@ -92,6 +92,8 @@ struct State {
     /// The host's displays and the stream, for switching between them.
     displays: watch::Receiver<Vec<Display>>,
     stream: watch::Receiver<StreamInfo>,
+    /// The display Ctrl+Alt+Shift+0 asks the host to make, when it can make one.
+    made: Option<VirtualMode>,
 }
 
 enum HostPointer {
@@ -135,6 +137,7 @@ pub fn run(
     work_area: Rect,
     sound: Option<Sound>,
     microphone: Option<Microphone>,
+    made: Option<VirtualMode>,
 ) -> Result<Ended> {
     let stream = *feed.stream.borrow();
     let shared = Arc::new(Shared::new((stream.width, stream.height)));
@@ -163,6 +166,7 @@ pub fn run(
             sharing: session.sharing.clone(),
             displays: session.displays.clone(),
             stream: session.stream.clone(),
+            made,
         })
     });
     let pointer_changes = {
@@ -420,6 +424,12 @@ fn perform(shortcut: Shortcut, hwnd: HWND) {
                 state.show(|displays, _| displays::numbered_at(displays, number.into()));
             });
         }
+        Shortcut::MadeDisplay => {
+            with_state(|state| match state.made {
+                Some(mode) => state.input.show(Target::Virtual(mode)),
+                None => debug!("the host cannot make a display for the session"),
+            });
+        }
         // SAFETY: posting to our own window.
         Shortcut::Disconnect => {
             let _ = unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
@@ -495,7 +505,7 @@ impl State {
     fn show(&mut self, choose: impl FnOnce(&[Display], DisplayId) -> Option<DisplayId>) {
         let current = self.stream.borrow().display;
         match choose(&self.displays.borrow(), current) {
-            Some(display) => self.input.show(display),
+            Some(display) => self.input.show(Target::Display(display)),
             None => debug!("the host has no such display"),
         }
     }

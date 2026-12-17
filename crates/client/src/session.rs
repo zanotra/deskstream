@@ -144,7 +144,9 @@ pub fn open<G: Gpu>(
                 Sharing::NONE
             },
             clipboard,
-            display: view.display,
+            show: view
+                .show
+                .map(|wanted| wanted.target(crate::displays::sized_to(size, screen.refresh))),
             requests: view.settings.requests,
         };
         let (session, incoming) = connected

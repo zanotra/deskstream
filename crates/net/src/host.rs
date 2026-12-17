@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use macstream_proto::audio::{AudioPacket, ClientAudio, HostAudio, MAX_PACKET_BYTES};
 use macstream_proto::control::{
-    ClientHello, ClientMessage, ClientOpening, CursorImage, Datagram, Display, DisplayId,
-    HostHello, HostMessage, Machine, Os, PairRefusal, Presence, StreamInfo, Streaming, VideoFormat,
+    ClientHello, ClientMessage, ClientOpening, CursorImage, Datagram, Display, HostHello,
+    HostMessage, Machine, Os, PairRefusal, Presence, StreamInfo, Streaming, Target, VideoFormat,
 };
 use macstream_proto::input::InputEvent;
 use macstream_proto::share::{MAX_TRANSFERS, Sharing};
@@ -31,7 +31,7 @@ use crate::pairing::{self, PAIRING_WINDOW, PairedPeer, PairingGate, PairingSlot,
 use crate::pin::Pin;
 use crate::share::{self, Announcements, Clipboard, ShareLink, ShareStatus};
 use crate::store::{PairedClient, PairedClients};
-use crate::switch::show_displays;
+use crate::switch::{check_target, names, show_displays};
 use crate::tls::peer_fingerprint;
 
 /// How long a connection has to finish its TLS handshake.
@@ -59,8 +59,13 @@ pub struct StreamRequest {
     pub max_height: u32,
     pub max_fps: u32,
     pub audio: ClientAudio,
-    /// The display to show, one the host lists, or None for the main display.
-    pub display: Option<DisplayId>,
+    /// What to show: a display the host lists, or one to make that passed
+    /// [`VirtualMode::check`] on a platform that [`HostPlatform::makes_displays`]. None for the
+    /// main display.
+    pub show: Option<Target>,
+    /// Who the session is for, so a display made for it can carry the client's name and be
+    /// recognised by the OS the next time.
+    pub client: SessionClient,
     /// The most bits per second the client takes, below what the platform would choose.
     pub max_bitrate: Option<u32>,
 }
@@ -89,17 +94,22 @@ pub trait PlatformSession: Send + Sync + 'static {
     /// after. Called on a blocking thread. On an error the stream carries on as it was.
     fn restart(&self, format: VideoFormat, bitrate_divisor: u32) -> Result<StreamInfo, String>;
 
-    /// Moves the stream to `display`, in the format and at the bitrate it has, sized to fit the
+    /// Moves the stream to `target`, in the format and at the bitrate it has, sized to fit the
     /// client as at the start, and returns the new stream. Input from here on lands on that
-    /// display. The ordering of frames is as for [`PlatformSession::restart`]. Called on a
+    /// display. A made display replaces the one made before, if any, which goes once the stream
+    /// has left it. The ordering of frames is as for [`PlatformSession::restart`]. Called on a
     /// blocking thread. On an error the stream carries on as it was.
-    fn show(&self, display: DisplayId) -> Result<StreamInfo, String>;
+    fn show(&self, target: Target) -> Result<StreamInfo, String>;
 }
 
 /// Capture, encoding and input injection on the host machine.
 pub trait HostPlatform: Send + Sync + 'static {
     /// The formats this machine can encode, in any order.
     fn formats(&self) -> Vec<VideoFormat>;
+
+    /// Whether it can make a display for a session, [`Target::Virtual`]. Sessions on a platform
+    /// that cannot are never asked to.
+    fn makes_displays(&self) -> bool;
 
     /// Starts capturing and encoding into `sink`. Called on a blocking thread, so it may wait for
     /// the capture to start, and never while another session is still running. The platform
@@ -603,6 +613,7 @@ impl Inner {
                     os: self.os,
                     machine: self.machine,
                     displays: now.1.clone(),
+                    makes_displays: self.platform.makes_displays(),
                 };
                 framing::send(send, &presence).await?;
                 sent = Some(now);
@@ -672,16 +683,11 @@ impl Inner {
             );
             return refuse(&connection, &mut send, reason).await;
         }
-        let displays = self.displays.borrow().clone();
-        if let Some(display) = hello.display
-            && !displays.iter().any(|listed| listed.id == display)
-        {
-            let reason = format!(
-                "the host has no display {}; it has {}",
-                display.0,
-                names(&displays)
-            );
-            return refuse(&connection, &mut send, reason).await;
+        if let Some(target) = &hello.show {
+            let displays = self.displays.borrow().clone();
+            if let Err(reason) = check_target(target, &displays, self.platform.makes_displays()) {
+                return refuse(&connection, &mut send, reason).await;
+            }
         }
 
         let Some((client, mut registration, mine)) = self.register(fingerprint, &connection).await
@@ -709,7 +715,11 @@ impl Inner {
             max_height: hello.max_height,
             max_fps: hello.max_fps,
             audio: hello.audio,
-            display: hello.display,
+            show: hello.show,
+            client: SessionClient {
+                name: client.name.clone(),
+                fingerprint,
+            },
             max_bitrate: hello.max_bitrate,
         };
         let inner = Arc::clone(&self);
@@ -766,6 +776,7 @@ impl Inner {
                 audio,
                 sharing: allowed,
                 displays,
+                makes_displays: self.platform.makes_displays(),
             },
         )
         .await?;
@@ -807,6 +818,7 @@ impl Inner {
             Arc::clone(&restarting),
             shows,
             self.displays.subscribe(),
+            self.platform.makes_displays(),
             messages.clone(),
         ));
         let adapting = tokio::spawn(fit_frames_to_client(
@@ -849,9 +861,8 @@ impl Inner {
             .map(|secs| Duration::from_secs(secs.into()));
         let (result, code) = tokio::select! {
             result = read_control(&mut recv, control) => (result, CloseCode::Normal),
-            () = sink.stopped() => {
-                warn!(client = %client.name, "the capture stopped");
-                let code = CloseCode::CaptureStopped;
+            code = sink.stopped() => {
+                warn!(client = %client.name, reason = code.reason(), "the capture stopped");
                 (Err(NetError::Closed(code)), code)
             }
             () = idle(&activity, idle_timeout) => {
@@ -975,18 +986,6 @@ impl Inner {
             self.status.send_modify(|status| status.session = None);
         }
     }
-}
-
-/// The displays as one phrase for logs and refusals: each name with its id.
-fn names(displays: &[Display]) -> String {
-    if displays.is_empty() {
-        return "no displays".to_owned();
-    }
-    let names: Vec<String> = displays
-        .iter()
-        .map(|display| format!("{} ({})", display.name, display.id.0))
-        .collect();
-    names.join(", ")
 }
 
 /// The formats in both lists, in the client's order of preference.
@@ -1204,8 +1203,8 @@ struct Control<'a> {
     sound_on: watch::Sender<bool>,
     /// What the client lets the session share.
     theirs: watch::Sender<Sharing>,
-    /// The display the client asked for last, which [`show_displays`] moves the stream to.
-    show: watch::Sender<Option<DisplayId>>,
+    /// What the client asked to see last, which [`show_displays`] moves the stream to.
+    show: watch::Sender<Option<Target>>,
 }
 
 /// When the client last sent input, for its idle timeout.
@@ -1279,8 +1278,8 @@ async fn read_control(recv: &mut quinn::RecvStream, control: Control<'_>) -> Res
             ClientMessage::Sharing(sharing) => {
                 theirs.send_replace(sharing);
             }
-            ClientMessage::Show { display } => {
-                show.send_replace(Some(display));
+            ClientMessage::Show(target) => {
+                show.send_replace(Some(target));
             }
             ClientMessage::RequestKeyframe => {
                 let now = tokio::time::Instant::now();

@@ -58,12 +58,10 @@ platform notes); the RTX 4090 decodes all of them through D3D11 (DXVA HEVC Main 
     1. Choosing which of the host's displays a session shows, and switching during it
        (Ctrl+Alt+Shift+D and 1 to 9). Done, on both hosts.
     2. Virtual displays on the Mac: the host makes a display of the size and refresh rate the
-       client asks for, up to 120 Hz or more, removed when the session ends, so the stream is the
-       PC's native size with no dummy plug. CoreGraphics' private `CGVirtualDisplay`, which
-       BetterDisplay also uses; looked up at run time, so a macOS that changes it only loses the
-       option. They live beside BetterDisplay's screens, which the host lists like any display
-       and which keep a Mac with its lid closed awake between sessions. A Windows host says it
-       cannot make one, and the client and launcher do not offer it there.
+       client asks for, removed when the session ends, so the stream is the PC's native size
+       with no dummy plug (`--display virtual`, Ctrl+Alt+Shift+0). Done in the client and the Mac
+       host; the launcher offers it once it chooses displays at all. A Windows host says it
+       cannot make one, and the client does not offer it there.
     3. Several displays at once: a stream per display on one connection, each in its own window
        or spread over the PC's monitors, with input going to the display under the pointer.
     4. The Mac client switching displays during a session. It shows the one `--display` names
@@ -165,6 +163,8 @@ The host serves one person, so it bounds what strangers on the network can make 
 - The host lets a client open one bidirectional stream and no unidirectional ones, with small
   receive windows. Once a paired client's session starts, it may open four more bidirectional
   streams, for [transfers](#clipboard).
+- A paired client's session holds at most one made display, of 640x480 to 7680x4320 pixels at 24
+  to 240 Hz (`VirtualMode::check`); other shapes are refused before the host makes anything.
 
 ## Session
 
@@ -201,7 +201,7 @@ The host serves one person, so it bounds what strangers on the network can make 
 5. When the client closes, or the connection drops, the host drops the `PlatformSession`, which
    stops capture and releases every key and button the client held. If the capture stops on its
    own, for example when someone stops sharing on the Mac, the session ends with
-   `CloseCode::CaptureStopped`.
+   `CloseCode::CaptureStopped`, or `CloseCode::DisplayGone` when the display it showed went away.
    - With `idle_timeout_secs` set, the host ends a session that sent no key, button, scroll or
      pointer move for that long with `CloseCode::Idle`. Pings do not count: they come on their own,
      and neither does the release of every key a client sends when its window loses focus.
@@ -436,8 +436,35 @@ from 1 in that order, which `macstream displays`, `--display` and Ctrl+Alt+Shift
   divisor, starting with a keyframe. It answers with `StreamChanged`, or `ShowRefused` with a
   reason while the stream carries on as it was. Pointer positions and the pointer's scale follow
   the display shown from then on.
-- A display that goes away while it is shown stops its capture, which ends the session as any
-  stopped capture does.
+- A display that goes away while it is shown stops its capture, which ends the session with
+  `CloseCode::DisplayGone`.
+- Made displays: instead of a listed display, the hello or `Show` can carry
+  `Target::Virtual(VirtualMode)`, a shape in points with a refresh rate and whether it has two
+  pixels per point. Hosts say in `Presence` and the hello whether they make displays; the Mac
+  host does when this macOS has CoreGraphics' private `CGVirtualDisplay` classes (looked up at
+  start, each method checked, as BetterDisplay uses them), the Windows host never, and the host
+  refuses the ask with a reason before any platform code runs. A session keeps one made display:
+  asking for another shape makes a new one and removes the old once the stream has left it,
+  asking for the same shape shows it again, and showing a listed display leaves it in place
+  until the session ends. macOS lists it like any display, under "macstream for" and the client's
+  name, with macstream's vendor and product numbers and a serial number from the client's
+  fingerprint, flipped in its lowest bit for a display that replaces one with the same serial,
+  since macOS needs displays that exist together to differ. The host leaves displays with those
+  numbers out of the displays it lists, so no other client can pick one and end the session it
+  belongs to. They live beside BetterDisplay's screens, which keep a Mac with its lid closed
+  awake between sessions.
+- Each made display lives in a child process, the host's own program run as
+  `macstream-host make-display`. macOS puts a new display wherever it likes, moving the user's
+  displays aside, so the child moves it right of every other display, which puts theirs back;
+  but once a process has moved a display, it stays until that process exits, even when
+  released. So the child makes the display, places it for itself only, writes its id on stdout
+  and waits for stdin to close. The host closes it when the session ends or replaces the
+  display, and the child exits, which removes the display and undoes the placement; if the host
+  dies, the pipe closes and the child exits the same way. A child that exits on its own takes its
+  display with it: the session ends with `CloseCode::DisplayGone` when that display is shown,
+  and the host makes a new one the next time that shape is asked for. The host takes a made
+  display's pixels and refresh rate from the shape it asked for rather than reading them back,
+  which macOS may not report yet just after the display appears.
 
 ## Video formats
 
