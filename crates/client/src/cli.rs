@@ -6,7 +6,7 @@ use macstream_proto::control::{Codec, VideoFormat};
 
 use crate::displays::Choice;
 
-/// Remote desktop to a computer running macstream Host.
+/// Remote desktop to a device running macstream Host.
 #[derive(Debug, Parser)]
 #[command(name = "macstream", version)]
 pub struct Cli {
@@ -24,7 +24,7 @@ pub enum Command {
     Pair {
         /// The host's name or IP address, with an optional port.
         address: String,
-        /// The six digits, with or without the space the host shows them with.
+        /// The six digits, with or without the space the device shows them with.
         #[arg(required = true, num_args = 1..)]
         pin: Vec<String>,
     },
@@ -32,8 +32,8 @@ pub enum Command {
     Connect {
         /// The address used to pair, or the host's name.
         host: String,
-        /// Start with the stats overlay showing; Ctrl+Alt+Shift+S (Control+Option+Shift+S on a
-        /// Mac) toggles it.
+        /// Start with the stats overlay showing, whatever Settings say; Ctrl+Alt+Shift+S
+        /// (Control+Option+Shift+S on a Mac) toggles it.
         #[arg(long)]
         stats: bool,
         #[arg(long, value_name = "FORMAT", help = FORMAT_HELP)]
@@ -45,8 +45,8 @@ pub enum Command {
         display: Option<Choice>,
     },
     /// Stream from a paired host for a while, then report where each frame's time went. Keep
-    /// the same thing moving on the host between runs, such as a video playing full screen, so
-    /// runs compare.
+    /// the same thing moving on the device between runs, such as a video playing full screen,
+    /// so runs compare. It runs with the default settings, whatever Settings say.
     Bench {
         /// The address used to pair, or the host's name.
         host: String,
@@ -63,7 +63,8 @@ pub enum Command {
         /// the GPU says, to try how the host handles frames too large.
         #[arg(long, value_name = "BYTES", hide = true)]
         max_frame_bytes: Option<u32>,
-        /// On a Mac, present on the display's refresh instead of as soon as a frame is drawn.
+        /// Present on the display's refresh instead of as soon as a frame is drawn, as the
+        /// vsync setting does.
         #[arg(long, hide = true)]
         display_sync: bool,
     },
@@ -75,23 +76,23 @@ pub enum Command {
         /// The address used to pair, or the host's name.
         host: String,
     },
-    /// Show whether sessions play the host's sound, or turn it on or off for the sessions after
-    /// this. Ctrl+Alt+Shift+M mutes the session that is open.
+    /// Show whether sessions play the device's sound, or turn it on or off for the sessions
+    /// after this. Ctrl+Alt+Shift+M mutes the session that is open.
     // Hidden on a Mac, whose client plays no sound yet.
     #[command(hide = cfg!(target_os = "macos"))]
     Sound { state: Option<OnOff> },
-    /// Show whether sessions send this computer's microphone to the host, or turn it on or off
-    /// for the sessions after this. A Mac host needs BlackHole to take it. Ctrl+Alt+Shift+N
-    /// mutes it in the session that is open.
+    /// Show whether sessions send this computer's microphone to the device, or turn it on or off
+    /// for the sessions after this. A Mac needs BlackHole to take it. Ctrl+Alt+Shift+N mutes it
+    /// in the session that is open.
     #[command(hide = cfg!(target_os = "macos"))]
     Microphone { state: Option<OnOff> },
-    /// Show whether sessions with a paired host share the clipboard, or turn it on or off for
-    /// that host. Ctrl+Alt+Shift+C turns it on or off in the session that is open.
-    Clipboard {
-        /// The address used to pair, or the host's name.
-        host: String,
-        state: Option<OnOff>,
-    },
+    /// Show whether sessions share the clipboard, or turn it on or off for the sessions after
+    /// this. Ctrl+Alt+Shift+C turns it on or off in the session that is open.
+    // Hidden on a Mac, whose client shares no clipboard yet.
+    #[command(hide = cfg!(target_os = "macos"))]
+    Clipboard { state: Option<OnOff> },
+    /// Show where the settings file is and every setting in it, defaults included.
+    Settings,
     /// Decode an Annex B file through the session's decoder without a window.
     #[command(hide = true)]
     DecodeTest {
@@ -153,19 +154,15 @@ impl std::str::FromStr for Size {
 }
 
 /// The arguments the launcher runs `macstream` with for a session, with the launcher's data
-/// directory, so both find the same identity and paired hosts.
-pub fn launcher_session(data_dir: &Path, host: &str, stats: bool) -> Vec<OsString> {
-    let mut arguments: Vec<OsString> = vec![
+/// directory, so both find the same identity, paired hosts and settings.
+pub fn launcher_session(data_dir: &Path, host: &str) -> Vec<OsString> {
+    vec![
         "--data-dir".into(),
         data_dir.into(),
         "connect".into(),
         host.into(),
         "--report".into(),
-    ];
-    if stats {
-        arguments.push("--stats".into());
-    }
-    arguments
+    ]
 }
 
 /// The codec a raw bitstream file holds, from its extension.
@@ -185,16 +182,14 @@ mod tests {
     #[test]
     fn the_launchers_session_arguments_parse() {
         let program = std::iter::once(OsString::from("macstream"));
-        for stats in [false, true] {
-            let arguments = launcher_session(Path::new(r"C:\data"), "10.0.0.5", stats);
-            let cli = Cli::try_parse_from(program.clone().chain(arguments)).unwrap();
-            assert_eq!(cli.data_dir, Some(PathBuf::from(r"C:\data")));
-            assert!(matches!(
-                cli.command,
-                Command::Connect { host, stats: shown, format: None, report: true, display: None }
-                    if host == "10.0.0.5" && shown == stats
-            ));
-        }
+        let arguments = launcher_session(Path::new(r"C:\data"), "10.0.0.5");
+        let cli = Cli::try_parse_from(program.chain(arguments)).unwrap();
+        assert_eq!(cli.data_dir, Some(PathBuf::from(r"C:\data")));
+        assert!(matches!(
+            cli.command,
+            Command::Connect { host, stats: false, format: None, report: true, display: None }
+                if host == "10.0.0.5"
+        ));
     }
 
     #[test]
@@ -272,14 +267,15 @@ mod tests {
         ));
         let cli = Cli::parse_from(["macstream", "sound"]);
         assert!(matches!(cli.command, Command::Sound { state: None }));
-        let cli = Cli::parse_from(["macstream", "clipboard", "Studio", "off"]);
+        let cli = Cli::parse_from(["macstream", "clipboard", "off"]);
         assert!(matches!(
             cli.command,
             Command::Clipboard {
-                host,
                 state: Some(OnOff::Off)
-            } if host == "Studio"
+            }
         ));
+        let cli = Cli::parse_from(["macstream", "settings"]);
+        assert!(matches!(cli.command, Command::Settings));
         let cli = Cli::parse_from(["macstream", "microphone", "on"]);
         assert!(matches!(
             cli.command,

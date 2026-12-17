@@ -241,6 +241,10 @@ mod testing {
         fn clipboard(&self) -> Option<Arc<dyn macstream_net::Clipboard>> {
             None
         }
+
+        fn lock_screen(&self) -> Result<(), String> {
+            Err("no screen in tests".into())
+        }
     }
 
     const CLIENT: Fingerprint = Fingerprint([7; 32]);

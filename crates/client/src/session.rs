@@ -51,7 +51,7 @@ pub struct Opened<D> {
 
 /// Connects to `host` and starts a session for `screen`. `audio` says what sound this client
 /// offers; it runs once the handshake is done, while the GPU's device is still being made. The
-/// session shares `clipboard` as the user chose for `host`, or nothing when it is None.
+/// session shares `clipboard` as Settings say, or nothing when it is None.
 #[allow(clippy::too_many_arguments)]
 pub fn open<G: Gpu>(
     data: &Data,
@@ -115,7 +115,7 @@ pub fn open<G: Gpu>(
         let gpu = gpu_rx.await.context("making the GPU device crashed")?;
         let cached = cached
             .fits(&gpu, size)
-            .then(|| cached.offer(view.format).ok())
+            .then(|| cached.offer(view.settings.format.only()).ok())
             .flatten();
         let (formats, limit) = match cached {
             Some(offer) => {
@@ -127,7 +127,7 @@ pub fn open<G: Gpu>(
                     .await
                     .context("making the GPU device crashed")??;
                 startup.codecs_ms = startup.at(listed);
-                measured.offer(view.format)?
+                measured.offer(view.settings.format.only())?
             }
         };
         let options = SessionOptions {
@@ -135,15 +135,17 @@ pub fn open<G: Gpu>(
             max_frame_bytes: view.max_frame_bytes.or(limit),
             max_width: screen.width,
             max_height: screen.height,
-            max_fps: screen.refresh,
+            max_fps: view.settings.max_fps(screen.refresh),
+            max_bitrate: view.settings.max_bitrate(),
             audio: offered,
             sharing: if clipboard.is_some() {
-                host.sharing()
+                view.settings.sharing
             } else {
                 Sharing::NONE
             },
             clipboard,
             display: view.display,
+            requests: view.settings.requests,
         };
         let (session, incoming) = connected
             .start(options)

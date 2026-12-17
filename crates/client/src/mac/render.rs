@@ -27,6 +27,7 @@ use super::convert::{Converter, Device};
 use super::decoder::{Decoder, Picture};
 use crate::refresh::Refreshes;
 use crate::render::Pipeline;
+use crate::settings::Corner;
 use crate::stats::{ScreenTime, Shown, Stats};
 
 /// The window's layers, which the window makes on the main thread and the render thread draws
@@ -68,8 +69,10 @@ impl Refreshed {
 // overlay is only touched on the main thread through its MainThreadBound.
 unsafe impl Send for Layers {}
 
-/// The overlay's height per line and its margin, in points.
+/// The overlay's height per line, width per character (Menlo's advance at 12 points) and margin,
+/// in points.
 const LINE: f64 = 15.0;
+const COLUMN: f64 = 7.2;
 const MARGIN: f64 = 8.0;
 
 pub struct MacPipeline {
@@ -77,7 +80,9 @@ pub struct MacPipeline {
     converter: Converter,
     layers: Layers,
     drawable_size: (u32, u32),
-    overlay_shown: Option<String>,
+    corner: Corner,
+    /// The overlay's text and the window size it was placed for, while it shows.
+    overlay_shown: Option<(String, (u32, u32))>,
     /// The drawable each frame went out in, oldest first, until the screen shows it.
     on_the_way: VecDeque<(u64, Shown)>,
     reports: Arc<Mutex<Reports>>,
@@ -157,12 +162,14 @@ impl MacPipeline {
     /// A handful covers any delay the display adds.
     const KEPT: usize = 8;
 
-    pub fn new(device: &Device, layers: Layers, codec: Codec) -> Result<Self> {
+    /// Puts the overlay in `corner`.
+    pub fn new(device: &Device, layers: Layers, codec: Codec, corner: Corner) -> Result<Self> {
         Ok(Self {
             decoder: Decoder::new(codec),
             converter: Converter::new(device)?,
             layers,
             drawable_size: (0, 0),
+            corner,
             overlay_shown: None,
             on_the_way: VecDeque::with_capacity(Self::KEPT),
             reports: Arc::default(),
@@ -171,14 +178,22 @@ impl MacPipeline {
         })
     }
 
-    /// Shows `text` in the overlay, or hides it, on the main thread.
-    fn show_overlay(&mut self, text: Option<&str>) {
-        if self.overlay_shown.as_deref() == text {
+    /// Shows `text` in the overlay's corner of a window of `window` pixels, or hides it, on the
+    /// main thread.
+    fn show_overlay(&mut self, window: (u32, u32), text: Option<&str>) {
+        let shown = text.map(|text| (text, window));
+        if self
+            .overlay_shown
+            .as_ref()
+            .map(|(text, at)| (text.as_str(), *at))
+            == shown
+        {
             return;
         }
-        self.overlay_shown = text.map(str::to_owned);
+        self.overlay_shown = shown.map(|(text, at)| (text.to_owned(), at));
         let overlay = Arc::clone(&self.layers.overlay);
-        let text = self.overlay_shown.clone();
+        let text = text.map(str::to_owned);
+        let corner = self.corner;
         DispatchQueue::main().exec_async(move || {
             let Some(mtm) = MainThreadMarker::new() else {
                 return;
@@ -190,8 +205,26 @@ impl MacPipeline {
             match &text {
                 Some(text) => {
                     let lines = text.lines().count() as f64;
+                    let columns = text.lines().map(|line| line.chars().count()).max();
                     let mut frame = layer.frame();
                     frame.size.height = lines * LINE + MARGIN;
+                    frame.size.width = columns.unwrap_or(0) as f64 * COLUMN + MARGIN;
+                    // The video layer is flipped, so y counts down from the top.
+                    if let Some(window) = layer.superlayer() {
+                        let bounds = window.bounds();
+                        frame.origin.x = match corner {
+                            Corner::TopLeft | Corner::BottomLeft => MARGIN,
+                            Corner::TopRight | Corner::BottomRight => {
+                                (bounds.size.width - frame.size.width - MARGIN).max(0.0)
+                            }
+                        };
+                        frame.origin.y = match corner {
+                            Corner::TopLeft | Corner::TopRight => MARGIN,
+                            Corner::BottomLeft | Corner::BottomRight => {
+                                (bounds.size.height - frame.size.height - MARGIN).max(0.0)
+                            }
+                        };
+                    }
                     layer.setFrame(frame);
                     // SAFETY: a text layer takes an NSString.
                     unsafe { layer.setString(Some(&NSString::from_str(text))) };
@@ -210,7 +243,7 @@ impl MacPipeline {
         picture: Option<&Picture>,
         overlay: Option<&str>,
     ) -> Result<bool> {
-        self.show_overlay(overlay);
+        self.show_overlay(window, overlay);
         if window.0 == 0 || window.1 == 0 {
             return Ok(false);
         }
@@ -367,8 +400,8 @@ impl Pipeline for MacPipeline {
     }
 }
 
-/// The overlay's layer: monospaced white text on translucent black in the top left corner of a
-/// layer with flipped geometry, hidden until the stats are shown.
+/// The overlay's layer: monospaced white text on translucent black, placed in its corner of a
+/// layer with flipped geometry when shown, hidden until then.
 pub fn overlay_layer(scale: f64) -> Retained<CATextLayer> {
     let layer = CATextLayer::new();
     // SAFETY: a text layer takes a font name as its font.

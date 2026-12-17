@@ -1,4 +1,4 @@
-//! What the launcher knows about each paired Mac, and how its card says it.
+//! What the launcher knows about each paired device, and how its card says it.
 
 use std::collections::VecDeque;
 use std::time::{Duration, SystemTime};
@@ -44,7 +44,7 @@ enum Reach {
         seen: Option<SystemTime>,
     },
     NotPaired,
-    /// The Mac's protocol version, None when it is too old to say.
+    /// The device's protocol version, None when it is too old to say.
     Outdated {
         host: Option<u32>,
     },
@@ -57,34 +57,40 @@ enum Reach {
 pub enum Action {
     /// Start a session, taking over from another PC if need be.
     Connect,
-    /// The Mac forgot this PC: pair with it again.
+    /// The device forgot this PC: pair with it again.
     PairAgain,
 }
 
-/// One paired Mac in the launcher.
+/// One paired device in the launcher.
 #[derive(Debug)]
 pub struct HostEntry {
     pub known: KnownHost,
-    /// The name the Mac gives now, which may have changed since pairing.
+    /// The name the device gives now, which may have changed since pairing.
     name: Option<String>,
+    /// The name given to it in its settings, shown instead.
+    pub nickname: Option<String>,
+    /// Its settings that differ from every device's, as its card says them.
+    pub overrides: String,
     reach: Reach,
     round_trips: VecDeque<Duration>,
     last_seen: Option<SystemTime>,
     pub last_used: Option<SystemTime>,
-    /// What kind of Mac it said it is, or last said in an earlier run.
+    /// What kind of machine it said it is, or last said in an earlier run.
     pub machine: Option<Machine>,
     /// How its last session from this PC streamed.
     pub last_stream: Option<Format>,
-    /// This launcher is running a session with the Mac.
+    /// This launcher is running a session with the device.
     pub session_here: bool,
 }
 
 impl HostEntry {
-    /// A Mac as the launcher last knew it: when it was used and what it said of itself.
+    /// A device as the launcher last knew it: when it was used and what it said of itself.
     pub fn new(known: KnownHost, last_used: Option<SystemTime>, notes: Notes) -> Self {
         Self {
             known,
             name: None,
+            nickname: None,
+            overrides: String::new(),
             reach: Reach::Checking,
             round_trips: VecDeque::with_capacity(HISTORY),
             last_seen: None,
@@ -95,7 +101,15 @@ impl HostEntry {
         }
     }
 
+    /// The name to show: its nickname, or the name it gives.
     pub fn name(&self) -> &str {
+        self.nickname
+            .as_deref()
+            .unwrap_or_else(|| self.given_name())
+    }
+
+    /// The name the device gives itself.
+    pub fn given_name(&self) -> &str {
         self.name.as_deref().unwrap_or(&self.known.name)
     }
 
@@ -124,7 +138,7 @@ impl HostEntry {
                     NetError::Closed(CloseCode::NotPaired) => Reach::NotPaired,
                     NetError::VersionMismatch { host } => Reach::Outdated { host },
                     NetError::Closed(CloseCode::VersionMismatch) => Reach::Outdated { host: None },
-                    // A Mac that sleeps, quits macstream or leaves the network all look alike
+                    // A device that sleeps, quits macstream or leaves the network all look alike
                     // from here, and so does a name that only resolves while it is awake.
                     error if error.is_unanswered() => Reach::Away {
                         seen: self.last_seen,
@@ -138,12 +152,12 @@ impl HostEntry {
         }
     }
 
-    /// Whether the Mac answers right now.
+    /// Whether the device answers right now.
     pub fn is_online(&self) -> bool {
         matches!(self.reach, Reach::Answering { .. })
     }
 
-    /// Whether the Mac is streaming to this PC, as far as either side knows.
+    /// Whether the device is streaming to this PC, as far as either side knows.
     fn streaming_here(&self) -> bool {
         self.session_here
             || matches!(
@@ -154,7 +168,7 @@ impl HostEntry {
             )
     }
 
-    /// What the card's primary button can do now, if anything. A Mac still being checked takes a
+    /// What the card's primary button can do now, if anything. A device still being checked takes a
     /// connection at once rather than after its first answer: the session's own handshake finds
     /// out as soon as the watch's would.
     pub fn action(&self) -> Option<Action> {
@@ -166,7 +180,7 @@ impl HostEntry {
         }
     }
 
-    /// The tray menu's entry for this Mac.
+    /// The tray menu's entry for this device.
     pub fn tray_title(&self) -> String {
         match &self.reach {
             _ if self.streaming_here() => format!("{} (connected)", self.name()),
@@ -206,7 +220,7 @@ impl HostEntry {
             action: action.into(),
             action_glyph,
             can_act: self.action().is_some(),
-            share_clipboard: self.known.share_clipboard,
+            overrides: self.overrides.as_str().into(),
             ..HostRow::default()
         };
         let (status, glyph, tone) = match &self.reach {
@@ -216,7 +230,7 @@ impl HostEntry {
                 row.detail = "Streaming on this PC".into();
                 ("Streaming", Glyph::Cast, Tone::Warn)
             }
-            // Until the Mac reports the session it is still starting.
+            // Until the device reports the session it is still starting.
             _ if self.session_here => ("Connecting", Glyph::Loader, Tone::Neutral),
             Reach::Checking => ("Checking", Glyph::Loader, Tone::Neutral),
             Reach::Answering {
@@ -247,13 +261,13 @@ impl HostEntry {
                 ("Offline", Glyph::WifiOff, Tone::Neutral)
             }
             Reach::NotPaired => {
-                row.detail = "This Mac forgot this PC. Pair it again.".into();
+                row.detail = "This device forgot this PC. Pair it again.".into();
                 ("Not paired", Glyph::LinkBroken, Tone::Error)
             }
             Reach::Outdated { host } => {
                 row.detail = match host {
                     Some(host) if *host > PROTOCOL_VERSION => "Update macstream on this PC",
-                    _ => "Update macstream on the Mac",
+                    _ => "Update macstream on the device",
                 }
                 .into();
                 ("Update", Glyph::ArrowUp, Tone::Warn)
@@ -335,17 +349,18 @@ pub fn ago(now: SystemTime, then: SystemTime) -> String {
 pub fn pairing_failure(address: &str, error: &NetError) -> String {
     match error {
         NetError::PairingRefused(PairRefusal::WrongPin) => {
-            "The PIN is wrong. Check the six digits the Mac shows and try again.".to_owned()
+            "The PIN is wrong. Check the six digits the device shows and try again.".to_owned()
         }
         NetError::PairingRefused(PairRefusal::NotPairing) => {
-            "Pairing isn't open on the Mac. Choose Pair a Device there first.".to_owned()
+            "Pairing isn't open on the device. Choose Pair a Device there first.".to_owned()
         }
         NetError::PairingRefused(PairRefusal::TooManyAttempts) => {
-            "Too many wrong PINs closed pairing. Choose Pair a Device on the Mac again.".to_owned()
+            "Too many wrong PINs closed pairing. Choose Pair a Device on the device again."
+                .to_owned()
         }
         NetError::Resolve { .. } => format!("Could not find {address} on the network."),
         error if error.is_unanswered() => format!(
-            "Nothing answered at {address}. Check the address and that macstream runs on the Mac."
+            "Nothing answered at {address}. Check the address and that macstream Host runs on the device."
         ),
         error => capitalized(&error.to_string()),
     }
@@ -381,7 +396,6 @@ mod tests {
                 name: "Studio".into(),
                 address: "192.168.1.31".into(),
                 fingerprint: Fingerprint([1; 32]),
-                share_clipboard: true,
             },
             None,
             Notes::default(),
@@ -409,6 +423,19 @@ mod tests {
 
     fn quinn_timed_out() -> quinn::ConnectionError {
         quinn::ConnectionError::TimedOut
+    }
+
+    #[test]
+    fn a_nickname_names_the_card_and_the_tray_and_own_settings_show() {
+        let mut host = entry();
+        host.observe(presence(Streaming::Nobody), at(0));
+        host.nickname = Some("Edit suite".into());
+        host.overrides = "Own settings: H.264 4:2:0".into();
+        let row = host.row(at(0));
+        assert_eq!(row.name, "Edit suite");
+        assert_eq!(row.overrides, "Own settings: H.264 4:2:0");
+        assert_eq!(host.tray_title(), "Connect to Edit suite");
+        assert_eq!(host.given_name(), "Mac Studio");
     }
 
     #[test]
@@ -450,7 +477,7 @@ mod tests {
         host.session_here = true;
         assert_eq!(host.row(at(0)).status, "CONNECTING");
         assert_eq!(host.action(), None);
-        // A Mac that turns out not to answer cannot be connected to until it does.
+        // A device that turns out not to answer cannot be connected to until it does.
         host.session_here = false;
         host.observe(Observation::Failed(timed_out()), at(5));
         assert_eq!(host.action(), None);
@@ -551,7 +578,7 @@ mod tests {
             Observation::Failed(NetError::VersionMismatch { host: None }),
             at(0),
         );
-        assert_eq!(host.row(at(0)).detail, "Update macstream on the Mac");
+        assert_eq!(host.row(at(0)).detail, "Update macstream on the device");
         host.observe(
             Observation::Failed(NetError::VersionMismatch {
                 host: Some(PROTOCOL_VERSION + 1),
@@ -580,7 +607,7 @@ mod tests {
         );
         assert_eq!(
             pairing_failure(address, &timed_out()),
-            "Nothing answered at 192.168.1.31. Check the address and that macstream runs on the Mac."
+            "Nothing answered at 192.168.1.31. Check the address and that macstream Host runs on the device."
         );
         assert_eq!(
             pairing_failure(address, &NetError::HostNotAuthenticated),

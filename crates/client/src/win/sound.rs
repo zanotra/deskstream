@@ -1,6 +1,6 @@
-//! The Mac's sound on the PC's default output device, through WASAPI. The device opens again on
-//! the new default when Windows switches it or the device goes away. The playout carries over,
-//! so its numbers cover the whole session.
+//! The device's sound on the output chosen in Settings, or the PC's default, through WASAPI. It
+//! opens again when Windows switches the default it follows, or the chosen output goes away or
+//! comes back. The playout carries over, so its numbers cover the whole session.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,6 +12,7 @@ use macstream_net::{SessionClock, SoundPacket};
 use tokio::sync::mpsc;
 
 use super::wasapi;
+use crate::settings::{AudioDevice, DeviceList, SoundDelay};
 use crate::stats::{SoundState, SoundSummary};
 
 /// Whether Windows has a device to play sound on, so a session asks for sound only then.
@@ -19,10 +20,15 @@ pub fn has_output() -> bool {
     wasapi::has_default(::wasapi::Direction::Render)
 }
 
-/// Starts probing the default output device, unless its verdict is known, so the session's
+/// Starts probing the output device `which`, unless its verdict is known, so the session's
 /// stream need not once connected.
-pub fn prepare(verdicts: &wasapi::Verdicts) {
-    verdicts.warm(::wasapi::Direction::Render);
+pub fn prepare(verdicts: &wasapi::Verdicts, which: &AudioDevice) {
+    verdicts.warm(::wasapi::Direction::Render, which.clone());
+}
+
+/// The outputs to choose from, by id and name.
+pub fn outputs() -> Result<DeviceList> {
+    wasapi::devices(::wasapi::Direction::Render)
 }
 
 struct Shared {
@@ -51,7 +57,7 @@ impl Sound {
         }
     }
 
-    /// Mutes or unmutes and says which. Muted, the Mac stops sending and what is queued stops
+    /// Mutes or unmutes and says which. Muted, the device stops sending and what is queued stops
     /// at once.
     pub fn toggle_mute(&self) -> bool {
         let muted = !self.0.muted.fetch_xor(true, Ordering::AcqRel);
@@ -62,14 +68,14 @@ impl Sound {
         muted
     }
 
-    /// Holds sound back to play with a picture that takes `latency_us` from the Mac's screen.
+    /// Holds sound back to play with a picture that takes `latency_us` from the device's screen.
     pub fn sync_to(&self, latency_us: u64) {
         if let Some(playout) = self.0.playout.lock().as_mut() {
             playout.sync_to(Some(latency_us));
         }
     }
 
-    /// When the first of the Mac's sound reached the speaker.
+    /// When the first of the device's sound reached the speaker.
     pub fn first_heard(&self) -> Option<std::time::Instant> {
         self.0.playout.first_heard()
     }
@@ -99,9 +105,11 @@ impl Speaker {
         clock: Arc<SessionClock>,
         input: InputSender,
         verdicts: wasapi::Verdicts,
+        which: AudioDevice,
+        delay: SoundDelay,
     ) -> Result<Self> {
         let sound = Sound(Arc::new(Shared {
-            playout: DevicePlayout::new(SOUND_CHANNELS, move || clock.now_us()),
+            playout: DevicePlayout::new(SOUND_CHANNELS, delay.margin_us(), move || clock.now_us()),
             open: AtomicBool::new(false),
             muted: AtomicBool::new(false),
             input,
@@ -112,8 +120,14 @@ impl Speaker {
                 "macstream-sound",
                 "sound",
                 move |failed| {
-                    wasapi::render(Arc::clone(&playout), verdicts.clone(), failed, "sound")
-                        .context("could not play on the output device")
+                    wasapi::render(
+                        Arc::clone(&playout),
+                        which.clone(),
+                        verdicts.clone(),
+                        failed,
+                        "sound",
+                    )
+                    .context("could not play on the output device")
                 },
                 move |open| opened.open.store(open, Ordering::Release),
             )

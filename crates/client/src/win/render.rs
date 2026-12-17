@@ -27,6 +27,7 @@ use super::decoder::{Decoder, Picture};
 use super::overlay::Overlay;
 use crate::geometry::letterbox;
 use crate::render::Pipeline;
+use crate::settings::Corner;
 use crate::stats::{ScreenTime, Shown, Stats};
 
 /// A window handle the render thread may use. DXGI allows presenting to a window from any thread.
@@ -40,12 +41,21 @@ pub struct WinPipeline {
     converter: Converter,
     /// Made when first shown, so it never delays the first picture.
     overlay: Option<Overlay>,
+    corner: Corner,
     display_times: DisplayTimes,
 }
 
 impl WinPipeline {
-    pub fn new(device: Device, window: WindowHandle, codec: Codec) -> Result<Self> {
-        let screen = Screen::new(&device, window)?;
+    /// Presents on the display's refresh with `vsync`, else at once, and puts the overlay in
+    /// `corner`.
+    pub fn new(
+        device: Device,
+        window: WindowHandle,
+        codec: Codec,
+        vsync: bool,
+        corner: Corner,
+    ) -> Result<Self> {
+        let screen = Screen::new(&device, window, vsync)?;
         let decoder = Decoder::new(&device.device, codec)?;
         let converter = Converter::new(&device.device, &device.context)?;
         Ok(Self {
@@ -53,6 +63,7 @@ impl WinPipeline {
             decoder,
             converter,
             overlay: None,
+            corner,
             display_times: DisplayTimes::new()?,
             device,
         })
@@ -97,7 +108,7 @@ impl Pipeline for WinPipeline {
         overlay: Option<&str>,
     ) -> Result<bool> {
         if overlay.is_some() && self.overlay.is_none() {
-            self.overlay = Some(Overlay::new(&self.device)?);
+            self.overlay = Some(Overlay::new(&self.device, self.corner)?);
         }
         let overlay = self.overlay.as_mut().zip(overlay);
         self.screen
@@ -122,10 +133,11 @@ struct Screen {
     swap_chain: IDXGISwapChain1,
     size: (u32, u32),
     tearing: bool,
+    vsync: bool,
 }
 
 impl Screen {
-    fn new(device: &Device, window: WindowHandle) -> Result<Self> {
+    fn new(device: &Device, window: WindowHandle, vsync: bool) -> Result<Self> {
         let hwnd = HWND(window.0 as *mut _);
         // SAFETY: COM calls on live interfaces; the feature check writes one BOOL.
         unsafe {
@@ -163,7 +175,7 @@ impl Screen {
             let swap_chain = factory
                 .CreateSwapChainForHwnd(&device.device, hwnd, &desc, None, None)
                 .context("could not create the window's swap chain")?;
-            // Alt+Enter belongs to the host.
+            // Alt+Enter belongs to the device.
             factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER)?;
             // One frame in flight: queueing more would add a frame of latency each.
             dxgi.cast::<IDXGIDevice1>()?.SetMaximumFrameLatency(1)?;
@@ -172,6 +184,7 @@ impl Screen {
                 swap_chain,
                 size: (desc.Width, desc.Height),
                 tearing,
+                vsync,
             })
         }
     }
@@ -222,15 +235,19 @@ impl Screen {
             converter.draw(picture, &view, self.size, dest)?;
             drop(view);
             if let Some((overlay, text)) = overlay {
-                overlay.draw(&back, self.size.1, text)?;
+                overlay.draw(&back, self.size, text)?;
             }
-            let flags = if self.tearing {
-                DXGI_PRESENT_ALLOW_TEARING
+            // On the refresh, the present waits for it and cannot tear; at once, it shows as
+            // soon as it can, tearing where the display allows.
+            let (interval, flags) = if self.vsync {
+                (1, DXGI_PRESENT(0))
+            } else if self.tearing {
+                (0, DXGI_PRESENT_ALLOW_TEARING)
             } else {
-                DXGI_PRESENT(0)
+                (0, DXGI_PRESENT(0))
             };
             self.swap_chain
-                .Present(0, flags)
+                .Present(interval, flags)
                 .ok()
                 .context("could not present")?;
             Ok(true)

@@ -13,7 +13,7 @@ pub use capture::{Capture, MICROPHONE_BITRATE, MICROPHONE_CHANNELS};
 pub use device::{Failed, KeepOpen};
 pub use encoder::Encoder;
 pub use output::DevicePlayout;
-pub use playout::{Playout, PlayoutStats};
+pub use playout::{MARGIN_US, Playout, PlayoutStats};
 
 pub use macstream_proto::audio::{FRAME_SAMPLES, SAMPLE_RATE};
 use rubato::{

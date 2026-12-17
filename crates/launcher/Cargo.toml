@@ -1,6 +1,6 @@
 [package]
 name = "macstream-launcher"
-description = "The macstream launcher for Windows: a tray icon and a window listing paired Macs"
+description = "The macstream launcher for Windows: a tray icon and a window listing paired devices"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
+macstream-client = { path = "../client" }
 macstream-net.workspace = true
 macstream-proto.workspace = true
 serde.workspace = true
@@ -21,7 +22,6 @@ tokio.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 clap.workspace = true
-macstream-client = { path = "../client" }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 slint = { version = "1.19.1", default-features = false, features = ["std", "compat-1-2", "renderer-software", "software-renderer-path", "image-default-formats", "backend-winit", "system-tray", "accessibility", "unstable-winit-030"] }
@@ -32,6 +32,7 @@ windows = { version = "0.101", features = [
     "Win32_System_Registry",
     "Win32_System_Threading",
     "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
 windows-core = "0.101"

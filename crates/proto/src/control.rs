@@ -220,6 +220,19 @@ pub struct ClientHello {
     pub sharing: Sharing,
     /// The display to show, or None for the host's main display.
     pub display: Option<DisplayId>,
+    /// The most bits per second the video may take, below what the host would choose.
+    pub max_bitrate: Option<u32>,
+    /// What the host does around this session at the client's request.
+    pub requests: SessionRequests,
+}
+
+/// What a client asks the host to do around its session, beyond the stream itself.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionRequests {
+    /// Lock the host's screen when the session ends, unless another session took it over.
+    pub lock_when_ended: bool,
+    /// End the session after this many seconds without input from the client.
+    pub idle_timeout_secs: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

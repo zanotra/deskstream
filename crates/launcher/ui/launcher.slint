@@ -5,17 +5,19 @@ import "fonts/JetBrainsMono-Regular.ttf";
 import "fonts/JetBrainsMono-SemiBold.ttf";
 import { Theme, Motion } from "theme.slint";
 import { Glyph, Icon, AppMark } from "icons.slint";
+import { Button, IconButton, Notice, Field, Rule } from "controls.slint";
+import { Control, SettingRow, SectionLink, Setting, SectionLine } from "settings.slint";
 
-export { Glyph, Motion }
+export { Glyph, Motion, Theme, Control, SettingRow, SectionLink }
 
 export enum Tone { neutral, ok, warn, error }
 
-export enum Page { hosts, pair, settings }
+export enum Page { hosts, pair, settings, section, device }
 
 export struct HostRow {
     name: string,
     address: string,
-    // The kind of Mac, drawn before its name.
+    // The kind of machine, drawn before its name.
     machine: Glyph,
     // The chip and its glyph, empty when the round trip shows instead.
     status: string,
@@ -36,150 +38,23 @@ export struct HostRow {
     action: string,
     action-glyph: Glyph,
     can-act: bool,
-    // Whether sessions with this Mac share the clipboard.
-    share-clipboard: bool,
-}
-
-component Button inherits Rectangle {
-    in property <string> text;
-    in property <bool> primary;
-    in property <bool> destructive;
-    in property <bool> enabled: true;
-    in property <Glyph> icon;
-    callback clicked();
-    // Windows shows the ring after keyboard use only, not after a click.
-    property <bool> keyboard-focus;
-    property <color> ink: !root.enabled ? Theme.muted-fg : root.primary ? Theme.primary-fg : root.destructive ? Theme.error : Theme.fg;
-
-    height: 32px;
-    horizontal-stretch: 0;
-    border-radius: 10px;
-    background: !root.enabled ? Theme.muted : root.primary ? (touch.has-hover ? #fafafa : Theme.primary) : touch.has-hover ? Theme.muted : transparent;
-    animate background { duration: Motion.reduced ? 0ms : 100ms; }
-    border-width: root.primary ? 0 : 1px;
-    border-color: root.destructive ? Theme.error-border : Theme.border-strong;
-    accessible-role: button;
-    accessible-label: root.text;
-    accessible-enabled: root.enabled;
-    accessible-action-default => { if (root.enabled) { root.clicked(); } }
-    forward-focus: focus;
-
-    focus := FocusScope {
-        enabled: root.enabled;
-        focus-gained(reason) => { root.keyboard-focus = reason == FocusReason.tab-navigation; }
-        focus-lost => { root.keyboard-focus = false; }
-        key-pressed(event) => {
-            if (event.text == Key.Return || event.text == " ") {
-                root.clicked();
-                return accept;
-            }
-            return reject;
-        }
-    }
-
-    touch := TouchArea {
-        enabled: root.enabled;
-        mouse-cursor: root.enabled ? pointer : default;
-        clicked => {
-            focus.focus();
-            root.clicked();
-        }
-    }
-
-    HorizontalLayout {
-        padding-left: root.icon != Glyph.none ? 10px : 14px;
-        padding-right: 14px;
-        spacing: 6px;
-        alignment: center;
-        if root.icon != Glyph.none: Icon {
-            y: (parent.height - self.height) / 2;
-            glyph: root.icon;
-            ink: root.ink;
-        }
-        Text {
-            text: root.text;
-            vertical-alignment: center;
-            font-weight: 500;
-            color: root.ink;
-        }
-    }
-
-    Rectangle {
-        border-radius: root.border-radius + 2px;
-        x: -3px;
-        y: -3px;
-        width: parent.width + 6px;
-        height: parent.height + 6px;
-        border-width: root.keyboard-focus ? 2px : 0;
-        border-color: Theme.focus;
-    }
-}
-
-component IconButton inherits Rectangle {
-    in property <string> label;
-    in property <Glyph> icon;
-    in property <color> ink: Theme.muted-fg;
-    callback clicked();
-    property <bool> keyboard-focus;
-
-    width: 32px;
-    height: 32px;
-    border-radius: 10px;
-    background: touch.has-hover ? Theme.muted : transparent;
-    animate background { duration: Motion.reduced ? 0ms : 100ms; }
-    accessible-role: button;
-    accessible-label: root.label;
-    accessible-action-default => { root.clicked(); }
-    forward-focus: focus;
-
-    focus := FocusScope {
-        focus-gained(reason) => { root.keyboard-focus = reason == FocusReason.tab-navigation; }
-        focus-lost => { root.keyboard-focus = false; }
-        key-pressed(event) => {
-            if (event.text == Key.Return || event.text == " ") {
-                root.clicked();
-                return accept;
-            }
-            return reject;
-        }
-    }
-
-    touch := TouchArea {
-        mouse-cursor: pointer;
-        clicked => {
-            focus.focus();
-            root.clicked();
-        }
-    }
-
-    Icon {
-        glyph: root.icon;
-        ink: root.ink;
-    }
-
-    Rectangle {
-        border-radius: 12px;
-        x: -2px;
-        y: -2px;
-        width: parent.width + 4px;
-        height: parent.height + 4px;
-        border-width: root.keyboard-focus ? 2px : 0;
-        border-color: Theme.focus;
-    }
+    // What this device sets differently from every device, empty when nothing.
+    overrides: string,
 }
 
 component Chip inherits Rectangle {
     in property <string> text;
     in property <Tone> tone;
     in property <Glyph> glyph;
-    property <color> ink: root.tone == Tone.ok ? Theme.ok : root.tone == Tone.warn ? Theme.warn : root.tone == Tone.error ? Theme.error : #8a8a8a;
+    property <color> ink: root.tone == Tone.ok ? Theme.ok : root.tone == Tone.warn ? Theme.warn : root.tone == Tone.error ? Theme.error : Theme.chip-text;
+    animate ink, background, border-color { duration: Motion.reduced ? 0ms : 150ms; }
 
     height: 20px;
     width: row.preferred-width;
     border-radius: 4px;
     border-width: 1px;
-    background: root.tone == Tone.ok ? Theme.ok-surface : root.tone == Tone.warn ? Theme.warn-surface : root.tone == Tone.error ? Theme.error-surface : #1f1f1f;
-    border-color: root.tone == Tone.ok ? Theme.ok-border : root.tone == Tone.warn ? Theme.warn-border : root.tone == Tone.error ? Theme.error-border : #333333;
+    background: root.tone == Tone.ok ? Theme.ok-surface : root.tone == Tone.warn ? Theme.warn-surface : root.tone == Tone.error ? Theme.error-surface : Theme.chip-surface;
+    border-color: root.tone == Tone.ok ? Theme.ok-border : root.tone == Tone.warn ? Theme.warn-border : root.tone == Tone.error ? Theme.error-border : Theme.chip-border;
 
     row := HorizontalLayout {
         padding-left: root.glyph != Glyph.none ? 6px : 8px;
@@ -202,165 +77,6 @@ component Chip inherits Rectangle {
     }
 }
 
-component Notice inherits Rectangle {
-    in property <string> text;
-    in property <bool> dismissable;
-    callback dismissed();
-
-    border-radius: 10px;
-    border-width: 1px;
-    background: Theme.error-surface;
-    border-color: Theme.error-border;
-    accessible-role: AccessibleRole.text;
-    accessible-label: root.text;
-
-    HorizontalLayout {
-        padding: 10px;
-        padding-left: 12px;
-        spacing: 8px;
-        Text {
-            text: root.text;
-            color: Theme.error;
-            wrap: word-wrap;
-            vertical-alignment: center;
-        }
-        if root.dismissable: IconButton {
-            label: "Dismiss";
-            icon: Glyph.close;
-            ink: Theme.error;
-            clicked => { root.dismissed(); }
-        }
-    }
-}
-
-component Field inherits VerticalLayout {
-    in property <string> label;
-    in property <string> placeholder;
-    in property <bool> mono;
-    in property <bool> enabled: true;
-    in-out property <string> text;
-    callback accepted();
-
-    spacing: 6px;
-    forward-focus: input;
-
-    Text {
-        text: root.label;
-        font-weight: 500;
-        color: Theme.fg;
-    }
-
-    Rectangle {
-        height: 36px;
-        border-radius: 10px;
-        border-width: 1px;
-        border-color: input.has-focus ? Theme.focus : Theme.border-strong;
-        background: #121212;
-
-        Text {
-            x: 12px;
-            visible: root.text == "";
-            text: root.placeholder;
-            color: #808080;
-            font-family: root.mono ? Theme.mono : "Inter";
-            vertical-alignment: center;
-            height: parent.height;
-        }
-
-        input := TextInput {
-            x: 12px;
-            width: parent.width - 24px;
-            height: parent.height;
-            vertical-alignment: center;
-            single-line: true;
-            enabled: root.enabled;
-            text <=> root.text;
-            color: Theme.fg;
-            font-family: root.mono ? Theme.mono : "Inter";
-            selection-background-color: #404040;
-            accessible-label: root.label;
-            accepted => { root.accepted(); }
-        }
-    }
-}
-
-component Toggle inherits Rectangle {
-    in property <string> label;
-    in property <string> explanation;
-    // Shown, not kept: `toggled` asks for the other state and the caller decides, so a change
-    // that is refused leaves the switch as it was.
-    in property <bool> checked;
-    callback toggled(bool);
-    property <bool> keyboard-focus;
-
-    height: layout.preferred-height;
-    accessible-role: switch;
-    accessible-label: root.label;
-    accessible-checked: root.checked;
-    accessible-action-default => { root.flip(); }
-    forward-focus: focus;
-
-    function flip() {
-        root.toggled(!root.checked);
-    }
-
-    focus := FocusScope {
-        focus-gained(reason) => { root.keyboard-focus = reason == FocusReason.tab-navigation; }
-        focus-lost => { root.keyboard-focus = false; }
-        key-pressed(event) => {
-            if (event.text == " " || event.text == Key.Return) {
-                root.flip();
-                return accept;
-            }
-            return reject;
-        }
-    }
-
-    TouchArea {
-        mouse-cursor: pointer;
-        clicked => {
-            focus.focus();
-            root.flip();
-        }
-    }
-
-    layout := HorizontalLayout {
-        spacing: 16px;
-        VerticalLayout {
-            spacing: 2px;
-            alignment: center;
-            Text {
-                color: Theme.fg;
-                text: root.label;
-                font-weight: 500;
-            }
-            Text {
-                text: root.explanation;
-                font-size: 12px;
-                color: Theme.muted-fg;
-                wrap: word-wrap;
-            }
-        }
-        Rectangle {
-            width: 36px;
-            height: 20px;
-            y: (parent.height - self.height) / 2;
-            border-radius: 10px;
-            background: root.checked ? Theme.primary : Theme.muted;
-            border-width: root.keyboard-focus ? 2px : 0;
-            border-color: Theme.focus;
-            Rectangle {
-                width: 14px;
-                height: 14px;
-                border-radius: 7px;
-                x: root.checked ? parent.width - self.width - 3px : 3px;
-                background: root.checked ? Theme.primary-fg : Theme.muted-fg;
-                animate x { duration: Motion.reduced ? 0ms : 120ms; easing: ease-out; }
-            }
-        }
-    }
-}
-
 component HostCard inherits Rectangle {
     in property <HostRow> host;
     in property <bool> selected;
@@ -370,10 +86,15 @@ component HostCard inherits Rectangle {
     callback forget();
     callback confirm-forget();
     callback cancel-forget();
-    callback share-clipboard-changed(bool);
+    callback open-settings();
 
     border-radius: 14px;
     border-width: 1px;
+    // A card fades in as its device is paired, or the list first fills.
+    property <float> arrived: 0;
+    animate arrived { duration: Motion.reduced ? 0ms : 160ms; easing: ease-out; }
+    init => { self.arrived = 1; }
+    opacity: self.arrived;
     // The ring shows for Tab only: a clicked card already shows it is selected.
     property <bool> keyboard-focus;
     // Rolls toward each new reading instead of jumping to it.
@@ -381,7 +102,7 @@ component HostCard inherits Rectangle {
     animate reading { duration: Motion.reduced ? 0ms : 400ms; easing: ease-out; }
     // How far the second line is open, kept apart from its height so the line can hold its
     // buttons until it has closed. Closing waits out a double-click: the cards below would
-    // otherwise move up between its two clicks and the second would select another Mac. The
+    // otherwise move up between its two clicks and the second would select another device. The
     // wait holds with reduced motion too, since it keeps things still rather than moving them.
     property <float> openness: root.selected ? 1 : 0;
     animate openness {
@@ -551,6 +272,21 @@ component HostCard inherits Rectangle {
                             color: Theme.muted-fg;
                             overflow: elide;
                         }
+                        if root.host.overrides != "": HorizontalLayout {
+                            spacing: 4px;
+                            Icon {
+                                y: (parent.height - self.height) / 2;
+                                glyph: Glyph.sliders;
+                                size: 12px;
+                                ink: Theme.fg;
+                            }
+                            Text {
+                                text: root.host.overrides;
+                                font-size: 12px;
+                                color: Theme.fg;
+                                overflow: elide;
+                            }
+                        }
                     }
                     actions := HorizontalLayout {
                         x: parent.width - self.preferred-width;
@@ -560,8 +296,19 @@ component HostCard inherits Rectangle {
                         spacing: 8px;
                         // Tab and UI Automation still reach the buttons of a card waiting to
                         // close, so they act only for the selected card.
-                        Button {
-                            text: "Forget";
+                        IconButton {
+                            label: "Settings for " + root.host.name;
+                            tip: "Settings for this device";
+                            icon: Glyph.sliders;
+                            clicked => {
+                                if (root.selected) {
+                                    root.open-settings();
+                                }
+                            }
+                        }
+                        IconButton {
+                            label: "Forget " + root.host.name;
+                            tip: "Forget";
                             icon: Glyph.trash;
                             clicked => {
                                 if (root.selected) {
@@ -582,24 +329,11 @@ component HostCard inherits Rectangle {
                         }
                     }
                 }
-                if root.open && !root.confirming-forget: VerticalLayout {
-                    padding-top: 12px;
-                    Toggle {
-                        label: "Share clipboard";
-                        explanation: "Copy on one machine, paste on the other, from the next session.";
-                        checked: root.host.share-clipboard;
-                        toggled(on) => {
-                            if (root.selected) {
-                                root.share-clipboard-changed(on);
-                            }
-                        }
-                    }
-                }
                 if root.open && root.confirming-forget: VerticalLayout {
                     padding-top: 10px;
                     spacing: 10px;
                     Text {
-                        text: "Forget " + root.host.name + "? Connecting again will need a new PIN from the Mac.";
+                        text: "Forget " + root.host.name + "? Connecting again will need a new PIN from the device.";
                         font-size: 12px;
                         color: Theme.muted-fg;
                         wrap: word-wrap;
@@ -664,9 +398,39 @@ component Header inherits HorizontalLayout {
     @children
 }
 
-component Rule inherits Rectangle {
-    height: 1px;
-    background: Theme.border;
+// A page coming in: it fades in while sliding 12px, from the right going deeper and from the
+// left going back.
+component PageFrame inherits Rectangle {
+    in property <bool> back;
+    property <float> shown: 0;
+    animate shown { duration: Motion.reduced ? 0ms : 180ms; easing: ease-out; }
+    init => { self.shown = 1; }
+    opacity: self.shown;
+    Rectangle {
+        x: (1 - root.shown) * (root.back ? -12px : 12px);
+        width: parent.width;
+        height: parent.height;
+        @children
+    }
+}
+
+// A page body taller than the window scrolls, with the list's thin thumb.
+component Scroll inherits Rectangle {
+    vertical-stretch: 1;
+    flick := Flickable {
+        content-height: body.preferred-height;
+        body := VerticalLayout {
+            @children
+        }
+    }
+    if flick.content-height > flick.height: Rectangle {
+        x: parent.width - 6px;
+        width: 3px;
+        border-radius: 1.5px;
+        background: Theme.border-strong;
+        height: max(24px, flick.height * flick.height / flick.content-height);
+        y: -flick.content-y / (flick.content-height - flick.height) * (flick.height - self.height);
+    }
 }
 
 export component Launcher inherits Window {
@@ -682,280 +446,443 @@ export component Launcher inherits Window {
     in property <bool> pairing;
     in property <string> pair-error;
 
-    in-out property <bool> show-stats;
-    in-out property <bool> start-at-sign-in;
     in property <string> version;
+
+    in property <[SectionLink]> sections;
+    in property <string> section-title;
+    in property <string> section-purpose;
+    in property <[SettingRow]> section-rows;
+    // The select that is open, by setting id.
+    in-out property <string> open-select;
+    // Why the last change on a settings page did not apply.
+    in-out property <string> page-notice;
+    in property <string> device-title;
+    in property <string> device-purpose;
+    in property <string> device-name;
+    in-out property <string> device-nickname;
+    in property <[SettingRow]> device-rows;
     // Decoding images needs the Windows backend, so the Windows build passes the icon in.
     in property <image> window-icon;
 
     callback act(int);
     callback forget(int);
-    callback share-clipboard-changed(int, bool);
     callback pair(string, string);
     callback dismiss-notice();
-    callback show-stats-changed(bool);
-    callback start-at-sign-in-changed(bool);
+    callback open-section(int);
+    callback open-device-settings(int);
+    callback setting-toggled(string, bool);
+    callback setting-chosen(string, int);
+    callback setting-entered(string, string);
+    callback setting-typed(string, string);
+    // A settings page was left, maybe with a field typed in and not entered.
+    callback left-page();
+    callback setting-reset(string);
+    callback nickname-entered(string);
+    callback open-settings();
+    callback open-settings-file();
 
     title: "macstream";
     icon: root.window-icon;
     background: Theme.bg;
     default-font-family: "Inter";
     default-font-size: 14px;
-    preferred-width: 420px;
+    preferred-width: 540px;
     preferred-height: 600px;
     min-width: 360px;
     min-height: 440px;
+
+    // Whether the last page change went back towards the list, which slides the next page in
+    // from the left.
+    property <bool> went-back;
+    property <Page> last-page: Page.hosts;
+    changed page => {
+        root.went-back = root.depth(root.page) < root.depth(root.last-page);
+        root.last-page = root.page;
+    }
+    pure function depth(page: Page) -> int {
+        if (page == Page.hosts) {
+            return 0;
+        }
+        if (page == Page.section) {
+            return 2;
+        }
+        return 1;
+    }
 
     function open-pair() {
         root.page = Page.pair;
         root.confirming-forget = false;
     }
 
-    if root.page == Page.hosts: VerticalLayout {
-        Header {
-            title: "Your Macs";
-            mark: true;
-            Rectangle { }
-            if root.hosts.length > 0: Button {
-                y: (parent.height - self.height) / 2;
-                text: "Pair a Mac";
-                icon: Glyph.plus;
-                clicked => { root.open-pair(); }
-            }
-        }
-
-        if root.notice != "": HorizontalLayout {
-            padding-left: 12px;
-            padding-right: 12px;
-            padding-bottom: 8px;
-            Notice {
-                text: root.notice;
-                dismissable: true;
-                dismissed => { root.dismiss-notice(); }
-            }
-        }
-
-        if root.hosts.length == 0: VerticalLayout {
-            alignment: center;
-            padding: 32px;
-            spacing: 12px;
-            // A Mac and this PC, not yet joined.
-            HorizontalLayout {
-                alignment: center;
-                padding-bottom: 8px;
-                Rectangle {
-                    width: 152px;
-                    height: 76px;
-                    border-radius: 14px;
-                    border-width: 1px;
-                    border-color: Theme.border;
-                    background: Theme.card;
-                    HorizontalLayout {
-                        alignment: center;
-                        spacing: 2px;
-                        Icon {
-                            y: (parent.height - self.height) / 2;
-                            glyph: Glyph.laptop;
-                            size: 32px;
-                            stroke: 1.5px;
-                        }
-                        Path {
-                            y: (parent.height - self.height) / 2;
-                            width: 44px;
-                            height: 4px;
-                            viewbox-width: 44;
-                            viewbox-height: 4;
-                            commands: "M4.5 2h3M12.5 2h3M20.5 2h3M28.5 2h3M36.5 2h3";
-                            stroke: Theme.selected-border;
-                            stroke-width: 1.5px;
-                            stroke-line-cap: round;
-                        }
-                        Icon {
-                            y: (parent.height - self.height) / 2;
-                            glyph: Glyph.monitor;
-                            size: 32px;
-                            stroke: 1.5px;
-                        }
-                    }
-                }
-            }
-            Text {
-                color: Theme.fg;
-                text: "No Macs yet";
-                font-size: 16px;
-                font-weight: 600;
-                horizontal-alignment: center;
-            }
-            Text {
-                text: "Pair a Mac running macstream to stream its screen here. You'll need its address and the PIN it shows.";
-                color: Theme.muted-fg;
-                wrap: word-wrap;
-                horizontal-alignment: center;
-            }
-            HorizontalLayout {
-                alignment: center;
-                padding-top: 8px;
-                Button {
-                    text: "Pair a Mac";
+    if root.page == Page.hosts: PageFrame {
+        back: root.went-back;
+        VerticalLayout {
+            Header {
+                title: "Your devices";
+                mark: true;
+                Rectangle { }
+                if root.hosts.length > 0: Button {
+                    y: (parent.height - self.height) / 2;
+                    text: "Pair a device";
                     icon: Glyph.plus;
-                    primary: true;
                     clicked => { root.open-pair(); }
                 }
             }
-        }
 
-        if root.hosts.length > 0: Rectangle {
-            vertical-stretch: 1;
-            list := Flickable {
-                content-height: cards.preferred-height;
-                cards := VerticalLayout {
-                    padding-left: 12px;
-                    padding-right: 12px;
-                    padding-bottom: 12px;
-                    spacing: 8px;
-                    alignment: start;
-                    for host[index] in root.hosts: HostCard {
-                        host: host;
-                        selected: index == root.selected;
-                        confirming-forget: root.confirming-forget && index == root.selected;
-                        select => {
-                            if (root.selected != index) {
-                                root.confirming-forget = false;
+            if root.notice != "": HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                padding-bottom: 8px;
+                Notice {
+                    text: root.notice;
+                    dismissable: true;
+                    dismissed => { root.dismiss-notice(); }
+                }
+            }
+
+            if root.hosts.length == 0: VerticalLayout {
+                alignment: center;
+                padding: 32px;
+                spacing: 12px;
+                // A device and this PC, not yet joined.
+                HorizontalLayout {
+                    alignment: center;
+                    padding-bottom: 8px;
+                    Rectangle {
+                        width: 152px;
+                        height: 76px;
+                        border-radius: 14px;
+                        border-width: 1px;
+                        border-color: Theme.border;
+                        background: Theme.card;
+                        HorizontalLayout {
+                            alignment: center;
+                            spacing: 2px;
+                            Icon {
+                                y: (parent.height - self.height) / 2;
+                                glyph: Glyph.laptop;
+                                size: 32px;
+                                stroke: 1.5px;
                             }
-                            root.selected = index;
+                            Path {
+                                y: (parent.height - self.height) / 2;
+                                width: 44px;
+                                height: 4px;
+                                viewbox-width: 44;
+                                viewbox-height: 4;
+                                commands: "M4.5 2h3M12.5 2h3M20.5 2h3M28.5 2h3M36.5 2h3";
+                                stroke: Theme.selected-border;
+                                stroke-width: 1.5px;
+                                stroke-line-cap: round;
+                            }
+                            Icon {
+                                y: (parent.height - self.height) / 2;
+                                glyph: Glyph.monitor;
+                                size: 32px;
+                                stroke: 1.5px;
+                            }
                         }
-                        act => { root.act(index); }
-                        forget => { root.confirming-forget = true; }
-                        cancel-forget => { root.confirming-forget = false; }
-                        confirm-forget => {
-                            root.confirming-forget = false;
-                            root.forget(index);
-                        }
-                        share-clipboard-changed(on) => { root.share-clipboard-changed(index, on); }
+                    }
+                }
+                Text {
+                    color: Theme.fg;
+                    text: "No devices yet";
+                    font-size: 16px;
+                    font-weight: 600;
+                    horizontal-alignment: center;
+                }
+                Text {
+                    text: "Pair a device running macstream Host to stream its screen here. You'll need its address and the PIN it shows.";
+                    color: Theme.muted-fg;
+                    wrap: word-wrap;
+                    horizontal-alignment: center;
+                }
+                HorizontalLayout {
+                    alignment: center;
+                    padding-top: 8px;
+                    Button {
+                        text: "Pair a device";
+                        icon: Glyph.plus;
+                        primary: true;
+                        clicked => { root.open-pair(); }
                     }
                 }
             }
-            // Where the list is, when it is longer than the window.
-            if list.content-height > list.height: Rectangle {
-                x: parent.width - 6px;
-                width: 3px;
-                border-radius: 1.5px;
-                background: Theme.border-strong;
-                height: max(24px, list.height * list.height / list.content-height);
-                y: -list.content-y / (list.content-height - list.height) * (list.height - self.height);
-            }
-        }
 
-        Rule { }
-        HorizontalLayout {
-            padding: 12px;
-            padding-left: 16px;
-            height: 56px;
-            Text {
-                text: root.hosts.length == 0 ? "" : root.hosts.length == 1 ? "1 Mac, " + (root.online == 1 ? "online" : "offline") : root.hosts.length + " Macs, " + root.online + " online";
-                font-size: 12px;
-                color: Theme.muted-fg;
-                vertical-alignment: center;
-            }
-            IconButton {
-                y: (parent.height - self.height) / 2;
-                label: "Settings";
-                icon: Glyph.settings;
-                clicked => {
-                    root.page = Page.settings;
-                    root.confirming-forget = false;
+            if root.hosts.length > 0: Rectangle {
+                vertical-stretch: 1;
+                list := Flickable {
+                    content-height: cards.preferred-height;
+                    cards := VerticalLayout {
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        padding-bottom: 12px;
+                        spacing: 8px;
+                        alignment: start;
+                        for host[index] in root.hosts: HostCard {
+                            host: host;
+                            selected: index == root.selected;
+                            confirming-forget: root.confirming-forget && index == root.selected;
+                            select => {
+                                if (root.selected != index) {
+                                    root.confirming-forget = false;
+                                }
+                                root.selected = index;
+                            }
+                            act => { root.act(index); }
+                            forget => { root.confirming-forget = true; }
+                            cancel-forget => { root.confirming-forget = false; }
+                            open-settings => { root.open-device-settings(index); }
+                            confirm-forget => {
+                                root.confirming-forget = false;
+                                root.forget(index);
+                            }
+                        }
+                    }
+                }
+                // Where the list is, when it is longer than the window.
+                if list.content-height > list.height: Rectangle {
+                    x: parent.width - 6px;
+                    width: 3px;
+                    border-radius: 1.5px;
+                    background: Theme.border-strong;
+                    height: max(24px, list.height * list.height / list.content-height);
+                    y: -list.content-y / (list.content-height - list.height) * (list.height - self.height);
                 }
             }
-        }
-    }
 
-    if root.page == Page.pair: VerticalLayout {
-        Header {
-            title: "Pair a Mac";
-            back: true;
-            go-back => { root.page = Page.hosts; }
-        }
-        VerticalLayout {
-            padding: 16px;
-            padding-top: 4px;
-            spacing: 16px;
-            alignment: start;
-            Text {
-                text: "On the Mac, click macstream in the menu bar and choose Pair a Device. It shows a six-digit PIN for two minutes.";
-                color: Theme.muted-fg;
-                wrap: word-wrap;
-            }
-            address := Field {
-                label: "Address";
-                placeholder: "192.168.1.20 or macbook.local";
-                mono: true;
-                enabled: !root.pairing;
-                text <=> root.pair-address;
-                accepted => { pin.focus(); }
-            }
-            pin := Field {
-                label: "PIN";
-                placeholder: "123 456";
-                mono: true;
-                enabled: !root.pairing;
-                text <=> root.pair-pin;
-                accepted => { root.pair(root.pair-address, root.pair-pin); }
-            }
-            if root.pair-error != "": Notice {
-                text: root.pair-error;
-            }
-            HorizontalLayout {
-                alignment: end;
-                Button {
-                    text: root.pairing ? "Pairing…" : "Pair";
-                    icon: root.pairing ? Glyph.loader : Glyph.link;
-                    primary: true;
-                    enabled: !root.pairing && root.pair-address != "" && root.pair-pin != "";
-                    clicked => { root.pair(root.pair-address, root.pair-pin); }
-                }
-            }
-        }
-    }
-
-    if root.page == Page.settings: VerticalLayout {
-        Header {
-            title: "Settings";
-            back: true;
-            go-back => { root.page = Page.hosts; }
-        }
-        VerticalLayout {
-            padding: 16px;
-            padding-top: 4px;
-            spacing: 20px;
-            alignment: start;
-            Toggle {
-                label: "Show stats";
-                explanation: "Start each session with latency and frame rate over the picture. Ctrl+Alt+Shift+S shows or hides them.";
-                checked: root.show-stats;
-                toggled(on) => {
-                    root.show-stats = on;
-                    root.show-stats-changed(on);
-                }
-            }
             Rule { }
-            Toggle {
-                label: "Start when you sign in";
-                explanation: "Keep macstream in the tray so your Macs are a click away.";
-                checked: root.start-at-sign-in;
-                toggled(on) => {
-                    root.start-at-sign-in = on;
-                    root.start-at-sign-in-changed(on);
+            HorizontalLayout {
+                padding: 12px;
+                padding-left: 16px;
+                height: 56px;
+                Text {
+                    text: root.hosts.length == 0 ? "" : root.hosts.length == 1 ? "1 device, " + (root.online == 1 ? "online" : "offline") : root.hosts.length + " devices, " + root.online + " online";
+                    font-size: 12px;
+                    color: Theme.muted-fg;
+                    vertical-alignment: center;
+                }
+                IconButton {
+                    y: (parent.height - self.height) / 2;
+                    label: "Settings";
+                    icon: Glyph.settings;
+                    clicked => {
+                        root.confirming-forget = false;
+                        root.open-settings();
+                    }
                 }
             }
         }
-        Rectangle { vertical-stretch: 1; }
-        HorizontalLayout {
-            padding-left: 16px;
-            height: 40px;
-            Text {
-                text: "macstream " + root.version;
-                font-size: 12px;
-                color: Theme.muted-fg;
+    }
+
+    if root.page == Page.pair: PageFrame {
+        back: root.went-back;
+        VerticalLayout {
+            Header {
+                title: "Pair a device";
+                back: true;
+                go-back => { root.page = Page.hosts; }
+            }
+            VerticalLayout {
+                padding: 16px;
+                padding-top: 4px;
+                spacing: 16px;
+                alignment: start;
+                Text {
+                    text: "On the device, choose Pair a Device in macstream Host. It shows a six-digit PIN for two minutes.";
+                    color: Theme.muted-fg;
+                    wrap: word-wrap;
+                }
+                address := Field {
+                    label: "Address";
+                    placeholder: "192.168.1.20 or macbook.local";
+                    mono: true;
+                    enabled: !root.pairing;
+                    text <=> root.pair-address;
+                    accepted => { pin.focus(); }
+                }
+                pin := Field {
+                    label: "PIN";
+                    placeholder: "123 456";
+                    mono: true;
+                    enabled: !root.pairing;
+                    text <=> root.pair-pin;
+                    accepted => { root.pair(root.pair-address, root.pair-pin); }
+                }
+                if root.pair-error != "": Notice {
+                    text: root.pair-error;
+                }
+                HorizontalLayout {
+                    alignment: end;
+                    Button {
+                        text: root.pairing ? "Pairing…" : "Pair";
+                        icon: root.pairing ? Glyph.loader : Glyph.link;
+                        primary: true;
+                        enabled: !root.pairing && root.pair-address != "" && root.pair-pin != "";
+                        clicked => { root.pair(root.pair-address, root.pair-pin); }
+                    }
+                }
+            }
+        }
+    }
+
+    if root.page == Page.settings: PageFrame {
+        back: root.went-back;
+        VerticalLayout {
+            Header {
+                title: "Settings";
+                back: true;
+                go-back => {
+                    root.page = Page.hosts;
+                    root.page-notice = "";
+                }
+            }
+            if root.page-notice != "": VerticalLayout {
+                padding: 16px;
+                padding-top: 0px;
+                padding-bottom: 8px;
+                Notice {
+                    text: root.page-notice;
+                    dismissable: true;
+                    dismissed => { root.page-notice = ""; }
+                }
+            }
+            VerticalLayout {
+                padding: 8px;
+                padding-top: 0px;
+                spacing: 1px;
+                alignment: start;
+                for link[index] in root.sections: SectionLine {
+                    link: link;
+                    clicked => { root.open-section(index); }
+                }
+            }
+            Rectangle { vertical-stretch: 1; }
+            HorizontalLayout {
+                padding: 12px;
+                padding-left: 16px;
+                height: 56px;
+                Text {
+                    text: "macstream " + root.version;
+                    font-size: 12px;
+                    color: Theme.muted-fg;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+                Button {
+                    y: (parent.height - self.height) / 2;
+                    text: "Open settings file";
+                    clicked => { root.open-settings-file(); }
+                }
+            }
+        }
+    }
+
+    if root.page == Page.section: PageFrame {
+        back: root.went-back;
+        VerticalLayout {
+            Header {
+                title: root.section-title;
+                back: true;
+                go-back => {
+                    root.page = Page.settings;
+                    root.open-select = "";
+                    root.page-notice = "";
+                    // Last, so a refusal shows on the page it went to.
+                    root.left-page();
+                }
+            }
+            Scroll {
+                VerticalLayout {
+                    padding: 16px;
+                    padding-top: 0px;
+                    spacing: 16px;
+                    Text {
+                        text: root.section-purpose;
+                        color: Theme.muted-fg;
+                        wrap: word-wrap;
+                    }
+                    if root.page-notice != "": Notice {
+                        text: root.page-notice;
+                        dismissable: true;
+                        dismissed => { root.page-notice = ""; }
+                    }
+                    for row[index] in root.section-rows: VerticalLayout {
+                        spacing: 16px;
+                        if index > 0: Rule { }
+                        Setting {
+                            setting: row;
+                            open: root.open-select == row.id;
+                            toggled(on) => { root.setting-toggled(row.id, on); }
+                            chosen(choice) => {
+                                root.open-select = "";
+                                root.setting-chosen(row.id, choice);
+                            }
+                            entered(text) => { root.setting-entered(row.id, text); }
+                            typed(text) => { root.setting-typed(row.id, text); }
+                            open-changed(open) => { root.open-select = open ? row.id : ""; }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if root.page == Page.device: PageFrame {
+        back: root.went-back;
+        VerticalLayout {
+            Header {
+                title: root.device-title;
+                back: true;
+                go-back => {
+                    // A nickname typed but not yet entered still counts.
+                    root.nickname-entered(root.device-nickname);
+                    root.page = Page.hosts;
+                    root.open-select = "";
+                    root.left-page();
+                }
+            }
+            Scroll {
+                VerticalLayout {
+                    padding: 16px;
+                    padding-top: 0px;
+                    spacing: 16px;
+                    Text {
+                        text: root.device-purpose;
+                        color: Theme.muted-fg;
+                        wrap: word-wrap;
+                    }
+                    if root.page-notice != "": Notice {
+                        text: root.page-notice;
+                        dismissable: true;
+                        dismissed => { root.page-notice = ""; }
+                    }
+                    Field {
+                        label: "Nickname";
+                        placeholder: root.device-name;
+                        text <=> root.device-nickname;
+                        accepted => { root.nickname-entered(root.device-nickname); }
+                        left => { root.nickname-entered(root.device-nickname); }
+                    }
+                    for row[index] in root.device-rows: VerticalLayout {
+                        spacing: 16px;
+                        Rule { }
+                        Setting {
+                            setting: row;
+                            per-device: true;
+                            open: root.open-select == row.id;
+                            toggled(on) => { root.setting-toggled(row.id, on); }
+                            chosen(choice) => {
+                                root.open-select = "";
+                                root.setting-chosen(row.id, choice);
+                            }
+                            entered(text) => { root.setting-entered(row.id, text); }
+                            typed(text) => { root.setting-typed(row.id, text); }
+                            reset => { root.setting-reset(row.id); }
+                            open-changed(open) => { root.open-select = open ? row.id : ""; }
+                        }
+                    }
+                }
             }
         }
     }

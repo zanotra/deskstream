@@ -1,5 +1,5 @@
 //! Draws the launcher's window in each of its states to PNG files, without a display, from the
-//! same rows the app builds. The Macs are made up. The clock is the example's own, so it also
+//! same rows the app builds. The devices are made up. The clock is the example's own, so it also
 //! draws frames in the middle of a transition.
 //!
 //! cargo run -p macstream-launcher --example snapshots -- <dir> [scale]
@@ -10,9 +10,12 @@ use std::rc::Rc;
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result};
+use macstream_client::settings::Settings;
+use macstream_launcher::pages::{self, Change, Section, System, Target};
 use macstream_launcher::rows::{HostEntry, Observation};
 use macstream_launcher::state::{Format, Notes};
-use macstream_launcher::ui::{HostRow, Launcher, Page};
+use macstream_launcher::ui::{HostRow, Launcher, Page, SettingRow, Theme};
+use macstream_launcher::update;
 use macstream_net::NetError;
 use macstream_net::identity::Fingerprint;
 use macstream_net::store::KnownHost;
@@ -53,8 +56,11 @@ impl Camera {
         slint::platform::update_timers_and_animations();
     }
 
-    /// Saves the window once whatever just changed has finished moving.
+    /// Saves the window once whatever just changed has finished moving. A frame is drawn first,
+    /// as a window would: elements shown for the first time are made then, and their entrance
+    /// runs from there.
     fn settled(&self, name: &str) -> Result<()> {
+        self.ui.window().take_snapshot()?;
         self.advance(SETTLE);
         self.save(name)
     }
@@ -80,7 +86,7 @@ fn main() -> Result<()> {
     window.dispatch_event(WindowEvent::ScaleFactorChanged {
         scale_factor: scale,
     });
-    window.set_size(slint::LogicalSize::new(420.0, 600.0));
+    window.set_size(slint::LogicalSize::new(540.0, 600.0));
     let ui = Launcher::new()?;
     ui.show()?;
     ui.set_version("0.1.0".into());
@@ -97,7 +103,7 @@ fn main() -> Result<()> {
         ))
     };
 
-    // Every kind of Mac, and a reading in each tone.
+    // Every kind of machine, and a reading in each tone.
     let mut studio = answering(
         "Mac Studio",
         "192.168.1.31",
@@ -180,7 +186,11 @@ fn main() -> Result<()> {
     ui.set_online(2);
     ui.set_selected(3);
     ui.set_confirming_forget(true);
-    ui.set_notice("The session with Mac Studio ended: the Mac stopped sharing its screen.".into());
+    ui.set_notice(
+        "The session with Mac Studio ended: there was no keyboard or mouse input for the idle \
+         time set in Settings."
+            .into(),
+    );
     camera.settled("states")?;
     ui.set_confirming_forget(false);
     ui.set_selected(1);
@@ -211,7 +221,7 @@ fn main() -> Result<()> {
     ui.set_online(2);
     ui.set_selected(-1);
     camera.settled("pending")?;
-    // A Mac still being checked takes a connection before it first answers.
+    // A device still being checked takes a connection before it first answers.
     pending[1].session_here = false;
     ui.set_hosts(ModelRc::from(rows(&pending)));
     ui.set_selected(0);
@@ -224,25 +234,187 @@ fn main() -> Result<()> {
     ui.set_page(Page::Pair);
     ui.set_pair_address("192.168.1.20".into());
     ui.set_pair_pin("483 21".into());
-    ui.set_pair_error("The PIN is wrong. Check the six digits the Mac shows and try again.".into());
+    ui.set_pair_error(
+        "The PIN is wrong. Check the six digits the device shows and try again.".into(),
+    );
     camera.settled("pair")?;
     ui.set_pair_error("".into());
     ui.set_pair_pin("483 210".into());
     ui.set_pairing(true);
     camera.settled("pairing")?;
 
-    ui.set_page(Page::Settings);
-    ui.set_show_stats(true);
-    camera.settled("settings")?;
+    settings_pages(&camera, &list, now)?;
+    Ok(())
+}
+
+/// The settings index, each section, a select open, a device's own page and its card, in both
+/// themes, from the same rows the app builds.
+fn settings_pages(camera: &Camera, list: &[HostEntry], now: SystemTime) -> Result<()> {
+    let ui = &camera.ui;
+    let window = ui.window();
+    let system = System {
+        start_at_sign_in: true,
+        speakers: vec![
+            ("{speakers}".into(), "Speakers (Realtek Audio)".into()),
+            ("{headphones}".into(), "Headphones (USB Audio)".into()),
+        ],
+        microphones: vec![("{usb}".into(), "Microphone (USB Audio)".into())],
+    };
+    let studio = list[1].known.fingerprint;
+    let mut settings = Settings::default();
+    pages::rename(&mut settings, studio, "Studio");
+    for (id, change) in [
+        ("device-format", Change::Chosen(4)),
+        ("device-bitrate", Change::Entered("40".into())),
+        ("device-sound", Change::Chosen(2)),
+    ] {
+        pages::apply(&mut settings, &system, Target::Device(studio), id, change)
+            .map_err(|error| anyhow::anyhow!(error))?;
+    }
+    // Updated in place, as the app does, so changed controls animate.
+    let section_rows: Rc<VecModel<SettingRow>> = Rc::new(VecModel::default());
+    let device_rows: Rc<VecModel<SettingRow>> = Rc::new(VecModel::default());
+    ui.set_section_rows(ModelRc::from(Rc::clone(&section_rows)));
+    ui.set_device_rows(ModelRc::from(Rc::clone(&device_rows)));
+    ui.set_sections(ModelRc::from(Rc::new(VecModel::from(pages::links(
+        &settings, &system,
+    )))));
+
+    for light in [false, true] {
+        let theme = if light { "light" } else { "dark" };
+        ui.global::<Theme>().set_light(light);
+        window.set_size(slint::LogicalSize::new(540.0, 600.0));
+        ui.set_page(Page::Settings);
+        camera.settled(&format!("{theme}-settings"))?;
+        if !light {
+            ui.set_page_notice(
+                "Could not open C:\\Users\\Sam\\AppData\\Roaming\\macstream\\settings.json: \
+                 there is no app to open it with"
+                    .into(),
+            );
+            camera.settled("dark-settings-notice")?;
+            ui.set_page_notice("".into());
+            // Halfway through a section's page sliding in.
+            ui.set_section_title(Section::General.title().into());
+            ui.set_section_purpose(Section::General.purpose().into());
+            update(
+                &section_rows,
+                pages::rows(Section::General, &settings, &system),
+            );
+            ui.set_page(Page::Section);
+            ui.window().take_snapshot()?;
+            camera.advance(Duration::from_millis(90));
+            camera.save("motion-page-entering")?;
+            camera.advance(SETTLE);
+        }
+        for section in Section::ALL {
+            ui.set_page(Page::Section);
+            ui.set_section_title(section.title().into());
+            ui.set_section_purpose(section.purpose().into());
+            update(&section_rows, pages::rows(section, &settings, &system));
+            ui.set_open_select("".into());
+            let slug = section.title().to_lowercase().replace(' ', "-");
+            camera.settled(&format!("{theme}-{slug}"))?;
+        }
+        ui.set_section_title(Section::Video.title().into());
+        ui.set_section_purpose(Section::Video.purpose().into());
+        update(
+            &section_rows,
+            pages::rows(Section::Video, &settings, &system),
+        );
+        if !light {
+            // Halfway through the options unrolling, and through the pill sliding to another
+            // choice.
+            ui.set_open_select("format".into());
+            camera.advance(Duration::from_millis(80));
+            camera.save("motion-select-opening")?;
+            camera.advance(SETTLE);
+            ui.set_open_select("".into());
+            let mut latency = settings.clone();
+            pages::apply(
+                &mut latency,
+                &system,
+                Target::Every,
+                "preset",
+                Change::Chosen(1),
+            )
+            .map_err(|error| anyhow::anyhow!(error))?;
+            update(
+                &section_rows,
+                pages::rows(Section::Video, &latency, &system),
+            );
+            camera.advance(Duration::from_millis(70));
+            camera.save("motion-pill-sliding")?;
+            update(
+                &section_rows,
+                pages::rows(Section::Video, &settings, &system),
+            );
+            camera.advance(SETTLE);
+        }
+        ui.set_open_select("format".into());
+        camera.settled(&format!("{theme}-video-format-open"))?;
+        ui.set_open_select("".into());
+        ui.set_page_notice("Enter a bitrate from 2 to 500 Mb/s, or leave it empty.".into());
+        camera.settled(&format!("{theme}-video-notice"))?;
+        ui.set_page_notice("".into());
+
+        // A device with a nickname and its own format, bitrate and sound.
+        let rows: Vec<HostRow> = list
+            .iter()
+            .map(|entry| {
+                let fingerprint = entry.known.fingerprint;
+                let mut row = entry.row(now);
+                row.name = settings.display_name(fingerprint, &row.name).into();
+                row.overrides = pages::overrides(&settings, fingerprint).into();
+                row
+            })
+            .collect();
+        ui.set_hosts(ModelRc::from(Rc::new(VecModel::from(rows))));
+        ui.set_online(4);
+        ui.set_notice("".into());
+        ui.set_page(Page::Hosts);
+        ui.set_selected(1);
+        camera.settled(&format!("{theme}-card"))?;
+        // The widest second line a card can have: the longest stream line beside the longest
+        // action, at the widths the window can take.
+        let mut widest: Vec<HostRow> = list.iter().map(|entry| entry.row(now)).collect();
+        widest[1].format = "HEVC 4:4:4 10-bit · 5120×2880 · 120 Hz".into();
+        widest[1].action = "Pair again".into();
+        widest[1].action_glyph = macstream_launcher::ui::Glyph::Link;
+        widest[1].overrides = pages::overrides(&settings, studio).into();
+        ui.set_hosts(ModelRc::from(Rc::new(VecModel::from(widest))));
+        for width in [360.0, 420.0, 480.0, 540.0] {
+            window.set_size(slint::LogicalSize::new(width, 600.0));
+            camera.settled(&format!("{theme}-card-{width}"))?;
+        }
+        window.set_size(slint::LogicalSize::new(540.0, 600.0));
+
+        ui.set_page(Page::Device);
+        ui.set_device_title("Studio".into());
+        ui.set_device_name("Mac Studio".into());
+        ui.set_device_nickname("Studio".into());
+        ui.set_device_purpose(
+            "Mac Studio at 192.168.1.31. What you set here replaces Settings for this device \
+             only; the arrow puts one back."
+                .into(),
+        );
+        update(&device_rows, pages::device_rows(&settings, studio));
+        camera.settled(&format!("{theme}-device"))?;
+    }
+    ui.global::<Theme>().set_light(false);
     Ok(())
 }
 
 fn known(name: &str, address: &str) -> KnownHost {
+    // One certificate per address, as each device has its own.
+    let mut fingerprint = [0; 32];
+    for (byte, from) in fingerprint.iter_mut().zip(address.bytes()) {
+        *byte = from;
+    }
     KnownHost {
         name: name.into(),
         address: address.into(),
-        fingerprint: Fingerprint([1; 32]),
-        share_clipboard: true,
+        fingerprint: Fingerprint(fingerprint),
     }
 }
 

@@ -22,8 +22,10 @@ use windows::Win32::Graphics::Dxgi::{IDXGIDevice, IDXGISurface};
 use windows_core::{Interface, w};
 
 use super::d3d::Device;
+use crate::settings::Corner;
 
 pub struct Overlay {
+    corner: Corner,
     context: ID2D1DeviceContext,
     writer: IDWriteFactory,
     background: ID2D1SolidColorBrush,
@@ -33,7 +35,7 @@ pub struct Overlay {
 }
 
 impl Overlay {
-    pub fn new(device: &Device) -> Result<Self> {
+    pub fn new(device: &Device, corner: Corner) -> Result<Self> {
         // SAFETY: COM calls on live interfaces with valid arguments.
         unsafe {
             // Direct2D shares the D3D device with the decoder, so it must lock it too.
@@ -68,6 +70,7 @@ impl Overlay {
                 None,
             )?;
             Ok(Self {
+                corner,
                 context,
                 writer,
                 background,
@@ -77,8 +80,9 @@ impl Overlay {
         }
     }
 
-    /// Draws `lines` in the top left corner of `target`, a swap chain buffer `height` pixels tall.
-    pub fn draw(&mut self, target: &ID3D11Texture2D, height: u32, lines: &str) -> Result<()> {
+    /// Draws `lines` in its corner of `target`, a swap chain buffer of `size` pixels.
+    pub fn draw(&mut self, target: &ID3D11Texture2D, size: (u32, u32), lines: &str) -> Result<()> {
+        let (width, height) = (size.0 as f32, size.1);
         // Readable from across a desk on any screen: about 50 lines to the window's height.
         let size = (height / 50).max(14);
         let format = self.format(size)?;
@@ -108,19 +112,29 @@ impl Overlay {
             )?;
             self.context.SetTarget(&bitmap);
             self.context.BeginDraw();
+            let (panel_width, panel_height) =
+                (metrics.width + 2.0 * margin, metrics.height + 2.0 * margin);
+            let left = match self.corner {
+                Corner::TopLeft | Corner::BottomLeft => 0.0,
+                Corner::TopRight | Corner::BottomRight => (width - panel_width).max(0.0),
+            };
+            let top = match self.corner {
+                Corner::TopLeft | Corner::TopRight => 0.0,
+                Corner::BottomLeft | Corner::BottomRight => (height as f32 - panel_height).max(0.0),
+            };
             let panel = D2D_RECT_F {
-                left: 0.0,
-                top: 0.0,
-                right: metrics.width + 2.0 * margin,
-                bottom: metrics.height + 2.0 * margin,
+                left,
+                top,
+                right: left + panel_width,
+                bottom: top + panel_height,
             };
             self.context.FillRectangle(&panel, &self.background);
             self.context.DrawText(
                 &text,
                 &format,
                 &D2D_RECT_F {
-                    left: margin,
-                    top: margin,
+                    left: left + margin,
+                    top: top + margin,
                     right: panel.right,
                     bottom: panel.bottom,
                 },

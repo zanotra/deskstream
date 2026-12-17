@@ -4,7 +4,7 @@
 use macstream_proto::audio::{ClientAudio, HostAudio, MAX_PACKET_BYTES};
 use macstream_proto::control::{
     ClientHello, ClientMessage, ClientOpening, CursorImage, Datagram, Display, DisplayId,
-    HostHello, HostMessage, Os, StreamInfo, VideoFormat, encode_datagram,
+    HostHello, HostMessage, Os, SessionRequests, StreamInfo, VideoFormat, encode_datagram,
 };
 use macstream_proto::input::InputEvent;
 use macstream_proto::share::{MAX_TRANSFERS, Sharing};
@@ -52,6 +52,9 @@ pub struct SessionOptions {
     pub clipboard: Option<Arc<dyn Clipboard>>,
     /// The host's display to show, or None for its main display.
     pub display: Option<DisplayId>,
+    /// The most bits per second the video may take, or None for what the host chooses.
+    pub max_bitrate: Option<u32>,
+    pub requests: SessionRequests,
 }
 
 /// A running session. Dropping it leaves the session running until [`ClientSession::close`] or
@@ -196,6 +199,8 @@ impl Connected {
             max_frame_bytes: options.max_frame_bytes,
             sharing: options.sharing,
             display: options.display,
+            max_bitrate: options.max_bitrate,
+            requests: options.requests,
         };
         framing::send(&mut send, &ClientOpening::Session(hello)).await?;
         let reply = match framing::recv::<HostHello>(&mut recv).await {
@@ -596,5 +601,7 @@ async fn read_frame(stream: &mut quinn::RecvStream, clock: &SessionClock) -> Res
             first_byte_us,
             received_us: clock.now_us(),
         },
+        // The sequencer counts these.
+        dropped_behind: 0,
     })
 }

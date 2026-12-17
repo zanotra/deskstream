@@ -10,6 +10,8 @@ use macstream_audio::PlayoutStats;
 use macstream_net::FrameTiming;
 use serde::Serialize;
 
+use crate::settings::Detail;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stage {
     /// From the time macOS stamps the frame with, when the host's own screen shows it, to the
@@ -88,6 +90,13 @@ const ESTIMATED: &str = "*";
 /// Says what the mark means, below the stages.
 const ESTIMATED_NOTE: &str = "* estimated: first refresh after the GPU finished";
 
+/// "This PC" or "This Mac", to start a warning with.
+fn this_computer() -> String {
+    let mut name = crate::this_computer().to_owned();
+    name[..1].make_ascii_uppercase();
+    name
+}
+
 fn label(stage: &str, estimated: bool) -> String {
     if estimated {
         format!("{stage}{ESTIMATED}")
@@ -145,6 +154,22 @@ impl Shown {
 
 /// How far back the overlay looks.
 const RECENT_US: u64 = 1_000_000;
+/// A round trip past this is more than a local network takes, even over Wi-Fi.
+const SLOW_ROUND_TRIP_US: u64 = 40_000;
+/// Frames lost in a second, past which a warning says so. A lone loss goes unseen.
+const LOST_FRAMES: u64 = 3;
+/// How long a warning stays after its trouble ends, so it does not flicker.
+const WARNING_HOLD_US: u64 = 3_000_000;
+
+/// Running counts as of a frame's arrival.
+#[derive(Clone, Copy, Debug, Default)]
+struct Totals {
+    video_bytes: u64,
+    /// Frames the network never delivered, or that the host could not send in time.
+    network_lost: u64,
+    /// Frames that arrived but this PC did not show.
+    client_lost: u64,
+}
 /// The longest time a stage records; anything longer counts as this.
 const LONGEST_US: u64 = 60_000_000;
 
@@ -154,15 +179,19 @@ pub struct Stats {
     histograms: Vec<Histogram<u64>>,
     /// Shown frames in the last second, with their stages.
     recent: VecDeque<(u64, Stages)>,
-    /// When frames reached the decoder in the last second, with the video bytes received by
-    /// then, and the last arrival before that second as the baseline its bytes count from.
-    recent_arrivals: VecDeque<(u64, u64)>,
+    /// When frames reached the decoder in the last second, with the totals by then, and the
+    /// last arrival before that second as the baseline its counts start from.
+    recent_arrivals: VecDeque<(u64, Totals)>,
     shown: u64,
     keyframes: u64,
     /// Frame numbers that never reached the decoder.
     skipped: u64,
     /// Frames that reached the decoder but were not shown.
     not_shown: u64,
+    /// Of those, the ones a window with no area had nowhere to draw.
+    hidden: u64,
+    /// Of the skipped frames, those this PC dropped because its decoder fell behind.
+    dropped_behind: u64,
     next_number: u64,
     host_dropped: u32,
     pub startup: Startup,
@@ -231,6 +260,8 @@ impl Stats {
             keyframes: 0,
             skipped: 0,
             not_shown: 0,
+            hidden: 0,
+            dropped_behind: 0,
             next_number: 0,
             host_dropped: 0,
             startup,
@@ -261,7 +292,15 @@ impl Stats {
         self.skipped += skipped;
         self.next_number = self.next_number.max(number + 1);
         self.host_dropped = timing.host_dropped;
-        self.recent_arrivals.push_back((at_us, video_bytes));
+        self.recent_arrivals.push_back((
+            at_us,
+            Totals {
+                video_bytes,
+                network_lost: self.skipped.saturating_sub(self.dropped_behind)
+                    + u64::from(self.host_dropped),
+                client_lost: self.not_shown - self.hidden + self.dropped_behind,
+            },
+        ));
         while self
             .recent_arrivals
             .get(1)
@@ -271,10 +310,24 @@ impl Stats {
         }
     }
 
+    /// Takes the frames dropped before the decoder because it fell behind, as the frame about to
+    /// arrive counts them: all are among the numbers it skips, and count against this PC rather
+    /// than the network.
+    pub fn dropped_behind(&mut self, total: u64) {
+        self.dropped_behind = total;
+    }
+
     /// Counts a frame that reached the decoder but will not be shown: one before a keyframe the
-    /// decoder needs, one it failed, or one with nowhere to draw.
+    /// decoder needs, or one it failed.
     pub fn not_shown(&mut self) {
         self.not_shown += 1;
+    }
+
+    /// Counts a frame not shown because the window has no area, as while it is minimized, which
+    /// is not this computer falling behind.
+    pub fn hidden(&mut self) {
+        self.not_shown += 1;
+        self.hidden += 1;
     }
 
     pub fn shown(&mut self, frame: &Shown) {
@@ -341,33 +394,48 @@ impl Stats {
             .collect()
     }
 
-    /// The overlay's text: rates and the median of each stage over the last second, then sound
-    /// and the microphone.
+    /// Totals at the latest arrival, and at the last one before the second up to `now_us`.
+    fn recent_totals(&self, now_us: u64) -> (Totals, Totals) {
+        let latest = self
+            .recent_arrivals
+            .back()
+            .map_or_else(Totals::default, |(_, totals)| *totals);
+        let before = self
+            .recent_arrivals
+            .iter()
+            .rev()
+            .find(|(at_us, _)| at_us + RECENT_US < now_us)
+            .map_or_else(Totals::default, |(_, totals)| *totals);
+        (latest, before)
+    }
+
+    /// The overlay's text. In full: rates and the median of each stage over the last second,
+    /// then sound and the microphone. Compact: one line of rates, total and round trip.
     pub fn overlay(
         &self,
         now_us: u64,
         round_trip_us: Option<u64>,
         sound: SoundState,
         microphone: MicrophoneState,
+        detail: Detail,
     ) -> String {
-        let within = |at_us: u64| at_us + RECENT_US >= now_us;
         let recent = self.recent_stages(now_us);
         // Bytes received in the last second, idle time included: everything after the last
         // arrival before it, or after the session started.
-        let received = self.recent_arrivals.back().map_or(0, |(_, bytes)| *bytes);
-        let before = self
-            .recent_arrivals
-            .iter()
-            .rev()
-            .find(|(at_us, _)| !within(*at_us))
-            .map_or(0, |(_, bytes)| *bytes);
+        let (latest, before) = self.recent_totals(now_us);
         let span = now_us.min(RECENT_US);
-        let mut text = format!(
-            "{} fps  {:.1} Mb/s  round trip {}\n",
+        let rates = format!(
+            "{} fps  {:.1} Mb/s",
             recent.len(),
-            megabits(received - before, span),
-            round_trip_us.map_or("-".to_owned(), |us| format!("{:.1} ms", ms(us)))
+            megabits(latest.video_bytes - before.video_bytes, span),
         );
+        let round_trip = round_trip_us.map_or("-".to_owned(), |us| format!("{:.1} ms", ms(us)));
+        if detail == Detail::Compact {
+            let total = median(&recent, Stage::Total as usize)
+                .map_or("-".to_owned(), |us| format!("{:.1} ms", ms(us)));
+            return format!("{rates}  total {total}  round trip {round_trip}");
+        }
+        let mut text = format!("{rates}  round trip {round_trip}\n");
         let estimated = self.estimated();
         for (index, stage) in Stage::ALL.iter().enumerate() {
             let median =
@@ -406,6 +474,49 @@ impl Stats {
             MicrophoneState::On => "\nmicrophone on",
         });
         text
+    }
+
+    /// What is going wrong in the last second, in words for the picture: the network losing
+    /// frames or slow to answer, or this PC not keeping up with a stream of `fps`.
+    pub fn trouble(&self, now_us: u64, round_trip_us: Option<u64>, fps: u32) -> Option<String> {
+        // The first second is the decoder and the network settling in.
+        if now_us < 2 * RECENT_US {
+            return None;
+        }
+        let (latest, before) = self.recent_totals(now_us);
+        let network_lost = latest.network_lost - before.network_lost;
+        if network_lost >= LOST_FRAMES {
+            return Some(format!(
+                "Network trouble: {network_lost} frames lost in the last second"
+            ));
+        }
+        if let Some(us) = round_trip_us.filter(|us| *us >= SLOW_ROUND_TRIP_US) {
+            return Some(format!("Network trouble: round trip {:.0} ms", ms(us)));
+        }
+        let client_lost = latest.client_lost - before.client_lost;
+        if client_lost >= LOST_FRAMES {
+            return Some(format!(
+                "{} is falling behind: {client_lost} frames not shown in the last second",
+                this_computer()
+            ));
+        }
+        // Decoding and drawing each frame for longer than a frame lasts backs frames up.
+        let recent = self.recent_stages(now_us);
+        let busy = [Stage::Decode, Stage::Present]
+            .iter()
+            .map(|stage| median(&recent, *stage as usize))
+            .sum::<Option<u64>>();
+        if let Some(busy) = busy
+            && fps > 0
+            && busy > 1_000_000 / u64::from(fps)
+        {
+            return Some(format!(
+                "{} is falling behind: {:.1} ms to decode and draw each frame",
+                this_computer(),
+                ms(busy)
+            ));
+        }
+        None
     }
 
     /// The whole session's numbers, for a session that ended at `ended_us` having received
@@ -470,6 +581,36 @@ pub enum MicrophoneState {
     Muted,
     NoDevice,
     On,
+}
+
+/// A warning held for a while after its trouble ends, so a brief recovery does not make it
+/// flicker, while it names the latest trouble.
+#[derive(Default)]
+pub struct Warning {
+    shown: Option<(String, u64)>,
+}
+
+impl Warning {
+    /// Takes what [`Stats::trouble`] found at `now_us` and says what to show.
+    pub fn update(&mut self, now_us: u64, trouble: Option<String>) -> Option<&str> {
+        match trouble {
+            Some(text) => self.shown = Some((text, now_us)),
+            None => {
+                if self
+                    .shown
+                    .as_ref()
+                    .is_some_and(|(_, at_us)| now_us >= at_us + WARNING_HOLD_US)
+                {
+                    self.shown = None;
+                }
+            }
+        }
+        self.shown.as_ref().map(|(text, _)| text.as_str())
+    }
+
+    pub fn showing(&self) -> bool {
+        self.shown.is_some()
+    }
 }
 
 /// Drops entries older than a second before `now_us`; they arrive in order.
@@ -777,6 +918,7 @@ mod tests {
             None,
             SoundState::Off,
             MicrophoneState::Off,
+            Detail::Full,
         );
         assert!(text.contains("display           0.9 ms"), "{text}");
     }
@@ -803,6 +945,7 @@ mod tests {
             None,
             SoundState::Off,
             MicrophoneState::Off,
+            Detail::Full,
         );
         assert!(overlay.contains("display*          2.0 ms"), "{overlay}");
         assert!(overlay.contains(ESTIMATED_NOTE), "{overlay}");
@@ -823,6 +966,7 @@ mod tests {
             None,
             SoundState::Off,
             MicrophoneState::Off,
+            Detail::Full,
         );
         assert!(overlay.contains("display           0.9 ms"), "{overlay}");
         assert!(!overlay.contains('*'), "{overlay}");
@@ -848,21 +992,45 @@ mod tests {
         stats.arrived(1, false, &timing, 2_020_000, 100_000);
         assert!(
             stats
-                .overlay(2_500_000, None, SoundState::Off, MicrophoneState::Off)
+                .overlay(
+                    2_500_000,
+                    None,
+                    SoundState::Off,
+                    MicrophoneState::Off,
+                    Detail::Full
+                )
                 .starts_with("0 fps  0.8 Mb/s")
         );
         assert!(
             stats
-                .overlay(3_500_000, None, SoundState::Off, MicrophoneState::Off)
+                .overlay(
+                    3_500_000,
+                    None,
+                    SoundState::Off,
+                    MicrophoneState::Off,
+                    Detail::Full
+                )
                 .starts_with("0 fps  0.0 Mb/s")
         );
         stats.arrived(2, false, &timing, 3_600_000, 150_000);
         assert!(
             stats
-                .overlay(3_700_000, None, SoundState::Off, MicrophoneState::Off)
+                .overlay(
+                    3_700_000,
+                    None,
+                    SoundState::Off,
+                    MicrophoneState::Off,
+                    Detail::Full
+                )
                 .starts_with("0 fps  0.4 Mb/s"),
             "{}",
-            stats.overlay(3_700_000, None, SoundState::Off, MicrophoneState::Off)
+            stats.overlay(
+                3_700_000,
+                None,
+                SoundState::Off,
+                MicrophoneState::Off,
+                Detail::Full
+            )
         );
     }
 
@@ -883,7 +1051,13 @@ mod tests {
             frames.push(frame);
         }
         let now = 119 * 16_667 + 3_400;
-        let text = stats.overlay(now, Some(600), SoundState::Muted, MicrophoneState::Off);
+        let text = stats.overlay(
+            now,
+            Some(600),
+            SoundState::Muted,
+            MicrophoneState::Off,
+            Detail::Full,
+        );
         assert!(
             text.starts_with("60 fps  24.0 Mb/s  round trip 0.6 ms"),
             "{text}"
@@ -891,6 +1065,17 @@ mod tests {
         assert!(text.contains("total            10.6 ms"), "{text}");
         assert!(text.ends_with("\nsound muted\nmicrophone off"), "{text}");
         assert_eq!(stats.recent_total_us(now), Some(10_600));
+        let compact = stats.overlay(
+            now,
+            Some(600),
+            SoundState::Muted,
+            MicrophoneState::Off,
+            Detail::Compact,
+        );
+        assert_eq!(
+            compact,
+            "60 fps  24.0 Mb/s  total 10.6 ms  round trip 0.6 ms"
+        );
         assert_eq!(stats.recent_total_us(now + 2 * RECENT_US), None);
         // Once the display reports, sound waits for the screen rather than for presenting.
         for frame in &frames {
@@ -910,6 +1095,7 @@ mod tests {
             Some(600),
             SoundState::Playing(playing),
             MicrophoneState::On,
+            Detail::Full,
         );
         assert!(
             text.ends_with(
@@ -943,5 +1129,106 @@ mod tests {
             text.ends_with("the speaker plays sound 9.5 ms after the device takes it\n"),
             "{text}"
         );
+    }
+
+    /// A steady 60 fps second after `start_us`, with `lost` frame numbers skipped by the network
+    /// and `not_shown` frames the PC did not show.
+    fn second(stats: &mut Stats, start: u64, lost: u64, not_shown: u64) {
+        for index in 0..60 {
+            let number = start + index;
+            let (_, mut frame) = shown(number, Some(0));
+            frame.timing.received_us = number * 16_667 + 1_500;
+            if index < lost {
+                continue;
+            }
+            stats.arrived(number, false, &frame.timing, frame.timing.received_us, 0);
+            if index < lost + not_shown {
+                stats.not_shown();
+                continue;
+            }
+            stats.shown(&frame);
+        }
+    }
+
+    #[test]
+    fn warnings_name_network_and_performance_trouble() {
+        let mut stats = Stats::new(Startup::new(Instant::now()));
+        second(&mut stats, 0, 0, 0);
+        second(&mut stats, 60, 0, 0);
+        second(&mut stats, 120, 0, 0);
+        let now = 180 * 16_667;
+        assert_eq!(stats.trouble(now, Some(800), 60), None);
+        assert_eq!(
+            stats.trouble(now, Some(55_000), 60).as_deref(),
+            Some("Network trouble: round trip 55 ms")
+        );
+        // Decoding and drawing take 1.8 ms of a 1.7 ms frame at 600 fps.
+        assert!(stats.trouble(now, Some(800), 600).is_some_and(|text| {
+            text.starts_with(&format!("{} is falling behind: 1.8 ms", this_computer()))
+        }),);
+        second(&mut stats, 180, 4, 0);
+        let now = 240 * 16_667;
+        assert_eq!(
+            stats.trouble(now, None, 60).as_deref(),
+            Some("Network trouble: 4 frames lost in the last second")
+        );
+        second(&mut stats, 240, 0, 5);
+        let now = 300 * 16_667;
+        assert_eq!(
+            stats.trouble(now, None, 60).as_deref(),
+            Some(format!(
+                "{} is falling behind: 5 frames not shown in the last second",
+                this_computer()
+            ))
+            .as_deref()
+        );
+        second(&mut stats, 300, 1, 1);
+        assert_eq!(
+            stats.trouble(360 * 16_667, None, 60),
+            None,
+            "a lone loss goes unseen"
+        );
+        // Frames skipped because the decoder's queue was full are this PC's.
+        stats.dropped_behind(4);
+        second(&mut stats, 360, 4, 0);
+        assert_eq!(
+            stats.trouble(420 * 16_667, None, 60).as_deref(),
+            Some(format!(
+                "{} is falling behind: 4 frames not shown in the last second",
+                this_computer()
+            ))
+            .as_deref()
+        );
+        // A minimized window has nowhere to draw the frames still arriving.
+        for number in 420..480 {
+            let (_, mut frame) = shown(number, Some(0));
+            frame.timing.received_us = number * 16_667 + 1_500;
+            stats.arrived(number, false, &frame.timing, frame.timing.received_us, 0);
+            stats.hidden();
+        }
+        assert_eq!(stats.trouble(481 * 16_667, None, 60), None);
+    }
+
+    #[test]
+    fn nothing_is_trouble_while_a_session_settles_in() {
+        let mut stats = Stats::new(Startup::new(Instant::now()));
+        second(&mut stats, 0, 10, 0);
+        assert_eq!(stats.trouble(60 * 16_667, Some(90_000), 60), None);
+    }
+
+    #[test]
+    fn a_warning_stays_a_while_after_its_trouble() {
+        let mut warning = Warning::default();
+        assert_eq!(warning.update(0, None), None);
+        assert_eq!(warning.update(1_000_000, Some("slow".into())), Some("slow"));
+        assert_eq!(warning.update(2_000_000, None), Some("slow"));
+        assert_eq!(
+            warning.update(3_000_000, Some("slower".into())),
+            Some("slower")
+        );
+        assert_eq!(warning.update(5_999_999, None), Some("slower"));
+        assert!(warning.showing());
+        assert_eq!(warning.update(6_000_000, None), None);
+        assert!(!warning.showing());
     }
 }

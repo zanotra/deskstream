@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use cpal::traits::{DeviceTrait, HostTrait};
-use macstream_audio::{DevicePlayout, Failed, KeepOpen, MICROPHONE_CHANNELS};
+use macstream_audio::{DevicePlayout, Failed, KeepOpen, MARGIN_US, MICROPHONE_CHANNELS};
 use macstream_net::MicrophonePacket;
 use tracing::info;
 
@@ -39,7 +39,7 @@ pub struct Microphone {
 impl Microphone {
     pub fn start() -> Result<Self> {
         let epoch = Instant::now();
-        let playout = DevicePlayout::new(MICROPHONE_CHANNELS, move || {
+        let playout = DevicePlayout::new(MICROPHONE_CHANNELS, MARGIN_US, move || {
             epoch.elapsed().as_micros() as u64
         });
         let device = {

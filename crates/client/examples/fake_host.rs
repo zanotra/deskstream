@@ -212,6 +212,11 @@ impl HostPlatform for FilePlatform {
         None
     }
 
+    fn lock_screen(&self) -> Result<(), String> {
+        println!("locking the screen, as the client asked");
+        Ok(())
+    }
+
     fn start_session(
         &self,
         request: &StreamRequest,

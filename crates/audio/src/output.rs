@@ -9,6 +9,8 @@ use crate::{AudioError, Playout};
 
 pub struct DevicePlayout {
     channels: usize,
+    /// What the playout keeps queued at its lowest.
+    margin_us: i64,
     /// None until a device opened, since the playout converts to the device's rate.
     playout: Mutex<Option<Playout>>,
     /// What the device last said it adds after taking sound, in microseconds; 0 before any.
@@ -20,10 +22,16 @@ pub struct DevicePlayout {
 }
 
 impl DevicePlayout {
-    /// A playout of a stream of `channels`, timed by `now_us`.
-    pub fn new(channels: usize, now_us: impl Fn() -> u64 + Send + Sync + 'static) -> Arc<Self> {
+    /// A playout of a stream of `channels` keeping `margin_us` queued at its lowest, timed by
+    /// `now_us`.
+    pub fn new(
+        channels: usize,
+        margin_us: i64,
+        now_us: impl Fn() -> u64 + Send + Sync + 'static,
+    ) -> Arc<Self> {
         Arc::new(Self {
             channels,
+            margin_us,
             playout: Mutex::new(None),
             delay_us: AtomicU64::new(0),
             now_us: Box::new(now_us),
@@ -67,7 +75,8 @@ impl DevicePlayout {
         match playout.as_mut() {
             Some(playout) => playout.set_device(rate, channels),
             None => {
-                *playout = Some(Playout::new(self.channels, rate, channels)?);
+                *playout =
+                    Some(Playout::new(self.channels, rate, channels)?.with_margin(self.margin_us));
                 Ok(())
             }
         }

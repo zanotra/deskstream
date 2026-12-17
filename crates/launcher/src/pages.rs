@@ -1,0 +1,1160 @@
+//! The settings pages: each section's rows and a device's own rows from the settings file, and
+//! each change on them back into it. Windows supplies what the file does not keep: whether the
+//! launcher starts at sign-in, and the sound devices to choose from.
+
+use std::rc::Rc;
+
+use macstream_client::settings::{
+    self, AudioDevice, Bitrate, Close, Corner, Detail, DeviceList, DeviceSettings, Format,
+    FrameRate, OnOpen, Preset, Settings, SoundDelay, Theme,
+};
+use macstream_net::identity::Fingerprint;
+use macstream_proto::control::VideoFormat;
+use slint::{ModelRc, SharedString, VecModel};
+
+use crate::ui::{Control, SectionLink, SettingRow};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Section {
+    General,
+    Video,
+    Sound,
+    Session,
+    Overlay,
+    Sharing,
+}
+
+impl Section {
+    pub const ALL: [Self; 6] = [
+        Self::General,
+        Self::Video,
+        Self::Sound,
+        Self::Session,
+        Self::Overlay,
+        Self::Sharing,
+    ];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::General => "General",
+            Self::Video => "Video",
+            Self::Sound => "Sound",
+            Self::Session => "Session",
+            Self::Overlay => "Stats overlay",
+            Self::Sharing => "Clipboard and files",
+        }
+    }
+
+    pub fn purpose(self) -> &'static str {
+        match self {
+            Self::General => "How macstream starts, where it waits and how it looks.",
+            Self::Video => "What the device sends. Changes apply from the next session.",
+            Self::Sound => {
+                "The device's sound on this PC, and this PC's microphone on the device. Changes \
+                 apply from the next session."
+            }
+            Self::Session => "What the device does around a session.",
+            Self::Overlay => {
+                "Latency and frame rate over the picture. Ctrl+Alt+Shift+S shows or hides it."
+            }
+            Self::Sharing => "What crosses between this PC and the device while a session runs.",
+        }
+    }
+}
+
+/// What Windows keeps rather than the settings file.
+#[derive(Clone, Debug, Default)]
+pub struct System {
+    pub start_at_sign_in: bool,
+    pub speakers: DeviceList,
+    pub microphones: DeviceList,
+}
+
+/// Which settings a change is to: every device's, or one device's own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Target {
+    Every,
+    Device(Fingerprint),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Change {
+    Toggled(bool),
+    Chosen(i32),
+    Entered(String),
+    Reset,
+}
+
+/// What a change asks of the caller.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// The settings changed: save them.
+    Changed,
+    /// Turn starting at sign-in on or off, which Windows keeps.
+    StartAtSignIn(bool),
+    Unchanged,
+}
+
+/// A choice's options in the order shown, each with the value it stands for.
+type Options<T> = &'static [(T, &'static str)];
+
+const EVERY: &str = "Same as every device";
+const FRAME_RATES: [u32; 3] = [60, 120, 240];
+const CLOSE: Options<Close> = &[
+    (Close::Tray, "Keeps it in the tray"),
+    (Close::Quit, "Quits macstream"),
+];
+const THEMES: Options<Theme> = &[
+    (Theme::System, "Follow Windows"),
+    (Theme::Light, "Light"),
+    (Theme::Dark, "Dark"),
+];
+const ON_OPEN: Options<OnOpen> = &[
+    (OnOpen::ShowDevices, "Show your devices"),
+    (OnOpen::ConnectLast, "Connect to the last device"),
+];
+/// Custom is offered only while it is what format and bitrate make.
+const PRESETS: Options<Preset> = &[
+    (Preset::Quality, "Highest quality"),
+    (Preset::Latency, "Lowest latency"),
+    (Preset::Custom, "Custom"),
+];
+const DELAYS: Options<SoundDelay> = &[
+    (SoundDelay::Lowest, "Lowest"),
+    (SoundDelay::Steadier, "Steadier"),
+];
+const IDLE_MINUTES: Options<Option<u32>> = &[
+    (None, "Never"),
+    (Some(15), "15 min"),
+    (Some(30), "30 min"),
+    (Some(60), "1 hour"),
+];
+const CORNERS: Options<Corner> = &[
+    (Corner::TopLeft, "Top left"),
+    (Corner::TopRight, "Top right"),
+    (Corner::BottomLeft, "Bottom left"),
+    (Corner::BottomRight, "Bottom right"),
+];
+const DETAILS: Options<Detail> = &[(Detail::Compact, "Compact"), (Detail::Full, "Full")];
+const DEVICE_SOUND: Options<Option<bool>> =
+    &[(None, EVERY), (Some(true), "On"), (Some(false), "Off")];
+
+/// The index page: each section and its values in a few words.
+pub fn links(settings: &Settings, system: &System) -> Vec<SectionLink> {
+    Section::ALL
+        .iter()
+        .map(|section| SectionLink {
+            title: section.title().into(),
+            summary: summary(*section, settings, system).into(),
+        })
+        .collect()
+}
+
+fn summary(section: Section, settings: &Settings, system: &System) -> String {
+    let parts: Vec<String> = match section {
+        Section::General => vec![
+            if system.start_at_sign_in {
+                "Starts at sign-in"
+            } else {
+                "Starts when opened"
+            }
+            .into(),
+            match settings.general.close {
+                Close::Tray => "Stays in the tray",
+                Close::Quit => "Quits when closed",
+            }
+            .into(),
+            match settings.general.theme {
+                Theme::System => "Follows Windows",
+                Theme::Light => "Light",
+                Theme::Dark => "Dark",
+            }
+            .into(),
+        ],
+        Section::Video => vec![
+            match Preset::of(settings.video.format, settings.video.bitrate) {
+                Preset::Custom => format!(
+                    "{} · {}",
+                    format_name(settings.video.format),
+                    bitrate_name(settings.video.bitrate)
+                ),
+                preset => label(PRESETS, preset).into(),
+            },
+            match settings.video.frame_rate {
+                FrameRate::Display => "Display's rate".into(),
+                FrameRate::Limit(fps) => format!("Up to {fps} fps"),
+            },
+        ],
+        Section::Sound => vec![
+            if settings.sound.play {
+                "Device's sound on"
+            } else {
+                "Device's sound off"
+            }
+            .into(),
+            if settings.sound.microphone {
+                "Microphone on"
+            } else {
+                "Microphone off"
+            }
+            .into(),
+            match settings.sound.delay {
+                SoundDelay::Lowest => "Lowest delay",
+                SoundDelay::Steadier => "Steadier",
+            }
+            .into(),
+        ],
+        Section::Session => vec![
+            if settings.session.lock_when_ended {
+                "Locks when it ends"
+            } else {
+                "Stays unlocked"
+            }
+            .into(),
+            match settings.session.idle_timeout_minutes {
+                None => "No idle timeout".into(),
+                Some(minutes) => format!("Ends after {} idle", minutes_name(minutes)),
+            },
+        ],
+        Section::Overlay => vec![
+            if settings.overlay.at_start {
+                "Shown at start"
+            } else {
+                "Hidden at start"
+            }
+            .into(),
+            label(CORNERS, settings.overlay.corner).into(),
+            label(DETAILS, settings.overlay.detail).into(),
+        ],
+        Section::Sharing => vec![
+            if settings.sharing.clipboard {
+                "Clipboard shared"
+            } else {
+                "Clipboard not shared"
+            }
+            .into(),
+        ],
+    };
+    parts.join(" · ")
+}
+
+/// A section's rows as the settings and Windows have them.
+pub fn rows(section: Section, settings: &Settings, system: &System) -> Vec<SettingRow> {
+    match section {
+        Section::General => vec![
+            toggle(
+                "start-at-sign-in",
+                "Start when you sign in",
+                "Keep macstream in the tray so your devices are a click away.",
+                system.start_at_sign_in,
+            ),
+            choose(
+                "close",
+                "Closing the window",
+                "",
+                CLOSE,
+                settings.general.close,
+            ),
+            choose("theme", "Theme", "", THEMES, settings.general.theme),
+            choose(
+                "on-open",
+                "When macstream opens",
+                "Connecting waits until the last device answers.",
+                ON_OPEN,
+                settings.general.on_open,
+            ),
+        ],
+        Section::Video => {
+            let video = &settings.video;
+            let preset = Preset::of(video.format, video.bitrate);
+            let presets = match preset {
+                Preset::Custom => PRESETS,
+                _ => &PRESETS[..2],
+            };
+            let mut frame_rates = vec!["Display's rate".to_owned()];
+            frame_rates.extend(FRAME_RATES.iter().map(u32::to_string));
+            let fps = match video.frame_rate {
+                FrameRate::Display => 0,
+                FrameRate::Limit(fps) => match FRAME_RATES.iter().position(|rate| *rate == fps) {
+                    Some(index) => index + 1,
+                    // Set in the file to a rate not offered here: shown as it is.
+                    None => {
+                        frame_rates.push(fps.to_string());
+                        frame_rates.len() - 1
+                    }
+                },
+            };
+            vec![
+                choose(
+                    "preset",
+                    "Quality",
+                    "Lowest latency sends HEVC 4:2:0: quicker to send and decode, with softer \
+                     coloured text.",
+                    presets,
+                    preset,
+                ),
+                select(
+                    "format",
+                    "Format",
+                    "Auto picks the sharpest both can do.",
+                    format_options(),
+                    format_index(video.format),
+                ),
+                number(
+                    "bitrate",
+                    "Bitrate limit",
+                    "Empty lets the device choose for the format, size and frame rate.",
+                    match video.bitrate {
+                        Bitrate::Auto => String::new(),
+                        Bitrate::Limit(mbps) => mbps.to_string(),
+                    },
+                    "Auto",
+                ),
+                choice(
+                    "fps",
+                    "Frame rate limit",
+                    "The device never sends faster than this display shows.",
+                    &frame_rates,
+                    fps,
+                ),
+                toggle(
+                    "vsync",
+                    "Wait for the display's refresh",
+                    "Stops tearing, but adds up to one refresh of delay.",
+                    video.vsync,
+                ),
+            ]
+        }
+        Section::Sound => {
+            let sound = &settings.sound;
+            let (speakers, speaker) = devices(&system.speakers, &sound.speaker);
+            let (microphones, microphone) = devices(&system.microphones, &sound.microphone_device);
+            vec![
+                toggle(
+                    "sound",
+                    "Play the device's sound",
+                    "Ctrl+Alt+Shift+M mutes it during a session.",
+                    sound.play,
+                ),
+                select("speaker", "Speaker", "", speakers, speaker),
+                toggle(
+                    "microphone",
+                    "Send this PC's microphone",
+                    "On a Mac, apps hear it as BlackHole 2ch. Ctrl+Alt+Shift+N mutes it during a \
+                     session.",
+                    sound.microphone,
+                ),
+                select(
+                    "microphone-device",
+                    "Microphone",
+                    "",
+                    microphones,
+                    microphone,
+                ),
+                choose(
+                    "delay",
+                    "Sound delay",
+                    "Steadier queues 20 ms more, for Wi-Fi or a busy network.",
+                    DELAYS,
+                    sound.delay,
+                ),
+            ]
+        }
+        Section::Session => vec![
+            toggle(
+                "lock",
+                "Lock the device when a session ends",
+                "A Mac locks its screen. A Windows device stays as it is for now.",
+                settings.session.lock_when_ended,
+            ),
+            choose(
+                "idle",
+                "End an idle session",
+                "After this long without a key press, click or pointer move.",
+                IDLE_MINUTES,
+                settings.session.idle_timeout_minutes,
+            ),
+        ],
+        Section::Overlay => vec![
+            toggle(
+                "stats",
+                "Show at session start",
+                "",
+                settings.overlay.at_start,
+            ),
+            choose("corner", "Corner", "", CORNERS, settings.overlay.corner),
+            choose(
+                "detail",
+                "Detail",
+                "Compact is one line: frame rate, bitrate, latency and round trip.",
+                DETAILS,
+                settings.overlay.detail,
+            ),
+            toggle(
+                "warnings",
+                "Warn about trouble",
+                "Names network or performance trouble over the picture, even with the overlay \
+                 hidden.",
+                settings.overlay.warnings,
+            ),
+        ],
+        Section::Sharing => vec![toggle(
+            "clipboard",
+            "Share the clipboard",
+            "Copy on one machine and paste on the other, from the next session. \
+             Ctrl+Alt+Shift+C turns it off or on in a session, and the device can refuse it.",
+            settings.sharing.clipboard,
+        )],
+    }
+}
+
+/// A device's own rows: each says what every device has, and whether this one differs.
+pub fn device_rows(settings: &Settings, fingerprint: Fingerprint) -> Vec<SettingRow> {
+    let own = settings.device(fingerprint);
+    let every = |value: String| format!("Every device: {value}");
+    // The device's own Auto differs from following every device, which may name a format.
+    let mut formats = vec![EVERY.to_owned()];
+    formats.extend(format_options());
+    let mut format = select(
+        "device-format",
+        "Format",
+        &every(format_name(settings.video.format)),
+        formats,
+        own.format.map_or(0, |format| format_index(format) + 1),
+    );
+    format.overridden = own.format.is_some();
+    let mut bitrate = number(
+        "device-bitrate",
+        "Bitrate limit",
+        &match settings.video.bitrate {
+            Bitrate::Auto => every(bitrate_name(Bitrate::Auto)),
+            limit => format!(
+                "{}. Auto lets the device choose.",
+                every(bitrate_name(limit))
+            ),
+        },
+        match own.bitrate {
+            None => String::new(),
+            Some(Bitrate::Auto) => "Auto".into(),
+            Some(Bitrate::Limit(mbps)) => mbps.to_string(),
+        },
+        "Same",
+    );
+    bitrate.overridden = own.bitrate.is_some();
+    let mut sound = choose(
+        "device-sound",
+        "Device's sound",
+        &every(if settings.sound.play { "on" } else { "off" }.into()),
+        DEVICE_SOUND,
+        own.sound,
+    );
+    sound.overridden = own.sound.is_some();
+    vec![format, bitrate, sound]
+}
+
+/// Whether the row `id` is one of a device's own, from [`device_rows`].
+pub fn is_device_row(id: &str) -> bool {
+    id.starts_with("device-")
+}
+
+/// The line a device's card shows when it has settings of its own, or empty.
+pub fn overrides(settings: &Settings, fingerprint: Fingerprint) -> String {
+    let own = settings.device(fingerprint);
+    let mut parts = Vec::new();
+    if let Some(format) = own.format {
+        parts.push(format_name(format));
+    }
+    if let Some(bitrate) = own.bitrate {
+        parts.push(bitrate_name(bitrate));
+    }
+    if let Some(sound) = own.sound {
+        parts.push(if sound { "sound on" } else { "sound off" }.into());
+    }
+    if parts.is_empty() {
+        return String::new();
+    }
+    format!("Own settings: {}", parts.join(", "))
+}
+
+/// Applies a change to the row `id`. An Err is the reason it cannot, in words for the page.
+pub fn apply(
+    settings: &mut Settings,
+    system: &System,
+    target: Target,
+    id: &str,
+    change: Change,
+) -> Result<Outcome, String> {
+    let before = settings.clone();
+    let outcome = match target {
+        Target::Every => apply_every(settings, system, id, change)?,
+        Target::Device(fingerprint) => {
+            let mut own = settings.device(fingerprint);
+            apply_device(&mut own, id, change)?;
+            settings.set_device(fingerprint, own);
+            Outcome::Changed
+        }
+    };
+    Ok(match outcome {
+        Outcome::Changed if *settings == before => Outcome::Unchanged,
+        outcome => outcome,
+    })
+}
+
+fn apply_every(
+    settings: &mut Settings,
+    system: &System,
+    id: &str,
+    change: Change,
+) -> Result<Outcome, String> {
+    match (id, change) {
+        ("start-at-sign-in", Change::Toggled(on)) => return Ok(Outcome::StartAtSignIn(on)),
+        ("close", Change::Chosen(index)) => settings.general.close = chosen(index, CLOSE)?,
+        ("theme", Change::Chosen(index)) => settings.general.theme = chosen(index, THEMES)?,
+        ("on-open", Change::Chosen(index)) => settings.general.on_open = chosen(index, ON_OPEN)?,
+        ("preset", Change::Chosen(index)) => {
+            if let Some((format, bitrate)) = chosen(index, PRESETS)?.video() {
+                settings.video.format = format;
+                settings.video.bitrate = bitrate;
+            }
+        }
+        ("format", Change::Chosen(index)) => settings.video.format = format_at(index)?,
+        ("bitrate", Change::Entered(text)) => {
+            settings.video.bitrate = match text.trim() {
+                "" => Bitrate::Auto,
+                text if text.eq_ignore_ascii_case("auto") => Bitrate::Auto,
+                text => Bitrate::Limit(bitrate(text, "or leave it empty")?),
+            };
+        }
+        ("fps", Change::Chosen(index)) => {
+            settings.video.frame_rate = match usize::try_from(index) {
+                Ok(0) => FrameRate::Display,
+                Ok(index) => match FRAME_RATES.get(index - 1) {
+                    Some(fps) => FrameRate::Limit(*fps),
+                    // The rate from the file, shown last: kept as it is.
+                    None => settings.video.frame_rate,
+                },
+                Err(_) => return Err(format!("there is no frame rate {index}")),
+            };
+        }
+        ("vsync", Change::Toggled(on)) => settings.video.vsync = on,
+        ("sound", Change::Toggled(on)) => settings.sound.play = on,
+        ("speaker", Change::Chosen(index)) => {
+            settings.sound.speaker = device_at(&system.speakers, &settings.sound.speaker, index)?;
+        }
+        ("microphone", Change::Toggled(on)) => settings.sound.microphone = on,
+        ("microphone-device", Change::Chosen(index)) => {
+            settings.sound.microphone_device = device_at(
+                &system.microphones,
+                &settings.sound.microphone_device,
+                index,
+            )?;
+        }
+        ("delay", Change::Chosen(index)) => settings.sound.delay = chosen(index, DELAYS)?,
+        ("lock", Change::Toggled(on)) => settings.session.lock_when_ended = on,
+        ("idle", Change::Chosen(index)) => {
+            settings.session.idle_timeout_minutes = chosen(index, IDLE_MINUTES)?;
+        }
+        ("stats", Change::Toggled(on)) => settings.overlay.at_start = on,
+        ("corner", Change::Chosen(index)) => settings.overlay.corner = chosen(index, CORNERS)?,
+        ("detail", Change::Chosen(index)) => settings.overlay.detail = chosen(index, DETAILS)?,
+        ("warnings", Change::Toggled(on)) => settings.overlay.warnings = on,
+        ("clipboard", Change::Toggled(on)) => settings.sharing.clipboard = on,
+        (id, change) => return Err(format!("the setting {id} does not take {change:?}")),
+    }
+    Ok(Outcome::Changed)
+}
+
+fn apply_device(own: &mut DeviceSettings, id: &str, change: Change) -> Result<(), String> {
+    match (id, change) {
+        ("device-format", Change::Chosen(0)) | ("device-format", Change::Reset) => {
+            own.format = None;
+        }
+        ("device-format", Change::Chosen(index)) => own.format = Some(format_at(index - 1)?),
+        ("device-bitrate", Change::Reset) => own.bitrate = None,
+        ("device-bitrate", Change::Entered(text)) => {
+            own.bitrate = match text.trim() {
+                "" => None,
+                text if text.eq_ignore_ascii_case("auto") => Some(Bitrate::Auto),
+                text => Some(Bitrate::Limit(bitrate(
+                    text,
+                    "Auto, or leave it empty for every device's",
+                )?)),
+            };
+        }
+        ("device-sound", Change::Reset) => own.sound = None,
+        ("device-sound", Change::Chosen(index)) => own.sound = chosen(index, DEVICE_SOUND)?,
+        (id, change) => return Err(format!("the setting {id} does not take {change:?}")),
+    }
+    Ok(())
+}
+
+/// Sets a device's nickname; empty puts its own name back.
+pub fn rename(settings: &mut Settings, fingerprint: Fingerprint, nickname: &str) -> Outcome {
+    let mut own = settings.device(fingerprint);
+    let nickname = settings::clean_nickname(nickname);
+    if own.nickname == nickname {
+        return Outcome::Unchanged;
+    }
+    own.nickname = nickname;
+    settings.set_device(fingerprint, own);
+    Outcome::Changed
+}
+
+fn pick<T: Copy>(index: i32, values: &[T]) -> Result<T, String> {
+    usize::try_from(index)
+        .ok()
+        .and_then(|index| values.get(index))
+        .copied()
+        .ok_or_else(|| format!("there is no choice {index}"))
+}
+
+/// The value of the option at `index`.
+fn chosen<T: Copy>(index: i32, options: Options<T>) -> Result<T, String> {
+    pick(index, options).map(|(value, _)| value)
+}
+
+fn label<T: PartialEq>(options: Options<T>, value: T) -> &'static str {
+    options
+        .iter()
+        .find(|(option, _)| *option == value)
+        .map_or("", |(_, label)| label)
+}
+
+/// `text` as a bitrate in Mb/s; refused with the range and `otherwise`, what else it may be.
+fn bitrate(text: &str, otherwise: &str) -> Result<u32, String> {
+    settings::parse_bitrate(text).ok_or_else(|| {
+        format!(
+            "Enter a bitrate from {} to {} Mb/s, {otherwise}.",
+            settings::BITRATE_MBPS.start(),
+            settings::BITRATE_MBPS.end()
+        )
+    })
+}
+
+/// "Auto", then every format from the sharpest.
+fn format_options() -> Vec<String> {
+    std::iter::once("Auto".to_owned())
+        .chain(
+            VideoFormat::ALL
+                .iter()
+                .map(|format| format.name().to_owned()),
+        )
+        .collect()
+}
+
+fn format_index(format: Format) -> usize {
+    match format {
+        Format::Auto => 0,
+        Format::Only(only) => {
+            VideoFormat::ALL
+                .iter()
+                .position(|format| *format == only)
+                .unwrap_or(0)
+                + 1
+        }
+    }
+}
+
+fn format_at(index: i32) -> Result<Format, String> {
+    match index {
+        0 => Ok(Format::Auto),
+        index => pick(index - 1, &VideoFormat::ALL).map(Format::Only),
+    }
+}
+
+fn format_name(format: Format) -> String {
+    match format {
+        Format::Auto => "Auto format".into(),
+        Format::Only(format) => format.name().into(),
+    }
+}
+
+fn bitrate_name(bitrate: Bitrate) -> String {
+    match bitrate {
+        Bitrate::Auto => "Auto bitrate".into(),
+        Bitrate::Limit(mbps) => format!("{mbps} Mb/s"),
+    }
+}
+
+fn minutes_name(minutes: u32) -> String {
+    match minutes {
+        60 => "1 hour".into(),
+        minutes if minutes % 60 == 0 => format!("{} hours", minutes / 60),
+        minutes => format!("{minutes} min"),
+    }
+}
+
+/// The default, then each device Windows has, then a chosen device Windows does not have now.
+fn devices(available: &[(String, String)], chosen: &AudioDevice) -> (Vec<String>, usize) {
+    let mut options = vec!["Windows default".to_owned()];
+    options.extend(available.iter().map(|(_, name)| name.clone()));
+    let index = match chosen {
+        AudioDevice::Default => 0,
+        AudioDevice::Chosen { id, name } => {
+            match available.iter().position(|(known, _)| known == id) {
+                Some(index) => index + 1,
+                None => {
+                    options.push(format!("{name} (not connected)"));
+                    options.len() - 1
+                }
+            }
+        }
+    };
+    (options, index)
+}
+
+fn device_at(
+    available: &[(String, String)],
+    chosen: &AudioDevice,
+    index: i32,
+) -> Result<AudioDevice, String> {
+    let index = usize::try_from(index).map_err(|_| format!("there is no device {index}"))?;
+    if index == 0 {
+        return Ok(AudioDevice::Default);
+    }
+    match available.get(index - 1) {
+        Some((id, name)) => Ok(AudioDevice::Chosen {
+            id: id.clone(),
+            name: name.clone(),
+        }),
+        // The chosen device that is not connected, listed last.
+        None if index == available.len() + 1 => Ok(chosen.clone()),
+        None => Err(format!("there is no device {index}")),
+    }
+}
+
+fn strings<S: AsRef<str>>(items: &[S]) -> ModelRc<SharedString> {
+    ModelRc::from(Rc::new(VecModel::from(
+        items
+            .iter()
+            .map(|item| item.as_ref().into())
+            .collect::<Vec<SharedString>>(),
+    )))
+}
+
+fn toggle(id: &str, label: &str, explanation: &str, checked: bool) -> SettingRow {
+    SettingRow {
+        id: id.into(),
+        control: Control::Toggle,
+        label: label.into(),
+        explanation: explanation.into(),
+        checked,
+        ..SettingRow::default()
+    }
+}
+
+fn choice<S: AsRef<str>>(
+    id: &str,
+    label: &str,
+    explanation: &str,
+    options: &[S],
+    chosen: usize,
+) -> SettingRow {
+    SettingRow {
+        id: id.into(),
+        control: Control::Choice,
+        label: label.into(),
+        explanation: explanation.into(),
+        options: strings(options),
+        chosen: i32::try_from(chosen).unwrap_or(0),
+        ..SettingRow::default()
+    }
+}
+
+/// A choice among `options`, showing `value`'s.
+fn choose<T: PartialEq>(
+    id: &str,
+    label: &str,
+    explanation: &str,
+    options: Options<T>,
+    value: T,
+) -> SettingRow {
+    let labels: Vec<&str> = options.iter().map(|(_, label)| *label).collect();
+    let index = options
+        .iter()
+        .position(|(option, _)| *option == value)
+        .unwrap_or(0);
+    choice(id, label, explanation, &labels, index)
+}
+
+fn select(
+    id: &str,
+    label: &str,
+    explanation: &str,
+    options: Vec<String>,
+    chosen: usize,
+) -> SettingRow {
+    SettingRow {
+        id: id.into(),
+        control: Control::Select,
+        label: label.into(),
+        explanation: explanation.into(),
+        value: options.get(chosen).cloned().unwrap_or_default().into(),
+        options: strings(&options),
+        chosen: i32::try_from(chosen).unwrap_or(0),
+        ..SettingRow::default()
+    }
+}
+
+fn number(
+    id: &str,
+    label: &str,
+    explanation: &str,
+    value: String,
+    placeholder: &str,
+) -> SettingRow {
+    SettingRow {
+        id: id.into(),
+        control: Control::Number,
+        label: label.into(),
+        explanation: explanation.into(),
+        value: value.into(),
+        unit: "Mb/s".into(),
+        placeholder: placeholder.into(),
+        ..SettingRow::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use slint::Model;
+
+    use super::*;
+
+    const STUDIO: Fingerprint = Fingerprint([3; 32]);
+
+    fn system() -> System {
+        System {
+            start_at_sign_in: true,
+            speakers: vec![
+                ("{speakers}".into(), "Speakers (Realtek Audio)".into()),
+                ("{headphones}".into(), "Headphones (USB Audio)".into()),
+            ],
+            microphones: vec![("{usb}".into(), "Microphone (USB Audio)".into())],
+        }
+    }
+
+    fn row<'a>(rows: &'a [SettingRow], id: &str) -> &'a SettingRow {
+        rows.iter().find(|row| row.id == id).unwrap()
+    }
+
+    fn options(row: &SettingRow) -> Vec<String> {
+        row.options
+            .iter()
+            .map(|option| option.to_string())
+            .collect()
+    }
+
+    /// Every row of every section takes what it offers and shows it back.
+    #[test]
+    fn each_row_shows_what_was_chosen_on_it() {
+        let system = system();
+        let mut settings = Settings::default();
+        for section in Section::ALL {
+            for shown in rows(section, &settings, &system) {
+                let id = shown.id.to_string();
+                match shown.control {
+                    Control::Toggle => {
+                        let outcome = apply(
+                            &mut settings,
+                            &system,
+                            Target::Every,
+                            &id,
+                            Change::Toggled(!shown.checked),
+                        )
+                        .unwrap();
+                        if id == "start-at-sign-in" {
+                            assert_eq!(outcome, Outcome::StartAtSignIn(false));
+                            continue;
+                        }
+                        let again = rows(section, &settings, &system);
+                        assert_eq!(row(&again, &id).checked, !shown.checked, "{id}");
+                    }
+                    Control::Choice | Control::Select => {
+                        for index in 0..shown.options.row_count() {
+                            let index = i32::try_from(index).unwrap();
+                            apply(
+                                &mut settings,
+                                &system,
+                                Target::Every,
+                                &id,
+                                Change::Chosen(index),
+                            )
+                            .unwrap();
+                            let again = rows(section, &settings, &system);
+                            // Choosing a preset sets format and bitrate, which then name it.
+                            assert_eq!(row(&again, &id).chosen, index, "{id}");
+                        }
+                    }
+                    Control::Number => {
+                        apply(
+                            &mut settings,
+                            &system,
+                            Target::Every,
+                            &id,
+                            Change::Entered(" 45 ".into()),
+                        )
+                        .unwrap();
+                        let again = rows(section, &settings, &system);
+                        assert_eq!(row(&again, &id).value, "45", "{id}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_preset_follows_format_and_bitrate() {
+        let system = system();
+        let mut settings = Settings::default();
+        let preset = |settings: &Settings| {
+            let rows = rows(Section::Video, settings, &system);
+            let preset = row(&rows, "preset");
+            (options(preset), preset.chosen)
+        };
+        assert_eq!(preset(&settings).1, 0);
+        assert_eq!(preset(&settings).0, ["Highest quality", "Lowest latency"]);
+        apply(
+            &mut settings,
+            &system,
+            Target::Every,
+            "preset",
+            Change::Chosen(1),
+        )
+        .unwrap();
+        assert_eq!(
+            settings.video.format,
+            Format::Only(VideoFormat::HevcMain),
+            "lowest latency sends 4:2:0"
+        );
+        assert_eq!(preset(&settings).1, 1);
+        apply(
+            &mut settings,
+            &system,
+            Target::Every,
+            "bitrate",
+            Change::Entered("20".into()),
+        )
+        .unwrap();
+        assert_eq!(
+            preset(&settings),
+            (
+                vec![
+                    "Highest quality".to_owned(),
+                    "Lowest latency".into(),
+                    "Custom".into()
+                ],
+                2
+            )
+        );
+        // Custom stands for what is set, so choosing it changes nothing.
+        let outcome = apply(
+            &mut settings,
+            &system,
+            Target::Every,
+            "preset",
+            Change::Chosen(2),
+        )
+        .unwrap();
+        assert_eq!(outcome, Outcome::Unchanged);
+        assert_eq!(settings.video.bitrate, Bitrate::Limit(20));
+    }
+
+    #[test]
+    fn a_bitrate_out_of_range_is_refused_with_its_bounds() {
+        let system = system();
+        let mut settings = Settings::default();
+        let error = apply(
+            &mut settings,
+            &system,
+            Target::Every,
+            "bitrate",
+            Change::Entered("9000".into()),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error,
+            "Enter a bitrate from 2 to 500 Mb/s, or leave it empty."
+        );
+        assert_eq!(settings, Settings::default());
+        apply(
+            &mut settings,
+            &system,
+            Target::Every,
+            "bitrate",
+            Change::Entered("".into()),
+        )
+        .unwrap();
+        assert_eq!(settings.video.bitrate, Bitrate::Auto);
+    }
+
+    #[test]
+    fn a_chosen_device_that_is_gone_stays_chosen() {
+        let mut system = system();
+        let mut settings = Settings::default();
+        apply(
+            &mut settings,
+            &system,
+            Target::Every,
+            "speaker",
+            Change::Chosen(2),
+        )
+        .unwrap();
+        assert_eq!(
+            settings.sound.speaker,
+            AudioDevice::Chosen {
+                id: "{headphones}".into(),
+                name: "Headphones (USB Audio)".into()
+            }
+        );
+        system.speakers.pop();
+        let rows = rows(Section::Sound, &settings, &system);
+        let speaker = row(&rows, "speaker");
+        assert_eq!(
+            options(speaker),
+            [
+                "Windows default",
+                "Speakers (Realtek Audio)",
+                "Headphones (USB Audio) (not connected)"
+            ]
+        );
+        assert_eq!(speaker.chosen, 2);
+        assert_eq!(speaker.value, "Headphones (USB Audio) (not connected)");
+        let outcome = apply(
+            &mut settings,
+            &system,
+            Target::Every,
+            "speaker",
+            Change::Chosen(2),
+        )
+        .unwrap();
+        assert_eq!(outcome, Outcome::Unchanged);
+        apply(
+            &mut settings,
+            &system,
+            Target::Every,
+            "speaker",
+            Change::Chosen(0),
+        )
+        .unwrap();
+        assert_eq!(settings.sound.speaker, AudioDevice::Default);
+    }
+
+    #[test]
+    fn a_device_overrides_and_puts_back_its_own_settings() {
+        let system = system();
+        let mut settings = Settings::default();
+        let device = Target::Device(STUDIO);
+        assert_eq!(overrides(&settings, STUDIO), "");
+        apply(
+            &mut settings,
+            &system,
+            device,
+            "device-format",
+            Change::Chosen(5),
+        )
+        .unwrap();
+        apply(
+            &mut settings,
+            &system,
+            device,
+            "device-bitrate",
+            Change::Entered("40".into()),
+        )
+        .unwrap();
+        apply(
+            &mut settings,
+            &system,
+            device,
+            "device-sound",
+            Change::Chosen(2),
+        )
+        .unwrap();
+        assert_eq!(
+            overrides(&settings, STUDIO),
+            "Own settings: H.264 4:2:0, 40 Mb/s, sound off"
+        );
+        let rows = device_rows(&settings, STUDIO);
+        assert!(rows.iter().all(|row| row.overridden));
+        assert_eq!(
+            row(&rows, "device-format").explanation,
+            "Every device: Auto format"
+        );
+        assert_eq!(row(&rows, "device-sound").explanation, "Every device: on");
+        assert_eq!(rename(&mut settings, STUDIO, " Studio "), Outcome::Changed);
+        assert_eq!(settings.display_name(STUDIO, "Mac Studio"), "Studio");
+        for id in ["device-format", "device-bitrate", "device-sound"] {
+            apply(&mut settings, &system, device, id, Change::Reset).unwrap();
+        }
+        assert_eq!(overrides(&settings, STUDIO), "");
+        assert!(
+            device_rows(&settings, STUDIO)
+                .iter()
+                .all(|row| !row.overridden)
+        );
+        // A device can ask for Auto where every device names a format or a bitrate.
+        settings.video.format = Format::Only(VideoFormat::H264);
+        settings.video.bitrate = Bitrate::Limit(20);
+        apply(
+            &mut settings,
+            &system,
+            device,
+            "device-format",
+            Change::Chosen(1),
+        )
+        .unwrap();
+        apply(
+            &mut settings,
+            &system,
+            device,
+            "device-bitrate",
+            Change::Entered("auto".into()),
+        )
+        .unwrap();
+        assert_eq!(
+            overrides(&settings, STUDIO),
+            "Own settings: Auto format, Auto bitrate"
+        );
+        for id in ["device-format", "device-bitrate"] {
+            apply(&mut settings, &system, device, id, Change::Reset).unwrap();
+        }
+        settings.video = Settings::default().video;
+        assert_eq!(rename(&mut settings, STUDIO, ""), Outcome::Changed);
+        assert!(
+            settings.devices.is_empty(),
+            "nothing is kept for a device like every other"
+        );
+        // Every device's settings never changed.
+        assert_eq!(settings, Settings::default());
+    }
+
+    #[test]
+    fn the_index_sums_up_each_section() {
+        let system = system();
+        let mut settings = Settings::default();
+        settings.session.idle_timeout_minutes = Some(60);
+        settings.video.bitrate = Bitrate::Limit(80);
+        let links = links(&settings, &system);
+        let summaries: Vec<(String, String)> = links
+            .iter()
+            .map(|link| (link.title.to_string(), link.summary.to_string()))
+            .collect();
+        assert_eq!(
+            summaries,
+            [
+                (
+                    "General",
+                    "Starts at sign-in · Stays in the tray · Follows Windows"
+                ),
+                ("Video", "Auto format · 80 Mb/s · Display's rate"),
+                ("Sound", "Device's sound on · Microphone off · Lowest delay"),
+                ("Session", "Stays unlocked · Ends after 1 hour idle"),
+                ("Stats overlay", "Hidden at start · Top left · Full"),
+                ("Clipboard and files", "Clipboard shared"),
+            ]
+            .map(|(title, summary)| (title.to_owned(), summary.to_owned()))
+        );
+    }
+}

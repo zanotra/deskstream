@@ -21,14 +21,14 @@ A Rust host and a native Windows client speaking their own QUIC protocol, with n
 ## Operating Context
 
 - The launcher lives in the Windows system tray, with a small window opened from it. It stays out of the way: during a session the stream window is the product.
-- The user keeps a list of Macs, picks one and connects. The list shows which hosts are online, checked by pinging them, so a dead host is visible before clicking.
-- Pairing a new Mac: the Mac shows a six-digit PIN under "Pair a Device" in its menu bar app; the user types its address and the PIN on the PC.
+- The user keeps a list of devices (Macs today, and Windows PCs as macstream-host grows), picks one and connects. The list shows which hosts are online, checked by pinging them, so a dead host is visible before clicking.
+- Pairing a new device: the device shows a six-digit PIN under "Pair a Device" in its menu bar app; the user types its address and the PIN on the PC.
 - The session window is fullscreen raw Win32 and Direct3D, with Direct2D overlays (the stats overlay, Ctrl+Alt+Shift+S). The launcher never draws inside it.
 
 ## Capabilities and Constraints
 
 - Today: pairing by PIN, a list of paired hosts, connecting, a stats overlay and a benchmark command. All of it is command line until the launcher exists.
-- Settings are few: starting with the stats overlay is the only per-session option so far. Quality (HEVC 4:4:4, bitrate, resolution) and speed (120 Hz) settings arrive with later milestones.
+- Settings live in one file the launcher's Settings pages edit: general behavior, video (a quality preset, format, bitrate, frame rate), sound, the session (lock the device when it ends, an idle timeout) and the stats overlay with its trouble warnings. Each device can override format, bitrate and sound and carry a nickname. Resolution and a virtual display for a device with none come later.
 - Undecided: whether the launcher can connect straight from the tray menu, and whether hosts are found automatically on the LAN or only added by address.
 - Later clients: a browser client (WebTransport and WebCodecs) and a Mac client. A Windows host follows. The launcher is Windows-only.
 

@@ -23,8 +23,8 @@ use macstream_net::{
 use macstream_proto::CloseCode;
 use macstream_proto::audio::{ClientAudio, HostAudio};
 use macstream_proto::control::{
-    Codec, CursorImage, Display, DisplayBounds, DisplayId, Machine, Os, PairRefusal, StreamInfo,
-    Streaming, VideoFormat,
+    Codec, CursorImage, Display, DisplayBounds, DisplayId, Machine, Os, PairRefusal,
+    SessionRequests, StreamInfo, Streaming, VideoFormat,
 };
 use macstream_proto::input::{InputEvent, MouseButton};
 use macstream_proto::share::{ClipboardItem, MAX_CLIPBOARD_BYTES, Sharing};
@@ -61,6 +61,8 @@ struct FakePlatform {
     placed: Arc<Mutex<Vec<(DisplayId, InputEvent)>>>,
     /// A display it lists but cannot capture, like one that went away a moment ago.
     unshowable: Option<DisplayId>,
+    /// Times the host locked the screen.
+    locks: AtomicUsize,
 }
 
 /// The main display, and a second one left of it, which the host lists first.
@@ -224,6 +226,7 @@ impl Default for FakePlatform {
             clipboard: FakeClipboard::default(),
             placed: Arc::default(),
             unshowable: None,
+            locks: AtomicUsize::default(),
         }
     }
 }
@@ -366,6 +369,13 @@ impl HostPlatform for FakePlatform {
         self.encodes.clone().unwrap_or(VideoFormat::ALL.to_vec())
     }
 
+    fn lock_screen(&self) -> Result<(), String> {
+        // A session's capture has stopped by the time the host locks.
+        assert_eq!(self.running.load(Ordering::Acquire), 0);
+        self.locks.fetch_add(1, Ordering::AcqRel);
+        Ok(())
+    }
+
     fn start_session(
         &self,
         request: &StreamRequest,
@@ -463,6 +473,8 @@ fn options() -> SessionOptions {
         sharing: Sharing { clipboard: true },
         clipboard: None,
         display: None,
+        max_bitrate: None,
+        requests: SessionRequests::default(),
     }
 }
 
@@ -591,7 +603,6 @@ async fn unpaired_clients_get_no_session() {
         name: "Test PC".into(),
         address: fixture.address.clone(),
         fingerprint: fixture.host_identity.fingerprint(),
-        share_clipboard: true,
     };
     let error = open_session(&stranger, &known, options())
         .await
@@ -690,6 +701,134 @@ async fn session_streams_frames_in_order_and_carries_input() {
     })
     .await;
     no_session(&fixture).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_clients_bitrate_cap_reaches_the_platform() {
+    let fixture = start_host(FakePlatform::default());
+    let (client, known) = paired(&fixture).await;
+    let options = SessionOptions {
+        max_bitrate: Some(20_000_000),
+        ..options()
+    };
+    let (session, mut incoming) = open_session(&client, &known, options).await.unwrap();
+    next_frame(&mut incoming.frames).await;
+    session.close();
+    let requests = fixture.platform.requests.lock().unwrap().clone();
+    assert_eq!(requests[0].max_bitrate, Some(20_000_000));
+}
+
+/// Waits until the host has locked the screen `count` times, or says it did not.
+async fn locked(fixture: &Fixture, count: usize) {
+    tokio::time::timeout(WAIT, async {
+        while fixture.platform.locks.load(Ordering::Acquire) < count {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the host locked the screen");
+}
+
+fn locking() -> SessionOptions {
+    SessionOptions {
+        requests: SessionRequests {
+            lock_when_ended: true,
+            idle_timeout_secs: None,
+        },
+        ..options()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_host_locks_the_screen_after_a_session_that_asked() {
+    let fixture = start_host(FakePlatform::default());
+    let (client, known) = paired(&fixture).await;
+    let (session, mut incoming) = open_session(&client, &known, options()).await.unwrap();
+    next_frame(&mut incoming.frames).await;
+    session.close();
+    no_session(&fixture).await;
+    let (session, mut incoming) = open_session(&client, &known, locking()).await.unwrap();
+    next_frame(&mut incoming.frames).await;
+    assert_eq!(
+        fixture.platform.locks.load(Ordering::Acquire),
+        0,
+        "a session that did not ask leaves the screen unlocked"
+    );
+    session.close();
+    locked(&fixture, 1).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_taken_over_leaves_the_screen_to_the_next() {
+    let fixture = start_host(FakePlatform::default());
+    let (client, known) = paired(&fixture).await;
+    let (first, mut incoming) = open_session(&client, &known, locking()).await.unwrap();
+    next_frame(&mut incoming.frames).await;
+    let (second, mut incoming) = open_session(&client, &known, locking()).await.unwrap();
+    next_frame(&mut incoming.frames).await;
+    let reason = tokio::time::timeout(WAIT, first.closed()).await.unwrap();
+    assert!(
+        matches!(reason, NetError::Closed(CloseCode::Replaced)),
+        "{reason}"
+    );
+    // The second session started only once the first had torn down.
+    assert_eq!(fixture.platform.locks.load(Ordering::Acquire), 0);
+    second.close();
+    locked(&fixture, 1).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_takeover_that_fails_still_locks_as_the_session_it_replaced_asked() {
+    let platform = FakePlatform {
+        starts: Some(VideoFormat::H264),
+        ..FakePlatform::default()
+    };
+    let fixture = start_host(platform);
+    let (client, known) = paired(&fixture).await;
+    let (first, mut incoming) = open_session(&client, &known, locking()).await.unwrap();
+    next_frame(&mut incoming.frames).await;
+    let refused = SessionOptions {
+        formats: vec![VideoFormat::HevcMain],
+        ..options()
+    };
+    let error = open_session(&client, &known, refused).await.err().unwrap();
+    assert!(matches!(error, NetError::SessionRefused(_)), "{error}");
+    let reason = tokio::time::timeout(WAIT, first.closed()).await.unwrap();
+    assert!(
+        matches!(reason, NetError::Closed(CloseCode::Replaced)),
+        "{reason}"
+    );
+    locked(&fixture, 1).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_without_input_for_its_idle_timeout_ends() {
+    let fixture = start_host(FakePlatform::default());
+    let (client, known) = paired(&fixture).await;
+    let options = SessionOptions {
+        requests: SessionRequests {
+            lock_when_ended: true,
+            idle_timeout_secs: Some(1),
+        },
+        ..options()
+    };
+    let started = std::time::Instant::now();
+    let (session, mut incoming) = open_session(&client, &known, options).await.unwrap();
+    next_frame(&mut incoming.frames).await;
+    // Input before the timeout puts it off.
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    session.input.send(InputEvent::PointerMove { x: 10, y: 10 });
+    let reason = tokio::time::timeout(WAIT, session.closed()).await.unwrap();
+    assert!(
+        matches!(reason, NetError::Closed(CloseCode::Idle)),
+        "{reason}"
+    );
+    assert!(
+        started.elapsed() >= Duration::from_millis(1_600),
+        "the move put the timeout off: {:?}",
+        started.elapsed()
+    );
+    locked(&fixture, 1).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1240,7 +1379,6 @@ async fn presence_reports_an_unanswered_address() {
         name: "Gone Mac".into(),
         address: silent.local_addr().unwrap().to_string(),
         fingerprint: Fingerprint([4; 32]),
-        share_clipboard: true,
     };
     let error = PresenceWatch::open(&client, &known).await.err().unwrap();
     assert!(error.is_unanswered(), "{error}");

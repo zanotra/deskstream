@@ -186,6 +186,9 @@ pub struct VideoFrame {
     pub keyframe: bool,
     pub data: Bytes,
     pub timing: FrameTiming,
+    /// Frames before this one that this machine dropped because its decoder fell behind,
+    /// rather than lost on the way: one that did not fit and those after it until a keyframe.
+    pub dropped_behind: u64,
 }
 
 /// When a frame passed each point on its way, for measuring where latency goes.
@@ -303,7 +306,15 @@ pub(crate) struct Sequencer {
     pending: BTreeMap<u64, VideoFrame>,
     pending_bytes: usize,
     /// A frame was lost or the decoder's queue overflowed: skip to the next keyframe.
-    skipping: bool,
+    skipping: Option<Skip>,
+    /// Frames dropped so far because the decoder was too far behind to take them.
+    dropped_behind: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Skip {
+    Lost,
+    Behind,
 }
 
 /// Frames held for an earlier one. On a working connection frames finish within a round trip of
@@ -324,7 +335,8 @@ impl Sequencer {
             next: 0,
             pending: BTreeMap::new(),
             pending_bytes: 0,
-            skipping: false,
+            skipping: None,
+            dropped_behind: 0,
         }
     }
 
@@ -342,16 +354,21 @@ impl Sequencer {
         self.pending_bytes += frame.data.len();
         self.pending.insert(frame.number, frame);
         let mut result = Delivery::Delivered;
-        while let Some(frame) = self.pending.remove(&self.next) {
+        while let Some(mut frame) = self.pending.remove(&self.next) {
             self.next += 1;
             self.pending_bytes -= frame.data.len();
             if frame.keyframe {
-                self.skipping = false;
-            } else if self.skipping {
+                self.skipping = None;
+            } else if let Some(skip) = self.skipping {
+                if skip == Skip::Behind {
+                    self.dropped_behind += 1;
+                }
                 continue;
             }
+            frame.dropped_behind = self.dropped_behind;
             if !out.push(frame) {
-                self.skipping = true;
+                self.dropped_behind += 1;
+                self.skipping = Some(Skip::Behind);
                 result = Delivery::NeedKeyframe;
             }
         }
@@ -365,7 +382,7 @@ impl Sequencer {
     pub fn lost(&mut self) -> Delivery {
         self.pending.clear();
         self.pending_bytes = 0;
-        self.skipping = true;
+        self.skipping = Some(Skip::Lost);
         Delivery::NeedKeyframe
     }
 }
@@ -391,6 +408,7 @@ mod tests {
             keyframe,
             data: Bytes::new(),
             timing: FrameTiming::default(),
+            dropped_behind: 0,
         }
     }
 
@@ -488,7 +506,9 @@ mod tests {
         assert_eq!(numbers(&mut rx), [0, 1, 2]);
         sequencer.accept(frame(next + 1, false), &tx);
         sequencer.accept(frame(next + 2, true), &tx);
-        assert_eq!(numbers(&mut rx), [next + 2]);
+        let after = rx.rx.try_recv().unwrap();
+        assert_eq!(after.number, next + 2);
+        assert_eq!(after.dropped_behind, 2, "dropped here, not lost on the way");
     }
 
     #[tokio::test]

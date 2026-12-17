@@ -35,7 +35,7 @@ tools/cross.sh windows build --release -p macstream-client -p macstream-launcher
 
 Keep its files together in one folder; there is no installer:
 
-- `macstream-launcher.exe`, the app: a tray icon and a small window listing your Macs.
+- `macstream-launcher.exe`, the app: a tray icon and a small window listing your devices.
 - `macstream.exe`, which runs each session the launcher starts, and the same sessions from a
   terminal, for scripts and benchmarks.
 - `avcodec-63.dll` and `avutil-61.dll`, FFmpeg's video decoders, which `macstream.exe` loads from
@@ -50,13 +50,13 @@ With the launcher:
 
 1. On the Mac, choose Pair a Device… in the menu bar item. It shows a six-digit PIN for two
    minutes.
-2. On the PC, open `macstream-launcher.exe`, choose Pair a Mac, and enter the Mac's address and
-   the PIN.
-3. The Mac appears in the list, with its round trip once it answers. Select it and choose Connect;
-   that works while the launcher is still checking it too.
+2. On the PC, open `macstream-launcher.exe`, choose Pair a device, and enter the device's address
+   and the PIN.
+3. The device appears in the list, with its round trip once it answers. Select it and choose
+   Connect; that works while the launcher is still checking it too.
 
 Closing the window keeps the launcher in the tray, where a click opens it again and the menu
-connects to any Mac that answers. Settings, behind the gear, can start it when you sign in.
+connects to any device that answers. Settings can make closing quit instead.
 
 From a terminal:
 
@@ -93,23 +93,50 @@ starts on another one (`bench` takes `--display` too). Within a session, Ctrl+Al
 Ctrl+Alt+Shift+1 to 9 to the one with that number; the stats overlay names the display shown.
 Virtual displays, from BetterDisplay for example, count like any other.
 
+## Settings
+
+The gear at the bottom of the launcher opens Settings, in sections:
+
+- General: start at sign-in, what closing the window does, light or dark or as Windows is, and
+  whether starting the launcher connects to the device used last once it answers (starting it
+  again while it waits in the tray counts; starting at sign-in and opening it from the tray do
+  not).
+- Video: Highest quality or Lowest latency in one step, or the format, a bitrate limit and a frame
+  rate limit one by one, and whether to wait for the display's refresh, which stops tearing for up
+  to a refresh more delay.
+- Sound: the device's sound and the speaker it plays on, this PC's microphone and which one, and
+  Steadier sound, 20 ms later, for Wi-Fi.
+- Session: lock the device when a session ends (a Mac host does; a Windows host not yet), and end
+  a session after 15 minutes to an hour without input.
+- Stats overlay: show it at the start of each session, its corner, Compact or Full, and warnings
+  over the picture when the network or this PC is in trouble, even with the overlay hidden.
+- Clipboard and files: whether sessions share the [clipboard](#clipboard).
+
+The sliders button on a device's card gives it a nickname and a format, bitrate limit or sound of
+its own; the card then says what differs, and the arrow beside a setting puts it back. Changes
+apply from the next session. Forgetting a device forgets its own settings too.
+
+Everything lives in one `settings.json` beside the client's identity, which Open settings file
+opens. `macstream settings` prints where it is and every value, defaults included.
+
 ## Sound
 
-Sessions play the Mac's sound on the PC's default output device, and follow Windows when it
-switches devices. The Mac's own sound keeps playing too; turn the Mac's volume down if it is in
+Sessions play the device's sound on the output chosen in Settings, or by default on the PC's
+default output device, following Windows when it switches devices. The Mac's own sound keeps playing too; turn the Mac's volume down if it is in
 the same room. The first session with sound asks to let macstream Host record the system's audio;
 allow it once. Refused, sessions get silence, and the host's log says so when the session ends.
 To change it later, see "System Audio Recording Only" under Screen & System Audio Recording.
 
-`macstream sound off` turns sound off for the sessions after it, and `macstream sound on` turns
-it back on; `macstream sound` says which it is. Ctrl+Alt+Shift+M mutes only the open session, and
+`macstream sound off` turns sound off for the sessions after it, as Settings does, and
+`macstream sound on` turns it back on; `macstream sound` says which it is. Ctrl+Alt+Shift+M mutes only the open session, and
 the Mac stops sending while it is muted.
 
 ## Microphone
 
-Sessions can send the PC's default microphone to the Mac, where any app can record it by choosing
-BlackHole 2ch as its microphone. It is off until `macstream microphone on`; `macstream microphone
-off` turns it off again and `macstream microphone` says which it is. Ctrl+Alt+Shift+N mutes it
+Sessions can send the PC's microphone to the Mac, where any app can record it by choosing
+BlackHole 2ch as its microphone. It is off until turned on in Settings or with
+`macstream microphone on`; `macstream microphone off` turns it off again and `macstream
+microphone` says which it is. Ctrl+Alt+Shift+N mutes it
 in the open session.
 
 The Mac needs [BlackHole 2ch](https://existential.audio/blackhole/), a free virtual audio device,
@@ -126,10 +153,10 @@ megapixels stay behind. When a session starts, what the PC's clipboard holds goe
 A copy over 64 MiB goes as its plain text alone, or stays where it was copied. Copies that a
 password manager marks private never leave the machine.
 
-Sharing is on for each paired machine until you turn it off, on either side:
+Sharing is on until you turn it off, on either side:
 
-- On the PC, in the launcher's card for the Mac (from its next session), or with
-  `macstream clipboard <mac> off`; `macstream clipboard <mac>` says which it is.
+- On the PC, for every device in the launcher's Settings, under Clipboard and files (from the next
+  session), or with `macstream clipboard off`; `macstream clipboard` says which it is.
   Ctrl+Alt+Shift+C turns it off or on for the open session.
 - On the Mac, with Share Clipboard with <PC> in the menu bar item, or
   `macstream-host clipboard <PC> off`. This applies to a session already running.
@@ -141,7 +168,7 @@ paste from other apps, allow it, or copies made on the Mac stay there.
 
 The stats overlay shows the frame rate, bitrate, round trip and the median time each frame spends
 in every stage over the last second, from the Mac's screen showing a frame to the PC's screen.
-`macstream connect <mac> --stats` starts with it showing. Its last lines are the sound: how long it
+`macstream connect <mac> --stats` starts with it showing, whatever Settings say. Its last lines are the sound: how long it
 takes from the Mac capturing it to the PC's speaker, how much is queued at the lowest point, how
 many packets were lost and how often the speaker ran dry, then whether the microphone is on. When a session ends, the client prints the same stages for
 the whole session with their 95th and 99th percentiles, sound included.
@@ -153,17 +180,20 @@ from the PC presenting a frame to its display showing it, the display's refresh 
 each step of connecting took. A run that ends early, because the window was closed, the host went
 away or macstream was stopped with Ctrl+C or SIGTERM, still prints and saves what it measured, says
 why in the report's `ended_early`, and exits with an error.
+A benchmark runs with the default settings, whatever Settings say, so runs on different PCs
+compare.
 
 Sessions use the sharpest video format both machines support: HEVC 4:4:4 10-bit when they can,
-else HEVC or H.264 at 4:2:0. `--format hevc-444-10`, `hevc-444`, `hevc` or `h264` on `connect` or
-`bench` asks for one format only, to compare them.
+else HEVC or H.264 at 4:2:0, unless Settings choose one. `--format hevc-444-10`, `hevc-444`,
+`hevc` or `h264` on `connect` or `bench` asks for one format only, to compare them.
 
 ## Manage pairings
 
 On the Mac, `macstream-host status` lists paired PCs and the current session, and
 `macstream-host unpair <name or fingerprint start>` forgets a PC and ends its session. The command
 is inside the app, at `~/Applications/macstream Host.app/Contents/MacOS/macstream-host`. On the PC,
-the launcher lists paired Macs and forgets one from its card, and `macstream hosts` lists them too.
+the launcher lists paired devices and forgets one from its card, and `macstream hosts` lists them
+too.
 
 The host listens on UDP 7420. To use another port, start it with
 `open ~/Applications/"macstream Host.app" --args --port <port>` and pair with `<mac address>:<port>`.

@@ -136,7 +136,7 @@ pub fn run(
 ) -> Result<Ended> {
     let stream = *feed.stream.borrow();
     let shared = Arc::new(Shared::new((stream.width, stream.height)));
-    if view.stats {
+    if view.settings.overlay.at_start {
         shared.toggle_stats();
     }
     let hwnd = create(&format!("{} (macstream)", session.host_name))?;
@@ -193,7 +193,10 @@ pub fn run(
         }
     };
     let renderer = render::spawn(
-        move |codec| WinPipeline::new(device, window, codec),
+        {
+            let (vsync, corner) = (view.settings.vsync, view.settings.overlay.corner);
+            move |codec| WinPipeline::new(device, window, codec, vsync, corner)
+        },
         runtime.handle().clone(),
         feed,
         Arc::clone(&shared),

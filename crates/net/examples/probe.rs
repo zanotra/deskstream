@@ -28,7 +28,7 @@ use macstream_net::identity::Identity;
 use macstream_net::presence::PresenceWatch;
 use macstream_net::store::KnownHosts;
 use macstream_proto::audio::ClientAudio;
-use macstream_proto::control::{DisplayId, VideoFormat};
+use macstream_proto::control::{DisplayId, SessionRequests, VideoFormat};
 use macstream_proto::share::Sharing;
 
 const USAGE: &str = "usage: probe --dir <dir> pair <address> <pin>\n       probe --dir <dir> displays <address>\n       probe --dir <dir> record <address> <frames> <out> [--format <id>] [--display <id>] [--show <id>] [--sound <wav>] [--microphone] [--seconds <n>]";
@@ -159,6 +159,8 @@ async fn record(
         sharing: Sharing::NONE,
         clipboard: None,
         display: displays.first,
+        max_bitrate: None,
+        requests: SessionRequests::default(),
     };
     let started = Instant::now();
     let (session, incoming) = client::connect(identity, host)

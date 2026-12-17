@@ -38,6 +38,7 @@ use crate::decoding::Decoding;
 use crate::geometry::letterbox;
 use crate::render::{Audio, Feed};
 use crate::session::{self, Gpu};
+use crate::settings::DeviceList;
 use crate::stats::{MicrophoneState, SoundState, Startup};
 use crate::{Ended, View};
 
@@ -107,6 +108,11 @@ impl Audio for WinAudio {
     }
 }
 
+/// The outputs and microphones Windows has, by id and name, for Settings to choose from.
+pub fn sound_devices() -> Result<(DeviceList, DeviceList)> {
+    Ok((sound::outputs()?, microphone::inputs()?))
+}
+
 pub fn connect(
     data: &Data,
     host: KnownHost,
@@ -116,11 +122,11 @@ pub fn connect(
     let startup = Startup::new(Instant::now());
     window::enable_dpi_awareness();
     let screen = monitor::primary()?;
-    let settings = data.audio()?;
+    let settings = &view.settings;
     let verdicts = wasapi::Verdicts::load(data);
-    if settings.sound {
+    if settings.sound.play {
         // Alongside the handshake and the GPU's setup.
-        sound::prepare(&verdicts);
+        sound::prepare(&verdicts, &settings.sound.speaker);
     }
     let opened = session::open::<D3d>(
         data,
@@ -132,13 +138,13 @@ pub fn connect(
         || {
             // Finding the devices takes milliseconds, which making the GPU device outlasts.
             let offered = ClientAudio {
-                sound: settings.sound && sound::has_output(),
-                microphone: settings.microphone && microphone::has_input(),
+                sound: settings.sound.play && sound::has_output(),
+                microphone: settings.sound.microphone && microphone::has_input(),
             };
-            if settings.sound && !offered.sound {
+            if settings.sound.play && !offered.sound {
                 eprintln!("Windows has no sound output device, so this session has no sound.");
             }
-            if settings.microphone && !offered.microphone {
+            if settings.sound.microphone && !offered.microphone {
                 eprintln!("Windows has no microphone, so this session sends none.");
             }
             offered
@@ -177,13 +183,21 @@ pub fn connect(
                 Arc::clone(&session.clock),
                 session.input.clone(),
                 verdicts.clone(),
+                settings.sound.speaker.clone(),
+                settings.sound.delay,
             )
         })
         .transpose()?;
     let microphone = session
         .microphone
         .clone()
-        .map(|sender| microphone::MicrophoneCapture::start(sender, verdicts))
+        .map(|sender| {
+            microphone::MicrophoneCapture::start(
+                sender,
+                verdicts,
+                settings.sound.microphone_device.clone(),
+            )
+        })
         .transpose()?;
     let sound = speaker.as_ref().map(|speaker| speaker.sound().clone());
     let mic = microphone
@@ -202,6 +216,7 @@ pub fn connect(
             microphone: mic.clone(),
         }),
         sharing: Some(session.sharing.watch()),
+        overlay: settings.overlay,
     };
     let outcome = window::run(&runtime, &session, device, feed, view, sound, mic);
     drop(microphone);

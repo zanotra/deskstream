@@ -1,5 +1,5 @@
 //! What the launcher asks of Windows itself: one copy running, starting at sign-in, whether to
-//! animate, and a last word when it cannot start.
+//! animate, opening a file, and a last word when it cannot start.
 
 use std::path::Path;
 
@@ -12,9 +12,10 @@ use windows::Win32::System::Registry::{
 };
 use windows::Win32::System::Threading::{CreateEventW, INFINITE, SetEvent, WaitForSingleObject};
 use windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
+use windows::Win32::UI::Shell::{SE_ERR_NOASSOC, ShellExecuteW};
 use windows::Win32::UI::WindowsAndMessaging::{
     MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MessageBoxW, SPI_GETCLIENTAREAANIMATION,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+    SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
 };
 use windows_core::{HSTRING, w};
 
@@ -64,7 +65,6 @@ impl Instance {
     }
 }
 
-/// Whether Windows starts the launcher at sign-in.
 /// Whether Settings > Accessibility > Visual effects > Animation effects is on.
 pub fn animates() -> bool {
     let mut on = windows_core::BOOL(1);
@@ -86,6 +86,7 @@ pub fn double_click_time() -> i64 {
     i64::from(unsafe { GetDoubleClickTime() })
 }
 
+/// Whether Windows starts the launcher at sign-in.
 pub fn starts_at_sign_in() -> bool {
     // SAFETY: plain call with no output buffer; only the result is read.
     let found = unsafe {
@@ -140,6 +141,27 @@ pub fn start_at_sign_in(enabled: bool, data_dir: Option<&Path>) -> Result<()> {
     }
     .ok()
     .context("could not add macstream to sign-in")
+}
+
+/// Opens `path` in the app Windows opens its kind of file with, or in Notepad when there is
+/// none, as for a JSON file on a fresh Windows.
+pub fn open_file(path: &Path) -> Result<()> {
+    let file = HSTRING::from(path.as_os_str());
+    // SAFETY: plain call with owned wide strings that outlive it.
+    let opened = unsafe { ShellExecuteW(None, w!("open"), &file, None, None, SW_SHOWNORMAL) };
+    // The result is an error code when at most 32.
+    let code = opened.0 as usize;
+    if code > 32 {
+        return Ok(());
+    }
+    if code == SE_ERR_NOASSOC as usize {
+        std::process::Command::new("notepad.exe")
+            .arg(path)
+            .spawn()
+            .with_context(|| format!("could not open {} in Notepad", path.display()))?;
+        return Ok(());
+    }
+    anyhow::bail!("could not open {} (Windows error {code})", path.display())
 }
 
 /// Shows `text` in a message box: the launcher has no console to say it on.

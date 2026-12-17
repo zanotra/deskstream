@@ -159,6 +159,37 @@ fn post(state: &State, action: Action) -> Option<()> {
     Some(())
 }
 
+/// Locks the screen with Control-Command-Q, macOS's own Lock Screen shortcut, typed as a
+/// keyboard would: the system takes it before any app does, and it needs no permission beyond
+/// the Accessibility the host already has to type.
+pub fn lock_screen() -> Result<(), String> {
+    // Virtual key codes from HIToolbox's Events.h.
+    const CONTROL: u16 = 0x3B;
+    const COMMAND: u16 = 0x37;
+    const Q: u16 = 0x0C;
+    let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState);
+    let source = source.as_deref();
+    let held = CGEventFlags::MaskControl.bits() | CGEventFlags::MaskCommand.bits();
+    let steps = [
+        (CONTROL, true, CGEventFlags::MaskControl.bits(), true),
+        (COMMAND, true, held, true),
+        (Q, true, held, false),
+        (Q, false, held, false),
+        (COMMAND, false, CGEventFlags::MaskControl.bits(), true),
+        (CONTROL, false, 0, true),
+    ];
+    for (keycode, down, flags, modifier) in steps {
+        let event = CGEvent::new_keyboard_event(source, keycode, down)
+            .ok_or("could not create the Lock Screen keystroke")?;
+        if modifier {
+            CGEvent::set_type(Some(&event), CGEventType::FlagsChanged);
+        }
+        CGEvent::set_flags(Some(&event), CGEventFlags(flags));
+        CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&event));
+    }
+    Ok(())
+}
+
 // The pure input module mirrors these bit values.
 const _: () = assert!(Flags::SHIFT == CGEventFlags::MaskShift.bits());
 const _: () = assert!(Flags::CONTROL == CGEventFlags::MaskControl.bits());

@@ -252,6 +252,10 @@ impl HostPlatform for WinPlatform {
         macstream_clipboard::system()
     }
 
+    fn lock_screen(&self) -> Result<(), String> {
+        Err("the Windows host cannot lock the screen yet".to_owned())
+    }
+
     fn start_session(
         &self,
         request: &StreamRequest,

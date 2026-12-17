@@ -1,5 +1,5 @@
-//! The launcher on Windows: the tray icon, the window, a watch on each paired Mac and the
-//! sessions it starts.
+//! The launcher on Windows: the tray icon, the window, a watch on each paired device, the
+//! settings pages and the sessions it starts.
 
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -10,15 +10,18 @@ use std::time::{Duration, SystemTime};
 use anyhow::{Context, Result};
 use macstream_client::Report;
 use macstream_client::data::{self, Data};
+use macstream_client::settings::{Close, OnOpen, Settings, Theme};
+use macstream_launcher::pages::{self, Change, Outcome, Section, Target};
 use macstream_launcher::rows::{self, Action, HostEntry};
 use macstream_launcher::state::{Format, Remembered, Store};
-use macstream_launcher::ui::{HostRow, Launcher, Motion, Page, Tray, TrayHost};
+use macstream_launcher::ui::{self, HostRow, Launcher, Motion, Page, SettingRow, Tray, TrayHost};
+use macstream_launcher::update;
 use macstream_launcher::watch::watch;
-use macstream_net::identity::Identity;
+use macstream_net::identity::{Fingerprint, Identity};
 use macstream_net::store::KnownHost;
 use macstream_net::{NetError, Pin};
 use slint::winit_030::{WinitWindowAccessor, winit};
-use slint::{ComponentHandle, Model, ModelRc, VecModel};
+use slint::{ComponentHandle, ModelRc, VecModel};
 
 use crate::session;
 use crate::system::{self, Instance};
@@ -36,13 +39,14 @@ thread_local! {
 #[command(
     name = "macstream-launcher",
     version,
-    about = "Lists your Macs and connects to them"
+    about = "Lists your devices and connects to them"
 )]
 pub struct Options {
     /// Wait in the tray instead of opening the window, as at sign-in.
     #[arg(long)]
     background: bool,
-    /// Where to keep this PC's identity and paired Macs, instead of the per-user default.
+    /// Where to keep this PC's identity, paired devices and settings, instead of the per-user
+    /// default.
     #[arg(long, value_name = "DIR")]
     data_dir: Option<PathBuf>,
 }
@@ -64,27 +68,43 @@ pub fn run(mut options: Options) -> Result<()> {
         env!("CARGO_PKG_VERSION"),
         data.dir().display()
     );
+    // Read before the launcher writes its own file, from which it carries a setting over.
+    let settings = data.settings();
+    let theme = settings
+        .as_ref()
+        .map_or(Theme::System, |settings| settings.general.theme);
     slint::BackendSelector::new()
         .backend_name("winit".into())
-        // Dark from the first frame, so the title bar never flashes white.
-        .with_winit_window_attributes_hook(|attributes| {
-            attributes.with_theme(Some(winit::window::Theme::Dark))
+        // In its theme from the first frame, so the title bar never flashes the other colour.
+        .with_winit_window_attributes_hook(move |attributes| {
+            attributes.with_theme(title_bar(theme))
         })
         .select()
         .context("could not start the window system")?;
 
-    let app = App::new(data, options.data_dir)?;
+    let app = App::new(data, options.data_dir, settings)?;
     let window = app.window.clone_strong();
     let tray = app.tray.clone_strong();
     APP.with(|cell| *cell.borrow_mut() = Some(app));
     wire(&window, &tray);
     with_app(App::retell);
 
-    instance.listen(|| post(App::open))?;
+    // Starting macstream again while it waits in the tray opens it as a start would.
+    instance.listen(|| {
+        post(|app| {
+            app.open();
+            if app.reload() {
+                app.connect_on_open();
+            }
+        });
+    })?;
     let retell = slint::Timer::default();
     retell.start(slint::TimerMode::Repeated, RETELL, || with_app(App::retell));
     if !options.background {
-        with_app(App::open);
+        with_app(|app| {
+            app.open();
+            app.connect_on_open();
+        });
     }
     slint::run_event_loop_until_quit().context("the window system stopped")?;
     // Stops the watches and their runtime before the process ends.
@@ -112,19 +132,42 @@ fn log_to(data: &Data) -> Result<()> {
 fn wire(window: &Launcher, tray: &Tray) {
     window.on_act(|index| with_app(move |app| app.act(index)));
     window.on_forget(|index| with_app(move |app| app.forget(index)));
-    window.on_share_clipboard_changed(|index, on| {
-        with_app(move |app| app.share_clipboard(index, on));
-    });
     window.on_pair(|address, pin| with_app(move |app| app.pair(&address, &pin)));
     window.on_dismiss_notice(|| with_app(|app| app.window.set_notice("".into())));
-    window.on_show_stats_changed(|show| {
-        with_app(move |app| {
-            app.remembered.show_stats = show;
-            app.save();
+    window.on_open_section(|index| with_app(move |app| app.open_section(index)));
+    window.on_open_device_settings(|index| with_app(move |app| app.open_device(index)));
+    window.on_setting_toggled(|id, on| {
+        with_app(move |app| app.change(&id, Change::Toggled(on)));
+    });
+    window.on_setting_chosen(|id, index| {
+        with_app(move |app| app.change(&id, Change::Chosen(index)));
+    });
+    window.on_setting_entered(|id, text| {
+        with_app(move |app| app.change(&id, Change::Entered(text.into())));
+    });
+    window.on_setting_typed(|id, text| {
+        with_app(move |app| app.typed = Some((id.into(), text.into())));
+    });
+    // A page with a field still being typed in was left: what was typed counts.
+    window.on_left_page(|| {
+        with_app(|app| {
+            if let Some((id, text)) = app.typed.take() {
+                app.change(&id, Change::Entered(text));
+            }
         });
     });
-    window.on_start_at_sign_in_changed(|enabled| {
-        with_app(move |app| app.start_at_sign_in(enabled));
+    window.on_setting_reset(|id| with_app(move |app| app.change(&id, Change::Reset)));
+    window.on_nickname_entered(|nickname| with_app(move |app| app.rename(&nickname)));
+    window.on_open_settings(|| with_app(App::open_settings));
+    window.on_open_settings_file(|| with_app(App::open_settings_file));
+    window.window().on_close_requested(|| {
+        with_app(|app| {
+            if app.settings.general.close == Close::Quit && app.session.is_none() {
+                // Only fails when the loop has already stopped.
+                let _ = slint::quit_event_loop();
+            }
+        });
+        slint::CloseRequestResponse::HideWindow
     });
     tray.on_open(|| with_app(App::open));
     tray.on_connect(|index| with_app(move |app| app.connect(index)));
@@ -162,18 +205,32 @@ struct App {
     runtime: tokio::runtime::Runtime,
     store: Store,
     remembered: Remembered,
-    /// False when the settings file could not be read. Saving then waits for something the
+    /// False when the launcher's file could not be read. Saving then waits for something the
     /// person does, so a file they might still repair isn't replaced behind their back.
-    settings_read: bool,
+    remembered_read: bool,
+    /// As last read from the settings file, which sessions read too.
+    settings: Settings,
+    /// What Windows keeps for the settings pages.
+    system: pages::System,
+    /// The section page open, and the device whose page is open.
+    section: Section,
+    device: Option<Fingerprint>,
+    /// The address to connect to once it answers, as the launcher opened.
+    connect_when_seen: Option<String>,
+    /// A settings field typed in and not yet applied: its row and text.
+    typed: Option<(String, String)>,
     hosts: Vec<Watched>,
     next_id: u64,
-    /// The Mac with a session running from here. One at a time: each takes the whole screen.
+    /// The device with a session running from here. One at a time: each takes the whole screen.
     session: Option<u64>,
     rows: Rc<VecModel<HostRow>>,
     tray_hosts: Rc<VecModel<TrayHost>>,
+    /// Updated in place, so a control that changes keeps its element and animates.
+    section_rows: Rc<VecModel<SettingRow>>,
+    device_rows: Rc<VecModel<SettingRow>>,
 }
 
-/// A paired Mac and the task watching it, which stops when this is dropped.
+/// A paired device and the task watching it, which stops when this is dropped.
 struct Watched {
     id: u64,
     entry: HostEntry,
@@ -187,19 +244,31 @@ impl Drop for Watched {
 }
 
 impl App {
-    fn new(data: Data, data_dir: Option<PathBuf>) -> Result<Self> {
+    fn new(data: Data, data_dir: Option<PathBuf>, settings: Result<Settings>) -> Result<Self> {
         let identity = Arc::new(data.identity()?);
         let known = data.known_hosts()?;
         let store = Store::new(data.dir());
         let window = Launcher::new().context("could not create the window")?;
         let tray = Tray::new().context("could not create the tray icon")?;
+        let settings = settings.unwrap_or_else(|error| {
+            tracing::error!("{error:#}");
+            window.set_notice(
+                rows::capitalized(&format!(
+                    "{error:#}; fix or delete it, as sessions do not start until then"
+                ))
+                .into(),
+            );
+            Settings::default()
+        });
         let loaded = store.load();
-        let settings_read = loaded.is_ok();
+        let remembered_read = loaded.is_ok();
         let remembered = loaded.unwrap_or_else(|error| {
             tracing::error!("{error:#}");
             window.set_notice(
-                rows::capitalized(&format!("{error:#}; settings are back to their defaults"))
-                    .into(),
+                rows::capitalized(&format!(
+                    "{error:#}; the launcher forgot when each device was last used"
+                ))
+                .into(),
             );
             Remembered::default()
         });
@@ -211,14 +280,16 @@ impl App {
             .context("could not start the network runtime")?;
         let rows = Rc::new(VecModel::default());
         let tray_hosts = Rc::new(VecModel::default());
+        let section_rows = Rc::new(VecModel::default());
+        let device_rows = Rc::new(VecModel::default());
         window.set_hosts(ModelRc::from(Rc::clone(&rows)));
-        window.set_show_stats(remembered.show_stats);
-        window.set_start_at_sign_in(system::starts_at_sign_in());
+        window.set_section_rows(ModelRc::from(Rc::clone(&section_rows)));
+        window.set_device_rows(ModelRc::from(Rc::clone(&device_rows)));
         window.set_version(env!("CARGO_PKG_VERSION").into());
         // A tray utility: maximizing would only stretch the cards across the screen. Slint turns
         // the button back on for each resizable window it creates, after any creation hook, so
         // it comes off once the window exists and starts receiving events.
-        window.window().on_winit_window_event(|window, _| {
+        window.window().on_winit_window_event(|window, event| {
             let maximize = winit::window::WindowButtons::MAXIMIZE;
             window.with_winit_window(|window| {
                 let buttons = window.enabled_buttons();
@@ -226,12 +297,15 @@ impl App {
                     window.set_enabled_buttons(buttons - maximize);
                 }
             });
+            if matches!(event, winit::event::WindowEvent::ThemeChanged(_)) {
+                post(App::apply_theme);
+            }
             slint::winit_030::EventResult::Propagate
         });
         // The backend sizes a new window to its content, which is short while the list is empty.
         window
             .window()
-            .set_size(slint::LogicalSize::new(420.0, 600.0));
+            .set_size(slint::LogicalSize::new(540.0, 600.0));
         tray.set_hosts(ModelRc::from(Rc::clone(&tray_hosts)));
         window.set_window_icon(tray.get_app_icon());
         let mut app = Self {
@@ -243,28 +317,41 @@ impl App {
             runtime,
             store,
             remembered,
-            settings_read,
+            remembered_read,
+            settings,
+            system: pages::System {
+                start_at_sign_in: system::starts_at_sign_in(),
+                ..pages::System::default()
+            },
+            section: Section::General,
+            device: None,
+            connect_when_seen: None,
+            typed: None,
             hosts: Vec::new(),
             next_id: 0,
             session: None,
             rows,
             tray_hosts,
+            section_rows,
+            device_rows,
         };
-        if app.window.get_start_at_sign_in() {
+        if app.system.start_at_sign_in {
             // Keeps the entry pointing here after the launcher moves or updates.
             app.start_at_sign_in(true);
         }
         for host in known.list() {
             app.watch(host.clone());
         }
+        app.apply_theme();
         Ok(app)
     }
 
-    /// Starts watching a paired Mac, with what the launcher remembers of it.
+    /// Starts watching a paired device, with what the launcher remembers of it.
     fn watch(&mut self, host: KnownHost) {
         let last_used = self.remembered.last_used(&host.address);
         let notes = self.remembered.notes(&host.address);
-        let entry = HostEntry::new(host, last_used, notes);
+        let mut entry = HostEntry::new(host, last_used, notes);
+        own_settings(&mut entry, &self.settings);
         let id = self.next_id;
         self.next_id += 1;
         let task = self.runtime.spawn(watch(
@@ -276,25 +363,35 @@ impl App {
     }
 
     fn observe(&mut self, id: u64, observation: rows::Observation) {
-        // A watch stopped by forgetting its Mac may still have news on the way.
+        // A watch stopped by forgetting its device may still have news on the way.
         let Some(watched) = self.hosts.iter_mut().find(|watched| watched.id == id) else {
             return;
         };
         let presence = matches!(observation, rows::Observation::Presence(_));
         watched.entry.observe(observation, SystemTime::now());
-        // Kept so the card draws the right Mac before it answers on the next start.
+        let waited_for = presence
+            && watched.entry.is_online()
+            && self
+                .connect_when_seen
+                .as_deref()
+                .is_some_and(|address| address.eq_ignore_ascii_case(&watched.entry.known.address));
+        // Kept so the card draws the right machine before it answers on the next start.
         if presence
             && self
                 .remembered
                 .saw_machine(&watched.entry.known.address, watched.entry.machine)
-            && self.settings_read
+            && self.remembered_read
         {
             self.save();
         }
         self.retell();
+        if waited_for && let Some(index) = self.hosts.iter().position(|watched| watched.id == id) {
+            self.connect_when_seen = None;
+            self.connect(i32::try_from(index).unwrap_or(-1));
+        }
     }
 
-    /// Brings the window and every Mac's card up to date.
+    /// Brings the window and every device's card up to date.
     fn retell(&mut self) {
         let now = SystemTime::now();
         let busy = self.session.is_some();
@@ -340,6 +437,238 @@ impl App {
             window.set_minimized(false);
             window.focus_window();
         });
+        self.apply_theme();
+    }
+
+    /// Connects to the device used last, now or once it answers, when the settings say to.
+    fn connect_on_open(&mut self) {
+        self.connect_when_seen = None;
+        if self.settings.general.on_open != OnOpen::ConnectLast || self.session.is_some() {
+            return;
+        }
+        let Some(address) = self.remembered.last_address().map(str::to_owned) else {
+            return;
+        };
+        let ready = self.hosts.iter().position(|watched| {
+            watched.entry.known.address.eq_ignore_ascii_case(&address)
+                && watched.entry.action() == Some(Action::Connect)
+                && watched.entry.is_online()
+        });
+        match ready {
+            Some(index) => self.connect(i32::try_from(index).unwrap_or(-1)),
+            None => self.connect_when_seen = Some(address),
+        }
+    }
+
+    /// Light or dark as the settings say, or as Windows' apps are.
+    fn apply_theme(&mut self) {
+        let theme = self.settings.general.theme;
+        // Before the window first shows there is none to ask, and it starts dark.
+        let shown = self
+            .window
+            .window()
+            .with_winit_window(|window| {
+                window.set_theme(title_bar(theme));
+                window.theme()
+            })
+            .flatten();
+        let light = match theme {
+            Theme::Light => true,
+            Theme::Dark => false,
+            Theme::System => shown == Some(winit::window::Theme::Light),
+        };
+        self.window.global::<ui::Theme>().set_light(light);
+    }
+
+    fn open_settings(&mut self) {
+        self.window.set_page(Page::Settings);
+        self.window.set_page_notice("".into());
+        self.system.start_at_sign_in = system::starts_at_sign_in();
+        self.reload();
+        self.show_settings();
+    }
+
+    fn open_section(&mut self, index: i32) {
+        let Some(section) = usize::try_from(index)
+            .ok()
+            .and_then(|index| Section::ALL.get(index))
+        else {
+            return;
+        };
+        self.section = *section;
+        if self.section == Section::Sound {
+            self.list_sound_devices();
+        }
+        self.window.set_section_title(section.title().into());
+        self.window.set_section_purpose(section.purpose().into());
+        self.window.set_page_notice("".into());
+        self.window.set_open_select("".into());
+        self.reload();
+        self.show_settings();
+        self.window.set_page(Page::Section);
+    }
+
+    fn open_device(&mut self, index: i32) {
+        let Some(entry) = usize::try_from(index)
+            .ok()
+            .and_then(|index| self.hosts.get(index))
+            .map(|watched| &watched.entry)
+        else {
+            return;
+        };
+        let fingerprint = entry.known.fingerprint;
+        self.device = Some(fingerprint);
+        self.window.set_device_name(entry.given_name().into());
+        self.window.set_device_purpose(
+            format!(
+                "{} at {}. What you set here replaces Settings for this device only; the arrow \
+                 puts one back.",
+                entry.given_name(),
+                entry.known.address
+            )
+            .into(),
+        );
+        self.window.set_page_notice("".into());
+        self.window.set_open_select("".into());
+        self.window.set_confirming_forget(false);
+        self.reload();
+        self.show_settings();
+        self.window.set_page(Page::Device);
+    }
+
+    fn list_sound_devices(&mut self) {
+        match macstream_client::sound_devices() {
+            Ok((speakers, microphones)) => {
+                self.system.speakers = speakers;
+                self.system.microphones = microphones;
+            }
+            Err(error) => tracing::warn!("could not list the sound devices: {error:#}"),
+        }
+    }
+
+    /// Reads the settings file again, which the person or the command line may have changed.
+    /// Says so and keeps what it had when the file cannot be read.
+    fn reload(&mut self) -> bool {
+        match self.data.settings() {
+            Ok(settings) => {
+                self.settings = settings;
+                true
+            }
+            Err(error) => {
+                self.failed(&error);
+                false
+            }
+        }
+    }
+
+    /// Shows the settings on every page that shows any.
+    fn show_settings(&mut self) {
+        self.window
+            .set_sections(ModelRc::from(Rc::new(VecModel::from(pages::links(
+                &self.settings,
+                &self.system,
+            )))));
+        update(
+            &self.section_rows,
+            pages::rows(self.section, &self.settings, &self.system),
+        );
+        if let Some(fingerprint) = self.device {
+            let name = self.window.get_device_name();
+            let title = self.settings.display_name(fingerprint, &name).to_owned();
+            self.window.set_device_title(title.into());
+            self.window.set_device_nickname(
+                self.settings
+                    .device(fingerprint)
+                    .nickname
+                    .unwrap_or_default()
+                    .into(),
+            );
+            update(
+                &self.device_rows,
+                pages::device_rows(&self.settings, fingerprint),
+            );
+        }
+        for watched in &mut self.hosts {
+            own_settings(&mut watched.entry, &self.settings);
+        }
+        // Turning the setting off stops a wait for the last device.
+        if self.settings.general.on_open != OnOpen::ConnectLast {
+            self.connect_when_seen = None;
+        }
+        self.apply_theme();
+        self.retell();
+    }
+
+    /// A change on a settings page: to every device's settings, or to the open device's.
+    fn change(&mut self, id: &str, change: Change) {
+        // Any change, an entry included, supersedes what was typed and not entered.
+        self.typed = None;
+        if !self.reload() {
+            self.show_settings();
+            return;
+        }
+        // From the row rather than the page, which an edit applied on leaving it has left.
+        let target = match self.device {
+            Some(fingerprint) if pages::is_device_row(id) => Target::Device(fingerprint),
+            _ => Target::Every,
+        };
+        let mut settings = self.settings.clone();
+        match pages::apply(&mut settings, &self.system, target, id, change) {
+            Ok(Outcome::Changed) => self.save_settings(settings),
+            Ok(Outcome::StartAtSignIn(enabled)) => self.start_at_sign_in(enabled),
+            Ok(Outcome::Unchanged) => {}
+            Err(reason) => {
+                tracing::info!("the setting {id} was not changed: {reason}");
+                self.tell(reason);
+            }
+        }
+        self.show_settings();
+    }
+
+    fn rename(&mut self, nickname: &str) {
+        let Some(fingerprint) = self.device else {
+            return;
+        };
+        if self.reload() {
+            let mut settings = self.settings.clone();
+            if pages::rename(&mut settings, fingerprint, nickname) == Outcome::Changed {
+                self.save_settings(settings);
+            }
+        }
+        self.show_settings();
+    }
+
+    /// Keeps `settings` once they are saved, so what the pages show is what sessions read.
+    fn save_settings(&mut self, settings: Settings) {
+        match self.data.set_settings(&settings) {
+            Ok(()) => {
+                self.settings = settings;
+                self.window.set_page_notice("".into());
+            }
+            Err(error) => self.failed(&error),
+        }
+    }
+
+    fn open_settings_file(&mut self) {
+        let path = self.data.settings_path();
+        if let Err(error) = system::open_file(&path) {
+            self.failed(&error);
+        }
+    }
+
+    fn failed(&mut self, error: &anyhow::Error) {
+        tracing::warn!("{error:#}");
+        self.tell(rows::capitalized(&format!("{error:#}")));
+    }
+
+    /// Shows `text` on the settings page open, or over the list from anywhere else.
+    fn tell(&mut self, text: String) {
+        match self.window.get_page() {
+            Page::Settings | Page::Section | Page::Device => {
+                self.window.set_page_notice(text.into());
+            }
+            Page::Hosts | Page::Pair => self.say(text),
+        }
     }
 
     fn say(&mut self, notice: String) {
@@ -350,6 +679,11 @@ impl App {
     }
 
     fn save(&mut self) {
+        // Until the settings file exists, launcher.json still holds the stats setting it carries
+        // over, which writing this would drop.
+        if !self.data.settings_path().exists() {
+            return;
+        }
         if let Err(error) = self.store.save(&self.remembered) {
             self.say(rows::capitalized(&format!("{error:#}")));
         }
@@ -357,10 +691,9 @@ impl App {
 
     fn start_at_sign_in(&mut self, enabled: bool) {
         if let Err(error) = system::start_at_sign_in(enabled, self.data_dir.as_deref()) {
-            self.window
-                .set_start_at_sign_in(system::starts_at_sign_in());
-            self.say(rows::capitalized(&format!("{error:#}")));
+            self.failed(&error);
         }
+        self.system.start_at_sign_in = system::starts_at_sign_in();
     }
 
     /// Does what the card's primary button offers.
@@ -389,36 +722,31 @@ impl App {
         if self.session.is_some() {
             return;
         }
+        self.connect_when_seen = None;
         let Some(index) = usize::try_from(index)
             .ok()
             .filter(|index| *index < self.hosts.len())
         else {
             return;
         };
-        if self.hosts[index].entry.action() != Some(Action::Connect) {
+        let card = &self.hosts[index].entry;
+        if card.action() != Some(Action::Connect) {
             return;
         }
-        // As saved now: the command line may have changed it while the launcher ran.
-        let card = &self.hosts[index].entry;
-        let (address, fingerprint, name) = (
-            card.known.address.clone(),
-            card.known.fingerprint,
-            card.name().to_owned(),
-        );
-        let stored = self.data.known_hosts().map(|known| {
-            known
-                .list()
-                .iter()
-                .find(|host| {
-                    host.address.eq_ignore_ascii_case(&address) && host.fingerprint == fingerprint
-                })
-                .map(|host| host.share_clipboard)
+        // The session connects to what is paired at the address now, which the command line may
+        // have given to another device since the launcher read it.
+        let (address, fingerprint) = (&card.known.address, card.known.fingerprint);
+        let paired = self.data.known_hosts().map(|known| {
+            known.list().iter().any(|host| {
+                host.address.eq_ignore_ascii_case(address) && host.fingerprint == fingerprint
+            })
         });
-        let share_clipboard = match stored {
-            Ok(Some(share_clipboard)) => share_clipboard,
-            Ok(None) => {
+        match paired {
+            Ok(true) => {}
+            Ok(false) => {
                 self.say(format!(
-                    "{name} was forgotten or paired again elsewhere; restart the launcher to connect."
+                    "{} was forgotten or paired again elsewhere; restart the launcher to connect.",
+                    card.name()
                 ));
                 return;
             }
@@ -426,9 +754,8 @@ impl App {
                 self.say(rows::capitalized(&format!("{error:#}")));
                 return;
             }
-        };
+        }
         let watched = &mut self.hosts[index];
-        watched.entry.known.share_clipboard = share_clipboard;
         let now = SystemTime::now();
         let id = watched.id;
         let name = watched.entry.name().to_owned();
@@ -440,11 +767,10 @@ impl App {
         self.window.set_notice("".into());
         self.save();
         let data_dir = self.data.dir().to_owned();
-        let stats = self.remembered.show_stats;
         let started = std::thread::Builder::new()
             .name("macstream-session".into())
             .spawn(move || {
-                let ended = session::run(&data_dir, &host.address, stats);
+                let ended = session::run(&data_dir, &host.address);
                 post(move |app| app.ended(id, &name, ended));
             });
         if let Err(error) = started {
@@ -487,15 +813,15 @@ impl App {
         let address = address.trim().to_owned();
         if address.is_empty() {
             self.window
-                .set_pair_error("Enter the Mac's address.".into());
+                .set_pair_error("Enter the device's address.".into());
             return;
         }
-        // The Mac shows the PIN in two groups of three.
+        // The device shows the PIN in two groups of three.
         let pin: Pin = match pin.split_whitespace().collect::<String>().parse() {
             Ok(pin) => pin,
             Err(_) => {
                 self.window
-                    .set_pair_error("The PIN is the six digits the Mac shows.".into());
+                    .set_pair_error("The PIN is the six digits the device shows.".into());
                 return;
             }
         };
@@ -519,20 +845,17 @@ impl App {
                 return;
             }
         };
-        // As saved, which keeps what an earlier pairing of the same Mac shared.
-        let host = match self.data.known_hosts().and_then(|mut known| {
-            known.add(host.clone())?;
-            Ok(known.find(&host.address)?.clone())
-        }) {
-            Ok(host) => host,
-            Err(error) => {
-                self.window.set_pair_error(
-                    rows::capitalized(&format!("could not save the pairing: {error:#}")).into(),
-                );
-                return;
-            }
-        };
-        // Pairing again replaces the Mac's old card, as it replaced its entry on disk.
+        if let Err(error) = self
+            .data
+            .known_hosts()
+            .and_then(|mut known| Ok(known.add(host.clone())?))
+        {
+            self.window.set_pair_error(
+                rows::capitalized(&format!("could not save the pairing: {error:#}")).into(),
+            );
+            return;
+        }
+        // Pairing again replaces the device's old card, as it replaced its entry on disk.
         self.hosts.retain(|watched| {
             !watched
                 .entry
@@ -550,46 +873,6 @@ impl App {
         self.retell();
     }
 
-    /// Sets whether sessions with a Mac share the clipboard, from its next session on.
-    fn share_clipboard(&mut self, index: i32, on: bool) {
-        let Some(index) = usize::try_from(index)
-            .ok()
-            .filter(|index| *index < self.hosts.len())
-        else {
-            return;
-        };
-        let known = &self.hosts[index].entry.known;
-        let fingerprint = known.fingerprint;
-        let sharing = macstream_proto::share::Sharing { clipboard: on };
-        match self
-            .data
-            .known_hosts()
-            .and_then(|mut hosts| Ok(hosts.set_sharing(fingerprint, sharing)?))
-        {
-            // Every card of the same Mac, as the setting follows the machine.
-            Ok(true) => {
-                for watched in &mut self.hosts {
-                    if watched.entry.known.fingerprint == fingerprint {
-                        watched.entry.known.share_clipboard = on;
-                    }
-                }
-            }
-            Ok(false) => {
-                let name = self.hosts[index].entry.known.name.clone();
-                self.say(format!(
-                    "{name} was forgotten or paired again elsewhere; restart the launcher to change it."
-                ));
-            }
-            Err(error) => {
-                let name = self.hosts[index].entry.known.name.clone();
-                self.say(rows::capitalized(&format!(
-                    "could not change clipboard sharing with {name}: {error:#}"
-                )));
-            }
-        }
-        self.retell();
-    }
-
     fn forget(&mut self, index: i32) {
         let Some(index) = usize::try_from(index)
             .ok()
@@ -604,34 +887,54 @@ impl App {
             self.say(format!("End the session with {name} before forgetting it."));
             return;
         }
-        if let Err(error) = self
-            .data
-            .known_hosts()
-            .and_then(|mut known| Ok(known.remove(&address)?))
-        {
-            self.say(rows::capitalized(&format!(
-                "could not forget {name}: {error:#}"
-            )));
-            return;
-        }
+        let fingerprint = entry.known.fingerprint;
+        // The file, not the cards, says whether it is still paired at another address: the
+        // command line may have paired it since the launcher read it.
+        let paired_elsewhere = self.data.known_hosts().and_then(|mut known| {
+            known.remove(&address)?;
+            Ok(known
+                .list()
+                .iter()
+                .any(|host| host.fingerprint == fingerprint))
+        });
+        let paired_elsewhere = match paired_elsewhere {
+            Ok(paired_elsewhere) => paired_elsewhere,
+            Err(error) => {
+                self.say(rows::capitalized(&format!(
+                    "could not forget {name}: {error:#}"
+                )));
+                return;
+            }
+        };
         self.hosts.remove(index);
         self.remembered.forget(&address);
         self.save();
+        // Its own settings go with it, unless it is still paired at another address; pairing it
+        // again starts from every device's.
+        if !paired_elsewhere && self.reload() {
+            let mut settings = self.settings.clone();
+            if settings.devices.remove(&fingerprint).is_some() {
+                self.save_settings(settings);
+            }
+        }
         self.window.set_selected(-1);
         self.window.set_confirming_forget(false);
         self.retell();
     }
 }
 
-/// Changes only the rows that differ, so cards keep their hover and focus as readings move.
-fn update<T: Clone + PartialEq + 'static>(model: &VecModel<T>, rows: Vec<T>) {
-    if model.row_count() != rows.len() {
-        model.set_vec(rows);
-        return;
+/// The title bar's theme for `theme`: None follows Windows.
+fn title_bar(theme: Theme) -> Option<winit::window::Theme> {
+    match theme {
+        Theme::System => None,
+        Theme::Light => Some(winit::window::Theme::Light),
+        Theme::Dark => Some(winit::window::Theme::Dark),
     }
-    for (index, row) in rows.into_iter().enumerate() {
-        if model.row_data(index).as_ref() != Some(&row) {
-            model.set_row_data(index, row);
-        }
-    }
+}
+
+/// Gives a device's card its nickname and the settings it has of its own.
+fn own_settings(entry: &mut HostEntry, settings: &Settings) {
+    let fingerprint = entry.known.fingerprint;
+    entry.nickname = settings.device(fingerprint).nickname;
+    entry.overrides = pages::overrides(settings, fingerprint);
 }

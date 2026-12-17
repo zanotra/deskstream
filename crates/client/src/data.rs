@@ -6,10 +6,10 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use macstream_net::identity::Identity;
 use macstream_net::store::{self, KnownHosts};
-use serde::{Deserialize, Serialize};
 
 use crate::decoding::Decoding;
 use crate::periods::Periods;
+use crate::settings::{self, Settings};
 
 #[derive(Clone)]
 pub struct Data {
@@ -47,16 +47,23 @@ impl Data {
     }
 
     pub fn known_hosts(&self) -> Result<KnownHosts> {
-        Ok(KnownHosts::load(self.dir.join("known_hosts.json"))?)
+        // The settings carry clipboard sharing over from this file, which drops it the next time
+        // it is written, so they are made first.
+        settings::create(&self.dir)?;
+        Ok(KnownHosts::load(self.dir.join(settings::KNOWN_HOSTS_FILE))?)
     }
 
-    /// What sessions do with sound, as last saved.
-    pub fn audio(&self) -> Result<AudioSettings> {
-        Ok(store::load(&self.dir.join(AUDIO_FILE))?)
+    /// What the person chose, carried over from the files before it on first use.
+    pub fn settings(&self) -> Result<Settings> {
+        settings::load(&self.dir)
     }
 
-    pub fn set_audio(&self, settings: &AudioSettings) -> Result<()> {
-        Ok(store::save(&self.dir.join(AUDIO_FILE), settings)?)
+    pub fn set_settings(&self, settings: &Settings) -> Result<()> {
+        settings::save(&self.dir, settings)
+    }
+
+    pub fn settings_path(&self) -> PathBuf {
+        self.dir.join(settings::FILE)
     }
 
     /// What the GPU decoded when last measured.
@@ -78,30 +85,8 @@ impl Data {
     }
 }
 
-const AUDIO_FILE: &str = "audio.json";
 const DECODING_FILE: &str = "decoding.json";
 const PERIODS_FILE: &str = "periods.json";
-
-/// What sessions do with sound. A session reads it as it starts; muting during a session changes
-/// only that session.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct AudioSettings {
-    /// Play the host's sound.
-    pub sound: bool,
-    /// Send this computer's microphone to the host. Off until the user turns it on, since it sends what
-    /// the room says.
-    pub microphone: bool,
-}
-
-impl Default for AudioSettings {
-    fn default() -> Self {
-        Self {
-            sound: true,
-            microphone: false,
-        }
-    }
-}
 
 /// The name a host shows for this client: the computer's name.
 pub fn client_name() -> String {
@@ -117,39 +102,25 @@ pub fn client_name() -> String {
 
 #[cfg(test)]
 mod tests {
+    use macstream_net::identity::Fingerprint;
+
     use super::*;
 
     #[test]
-    fn audio_settings_default_to_sound_without_the_microphone_and_survive_a_restart() {
+    fn clipboard_sharing_is_carried_over_before_the_paired_devices_are_rewritten() {
         let dir = tempfile::tempdir().unwrap();
-        let data = Data::open(Some(dir.path().join("data"))).unwrap();
-        assert_eq!(data.audio().unwrap(), AudioSettings::default());
-        assert!(data.audio().unwrap().sound && !data.audio().unwrap().microphone);
-        let changed = AudioSettings {
-            sound: false,
-            microphone: true,
-        };
-        data.set_audio(&changed).unwrap();
-        let reopened = Data::open(Some(dir.path().join("data"))).unwrap();
-        assert_eq!(reopened.audio().unwrap(), changed);
-        // A file from before the microphone keeps its sound and leaves the microphone off.
+        let data = Data::open(Some(dir.path().to_owned())).unwrap();
+        let fingerprint = serde_json::to_string(&Fingerprint([1; 32])).unwrap();
         std::fs::write(
-            dir.path().join("data").join(AUDIO_FILE),
-            r#"{"sound":false}"#,
+            dir.path().join(settings::KNOWN_HOSTS_FILE),
+            format!(
+                r#"[{{ "name": "Mac", "address": "mac.local", "fingerprint": {fingerprint}, "share_clipboard": false }}]"#
+            ),
         )
         .unwrap();
-        assert_eq!(
-            reopened.audio().unwrap(),
-            AudioSettings {
-                sound: false,
-                microphone: false
-            }
-        );
-        std::fs::write(dir.path().join("data").join(AUDIO_FILE), "{ not json").unwrap();
-        assert!(
-            reopened.audio().is_err(),
-            "a damaged file is an error, not silent defaults"
-        );
+        let mut hosts = data.known_hosts().unwrap();
+        hosts.add(hosts.list()[0].clone()).unwrap();
+        assert!(!data.settings().unwrap().sharing.clipboard);
     }
 
     #[test]

@@ -1,9 +1,10 @@
-//! The PC's default sound devices through WASAPI in shared mode, at the shortest period the
+//! The PC's sound devices through WASAPI in shared mode, the default or one chosen in Settings, at the shortest period the
 //! device's engine offers (IAudioClient3), so little sound waits in Windows' buffers. A device
 //! without that, or that does not keep its rate there when first probed with silence, keeps its
 //! default period. Each stream runs on a thread of its own, raised to
-//! MMCSS "Pro Audio", and reports through [`Failed`] when the device goes away or Windows
-//! switches the default, so the keeper opens the new one.
+//! MMCSS "Pro Audio", and reports through [`Failed`] when the device goes away, Windows
+//! switches the default it follows, or the chosen device it stood in for comes back, so the
+//! keeper opens the right one.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
@@ -15,8 +16,8 @@ use macstream_audio::{DevicePlayout, Failed};
 use tracing::{debug, info, warn};
 use wasapi::{
     AudioCaptureClient, AudioClient, AudioRenderClient, DeviceEnumerator, DeviceEventCallbacks,
-    DeviceEventRegistration, Direction, Handle, Role, SampleType, StreamMode, TimingMode,
-    WaveFormat, initialize_mta,
+    DeviceEventRegistration, DeviceState, Direction, Handle, Role, SampleType, StreamMode,
+    TimingMode, WaveFormat, initialize_mta,
 };
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::Threading::{
@@ -26,6 +27,7 @@ use windows::core::w;
 
 use crate::data::Data;
 use crate::periods::Periods;
+use crate::settings::{AudioDevice, DeviceList};
 
 /// Periods a render stream at its shortest period keeps queued: one playing and one ready, so a
 /// late wake-up still finds sound queued. Hardware kept two 2.7 ms periods without running dry.
@@ -140,18 +142,18 @@ impl Verdicts {
         Ok(known)
     }
 
-    /// Probes the default device in `direction` on a thread of its own, unless its verdict is
-    /// known, so a stream opened later finds it, or waits for it, rather than probing while
+    /// Probes the device a stream in `direction` will open, on a thread of its own, unless its
+    /// verdict is known, so the stream finds it, or waits for it, rather than probing while
     /// sound waits.
-    pub fn warm(&self, direction: Direction) {
+    pub fn warm(&self, direction: Direction, which: AudioDevice) {
         let verdicts = self.clone();
         let warming = std::thread::Builder::new()
             .name("macstream-probe".to_owned())
             .spawn(move || {
                 com();
                 let _mmcss = Mmcss::join();
-                if let Err(error) = verdicts.warm_default(direction) {
-                    debug!(%error, "could not probe the default device ahead of its stream");
+                if let Err(error) = verdicts.warm_device(direction, &which) {
+                    debug!(%error, "could not probe the device ahead of its stream");
                 }
             });
         if let Err(error) = warming {
@@ -159,8 +161,12 @@ impl Verdicts {
         }
     }
 
-    fn warm_default(&self, direction: Direction) -> Result<()> {
-        let device = DeviceEnumerator::new()?.get_default_device(direction)?;
+    fn warm_device(&self, direction: Direction, which: &AudioDevice) -> Result<()> {
+        let enumerator = DeviceEnumerator::new()?;
+        let device = match chosen(&enumerator, which) {
+            Some(device) => device,
+            None => enumerator.get_default_device(direction)?,
+        };
         let Known::Unprobed(claim) = self.known(&device.get_id()?)? else {
             return Ok(());
         };
@@ -227,6 +233,35 @@ pub fn has_default(direction: Direction) -> bool {
     .unwrap_or(false)
 }
 
+/// The device chosen in Settings when it is plugged in and enabled.
+fn chosen(enumerator: &DeviceEnumerator, which: &AudioDevice) -> Option<::wasapi::Device> {
+    let AudioDevice::Chosen { id, name } = which else {
+        return None;
+    };
+    let device = enumerator.get_device(id).ok()?;
+    let active = device.get_state().ok() == Some(DeviceState::Active);
+    if !active {
+        info!(device = %name, "the chosen device is not there; using the default");
+    }
+    active.then_some(device)
+}
+
+/// The devices in `direction` Windows has plugged in and enabled, by id and name.
+pub fn devices(direction: Direction) -> Result<DeviceList> {
+    std::thread::spawn(move || {
+        com();
+        let collection = DeviceEnumerator::new()?.get_device_collection(direction)?;
+        let mut devices = Vec::new();
+        for device in &collection {
+            let device = device?;
+            devices.push((device.get_id()?, device.get_friendlyname()?));
+        }
+        anyhow::Ok(devices)
+    })
+    .join()
+    .map_err(|_| anyhow!("listing the sound devices crashed"))?
+}
+
 /// A stream running on its own thread until dropped.
 pub struct Stream {
     stop: Arc<AtomicBool>,
@@ -251,15 +286,17 @@ pub struct Format {
     pub channels: usize,
 }
 
-/// Plays `playout` on the default output device until the stream is dropped.
+/// Plays `playout` on the output device `which` until the stream is dropped.
 pub fn render(
     playout: Arc<DevicePlayout>,
+    which: AudioDevice,
     verdicts: Verdicts,
     failed: Failed,
     what: &'static str,
 ) -> Result<Stream> {
     run(
         Direction::Render,
+        which,
         verdicts,
         failed,
         what,
@@ -267,10 +304,11 @@ pub fn render(
     )
 }
 
-/// Captures the default input device until the stream is dropped. `start` makes, for the
+/// Captures the input device `which` until the stream is dropped. `start` makes, for the
 /// device's format, what takes each block with when its first sample was captured.
 pub fn capture<B>(
     start: impl FnOnce(Format) -> Result<B> + Send + 'static,
+    which: AudioDevice,
     verdicts: Verdicts,
     failed: Failed,
     what: &'static str,
@@ -280,6 +318,7 @@ where
 {
     run(
         Direction::Capture,
+        which,
         verdicts,
         failed,
         what,
@@ -302,11 +341,12 @@ impl Ready {
     }
 }
 
-/// Opens the default device in `direction` on a new thread and runs `stream` there. Returns
+/// Opens the device `which` in `direction` on a new thread and runs `stream` there. Returns
 /// once the stream started, or with why it did not, so a device that never starts is retried
 /// at the keeper's pace rather than reported as open.
 fn run(
     direction: Direction,
+    which: AudioDevice,
     verdicts: Verdicts,
     failed: Failed,
     what: &'static str,
@@ -322,16 +362,17 @@ fn run(
                 com();
                 let _mmcss = Mmcss::join();
                 let mut ready = Ready(Some(opened));
-                let ended = Device::open(direction, &verdicts, &failed).and_then(|device| {
-                    info!(
-                        rate = device.format.rate,
-                        channels = device.format.channels,
-                        period_frames = device.period,
-                        low_latency = device.low_latency,
-                        "{what} opened the default device"
-                    );
-                    stream(device, &stop, &mut ready)
-                });
+                let ended =
+                    Device::open(direction, &which, &verdicts, &failed).and_then(|device| {
+                        info!(
+                            rate = device.format.rate,
+                            channels = device.format.channels,
+                            period_frames = device.period,
+                            low_latency = device.low_latency,
+                            "{what} opened its device"
+                        );
+                        stream(device, &stop, &mut ready)
+                    });
                 // Sends fail only if `run` stopped waiting, which it does not.
                 match (ended, ready.0.take()) {
                     (Err(error), Some(opened)) => {
@@ -357,7 +398,7 @@ fn run(
     }
 }
 
-/// An initialized client on the default device, and the watch for Windows switching it.
+/// An initialized client on a device, and the watch for it changing.
 struct Device {
     client: AudioClient,
     event: Handle,
@@ -371,20 +412,50 @@ struct Device {
 }
 
 impl Device {
-    fn open(direction: Direction, verdicts: &Verdicts, failed: &Failed) -> Result<Self> {
+    fn open(
+        direction: Direction,
+        which: &AudioDevice,
+        verdicts: &Verdicts,
+        failed: &Failed,
+    ) -> Result<Self> {
         let enumerator = DeviceEnumerator::new()?;
-        // Watched before the default is looked up, so a switch in between is not missed.
+        // Watched before the device is looked up, so a change in between is not missed. Set
+        // once the lookup knows whether the stream follows the default.
+        let follows_default = Arc::new(AtomicBool::new(true));
         let mut callbacks = DeviceEventCallbacks::new();
-        let changed = failed.clone();
+        let (changed, following) = (failed.clone(), Arc::clone(&follows_default));
         callbacks.set_default_device_callback(move |switched, role, _| {
-            if switched == direction && role == Role::Console {
+            if switched == direction && role == Role::Console && following.load(Ordering::Acquire) {
                 changed.report("Windows switched the default device");
             }
         });
+        if let AudioDevice::Chosen { id: wanted, .. } = which {
+            let (changed, following, wanted) =
+                (failed.clone(), Arc::clone(&follows_default), wanted.clone());
+            callbacks.set_device_state_callback(move |id, state| {
+                if id != wanted {
+                    return;
+                }
+                let active = state == DeviceState::Active;
+                if active == following.load(Ordering::Acquire) {
+                    changed.report(if active {
+                        "the chosen device came back"
+                    } else {
+                        "the chosen device went away"
+                    });
+                }
+            });
+        }
         let watch = enumerator.register_notification_callback(callbacks)?;
-        let device = enumerator
-            .get_default_device(direction)
-            .context("Windows has no default device")?;
+        let device = match chosen(&enumerator, which) {
+            Some(device) => {
+                follows_default.store(false, Ordering::Release);
+                device
+            }
+            None => enumerator
+                .get_default_device(direction)
+                .context("Windows has no default device")?,
+        };
         let id = device.get_id()?;
         let client = device.get_iaudioclient()?;
         let mix = client.get_mixformat()?;

@@ -13,7 +13,7 @@ use super::capture::{self, Capture};
 use super::cursor::CursorMonitor;
 use super::display::{self, Display};
 use super::encoder::{self, Encoder, EncoderConfig};
-use super::input::Injector;
+use super::input::{self, Injector};
 use super::microphone::{self, Microphone};
 use super::permissions;
 use super::sound::SoundTap;
@@ -250,6 +250,10 @@ impl HostPlatform for MacPlatform {
 
     fn clipboard(&self) -> Option<Arc<dyn Clipboard>> {
         macstream_clipboard::system()
+    }
+
+    fn lock_screen(&self) -> Result<(), String> {
+        input::lock_screen()
     }
 
     fn start_session(

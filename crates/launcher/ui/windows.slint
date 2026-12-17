@@ -1,6 +1,6 @@
-import { Launcher, HostRow, Tone, Page, Glyph, Motion } from "launcher.slint";
+import { Launcher, HostRow, Tone, Page, Glyph, Motion, Theme, Control, SectionLink, SettingRow } from "launcher.slint";
 
-export { Launcher, HostRow, Tone, Page, Glyph, Motion }
+export { Launcher, HostRow, Tone, Page, Glyph, Motion, Theme, Control, SectionLink, SettingRow }
 
 export struct TrayHost {
     title: string,
@@ -9,7 +9,7 @@ export struct TrayHost {
 
 export component Tray inherits SystemTrayIcon {
     in property <[TrayHost]> hosts;
-    // A session is running, and quitting would cut it off without telling the Mac.
+    // A session is running, and quitting would cut it off without telling the device.
     in property <bool> busy;
     callback open();
     callback connect(int);

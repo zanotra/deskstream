@@ -571,7 +571,7 @@ pub fn run(
     app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
     let stream = *feed.stream.borrow();
     let shared = Arc::new(Shared::new((stream.width, stream.height)));
-    if view.stats {
+    if view.settings.overlay.at_start {
         shared.toggle_stats();
     }
 
@@ -605,7 +605,7 @@ pub fn run(
     video.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
     video.setFramebufferOnly(true);
     // Present as soon as a frame is drawn rather than at the next refresh, unless asked.
-    video.setDisplaySyncEnabled(view.display_sync);
+    video.setDisplaySyncEnabled(view.settings.vsync);
     video.setContentsScale(scale);
     video.setOpaque(true);
     video.setBackgroundColor(Some(&CGColor::new_generic_gray(0.0, 1.0)));
@@ -650,7 +650,10 @@ pub fn run(
         refreshed,
     };
     let renderer = render::spawn(
-        move |codec| MacPipeline::new(&device, layers, codec),
+        {
+            let corner = view.settings.overlay.corner;
+            move |codec| MacPipeline::new(&device, layers, codec, corner)
+        },
         runtime.handle().clone(),
         feed,
         Arc::clone(&shared),

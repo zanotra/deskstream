@@ -1,5 +1,6 @@
-//! This PC's default microphone, through WASAPI, to the Mac. The device opens again on the new
-//! default when Windows switches it or the device goes away. Each block the device hands over is
+//! This PC's microphone, the one chosen in Settings or the default, through WASAPI, to the
+//! device. It opens again when Windows switches the default it follows, or the chosen microphone
+//! goes away or comes back. Each block the device hands over is
 //! encoded and sent from its callback, so the voice waits on no other thread.
 
 use std::sync::Arc;
@@ -12,11 +13,17 @@ use macstream_net::MicrophoneSender;
 use tracing::{debug, warn};
 
 use super::wasapi::{self, Format};
+use crate::settings::{AudioDevice, DeviceList};
 use crate::stats::MicrophoneState;
 
 /// Whether Windows has a microphone, so a session offers one only then.
 pub fn has_input() -> bool {
     wasapi::has_default(::wasapi::Direction::Capture)
+}
+
+/// The microphones to choose from, by id and name.
+pub fn inputs() -> Result<DeviceList> {
+    wasapi::devices(::wasapi::Direction::Capture)
 }
 
 struct Shared {
@@ -72,7 +79,11 @@ pub struct MicrophoneCapture {
 }
 
 impl MicrophoneCapture {
-    pub fn start(sender: MicrophoneSender, verdicts: wasapi::Verdicts) -> Result<Self> {
+    pub fn start(
+        sender: MicrophoneSender,
+        verdicts: wasapi::Verdicts,
+        which: AudioDevice,
+    ) -> Result<Self> {
         let microphone = Microphone(Arc::new(Shared {
             sender,
             open: AtomicBool::new(false),
@@ -84,7 +95,7 @@ impl MicrophoneCapture {
             KeepOpen::start(
                 "macstream-microphone",
                 "microphone",
-                move |failed| open(&shared, verdicts.clone(), failed),
+                move |failed| open(&shared, which.clone(), verdicts.clone(), failed),
                 move |open| opened.open.store(open, Ordering::Release),
             )
             .context("could not start the microphone thread")?
@@ -102,16 +113,14 @@ impl MicrophoneCapture {
 
 fn open(
     shared: &Arc<Shared>,
+    which: AudioDevice,
     verdicts: wasapi::Verdicts,
     failed: Failed,
 ) -> Result<wasapi::Stream> {
     let feed = Arc::clone(shared);
     let start = move |Format { rate, channels }| {
         let mut capture = Capture::new(rate, channels, MICROPHONE_CHANNELS, MICROPHONE_BITRATE)?;
-        debug!(
-            rate,
-            channels, "the microphone captures from the default device"
-        );
+        debug!(rate, channels, "the microphone captures");
         let mut warned = false;
         // The unmute this stream last started from.
         let mut resumed_us = 0;
@@ -148,5 +157,6 @@ fn open(
             }
         })
     };
-    wasapi::capture(start, verdicts, failed, "microphone").context("could not open the microphone")
+    wasapi::capture(start, which, verdicts, failed, "microphone")
+        .context("could not open the microphone")
 }

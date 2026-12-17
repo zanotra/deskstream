@@ -17,6 +17,8 @@ pub struct Settings {
     pub fps: u32,
     /// Overrides the bitrate [`sizing::bitrate`] would pick, in bits per second.
     pub bitrate: Option<u32>,
+    /// The most the client takes, in bits per second, which neither may exceed.
+    pub cap: Option<u32>,
 }
 
 impl Settings {
@@ -38,6 +40,7 @@ impl Settings {
             width,
             height,
             fps,
+            cap = request.max_bitrate,
             "starting a stream"
         );
         Self {
@@ -46,6 +49,7 @@ impl Settings {
             height,
             fps,
             bitrate,
+            cap: request.max_bitrate,
         }
     }
 
@@ -55,6 +59,7 @@ impl Settings {
         let bitrate = self
             .bitrate
             .unwrap_or_else(|| sizing::bitrate((self.width, self.height), self.fps, format));
+        let bitrate = self.cap.map_or(bitrate, |cap| bitrate.min(cap));
         bitrate / divisor.max(1)
     }
 
@@ -99,6 +104,7 @@ mod tests {
             max_fps: fps,
             audio: ClientAudio::default(),
             display: None,
+            max_bitrate: None,
         }
     }
 
@@ -119,6 +125,7 @@ mod tests {
                 height: 1440,
                 fps: 60,
                 bitrate: None,
+                cap: None,
             }
         );
         let full = sizing::bitrate((2560, 1440), 60, VideoFormat::HevcMain444_10);
@@ -138,6 +145,26 @@ mod tests {
         );
         assert_eq!(settings.bitrate(VideoFormat::H264, 1), 50_000_000);
         assert_eq!(settings.bitrate(VideoFormat::HevcMain, 4), 12_500_000);
+    }
+
+    #[test]
+    fn the_clients_cap_bounds_the_chosen_bitrate_and_an_override() {
+        let capped = StreamRequest {
+            max_bitrate: Some(20_000_000),
+            ..request((2560, 1440), 60)
+        };
+        let settings = Settings::new(DisplayId(1), (2560, 1440), 60.0, &capped, None);
+        // 33 Mb/s chosen for 4:4:4 at this size; HEVC 4:2:0's 22 Mb/s is near the cap.
+        assert_eq!(settings.bitrate(VideoFormat::HevcMain444_10, 1), 20_000_000);
+        assert_eq!(settings.bitrate(VideoFormat::HevcMain444_10, 2), 10_000_000);
+        let settings = Settings::new(DisplayId(1), (640, 360), 30.0, &capped, None);
+        assert_eq!(
+            settings.bitrate(VideoFormat::HevcMain, 1),
+            8_000_000,
+            "a cap above the choice changes nothing"
+        );
+        let settings = Settings::new(DisplayId(1), (2560, 1440), 60.0, &capped, Some(50_000_000));
+        assert_eq!(settings.bitrate(VideoFormat::H264, 1), 20_000_000);
     }
 
     #[test]

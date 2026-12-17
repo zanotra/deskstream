@@ -23,6 +23,7 @@ pub mod pointer;
 mod refresh;
 pub mod render;
 pub mod session;
+pub mod settings;
 pub mod sharing;
 pub mod stats;
 pub mod stop;
@@ -35,6 +36,8 @@ pub mod yuv;
 use mac as platform;
 #[cfg(windows)]
 use win as platform;
+#[cfg(windows)]
+pub use win::sound_devices;
 
 use std::io::Write;
 use std::path::Path;
@@ -42,28 +45,25 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use macstream_net::presence::PresenceWatch;
-use macstream_net::store::{KnownHost, KnownHosts, LookupError};
-use macstream_proto::control::{Display, DisplayId, StreamInfo, VideoFormat};
+use macstream_net::store::{KnownHost, LookupError};
+use macstream_proto::control::{Display, DisplayId, StreamInfo};
 use serde::{Deserialize, Serialize};
 
 use crate::cli::{Cli, Command};
 use crate::data::Data;
+use crate::settings::{Format, SessionSettings, Settings};
 use crate::stats::Summary;
 
 /// How to show a session.
 pub struct View {
-    /// Start with the stats overlay showing.
-    pub stats: bool,
+    /// The settings for the device, with this run's overrides.
+    pub settings: SessionSettings,
     /// End the session after this long, as a benchmark does.
     pub close_after: Option<Duration>,
-    /// Ask for this format only, instead of every one this computer can show.
-    pub format: Option<VideoFormat>,
     /// Report this frame limit instead of the decoder's.
     pub max_frame_bytes: Option<u32>,
     /// The host's display to show, or None for its main one.
     pub display: Option<DisplayId>,
-    /// On a Mac, present on the display's refresh instead of as soon as a frame is drawn.
-    pub display_sync: bool,
 }
 
 pub struct Ended {
@@ -122,14 +122,10 @@ pub fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Command::Sound { state } => {
-            let mut settings = data.audio()?;
-            if let Some(state) = state {
-                settings.sound = state == cli::OnOff::On;
-                data.set_audio(&settings)?;
-            }
+            let settings = change(&data, state, |settings, on| settings.sound.play = on)?;
             println!(
-                "Sessions {} the host's sound.",
-                if settings.sound {
+                "Sessions {} the device's sound.",
+                if settings.sound.play {
                     "play"
                 } else {
                     "do not play"
@@ -138,14 +134,10 @@ pub fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Command::Microphone { state } => {
-            let mut settings = data.audio()?;
-            if let Some(state) = state {
-                settings.microphone = state == cli::OnOff::On;
-                data.set_audio(&settings)?;
-            }
+            let settings = change(&data, state, |settings, on| settings.sound.microphone = on)?;
             println!(
-                "Sessions {} this computer's microphone to the host.",
-                if settings.microphone {
+                "Sessions {} this computer's microphone to the device.",
+                if settings.sound.microphone {
                     "send"
                 } else {
                     "do not send"
@@ -153,21 +145,18 @@ pub fn run(cli: Cli) -> Result<()> {
             );
             Ok(())
         }
-        Command::Clipboard { host, state } => {
-            let mut hosts = data.known_hosts()?;
-            let known = find_host(&hosts, &host)?;
-            if let Some(state) = state {
-                let sharing = macstream_proto::share::Sharing {
-                    clipboard: state == cli::OnOff::On,
-                };
-                // Found in these same records, so it is there to set.
-                hosts.set_sharing(known.fingerprint, sharing)?;
+        Command::Clipboard { state } => {
+            if cfg!(target_os = "macos") {
+                anyhow::bail!("sessions on {} share no clipboard yet", this_computer());
             }
-            let shared = find_host(&hosts, &host)?.share_clipboard;
+            let settings = change(&data, state, |settings, on| settings.sharing.clipboard = on)?;
             println!(
-                "Sessions with {} {} the clipboard.",
-                known.name,
-                if shared { "share" } else { "do not share" }
+                "Sessions {} the clipboard.",
+                if settings.sharing.clipboard {
+                    "share"
+                } else {
+                    "do not share"
+                }
             );
             Ok(())
         }
@@ -190,6 +179,12 @@ pub fn run(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
+        Command::Settings => {
+            // Every value, defaults included, where the file holds only what was ever set.
+            println!("{}", data.settings_path().display());
+            println!("{}", serde_json::to_string_pretty(&data.settings()?)?);
+            Ok(())
+        }
         Command::Connect {
             host,
             stats,
@@ -201,16 +196,19 @@ pub fn run(cli: Cli) -> Result<()> {
                 let display = display
                     .map(|choice| pick_display(&data, &known, &choice))
                     .transpose()?;
+                let mut settings = data.settings()?.for_device(known.fingerprint);
+                settings.overlay.at_start |= stats;
+                if let Some(format) = format {
+                    settings.format = Format::Only(format);
+                }
                 session(
                     &data,
                     known,
                     View {
-                        stats,
+                        settings,
                         close_after: None,
-                        format,
                         max_frame_bytes: None,
                         display,
-                        display_sync: false,
                     },
                 )
             });
@@ -240,16 +238,22 @@ pub fn run(cli: Cli) -> Result<()> {
             let display = display
                 .map(|choice| pick_display(&data, &known, &choice))
                 .transpose()?;
+            // The defaults rather than the person's settings, so runs on any PC compare, but
+            // never sharing a clipboard the person keeps to this PC.
+            let mut settings = Settings::default().for_device(known.fingerprint);
+            settings.sharing = data.settings()?.for_device(known.fingerprint).sharing;
+            if let Some(format) = format {
+                settings.format = Format::Only(format);
+            }
+            settings.vsync = display_sync;
             let ended = session(
                 &data,
                 known,
                 View {
-                    stats: false,
+                    settings,
                     close_after: Some(Duration::from_secs(seconds.into())),
-                    format,
                     max_frame_bytes,
                     display,
-                    display_sync,
                 },
             )?;
             report_bench(ended, seconds, json.as_deref())
@@ -269,12 +273,22 @@ pub fn run(cli: Cli) -> Result<()> {
     }
 }
 
-fn known_host(data: &Data, host: &str) -> Result<KnownHost> {
-    find_host(&data.known_hosts()?, host)
+/// Turns one setting on or off when `state` says to, and returns the settings as they are then.
+fn change(
+    data: &Data,
+    state: Option<cli::OnOff>,
+    set: impl FnOnce(&mut Settings, bool),
+) -> Result<Settings> {
+    let mut settings = data.settings()?;
+    if let Some(state) = state {
+        set(&mut settings, state == cli::OnOff::On);
+        data.set_settings(&settings)?;
+    }
+    Ok(settings)
 }
 
-fn find_host(hosts: &KnownHosts, host: &str) -> Result<KnownHost> {
-    match hosts.find(host) {
+fn known_host(data: &Data, host: &str) -> Result<KnownHost> {
+    match data.known_hosts()?.find(host) {
         Ok(known) => Ok(known.clone()),
         Err(error @ LookupError::NotFound(_)) => {
             anyhow::bail!("{error}; pair with: macstream pair {host} <pin>")

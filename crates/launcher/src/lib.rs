@@ -1,7 +1,8 @@
-//! The macstream launcher: a tray icon and a small window listing the Macs this PC paired with,
-//! whether each answers, and its round trip. Sessions run in the same process, each on its own
-//! thread with the client's Direct3D window.
+//! The macstream launcher: a tray icon and a small window listing the devices this PC paired
+//! with, whether each answers, and its round trip, and the settings sessions follow. Each session
+//! runs as its own `macstream.exe`.
 
+pub mod pages;
 pub mod rows;
 pub mod state;
 pub mod watch;
@@ -10,4 +11,20 @@ pub mod watch;
 #[allow(clippy::all, clippy::unwrap_used, clippy::todo)]
 pub mod ui {
     slint::include_modules!();
+}
+
+use slint::{Model, VecModel};
+
+/// Changes only the rows that differ, so each element stays: cards keep their hover and focus as
+/// readings move, and a setting's control animates to its new value.
+pub fn update<T: Clone + PartialEq + 'static>(model: &VecModel<T>, rows: Vec<T>) {
+    if model.row_count() != rows.len() {
+        model.set_vec(rows);
+        return;
+    }
+    for (index, row) in rows.into_iter().enumerate() {
+        if model.row_data(index).as_ref() != Some(&row) {
+            model.set_row_data(index, row);
+        }
+    }
 }

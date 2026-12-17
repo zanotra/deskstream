@@ -1,4 +1,4 @@
-//! Keeping an eye on one paired Mac for as long as the launcher runs.
+//! Keeping an eye on one paired device for as long as the launcher runs.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,8 +11,8 @@ use crate::rows::Observation;
 
 /// How often the card's round trip and graph move.
 const SAMPLE: Duration = Duration::from_secs(1);
-/// Waits before trying again: soon after losing a Mac that was answering, so a hiccup passes
-/// quickly, and longer when it was not, so a sleeping Mac costs little.
+/// Waits before trying again: soon after losing a device that was answering, so a hiccup passes
+/// quickly, and longer when it was not, so a sleeping device costs little.
 const AFTER_LOSS: Duration = Duration::from_secs(1);
 const AFTER_SILENCE: Duration = Duration::from_secs(5);
 

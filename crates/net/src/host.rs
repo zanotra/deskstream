@@ -61,6 +61,8 @@ pub struct StreamRequest {
     pub audio: ClientAudio,
     /// The display to show, one the host lists, or None for the main display.
     pub display: Option<DisplayId>,
+    /// The most bits per second the client takes, below what the platform would choose.
+    pub max_bitrate: Option<u32>,
 }
 
 /// One client's session on the host machine: capture and encoding running, and input applied to
@@ -123,6 +125,10 @@ pub trait HostPlatform: Send + Sync + 'static {
     /// This machine's clipboard, which sessions share while both sides allow it, or None when
     /// the platform has none to offer.
     fn clipboard(&self) -> Option<Arc<dyn Clipboard>>;
+    /// Locks the machine's screen, as a client asks for when its session ends. Called on a
+    /// blocking thread once the session's capture has stopped. The error is a lower-case
+    /// reason for the log.
+    fn lock_screen(&self) -> Result<(), String>;
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -150,6 +156,9 @@ struct Active {
     ended: watch::Receiver<()>,
     /// What the host lets this session share, followed as it changes.
     sharing: watch::Sender<Sharing>,
+    /// Lock the screen when this session ends: as its client asked once it started, and until
+    /// then as the session it replaced asked, so a takeover that fails still locks.
+    lock_when_ended: bool,
 }
 
 /// A session's place as the host's one active session. Dropping it tears down in order on a
@@ -170,6 +179,14 @@ impl Drop for Registration {
         let id = self.id;
         let teardown = move || {
             drop(platform);
+            // Once the capture has stopped and the input is released. A session another took
+            // over is no longer active, and leaves the screen to it.
+            if inner.locks_when_ended(id) {
+                match inner.platform.lock_screen() {
+                    Ok(()) => info!("locked the screen as the client asked"),
+                    Err(reason) => warn!(%reason, "could not lock the screen"),
+                }
+            }
             inner.end_session(id);
             drop(ended);
         };
@@ -693,6 +710,7 @@ impl Inner {
             max_fps: hello.max_fps,
             audio: hello.audio,
             display: hello.display,
+            max_bitrate: hello.max_bitrate,
         };
         let inner = Arc::clone(&self);
         let starting = sink.clone();
@@ -751,6 +769,8 @@ impl Inner {
             },
         )
         .await?;
+        // Only now is the session the client's own, rather than the one it replaced.
+        self.set_lock_when_ended(registration.id, hello.requests.lock_when_ended);
         info!(client = %client.name, format = info.format.name(), width = info.width, height = info.height, fps = info.fps, display = info.display.0, sound = audio.sound, microphone = audio.microphone, "session started");
         self.status.send_modify(|status| {
             status.session = Some(SessionClient {
@@ -798,10 +818,12 @@ impl Inner {
             messages.clone(),
         ));
         let order = Arc::new(PointerOrder::default());
+        let activity = Arc::new(Activity::default());
         let datagrams = tokio::spawn(read_datagrams(
             connection.clone(),
             Arc::clone(&platform),
             Arc::clone(&order),
+            Arc::clone(&activity),
             audio.microphone.then_some(epoch),
         ));
         let (sound_on, sound_on_rx) = watch::channel(audio.sound);
@@ -812,6 +834,7 @@ impl Inner {
             platform: &*platform,
             sink: &sink,
             order: &order,
+            activity: &activity,
             pongs: Pongs {
                 tx: messages,
                 epoch,
@@ -820,11 +843,20 @@ impl Inner {
             theirs,
             show,
         };
+        let idle_timeout = hello
+            .requests
+            .idle_timeout_secs
+            .map(|secs| Duration::from_secs(secs.into()));
         let (result, code) = tokio::select! {
             result = read_control(&mut recv, control) => (result, CloseCode::Normal),
             () = sink.stopped() => {
                 warn!(client = %client.name, "the capture stopped");
                 let code = CloseCode::CaptureStopped;
+                (Err(NetError::Closed(code)), code)
+            }
+            () = idle(&activity, idle_timeout) => {
+                info!(client = %client.name, "the client sent no input for its idle timeout");
+                let code = CloseCode::Idle;
                 (Err(NetError::Closed(code)), code)
             }
         };
@@ -891,12 +923,15 @@ impl Inner {
             let clients = lock(&self.clients);
             let client = clients.find(fingerprint)?.clone();
             let (sharing, sharing_rx) = watch::channel(client.sharing());
-            let previous = lock(&self.active).replace(Active {
+            let mut active = lock(&self.active);
+            let lock_when_ended = active.as_ref().is_some_and(|active| active.lock_when_ended);
+            let previous = active.replace(Active {
                 id,
                 fingerprint,
                 connection: connection.clone(),
                 ended: ended_rx,
                 sharing,
+                lock_when_ended,
             });
             (client, previous, sharing_rx)
         };
@@ -919,6 +954,18 @@ impl Inner {
         lock(&self.active)
             .as_ref()
             .is_some_and(|active| active.id == id)
+    }
+
+    fn set_lock_when_ended(&self, id: u64, lock_when_ended: bool) {
+        if let Some(active) = lock(&self.active).as_mut().filter(|active| active.id == id) {
+            active.lock_when_ended = lock_when_ended;
+        }
+    }
+
+    fn locks_when_ended(&self, id: u64) -> bool {
+        lock(&self.active)
+            .as_ref()
+            .is_some_and(|active| active.id == id && active.lock_when_ended)
     }
 
     fn end_session(&self, id: u64) {
@@ -1128,11 +1175,13 @@ async fn read_datagrams(
     connection: quinn::Connection,
     platform: Arc<dyn PlatformSession>,
     order: Arc<PointerOrder>,
+    activity: Arc<Activity>,
     microphone: Option<std::time::Instant>,
 ) {
     while let Ok(bytes) = connection.read_datagram().await {
         match macstream_proto::control::decode_datagram(&bytes) {
             Ok(Datagram::PointerMove { seq, x, y }) => {
+                activity.saw_input();
                 order.apply_move(seq, || platform.input(InputEvent::PointerMove { x, y }));
             }
             Ok(Datagram::Audio(packet)) if packet.data.len() <= MAX_PACKET_BYTES => {
@@ -1150,6 +1199,7 @@ struct Control<'a> {
     platform: &'a dyn PlatformSession,
     sink: &'a FrameSink,
     order: &'a PointerOrder,
+    activity: &'a Activity,
     pongs: Pongs,
     sound_on: watch::Sender<bool>,
     /// What the client lets the session share.
@@ -1158,11 +1208,49 @@ struct Control<'a> {
     show: watch::Sender<Option<DisplayId>>,
 }
 
+/// When the client last sent input, for its idle timeout.
+struct Activity {
+    last: Mutex<std::time::Instant>,
+}
+
+impl Default for Activity {
+    fn default() -> Self {
+        Self {
+            last: Mutex::new(std::time::Instant::now()),
+        }
+    }
+}
+
+impl Activity {
+    fn saw_input(&self) {
+        *lock(&self.last) = std::time::Instant::now();
+    }
+
+    fn last(&self) -> std::time::Instant {
+        *lock(&self.last)
+    }
+}
+
+/// Returns once `timeout` has passed since the client's last input; never without one.
+async fn idle(activity: &Activity, timeout: Option<Duration>) {
+    let Some(timeout) = timeout else {
+        return std::future::pending().await;
+    };
+    loop {
+        let due = activity.last() + timeout;
+        if std::time::Instant::now() >= due {
+            return;
+        }
+        tokio::time::sleep_until(due.into()).await;
+    }
+}
+
 async fn read_control(recv: &mut quinn::RecvStream, control: Control<'_>) -> Result<()> {
     let Control {
         platform,
         sink,
         order,
+        activity,
         pongs,
         sound_on,
         theirs,
@@ -1173,6 +1261,10 @@ async fn read_control(recv: &mut quinn::RecvStream, control: Control<'_>) -> Res
     while let Some(message) = framing::recv::<ClientMessage>(recv).await? {
         match message {
             ClientMessage::Input { event, pointer_seq } => {
+                // The client releases everything on its own when its window loses focus.
+                if event != InputEvent::ReleaseAll {
+                    activity.saw_input();
+                }
                 order.apply_event(&event, pointer_seq, || platform.input(event));
             }
             ClientMessage::Ping { client_us } => {

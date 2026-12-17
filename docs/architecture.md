@@ -144,6 +144,7 @@ to show whether it answers and who is streaming from it.
   chassis it does not recognise sends none, and the launcher draws a plain monitor.
 - The launcher keeps the kind each Mac last named, and the codec, size and frame rate of its last
   session from this PC, in `launcher.json`, so a card shows them before the Mac answers again.
+  The card's name is the nickname from [Settings](#settings) when there is one.
 - Only paired clients get one. Others, and a watch whose client is unpaired later, are closed with
   `CloseCode::NotPaired`.
 - When the protocol versions differ, the host still sends its `Presence`, then closes with
@@ -168,8 +169,11 @@ The host serves one person, so it bounds what strangers on the network can make 
 ## Session
 
 1. Client sends `ClientHello`: protocol version, the video formats it can decode and show in
-   order of preference, its monitor's size and refresh rate, the most bytes one frame of a stream
-   that size may take for its decoder, and which [audio](#audio) it takes and offers. Finding
+   order of preference, its monitor's size and the highest frame rate it wants (the refresh rate,
+   or the limit in [Settings](#settings) when lower), the most bytes one frame of a stream that
+   size may take for its decoder, the most bits per second it wants (`max_bitrate`, None for the
+   host's choice), which [audio](#audio) it takes and offers, and its `SessionRequests`: whether
+   to lock the screen when the session ends and how long the session may go without input. Finding
    those out needs the GPU device, which takes about 80 ms to make, longer than the handshake. So
    the client sends what it measured last time on the same adapter, driver and screen size, kept
    in `decoding.json`, and measures again on its device thread for the next session. It also
@@ -198,6 +202,14 @@ The host serves one person, so it bounds what strangers on the network can make 
    stops capture and releases every key and button the client held. If the capture stops on its
    own, for example when someone stops sharing on the Mac, the session ends with
    `CloseCode::CaptureStopped`.
+   - With `idle_timeout_secs` set, the host ends a session that sent no key, button, scroll or
+     pointer move for that long with `CloseCode::Idle`. Pings do not count: they come on their own,
+     and neither does the release of every key a client sends when its window loses focus.
+   - With `lock_when_ended` set, the host locks its screen once the session's capture has stopped
+     and its input is released (`HostPlatform::lock_screen`), whichever side ended it. A session
+     replaced by another leaves the screen to the next, which carries that request until its own
+     capture starts, so a takeover that fails still locks. The Mac host posts Control-Command-Q, the
+     shortcut for Lock Screen; the Windows host does not lock yet and logs that it did not.
 6. Pointer: the host sends `HostMessage::Cursor` on the control stream whenever the Mac's pointer
    changes shape, latest only, with `None` while it is hidden. The client turns it into a Windows
    cursor over the video, scaled with the video. A host that cannot read the pointer leaves it in
@@ -358,11 +370,11 @@ clipboard and allows no sharing, so its sessions share nothing.
   left with nothing as too large.
 - Who decides: each side states what it allows, `Sharing`, and the session shares what both
   allow. The client says in `ClientHello` and the host in `HostHello::Accepted`, and either says
-  again mid-session (`ClientMessage::Sharing`, `HostMessage::Sharing`). Sharing is on for every
-  paired machine until turned off: on the PC per Mac in the launcher's card or with
-  `macstream clipboard`, and for the open session with Ctrl+Alt+Shift+C; on the Mac per PC in
-  the menu bar item or with `macstream-host clipboard`. A change on the Mac applies to a session
-  already running. Pairing the same machine again, at any address, keeps its setting.
+  again mid-session (`ClientMessage::Sharing`, `HostMessage::Sharing`). Sharing is on until
+  turned off: on the PC for every device in [Settings](#settings) or with `macstream clipboard`,
+  and for the open session with Ctrl+Alt+Shift+C; on the Mac per PC in the menu bar item or with
+  `macstream-host clipboard`. A change on the Mac applies to a session already running. Pairing
+  the same PC again, at any address, keeps the Mac's setting for it.
 - When: the clipboard is opened, and watched, only while a session shares it. When sharing
   starts the client sends what its clipboard holds, so what was copied on the PC before
   connecting pastes on the Mac; the host sends only later copies, or the two would swap
@@ -453,7 +465,8 @@ Main 4:4:4, HEVC Main (4:2:0) and H.264 High (4:2:0).
   one level of what was captured).
 - Bitrate is bits per pixel at the stream's size and frame rate: 0.14 for H.264, 0.1 for HEVC
   4:2:0, 0.15 for 4:4:4, between 8 and 200 Mbps. 2560x1440 at 60 fps in 4:4:4 is 33 Mbps, 5K is
-  133 Mbps, both well within a gigabit LAN.
+  133 Mbps, both well within a gigabit LAN. A client's `max_bitrate` caps it, and the host's own
+  override too; the restarts for frames too large halve from the capped rate.
 
 ### Frames too large for the decoder
 
@@ -482,6 +495,37 @@ of dense coloured text reached 1.66, which no picture of that size could decode.
   frame already arriving or a stream that failed to stop, so no frame of the old format follows. The Mac's sound has a tap of its own and plays on
   through it. The client's FFmpeg decoder follows the switch at the
   new keyframe's parameter sets, and the stats overlay names the format being sent.
+
+## Settings
+
+What the person chooses lives in one `settings.json` in the client's data directory, beside its
+identity and paired hosts. The client owns the file (`macstream_client::settings`): the launcher's
+pages and the command line (`macstream sound`, `macstream microphone`, `macstream clipboard`,
+`macstream settings`) edit it, and each session reads it as it starts, so a change applies from the next session.
+
+- Values for every device, and per device only what differs: a nickname, the format, the bitrate
+  limit and whether to play its sound. They are keyed by the device's certificate fingerprint, so
+  pairing it again at another address keeps them; forgetting it deletes them. A device that
+  follows every setting keeps no entry.
+- The quality preset is not stored: Highest quality is Auto format at Auto bitrate, Lowest
+  latency is HEVC 4:2:0 at Auto bitrate, and anything else shows as Custom.
+- The session applies the format (the only one offered), the bitrate limit (`max_bitrate`), the
+  frame rate limit (`max_fps`), vsync (present on the refresh instead of at once), the speaker and
+  microphone (by WASAPI endpoint id, falling back to the default while the chosen one is
+  missing and moving back when it returns), the sound delay (Steadier keeps 20 ms more than the
+  3 ms margin queued), the stats overlay's corner and detail, the warnings, clipboard sharing,
+  and the lock and idle requests. `--stats` and `--format` override the file for one run; a benchmark runs with the
+  defaults so runs on any PC compare.
+- Warnings name trouble over the picture even with the overlay hidden: frames lost on the
+  network or dropped by the host (3 or more in a second), a round trip of 40 ms or more, frames
+  this computer did not show (3 or more in a second), or decoding and drawing taking longer than a
+  frame. Each shows for at least 3 seconds after its trouble ends.
+- A file that cannot be read is an error, not silent defaults: sessions refuse to start and the
+  launcher says why rather than overwriting it. The first run carries over `audio.json`'s sound
+  and microphone, `launcher.json`'s stats setting and clipboard sharing from `known_hosts.json`
+  (shared only if every paired device had it on), then deletes `audio.json`. Opening the paired
+  devices makes the settings file first, since writing them drops their old per-device field.
+- Starting at sign-in stays in Windows' Run key, which is what Windows reads.
 
 ## Measurement
 

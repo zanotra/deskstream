@@ -1,7 +1,7 @@
 //! The decode and present thread, the same on every platform: takes frames from the session as
 //! they arrive, decodes each and presents it at once, so the only queue is the session's own few
-//! frames. It also times each frame, keeps the stats overlay current and tells the sound how late
-//! the picture is. The platform's [`Pipeline`] does the decoding and drawing.
+//! frames. It also times each frame, keeps the stats overlay and any warning current and tells the
+//! sound how late the picture is. The platform's [`Pipeline`] does the decoding and drawing.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -14,8 +14,9 @@ use macstream_proto::control::{Codec, Display, StreamInfo};
 use tokio::sync::{Notify, watch};
 use tracing::{debug, warn};
 
+use crate::settings;
 use crate::sharing;
-use crate::stats::{MicrophoneState, Shown, SoundState, Startup, Stats, Summary};
+use crate::stats::{MicrophoneState, Shown, SoundState, Startup, Stats, Summary, Warning};
 
 /// How often the overlay's numbers change, slow enough to read.
 const OVERLAY_REFRESH: Duration = Duration::from_millis(500);
@@ -154,6 +155,8 @@ pub struct Feed {
     /// What the session shares, for the overlay and notices, or None when this platform shares
     /// no clipboard.
     pub sharing: Option<watch::Receiver<ShareStatus>>,
+    /// What the overlay shows, and whether warnings show without it.
+    pub overlay: settings::Overlay,
 }
 
 /// Starts the render thread, which makes its pipeline with `make` and ends with the session's
@@ -192,6 +195,8 @@ pub fn spawn<P: Pipeline>(
 enum Wake {
     Frame(Option<VideoFrame>),
     Poke,
+    /// Time to bring the overlay's numbers up to date, or to look for trouble.
+    Refresh,
 }
 
 /// The next change of what the session shares, or never when nothing is followed.
@@ -222,10 +227,14 @@ fn render<P: Pipeline>(
         startup: _,
         audio,
         mut sharing,
+        overlay: shown,
     } = feed;
     let mut overlay_text = String::new();
     let mut overlay_written = None;
     let mut was_visible = false;
+    // Whether the last picture presented carried the overlay.
+    let mut overlay_drawn = false;
+    let mut warning = Warning::default();
     let mut last: Option<P::Picture> = None;
     let mut waiting_for_keyframe = true;
     let mut presented = 0u64;
@@ -248,17 +257,21 @@ fn render<P: Pipeline>(
                     }
                     Wake::Poke
                 }
-                // Keeps the overlay's numbers current while the picture stands still.
-                () = tokio::time::sleep(OVERLAY_REFRESH), if was_visible => Wake::Poke,
+                // Keeps the overlay's numbers current while the picture stands still, and looks
+                // for trouble then too, since a still desktop sends no frames to look on.
+                () = tokio::time::sleep(OVERLAY_REFRESH), if was_visible || shown.warnings => {
+                    Wake::Refresh
+                }
             }
         });
         if shared.sizes().quit {
             break;
         }
         let mut timed = None;
+        let refresh = matches!(wake, Wake::Refresh);
         match wake {
             Wake::Frame(None) => break,
-            Wake::Poke => {}
+            Wake::Poke | Wake::Refresh => {}
             Wake::Frame(Some(frame)) => {
                 let decode_start_us = clock.now_us();
                 if stats.startup.first_frame_ms.is_none() {
@@ -267,6 +280,7 @@ fn render<P: Pipeline>(
                     );
                     stats.startup.first_frame_ms = stats.startup.at(Instant::now() - waited);
                 }
+                stats.dropped_behind(frame.dropped_behind);
                 stats.arrived(
                     frame.number,
                     frame.keyframe,
@@ -338,41 +352,67 @@ fn render<P: Pipeline>(
             notice = None;
             overlay_written = None;
         }
-        let stats_visible = shared.stats_visible();
-        let visible = stats_visible || notice.is_some();
-        if visible != was_visible {
-            was_visible = visible;
+        let stats_shown = shared.stats_visible();
+        let shows = stats_shown || notice.is_some();
+        if shows != was_visible {
+            was_visible = shows;
             overlay_written = None;
         }
         let stale = overlay_written
             .is_none_or(|written: u64| now >= written + OVERLAY_REFRESH.as_micros() as u64);
-        if stats_visible && stale {
-            let shown = *stream.borrow();
-            let format = match crate::displays::label(&displays.borrow(), shown.display) {
-                Some(display) => format!("{}, {display}", shown.format.name()),
-                None => shown.format.name().to_owned(),
-            };
-            overlay_text = format!(
-                "{format}\n{}",
-                stats.overlay(
+        if stale && (was_visible || shown.warnings) {
+            let info = *stream.borrow();
+            let round_trip_us = clock.round_trip_us();
+            let trouble = shown
+                .warnings
+                .then(|| stats.trouble(now, round_trip_us, info.fps))
+                .flatten();
+            let warned = warning.update(now, trouble);
+            overlay_text.clear();
+            if let Some(warned) = warned {
+                overlay_text.push_str(warned);
+            }
+            if stats_shown {
+                let separator = if shown.detail == settings::Detail::Compact {
+                    "  "
+                } else {
+                    "\n"
+                };
+                if !overlay_text.is_empty() {
+                    overlay_text.push('\n');
+                }
+                overlay_text.push_str(info.format.name());
+                if let Some(display) = crate::displays::label(&displays.borrow(), info.display) {
+                    overlay_text.push_str(", ");
+                    overlay_text.push_str(&display);
+                }
+                overlay_text.push_str(separator);
+                overlay_text.push_str(&stats.overlay(
                     now,
-                    clock.round_trip_us(),
+                    round_trip_us,
                     audio.sound(),
-                    audio.microphone()
-                )
-            );
-            if let Some(status) = &share_status {
-                overlay_text.push('\n');
-                overlay_text.push_str(sharing::line(status));
+                    audio.microphone(),
+                    shown.detail,
+                ));
+                if let Some(status) = &share_status {
+                    overlay_text.push_str(separator);
+                    overlay_text.push_str(sharing::line(status));
+                }
             }
             if let Some((text, _)) = &notice {
-                overlay_text.push_str(&format!("\n\n{text}"));
+                if !overlay_text.is_empty() {
+                    overlay_text.push_str("\n\n");
+                }
+                overlay_text.push_str(text);
             }
             overlay_written = Some(now);
-        } else if let Some((text, _)) = notice.as_ref().filter(|_| !stats_visible && stale) {
-            overlay_text.clone_from(text);
-            overlay_written = Some(now);
         }
+        let visible = !overlay_text.is_empty() && (was_visible || warning.showing());
+        if refresh && !visible && !overlay_drawn {
+            // Nothing to draw over a picture that has not changed.
+            continue;
+        }
+        overlay_drawn = visible;
         let overlay = visible.then_some(overlay_text.as_str());
         if pipeline.present(shared.window_size(), last.as_ref(), overlay)? {
             presented += 1;
@@ -395,7 +435,7 @@ fn render<P: Pipeline>(
             }
         } else if timed.is_some() {
             debug!("not shown: the window has no area");
-            stats.not_shown();
+            stats.hidden();
         }
     }
     stats.display_hz = pipeline.refresh_hz();

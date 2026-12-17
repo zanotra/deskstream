@@ -1,6 +1,6 @@
-//! What the launcher remembers between runs: its settings, and when each Mac was last used, what
-//! kind of Mac it is and how its last session streamed. It lives beside the client's identity and
-//! paired hosts.
+//! What the launcher remembers between runs: when each device was last used, what kind of
+//! machine it is and how its last session streamed. It lives beside the client's identity,
+//! paired hosts and settings.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -13,8 +13,6 @@ use serde::{Deserialize, Deserializer, Serialize};
 #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Remembered {
-    /// Start each session with the stats overlay showing.
-    pub show_stats: bool,
     /// Seconds since the Unix epoch when a session with each address last ran.
     last_used: BTreeMap<String, u64>,
     /// What each address told the launcher about itself, so its card shows it before it answers.
@@ -25,7 +23,7 @@ pub struct Remembered {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Notes {
-    /// The kind of Mac its last presence named.
+    /// The kind of machine its last presence named.
     pub machine: Option<Machine>,
     /// How its last session from this PC streamed.
     #[serde(deserialize_with = "stream_or_none")]
@@ -83,6 +81,14 @@ impl Remembered {
         self.last_used.insert(address.to_ascii_lowercase(), seconds);
     }
 
+    /// The address a session last ran with.
+    pub fn last_address(&self) -> Option<&str> {
+        self.last_used
+            .iter()
+            .max_by_key(|(_, seconds)| **seconds)
+            .map(|(address, _)| address.as_str())
+    }
+
     pub fn notes(&self, address: &str) -> Notes {
         self.hosts
             .get(&address.to_ascii_lowercase())
@@ -90,7 +96,7 @@ impl Remembered {
             .unwrap_or_default()
     }
 
-    /// Records the kind of Mac at `address`, and says whether that changed what is kept.
+    /// Records the kind of machine at `address`, and says whether that changed what is kept.
     pub fn saw_machine(&mut self, address: &str, machine: Option<Machine>) -> bool {
         let notes = self.hosts.entry(address.to_ascii_lowercase()).or_default();
         let changed = notes.machine != machine;
@@ -138,7 +144,8 @@ impl Store {
 
     /// Writes beside the file and renames over it, so a crash never leaves half a file.
     pub fn save(&self, remembered: &Remembered) -> Result<()> {
-        let text = serde_json::to_string_pretty(remembered).context("could not encode settings")?;
+        let text = serde_json::to_string_pretty(remembered)
+            .context("could not encode what the launcher remembers")?;
         if let Some(dir) = self.path.parent() {
             std::fs::create_dir_all(dir)
                 .with_context(|| format!("could not create {}", dir.display()))?;
@@ -158,15 +165,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn settings_and_last_use_survive_a_restart() {
+    fn last_use_and_notes_survive_a_restart() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::new(dir.path());
         assert_eq!(store.load().unwrap(), Remembered::default());
-        let mut remembered = Remembered {
-            show_stats: true,
-            ..Remembered::default()
-        };
+        let mut remembered = Remembered::default();
         let when = SystemTime::UNIX_EPOCH + Duration::from_secs(1_765_000_000);
+        remembered.used("iMac.local", when - Duration::from_secs(60));
         remembered.used("Studio.local", when);
         let format = Format {
             video: VideoFormat::HevcMain444_10,
@@ -179,8 +184,8 @@ mod tests {
         assert!(!remembered.saw_machine("studio.local", Some(Machine::Compact)));
         store.save(&remembered).unwrap();
         let loaded = store.load().unwrap();
-        assert!(loaded.show_stats);
         assert_eq!(loaded.last_used("studio.local"), Some(when));
+        assert_eq!(loaded.last_address(), Some("studio.local"));
         assert_eq!(
             loaded.notes("STUDIO.local"),
             Notes {
@@ -191,7 +196,7 @@ mod tests {
     }
 
     #[test]
-    fn a_file_from_before_host_notes_still_loads() {
+    fn a_file_from_before_host_notes_and_the_settings_file_still_loads() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("launcher.json"),
@@ -199,7 +204,6 @@ mod tests {
         )
         .unwrap();
         let loaded = Store::new(dir.path()).load().unwrap();
-        assert!(loaded.show_stats);
         assert!(loaded.last_used("studio.local").is_some());
         assert_eq!(loaded.notes("studio.local"), Notes::default());
     }
@@ -224,7 +228,7 @@ mod tests {
     }
 
     #[test]
-    fn forgetting_a_mac_forgets_its_notes() {
+    fn forgetting_a_device_forgets_its_notes() {
         let mut remembered = Remembered::default();
         remembered.saw_machine("studio.local", Some(Machine::Tower));
         remembered.forget("Studio.local");

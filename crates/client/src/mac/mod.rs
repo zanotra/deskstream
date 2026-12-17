@@ -102,6 +102,7 @@ pub fn connect(
         startup: opened.startup,
         audio: Box::new(Silent),
         sharing: None,
+        overlay: view.settings.overlay,
     };
     let outcome = window::run(
         mtm,

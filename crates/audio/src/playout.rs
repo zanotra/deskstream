@@ -24,8 +24,8 @@ use rubato::{Adjustable, Async, Resampler};
 use crate::{AudioError, frames_us, opus_channels};
 
 const FRAME_US: u64 = 10_000;
-/// What the queue should still hold at its lowest.
-const MARGIN_US: i64 = 3_000;
+/// What the queue should still hold at its lowest, unless the playout keeps more.
+pub const MARGIN_US: i64 = 3_000;
 /// Opus's look-ahead in restricted low-delay mode: each packet's first sample comes out of the
 /// decoder this many samples into its sound.
 const CODEC_DELAY_SAMPLES: u64 = SAMPLE_RATE as u64 / 400;
@@ -123,6 +123,8 @@ pub struct Playout {
     sync_to_us: Option<u64>,
     /// The latency sound would have with only the margin queued, as last measured.
     at_margin_us: Option<i64>,
+    /// What the queue should still hold at its lowest.
+    margin_us: i64,
     stats: PlayoutStats,
     latency: Histogram<u64>,
 }
@@ -165,10 +167,18 @@ impl Playout {
             minima: VecDeque::new(),
             sync_to_us: None,
             at_margin_us: None,
+            margin_us: MARGIN_US,
             stats: PlayoutStats::default(),
             latency: Histogram::new_with_bounds(1, 10_000_000, 3)
                 .unwrap_or_else(|error| unreachable!("constant bounds are valid: {error}")),
         })
+    }
+
+    /// Keeps `margin_us` queued at the lowest instead of [`MARGIN_US`]: more delay, for a
+    /// network whose packets come less evenly.
+    pub fn with_margin(mut self, margin_us: i64) -> Self {
+        self.margin_us = margin_us;
+        self
     }
 
     /// Takes a packet arriving at `now_us`. `captured_us` is when its first sample was
@@ -228,7 +238,7 @@ impl Playout {
             // to take off over seconds. A restart already knows how far the picture holds sound
             // back, and starts there the same way.
             let low_us = self.low_ahead_us(now_us) - frames_us(frames, self.device_rate) as i64;
-            let start_us = MARGIN_US + self.sync_extra() + FRAME_US as i64;
+            let start_us = self.margin_us + self.sync_extra() + FRAME_US as i64;
             if low_us >= start_us {
                 self.playing = true;
                 let excess_us = (low_us - start_us).unsigned_abs();
@@ -455,9 +465,9 @@ impl Playout {
         // Sound plays at least as late as the picture: the latency it would have with only the
         // margin left, raised to the picture's.
         if let Some(latency) = latency {
-            self.at_margin_us = Some(latency as i64 - (lowest - MARGIN_US));
+            self.at_margin_us = Some(latency as i64 - (lowest - self.margin_us));
         }
-        let target = MARGIN_US + self.sync_extra();
+        let target = self.margin_us + self.sync_extra();
         // A packet overdue right now leaves less queued than the window saw, so a cut waits for
         // the next window.
         let in_step = self.low_ahead_us(now_us) >= lowest;

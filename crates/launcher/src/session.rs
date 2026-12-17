@@ -1,6 +1,6 @@
 //! Each session runs as its own `macstream.exe`, the program beside the launcher that a terminal
 //! runs too. Inside the launcher's process a session's keyboard hook was never called once its
-//! window was in front, so no key reached the Mac; the same session in a process of its own gets
+//! window was in front, so no key reached the device; the same session in a process of its own gets
 //! every key.
 
 use std::io::{BufRead, BufReader, Read};
@@ -22,14 +22,12 @@ use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 use windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
 
 /// Runs a session with `host` until it ends, logging what `macstream.exe` logs.
-pub fn run(data_dir: &Path, host: &str, stats: bool) -> Result<Report> {
+pub fn run(data_dir: &Path, host: &str) -> Result<Report> {
     let program = std::env::current_exe()
         .context("could not find the launcher's executable")?
         .with_file_name("macstream.exe");
     let mut child = Command::new(&program)
-        .args(macstream_client::cli::launcher_session(
-            data_dir, host, stats,
-        ))
+        .args(macstream_client::cli::launcher_session(data_dir, host))
         // A console program; the session's own window is all that should show.
         .creation_flags(CREATE_NO_WINDOW.0)
         .stdin(Stdio::null())

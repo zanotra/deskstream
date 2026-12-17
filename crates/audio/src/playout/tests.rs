@@ -360,6 +360,29 @@ fn sound_starts_at_its_margin_wherever_packets_land_between_reads() {
 }
 
 #[test]
+fn a_wider_margin_keeps_that_much_more_queued() {
+    let mut lowest = Sim::new(48_000, 2);
+    lowest.run(4.0);
+    let mut steadier = Sim::new(48_000, 2);
+    steadier.playout = Playout::new(2, 48_000, 2)
+        .unwrap()
+        .with_margin(MARGIN_US + 20_000);
+    steadier.run(4.0);
+    let (lowest, steadier) = (lowest.playout.stats(), steadier.playout.stats());
+    let more_us = steadier.queued_us - lowest.queued_us;
+    assert!(
+        (19_000..=21_000).contains(&more_us),
+        "{lowest:?} {steadier:?}"
+    );
+    let more_latency_us = steadier.latency_us.unwrap() as i64 - lowest.latency_us.unwrap() as i64;
+    assert!(
+        (19_000..=21_000).contains(&more_latency_us),
+        "{lowest:?} {steadier:?}"
+    );
+    assert_eq!(steadier.underruns, 0);
+}
+
+#[test]
 fn sound_starts_above_its_margin_when_packets_come_late() {
     // The last runs have a packet overdue just as the first window ends.
     let runs = (0..10_000)
