@@ -31,5 +31,5 @@ pub use frames::{EncodedFrame, FrameSink, FrameTiming, Frames, VideoFrame};
 pub use names::{MAX_NAME_CHARS, clean_name};
 pub use pairing::{MAX_PIN_FAILURES, PAIRING_WINDOW, pair};
 pub use pin::{BadPin, Pin};
-pub use share::{Clipboard, ClipboardChanges, Copied, LocalClipboard, ShareStatus};
+pub use share::{Clipboard, ClipboardChanges, Copied, LocalClipboard, RemoteFiles, ShareStatus};
 pub use tls::peer_fingerprint;

@@ -351,7 +351,8 @@ clipboard and allows no sharing, so its sessions share nothing.
 - What travels: one `ClipboardItem` per copy, holding each representation the copy had that
   both sides know: plain text (UTF-8, lines ending in `\n`), HTML (a document, as the Mac's
   `public.html` holds it), RTF and an image as PNG. The paste picks the richest its target
-  takes, as it would locally. Windows' "HTML Format" wraps the document in a header of byte
+  takes, as it would locally. A copy of files instead holds their list, each with its path
+  inside the copy and its size, and their names as text. Windows' "HTML Format" wraps the document in a header of byte
   offsets, which `macstream-clipboard` writes and reads; its text gets `\r\n` line ends. Both
   platforms write the image first, then the richest text, for apps that paste the first
   representation they know.
@@ -364,6 +365,25 @@ clipboard and allows no sharing, so its sessions share nothing.
   `CF_DIB` and `CF_BITMAP`, and as PNG and TIFF on the Mac. An image over 16384 pixels a side
   or 64 megapixels is left out like a representation over the limit. Windows converts a bitmap
   after closing the clipboard, so other apps never wait on it.
+- Files: only the list crosses when they are copied; a file's bytes cross when a paste on the
+  other machine reads it, on a transfer stream of its own (`TransferOpening::File` with the
+  copy's sequence number, the file's index in the list and where to start). The reader grants
+  credit as it takes the bytes, 4 MiB at first, so a paste that stalls holds no more than that
+  in flight and never holds up video; a loopback test stalls four pastes while frames keep
+  coming. The side that copied serves only the files of its latest copy, so a paste still
+  running when that side copies again fails at its next file, and stops each file it is sending
+  for good once either side stops sharing, even if sharing starts again. It opens a file, then checks that the opened file is the one copied (its
+  device and inode on the Mac) with the size and modification time it had then, and checks again when it has sent it: a file that
+  changed is refused (`TransferCode::Unavailable`) rather than sent as something else. The
+  reader holds back a file's last byte, and the end of an empty file, until the stream ends
+  cleanly, so a paste never completes with a file that changed while it was read. Nothing hashes the bytes: QUIC already
+  authenticates them, and a hash of what was read would match a file changing mid-read. A copy
+  of files is never skipped as one the other side already has, since its list says nothing of
+  what the files hold. A copied folder is listed whole, each folder before what it holds,
+  without following links inside it or taking `.DS_Store`; a copy of more than 10,000 entries
+  goes as its names alone. A receiver refuses a list with a path that could leave the folder it
+  is pasted into (empty names, `.`, `..`, a backslash or NUL), so the Mac lists a backslash in a
+  name as `_`.
 - Limits: an encoded item may take 64 MiB. A larger copy goes as its plain text alone, and when
   that is larger too it stays where it was copied; the session window says so. The platform
   layers leave out any representation over the limit before reading it whole, and report a copy
@@ -402,16 +422,21 @@ clipboard and allows no sharing, so its sessions share nothing.
   keeps the copy private.
   Logs carry what kinds an item had and its size, never its contents; a loopback test checks the
   log of a session for what was copied.
-- Mac: a copy in Finder goes without the file icon Finder puts beside it. macOS sends no
-  notice when the pasteboard changes, so a thread reads its change count, which reads no
-  contents, every 250 ms, and reads the types before any data. An app copies by clearing the
-  pasteboard, which changes the count, then writing, which does not, so a change that finds the
-  pasteboard empty is looked at again.
+- Mac: Finder's copy is read as file URLs, and goes without the file icon Finder puts beside
+  them. macOS sends no notice when the pasteboard changes, so a thread reads its change count,
+  which reads no contents, every 250 ms, and reads the types before any data. An app copies by
+  clearing the pasteboard, which changes the count, then writing, which does not, so a change
+  that finds the pasteboard empty is looked at again.
 - Windows: a message-only window on a thread of its own hears each change
   (`AddClipboardFormatListener`) and does the session's reads and writes, since the clipboard
   belongs to the window that empties it. It reads a change once the clipboard has been quiet for
   100 ms: an app copying through OLE (any .NET app) announces its copy before it flushes it, and a
-  read in between makes that app's copy fail.
+  read in between makes that app's copy fail. The Mac's files go on the clipboard as virtual
+  files (`FileGroupDescriptorW` and `FileContents` as one `IStream` per file) through
+  `OleSetClipboard`, from a second thread, since OLE serves a paste on the thread that offered
+  it and each read waits on the network. Names Windows refuses are changed (`:` and the like to
+  `_`, device names such as `CON`, `CONIN$` or `COM¹` prefixed) and a path longer than `MAX_PATH` is left out. The
+  offer leaves the clipboard when the session ends, since nothing could serve it after.
 
 ## Displays
 

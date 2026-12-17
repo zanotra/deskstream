@@ -2,17 +2,22 @@
 //! on a transfer stream of its own, so a large item never holds up input on the control stream,
 //! and at a lower priority than video and control, so it never delays a frame.
 
+mod files;
+
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use macstream_proto::share::{
-    ClipboardItem, MAX_CLIPBOARD_BYTES, Sharing, TransferCode, TransferOpening,
+    ClipboardItem, MAX_CLIPBOARD_BYTES, MAX_FILES, Sharing, TransferCode, TransferOpening,
 };
 use sha2::{Digest, Sha256};
 use tokio::sync::{oneshot, watch};
 use tracing::{info, warn};
 
 use crate::framing;
+
+pub use files::RemoteFiles;
 
 /// Transfer streams go out after everything at the default priority, which video frames and the
 /// control stream keep.
@@ -36,14 +41,26 @@ pub trait LocalClipboard: Send + Sync {
     /// blocking thread.
     fn read(&self) -> Option<Copied>;
 
-    /// Puts an item from the other machine on the clipboard. Called on a blocking thread.
-    fn write(&self, item: &ClipboardItem) -> Result<(), String>;
+    /// Puts an item from the other machine on the clipboard, with the files of the copy, which
+    /// come as `files` rather than in the item. Called on a blocking thread.
+    fn write(
+        &self,
+        item: &ClipboardItem,
+        files: Option<Arc<dyn RemoteFiles>>,
+    ) -> Result<(), String>;
 }
 
 /// A copy someone made on this machine.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Copied {
+    /// A copy without files.
     Item(ClipboardItem),
+    /// Files and folders, where they are on this machine, with the copy's plain text. Only
+    /// their list goes at once; a paste on the other machine reads each file it needs.
+    Files {
+        paths: Vec<PathBuf>,
+        text: Option<String>,
+    },
     /// Every representation it had was larger than a copy may be, so it stays here.
     TooLarge,
 }
@@ -119,6 +136,14 @@ impl Announcements {
                 self.announced = now;
                 return now;
             }
+            // The setting notifies only when it changes, so it stopped and started again before
+            // this could say so. The other side still hears the stop, which ends what it was
+            // sending, and the next call says the setting as it is by then.
+            if now.clipboard {
+                self.sharing.mark_changed();
+                self.announced = Sharing::NONE;
+                return Sharing::NONE;
+            }
         }
     }
 }
@@ -144,6 +169,9 @@ struct State {
     /// opens transfers faster than they finish holds one copy's memory at a time, not one per
     /// stream. A sender cancels its older copy, so a newer one waits only for that reset.
     receiving: tokio::sync::Mutex<()>,
+    /// The files of the copy this side sent last, by its number: the only ones the other side
+    /// may read.
+    offered: Mutex<Option<(u64, Arc<files::Sources>)>>,
 }
 
 #[derive(Clone)]
@@ -184,9 +212,47 @@ impl State {
     }
 
     fn set(&self, next: Local) {
+        if !matches!(next, Local::Open(_)) {
+            self.offer(None);
+        }
         if let Local::Open(local) = self.local.send_replace(next) {
             release(local);
         }
+    }
+
+    fn offer(&self, files: Option<(u64, Arc<files::Sources>)>) {
+        self.offer_unless(files, || false);
+    }
+
+    /// Offers `files` unless `cancelled`, asked under the offer's lock: sharing stopping cancels
+    /// the copy before it clears the offer, so an offer cannot land after that clear.
+    fn offer_unless(
+        &self,
+        files: Option<(u64, Arc<files::Sources>)>,
+        cancelled: impl FnOnce() -> bool,
+    ) -> bool {
+        let mut offered = self
+            .offered
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if cancelled() {
+            return false;
+        }
+        *offered = files;
+        true
+    }
+
+    /// Where the file at `index` of copy `seq` is, if this side offered it.
+    fn offered(&self, seq: u64, index: u32) -> Option<files::Source> {
+        let offered = self
+            .offered
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (offered_seq, sources) = offered.as_ref()?;
+        if *offered_seq != seq {
+            return None;
+        }
+        sources.get(usize::try_from(index).ok()?)?.clone()
     }
 }
 
@@ -221,6 +287,7 @@ pub(crate) async fn run(link: ShareLink) {
         }),
         seen: Mutex::default(),
         receiving: tokio::sync::Mutex::new(()),
+        offered: Mutex::default(),
     });
     let _closer = Closer(Arc::clone(&state));
     let receiving = tokio::spawn(receive(
@@ -393,8 +460,8 @@ impl InFlight {
         copied: &Copied,
         unless: Option<[u8; 32]>,
     ) {
-        let item = match copied {
-            Copied::Item(item) => item.clone(),
+        let copied = match copied {
+            Copied::Item(_) | Copied::Files { .. } => copied.clone(),
             Copied::TooLarge => {
                 // What the other machine holds is no longer the newest copy either way.
                 self.cancel();
@@ -411,7 +478,7 @@ impl InFlight {
             Arc::clone(state),
             status.clone(),
             (self.seq, unless),
-            item,
+            copied,
             cancelled,
         ));
     }
@@ -430,6 +497,11 @@ fn encode(item: &ClipboardItem) -> Option<Vec<u8>> {
             item.html.as_ref().map_or(0, String::len),
             item.rtf.as_ref().map_or(0, Vec::len),
             item.png.as_ref().map_or(0, Vec::len),
+            item.files
+                .iter()
+                .flatten()
+                .map(|entry| entry.path.len())
+                .sum(),
         ];
         if contents.iter().sum::<usize>() > MAX_CLIPBOARD_BYTES {
             return None;
@@ -453,10 +525,9 @@ async fn send(
     state: Arc<State>,
     status: watch::Sender<ShareStatus>,
     (seq, unless): (u64, Option<[u8; 32]>),
-    item: ClipboardItem,
+    copied: Copied,
     mut cancelled: oneshot::Receiver<()>,
 ) {
-    let kinds = item.kinds();
     // A sender dropped by a newer copy, or by sharing stopping, cancels; so does one dropped
     // before this task first ran.
     let cancelled_now = |cancelled: &mut oneshot::Receiver<()>| {
@@ -469,15 +540,41 @@ async fn send(
         info!(seq, "a copy was not sent: a newer one replaced it");
         return;
     }
-    // Encoding and hashing tens of megabytes takes milliseconds.
-    let encoded = tokio::task::spawn_blocking(move || {
-        encode(&item).map(|bytes| {
+    // Listing folders, and encoding and hashing tens of megabytes, takes a while.
+    let prepared = tokio::task::spawn_blocking(move || {
+        let (item, sources) = match copied {
+            Copied::Item(item) => (item, None),
+            Copied::Files { paths, text } => match files::list(&paths) {
+                Some((entries, sources)) if !entries.is_empty() => {
+                    let item = ClipboardItem {
+                        text,
+                        files: Some(entries),
+                        ..ClipboardItem::default()
+                    };
+                    (item, Some(Arc::new(sources)))
+                }
+                listed => {
+                    if listed.is_none() {
+                        warn!("a copy lists too many files to share; only their names go");
+                    }
+                    let item = ClipboardItem {
+                        text,
+                        ..ClipboardItem::default()
+                    };
+                    (item, None)
+                }
+            },
+            Copied::TooLarge => return None,
+        };
+        let kinds = item.kinds();
+        let encoded = encode(&item).map(|bytes| {
             let hash = digest(&bytes);
             (bytes, hash)
-        })
+        });
+        Some((kinds, encoded, sources))
     })
     .await;
-    let Ok(encoded) = encoded else {
+    let Ok(Some((kinds, encoded, sources))) = prepared else {
         return;
     };
     let Some((bytes, hash)) = encoded else {
@@ -485,15 +582,18 @@ async fn send(
         status.send_modify(|status| status.too_large += 1);
         return;
     };
-    // What is sent is what the other side writes and digests, so its echo matches this.
-    if state.seen().last == Some(hash) || unless == Some(hash) {
+    // What is sent is what the other side writes and digests, so its echo matches this. A list
+    // of files says nothing of what they hold, so a copy of files always goes.
+    if sources.is_none() && (state.seen().last == Some(hash) || unless == Some(hash)) {
         info!(seq, %kinds, "not sent: the other machine already has this copy");
         return;
     }
     let len = bytes.len();
     let recorded = state.seen().recorded;
     let sending = async {
-        if cancelled_now(&mut cancelled) {
+        // Before the other side can hear of the files, and replacing any copy before.
+        let files = sources.map(|sources| (seq, sources));
+        if !state.offer_unless(files, || cancelled_now(&mut cancelled)) {
             return None;
         }
         let (mut stream, _) = connection.open_bi().await.ok()?;
@@ -548,6 +648,23 @@ impl Allowed {
     fn both(&self) -> bool {
         self.mine.borrow().with(*self.theirs.borrow()).clipboard
     }
+
+    /// Whether both sides share, as of now for [`Self::revoked`].
+    fn both_from_now(&mut self) -> bool {
+        let mine = *self.mine.borrow_and_update();
+        mine.with(*self.theirs.borrow_and_update()).clipboard
+    }
+
+    /// Resolves at the first change to either side's sharing since [`Self::both_from_now`]
+    /// found both sharing, or when the session ends. A watch keeps only the latest value, so a
+    /// side that stopped and started again reads as sharing; any change counts, since while both
+    /// share the only change is a stop.
+    async fn revoked(&mut self) {
+        tokio::select! {
+            _ = self.mine.changed() => {}
+            _ = self.theirs.changed() => {}
+        }
+    }
 }
 
 /// Takes the other side's transfer streams for as long as the connection lasts.
@@ -559,6 +676,7 @@ async fn receive(
 ) {
     while let Ok((send, recv)) = connection.accept_bi().await {
         tokio::spawn(receive_one(
+            connection.clone(),
             send,
             recv,
             Arc::clone(&state),
@@ -587,17 +705,13 @@ async fn local_clipboard(
 }
 
 async fn receive_one(
+    connection: quinn::Connection,
     mut send: quinn::SendStream,
     mut recv: quinn::RecvStream,
     state: Arc<State>,
     allowed: Allowed,
     status: watch::Sender<ShareStatus>,
 ) {
-    // Nothing goes back, and the stream only counts as closed once both halves are.
-    let _ = send.finish();
-    let refuse = |recv: &mut quinn::RecvStream| {
-        let _ = recv.stop(quinn::VarInt::from_u32(TransferCode::Refused as u32));
-    };
     let opening = match framing::recv::<TransferOpening>(&mut recv).await {
         Ok(Some(opening)) => opening,
         Ok(None) => return,
@@ -606,8 +720,34 @@ async fn receive_one(
             return;
         }
     };
-    let TransferOpening::Clipboard { seq, len } = opening;
-    let len = len as usize;
+    match opening {
+        TransferOpening::Clipboard { seq, len } => {
+            // Nothing goes back, and the stream only counts as closed once both halves are.
+            let _ = send.finish();
+            let copy = (seq, len as usize);
+            receive_item(connection, recv, copy, state, allowed, status).await;
+        }
+        TransferOpening::File { seq, index, offset } => {
+            let mut allowed = allowed;
+            let source = state
+                .offered(seq, index)
+                .filter(|_| allowed.both_from_now());
+            files::serve(send, recv, source, offset, allowed).await;
+        }
+    }
+}
+
+async fn receive_item(
+    connection: quinn::Connection,
+    mut recv: quinn::RecvStream,
+    (seq, len): (u64, usize),
+    state: Arc<State>,
+    allowed: Allowed,
+    status: watch::Sender<ShareStatus>,
+) {
+    let refuse = |recv: &mut quinn::RecvStream| {
+        let _ = recv.stop(quinn::VarInt::from_u32(TransferCode::Refused as u32));
+    };
     if len > MAX_CLIPBOARD_BYTES {
         warn!(bytes = len, "refused a copy larger than the limit");
         refuse(&mut recv);
@@ -641,10 +781,14 @@ async fn receive_one(
     };
     let decoded = tokio::task::spawn_blocking(move || {
         let item = postcard::from_bytes::<ClipboardItem>(&bytes).ok()?;
-        Some((digest(&bytes), item))
+        // A list a paste could follow out of the folder it pastes into is not taken at all.
+        let files_fit = item.files.as_ref().is_none_or(|files| {
+            files.len() <= MAX_FILES && files.iter().all(|entry| entry.names().is_some())
+        });
+        files_fit.then(|| (digest(&bytes), item))
     })
     .await;
-    let Ok(Some((hash, item))) = decoded else {
+    let Ok(Some((hash, mut item))) = decoded else {
         warn!(
             bytes = len,
             "the other machine sent a copy that does not decode"
@@ -669,7 +813,10 @@ async fn receive_one(
         seen.record(hash);
     }
     let kinds = item.kinds();
-    match tokio::task::spawn_blocking(move || local.write(&item)).await {
+    let files = item.files.take().map(|entries| {
+        Arc::new(files::QuicFiles::new(connection, seq, entries)) as Arc<dyn RemoteFiles>
+    });
+    match tokio::task::spawn_blocking(move || local.write(&item, files)).await {
         Ok(Ok(())) => {
             info!(seq, %kinds, bytes = len, "clipboard received");
             status.send_modify(|status| status.received += 1);
@@ -691,6 +838,7 @@ mod tests {
             png: Some(vec![0; MAX_CLIPBOARD_BYTES]),
             html: None,
             rtf: None,
+            files: None,
         };
         let sent: ClipboardItem = postcard::from_bytes(&encode(&rich).unwrap()).unwrap();
         assert_eq!(sent.text, Some(text));
@@ -714,6 +862,7 @@ mod tests {
             local: watch::Sender::new(Local::Unavailable),
             seen: Mutex::default(),
             receiving: tokio::sync::Mutex::new(()),
+            offered: Mutex::default(),
         };
         let (_mine, allowed) = watch::channel(Sharing { clipboard: true });
         let start = std::time::Instant::now();

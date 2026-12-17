@@ -95,7 +95,9 @@ pub struct SharingControl {
 impl SharingControl {
     /// Sets what this client lets the session share from now on.
     pub fn set(&self, sharing: Sharing) {
-        self.mine.send_replace(sharing);
+        // A file being sent stops at any change, so only a real one notifies.
+        self.mine
+            .send_if_modified(|current| std::mem::replace(current, sharing) != sharing);
     }
 
     pub fn status(&self) -> ShareStatus {
@@ -507,7 +509,7 @@ async fn read_control(mut recv: quinn::RecvStream, control: Control) {
                 clock.record(client_us, host_us, clock.now_us());
             }
             Ok(Some(HostMessage::Sharing(allowed))) => {
-                sharing.send_replace(allowed);
+                sharing.send_if_modified(|current| std::mem::replace(current, allowed) != allowed);
             }
             Ok(None) => return,
             Err(error) => {

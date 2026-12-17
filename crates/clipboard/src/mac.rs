@@ -1,11 +1,12 @@
 //! The Mac's pasteboard. macOS says nothing when it changes, so a thread reads its change count,
 //! which costs nothing and reads no contents, four times a second.
 
-use std::sync::mpsc;
+use std::path::PathBuf;
+use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use macstream_net::{Clipboard, ClipboardChanges, Copied, LocalClipboard};
+use macstream_net::{Clipboard, ClipboardChanges, Copied, LocalClipboard, RemoteFiles};
 use macstream_proto::share::{ClipboardItem, MAX_CLIPBOARD_BYTES};
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::ProtocolObject;
@@ -14,7 +15,7 @@ use objc2_app_kit::{
     NSPasteboardTypeFileURL, NSPasteboardTypeHTML, NSPasteboardTypePNG, NSPasteboardTypeRTF,
     NSPasteboardTypeString, NSPasteboardTypeTIFF, NSPasteboardWriting,
 };
-use objc2_foundation::{NSArray, NSData, NSDictionary, NSString};
+use objc2_foundation::{NSArray, NSData, NSDictionary, NSString, NSURL};
 use tracing::warn;
 
 use crate::Reading;
@@ -117,7 +118,12 @@ impl LocalClipboard for Watching {
         })
     }
 
-    fn write(&self, item: &ClipboardItem) -> Result<(), String> {
+    // The Mac does not offer the other machine's files; the rest of such a copy goes on.
+    fn write(
+        &self,
+        item: &ClipboardItem,
+        _files: Option<Arc<dyn RemoteFiles>>,
+    ) -> Result<(), String> {
         autoreleasepool(|_| write(&Pasteboard::board(self.name.as_deref()), item))
     }
 }
@@ -167,28 +173,29 @@ fn read(board: &NSPasteboard) -> Option<Reading> {
         .flatten()
         .map(|text| text.to_string())
         .filter(|text| fits(text.len(), MAX_CLIPBOARD_BYTES));
-    let mut data = |kind: &NSPasteboardType, limit: usize| {
-        has_type(&types, &kind.to_string())
-            .then(|| board.dataForType(kind))
-            .flatten()
-            .filter(|data| fits(data.length(), limit))
+    let files = files(board, &types);
+    // Finder puts a copied file's icon beside it, which is no image the person copied.
+    let (html, rtf, png) = if !has_type(&types, &file_url.to_string()) {
+        let mut data = |kind: &NSPasteboardType, limit: usize| {
+            has_type(&types, &kind.to_string())
+                .then(|| board.dataForType(kind))
+                .flatten()
+                .filter(|data| fits(data.length(), limit))
+        };
+        let html =
+            data(html, MAX_CLIPBOARD_BYTES).and_then(|data| String::from_utf8(data.to_vec()).ok());
+        let rtf = data(rtf, MAX_CLIPBOARD_BYTES).map(|data| data.to_vec());
+        // Apps that copy an image offer TIFF, and most PNG beside it.
+        let png = data(png, MAX_CLIPBOARD_BYTES)
+            .map(|data| image::checked_png(data.to_vec()))
+            .or_else(|| {
+                data(tiff, MAX_TIFF_BYTES).map(|data| converted(&data, NSBitmapImageFileType::PNG))
+            })
+            .and_then(|png| image::sent(png, &mut oversized));
+        (html, rtf, png)
+    } else {
+        (None, None, None)
     };
-    let html =
-        data(html, MAX_CLIPBOARD_BYTES).and_then(|data| String::from_utf8(data.to_vec()).ok());
-    let rtf = data(rtf, MAX_CLIPBOARD_BYTES).map(|data| data.to_vec());
-    // Apps that copy an image offer TIFF, and most PNG beside it. Finder puts a copied file's
-    // icon beside it, which is no image the person copied.
-    let png = (!has_type(&types, &file_url.to_string()))
-        .then(|| {
-            data(png, MAX_CLIPBOARD_BYTES)
-                .map(|data| image::checked_png(data.to_vec()))
-                .or_else(|| {
-                    data(tiff, MAX_TIFF_BYTES)
-                        .map(|data| converted(&data, NSBitmapImageFileType::PNG))
-                })
-        })
-        .flatten()
-        .and_then(|png| image::sent(png, &mut oversized));
     // Another copy made meanwhile could mix its data with these types, a private one's included.
     if board.changeCount() != count {
         return None;
@@ -199,9 +206,32 @@ fn read(board: &NSPasteboard) -> Option<Reading> {
             html,
             rtf,
             png,
+            files: None,
         },
         oversized,
+        files,
     })
+}
+
+/// Where the copied files and folders are, when the copy is of files: Finder puts each on the
+/// pasteboard as an item of its own.
+fn files(board: &NSPasteboard, types: &NSArray<NSPasteboardType>) -> Vec<PathBuf> {
+    // SAFETY: AppKit's constant string, valid for the life of the process.
+    let file_url = unsafe { NSPasteboardTypeFileURL };
+    if !has_type(types, &file_url.to_string()) {
+        return Vec::new();
+    }
+    board
+        .pasteboardItems()
+        .into_iter()
+        .flatten()
+        .filter_map(|item| {
+            let url = NSURL::URLWithString(&*item.stringForType(file_url)?)?;
+            // A file reference URL names the file by its ID; this gives its path.
+            let path = url.filePathURL()?.path()?;
+            Some(PathBuf::from(path.to_string()))
+        })
+        .collect()
 }
 
 /// An image in another file format.
@@ -311,6 +341,7 @@ mod tests {
             html: Some("<html><body><b>Grüße</b></body></html>".into()),
             rtf: Some(b"{\\rtf1\\ansi Gr\\'fc\\'dfe}".to_vec()),
             png: None,
+            files: None,
         }
     }
 
@@ -333,6 +364,38 @@ mod tests {
     }
 
     #[test]
+    fn files_copied_in_finder_read_as_where_they_are() {
+        let scratch = Scratch::new();
+        let (changes, _rx) = ClipboardChanges::new();
+        let local = Pasteboard::named(scratch.0.clone()).open(changes).unwrap();
+        let dir = std::env::temp_dir().join(format!("macstream-files-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("Trip")).unwrap();
+        std::fs::write(dir.join("notes.txt"), "hi").unwrap();
+        let paths = [dir.join("Trip"), dir.join("notes.txt")];
+        // As Finder copies: an item per file, each with its location, and their names as text.
+        let urls: Vec<Retained<ProtocolObject<dyn NSPasteboardWriting>>> = paths
+            .iter()
+            .map(|path| {
+                let url = NSURL::fileURLWithPath(&NSString::from_str(path.to_str().unwrap()));
+                ProtocolObject::from_retained(url)
+            })
+            .collect();
+        let board = scratch.board();
+        board.clearContents();
+        assert!(board.writeObjects(&NSArray::from_retained_slice(&urls)));
+        let Some(Copied::Files { paths: read, .. }) = local.read() else {
+            panic!("the files did not read as files");
+        };
+        let canonical = |path: &std::path::Path| path.canonicalize().unwrap();
+        assert_eq!(
+            read.iter().map(|path| canonical(path)).collect::<Vec<_>>(),
+            paths.iter().map(|path| canonical(path)).collect::<Vec<_>>()
+        );
+        drop(local);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn copies_by_other_apps_are_reported_and_ours_are_not() {
         let scratch = Scratch::new();
         let (changes, mut rx) = ClipboardChanges::new();
@@ -347,7 +410,7 @@ mod tests {
         };
         assert_eq!(reported.text.as_deref(), Some("from another app"));
 
-        local.write(&item()).unwrap();
+        local.write(&item(), None).unwrap();
         assert_eq!(local.read(), None, "what macstream wrote reads as its own");
         std::thread::sleep(POLL * 3);
         assert!(!rx.has_changed().unwrap(), "our own copy was reported");
@@ -415,7 +478,11 @@ mod tests {
         let local = Pasteboard::named(scratch.0.clone()).open(changes).unwrap();
         let icon = converted(&NSData::with_bytes(&png()), NSBitmapImageFileType::TIFF).unwrap();
         scratch.copy(&[
-            ("public.file-url", b"file:///tmp/notes.txt".as_slice()),
+            // Not a file's path, so the copy reads as its text, without the icon all the same.
+            (
+                "public.file-url",
+                b"https://example.com/notes.txt".as_slice(),
+            ),
             ("public.utf8-plain-text", b"notes.txt".as_slice()),
             ("public.tiff", &icon),
         ]);
@@ -443,10 +510,13 @@ mod tests {
         assert_eq!(Image::from_png(&read.png.unwrap()).unwrap(), pixels);
 
         local
-            .write(&ClipboardItem {
-                png: Some(png()),
-                ..ClipboardItem::default()
-            })
+            .write(
+                &ClipboardItem {
+                    png: Some(png()),
+                    ..ClipboardItem::default()
+                },
+                None,
+            )
             .unwrap();
         let board = scratch.board();
         let written = board
@@ -465,7 +535,7 @@ mod tests {
             text: Some("beside it".to_owned()),
             ..ClipboardItem::default()
         };
-        assert!(local.write(&broken).is_err());
+        assert!(local.write(&broken, None).is_err());
         let kept = board
             .dataForType(&NSString::from_str("public.png"))
             .unwrap();

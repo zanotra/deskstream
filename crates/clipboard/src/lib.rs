@@ -6,6 +6,8 @@
 //! other machine's copy back as a new one. Copies that password managers mark private are never
 //! reported.
 
+#[cfg(any(windows, test))]
+mod file_names;
 pub mod html;
 pub mod image;
 pub mod text;
@@ -26,19 +28,25 @@ use macstream_proto::share::ClipboardItem;
 #[cfg(target_os = "macos")]
 pub use mac::Pasteboard;
 
-/// What a read of someone else's copy found: its representations that fit in a copy, and
-/// whether any was left out for being larger.
+/// What a read of someone else's copy found: its representations that fit in a copy, whether
+/// any was left out for being larger, and the files it holds, where they are.
 #[cfg(any(target_os = "macos", windows))]
 struct Reading {
     item: ClipboardItem,
     oversized: bool,
+    files: Vec<std::path::PathBuf>,
 }
 
 #[cfg(any(target_os = "macos", windows))]
 impl Reading {
     /// What to report: nothing for a copy with nothing to share, unless it was all too large.
     fn copied(self) -> Option<Copied> {
-        if !self.item.is_empty() {
+        if !self.files.is_empty() {
+            Some(Copied::Files {
+                paths: self.files,
+                text: self.item.text,
+            })
+        } else if !self.item.is_empty() {
             Some(Copied::Item(self.item))
         } else if self.oversized {
             Some(Copied::TooLarge)

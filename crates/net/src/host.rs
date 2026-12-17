@@ -314,7 +314,10 @@ impl Host {
         if let Some(active) = lock(&self.inner.active).as_ref()
             && active.fingerprint == fingerprint
         {
-            active.sharing.send_replace(sharing);
+            // A file being sent stops at any change, so only a real one notifies.
+            active
+                .sharing
+                .send_if_modified(|current| std::mem::replace(current, sharing) != sharing);
         }
         Ok(true)
     }
@@ -1276,7 +1279,7 @@ async fn read_control(recv: &mut quinn::RecvStream, control: Control<'_>) -> Res
                 sound_on.send_replace(on);
             }
             ClientMessage::Sharing(sharing) => {
-                theirs.send_replace(sharing);
+                theirs.send_if_modified(|current| std::mem::replace(current, sharing) != sharing);
             }
             ClientMessage::Show(target) => {
                 show.send_replace(Some(target));

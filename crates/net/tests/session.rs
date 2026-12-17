@@ -18,7 +18,8 @@ use macstream_net::presence::PresenceWatch;
 use macstream_net::store::{KnownHost, PairedClients};
 use macstream_net::{
     AudioSink, Clipboard, ClipboardChanges, Copied, EncodedAudio, EncodedFrame, FrameSink, Frames,
-    LocalClipboard, MicrophonePacket, NetError, SoundPacket, VideoFrame, pair, transport,
+    LocalClipboard, MicrophonePacket, NetError, RemoteFiles, SoundPacket, VideoFrame, pair,
+    transport,
 };
 use macstream_proto::CloseCode;
 use macstream_proto::audio::{ClientAudio, HostAudio};
@@ -101,9 +102,14 @@ struct FakeClipboard(Arc<Board>);
 #[derive(Default)]
 struct Board {
     content: Mutex<Option<ClipboardItem>>,
-    watcher: Mutex<Option<ClipboardChanges>>,
+    /// Where the handle opened last reports copies, with that handle's number.
+    watcher: Mutex<Option<(usize, ClipboardChanges)>>,
+    /// Handles ever opened.
+    opened: AtomicUsize,
     /// Every item the other machine put here, in order.
     written: Mutex<Vec<ClipboardItem>>,
+    /// What reads the files of the item written last, if it listed some.
+    files: Mutex<Option<Arc<dyn RemoteFiles>>>,
     /// Handles open now.
     open: AtomicUsize,
     /// Reports what is written to it as a copy, as a clipboard manager that copies it again
@@ -129,14 +135,29 @@ impl FakeClipboard {
 
     fn copy_item(&self, item: ClipboardItem) {
         *self.0.content.lock().unwrap() = Some(item.clone());
-        if let Some(watcher) = &*self.0.watcher.lock().unwrap() {
+        if let Some((_, watcher)) = &*self.0.watcher.lock().unwrap() {
             watcher.copied(Copied::Item(item));
         }
     }
 
+    /// The user copies files and folders.
+    fn copy_files(&self, paths: &[&std::path::Path]) {
+        if let Some((_, watcher)) = &*self.0.watcher.lock().unwrap() {
+            watcher.copied(Copied::Files {
+                paths: paths.iter().map(|path| path.to_path_buf()).collect(),
+                text: Some("names".to_owned()),
+            });
+        }
+    }
+
+    /// What reads the files of the item written last.
+    fn remote_files(&self) -> Option<Arc<dyn RemoteFiles>> {
+        self.0.files.lock().unwrap().clone()
+    }
+
     /// The user copies something larger than a copy may be, as the platform reports it.
     fn copy_too_large(&self) {
-        if let Some(watcher) = &*self.0.watcher.lock().unwrap() {
+        if let Some((_, watcher)) = &*self.0.watcher.lock().unwrap() {
             watcher.copied(Copied::TooLarge);
         }
     }
@@ -165,6 +186,7 @@ fn text_item(text: &str) -> ClipboardItem {
         html: Some(format!("<p>{text}</p>")),
         rtf: None,
         png: None,
+        files: None,
     }
 }
 
@@ -176,24 +198,32 @@ impl Clipboard for FakeClipboard {
         if self.0.broken.load(Ordering::Acquire) {
             return Err("broken for the test".to_owned());
         }
-        *self.0.watcher.lock().unwrap() = Some(changes);
+        let number = self.0.opened.fetch_add(1, Ordering::AcqRel);
+        *self.0.watcher.lock().unwrap() = Some((number, changes));
         self.0.open.fetch_add(1, Ordering::AcqRel);
-        Ok(Box::new(FakeLocal(Arc::clone(&self.0))))
+        Ok(Box::new(FakeLocal(Arc::clone(&self.0), number)))
     }
 }
 
-struct FakeLocal(Arc<Board>);
+/// A handle, and its number among those opened.
+struct FakeLocal(Arc<Board>, usize);
 
 impl LocalClipboard for FakeLocal {
     fn read(&self) -> Option<Copied> {
         self.0.content.lock().unwrap().clone().map(Copied::Item)
     }
 
-    fn write(&self, item: &ClipboardItem) -> Result<(), String> {
+    fn write(
+        &self,
+        item: &ClipboardItem,
+        files: Option<Arc<dyn RemoteFiles>>,
+    ) -> Result<(), String> {
+        assert_eq!(item.files, None, "the list comes with the files");
+        *self.0.files.lock().unwrap() = files;
         *self.0.content.lock().unwrap() = Some(item.clone());
         self.0.written.lock().unwrap().push(item.clone());
         if self.0.echoes.load(Ordering::Acquire)
-            && let Some(watcher) = &*self.0.watcher.lock().unwrap()
+            && let Some((_, watcher)) = &*self.0.watcher.lock().unwrap()
         {
             watcher.copied(Copied::Item(item.clone()));
         }
@@ -203,7 +233,14 @@ impl LocalClipboard for FakeLocal {
 
 impl Drop for FakeLocal {
     fn drop(&mut self) {
-        *self.0.watcher.lock().unwrap() = None;
+        // A session drops a handle it closed after it may have opened the next one.
+        let mut watcher = self.0.watcher.lock().unwrap();
+        if watcher
+            .as_ref()
+            .is_some_and(|(number, _)| *number == self.1)
+        {
+            *watcher = None;
+        }
         self.0.open.fetch_sub(1, Ordering::AcqRel);
     }
 }
@@ -2036,10 +2073,23 @@ async fn the_log_never_holds_what_was_copied() {
         session.sharing.status().too_large == 1
     })
     .await;
+    // Files, by name and through where they are kept, with one asked for that is not on offer.
+    let dir = tempfile::Builder::new()
+        .prefix("DIR-SECRET")
+        .tempdir()
+        .unwrap();
+    let file = dir.path().join("FILE-SECRET.txt");
+    std::fs::write(&file, "contents").unwrap();
+    mac.copy_files(&[&file]);
+    eventually("the files reach the PC", || pc.remote_files().is_some()).await;
+    let files = pc.remote_files().unwrap();
+    assert_eq!(read_file(&files, 0, 0).await.unwrap(), b"contents");
+    assert!(read_file(&files, 1, 0).await.is_err());
     session.close();
     let log = String::from_utf8_lossy(&captured.0.lock().unwrap()).into_owned();
     assert!(log.contains("clipboard received"), "the test saw the log");
-    for secret in ["PC-SECRET", "MAC-SECRET"] {
+    assert!(log.contains("file sent"), "the test saw the files' log");
+    for secret in ["PC-SECRET", "MAC-SECRET", "DIR-SECRET", "FILE-SECRET"] {
         assert!(!log.contains(secret), "{secret} was logged");
     }
 }
@@ -2272,4 +2322,229 @@ async fn a_host_that_cannot_make_displays_refuses_them() {
     assert!(reason.contains("cannot make"), "{reason}");
     assert_eq!(session.stream.borrow().display, MAIN);
     assert!(fixture.platform.made.lock().unwrap().is_empty());
+}
+
+/// A file of `len` bytes, each saying where it is.
+fn patterned(path: &std::path::Path, len: usize) -> Vec<u8> {
+    let bytes: Vec<u8> = (0..len).map(|at| (at % 251) as u8).collect();
+    std::fs::write(path, &bytes).unwrap();
+    bytes
+}
+
+/// Reads the file at `index` of the copy `files` lists, from `offset`, as a paste does.
+async fn read_file(
+    files: &Arc<dyn RemoteFiles>,
+    index: u32,
+    offset: u64,
+) -> std::io::Result<Vec<u8>> {
+    let files = Arc::clone(files);
+    on_a_thread(move || {
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut files.open(index, offset), &mut bytes).map(|_| bytes)
+    })
+    .await
+}
+
+/// Runs `work` on a thread outside the runtime, as Windows serves a paste.
+async fn on_a_thread<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+    let (done, result) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let _ = done.send(work());
+    });
+    result.await.unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn files_copied_on_the_mac_are_read_on_the_pc_as_a_paste_asks() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("Trip");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(folder.join("notes.txt"), "hello").unwrap();
+    let big = patterned(&dir.path().join("big.bin"), 20 << 20);
+    let (mac, pc) = (FakeClipboard::default(), FakeClipboard::default());
+    let (_fixture, _identity, _known, session, _incoming) = sharing_session(mac.clone(), &pc).await;
+    eventually("both clipboards open", || mac.is_open() && pc.is_open()).await;
+
+    mac.copy_files(&[&folder, &dir.path().join("big.bin")]);
+    eventually("the list reaches the PC", || pc.written_items().len() == 1).await;
+    let item = pc.written_items().remove(0);
+    assert_eq!(item.text.as_deref(), Some("names"));
+    let files = pc.remote_files().unwrap();
+    let listed: Vec<(String, u64, bool)> = files
+        .entries()
+        .iter()
+        .map(|entry| (entry.path.clone(), entry.size, entry.folder))
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            ("Trip".to_owned(), 0, true),
+            ("Trip/notes.txt".to_owned(), 5, false),
+            ("big.bin".to_owned(), 20 << 20, false),
+        ]
+    );
+
+    assert_eq!(read_file(&files, 1, 0).await.unwrap(), b"hello");
+    assert!(read_file(&files, 2, 0).await.unwrap() == big);
+    assert!(read_file(&files, 2, 1000).await.unwrap() == big[1000..]);
+    // A file written to while a paste reads it fails the paste before its last byte, even at
+    // the same size.
+    let path = dir.path().join("big.bin");
+    let reading = Arc::clone(&files);
+    let pasted = on_a_thread(move || {
+        let mut reader = reading.open(2, 0);
+        std::io::Read::read_exact(&mut reader, &mut [0]).unwrap();
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(std::time::SystemTime::now() + Duration::from_secs(60))
+            .unwrap();
+        std::io::Read::read_exact(&mut reader, &mut vec![0; (20 << 20) - 1])
+    })
+    .await;
+    assert_eq!(pasted.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+    // A folder, or past the end of the list or of a file, is no file to read.
+    assert!(read_file(&files, 0, 0).await.is_err());
+    assert!(read_file(&files, 3, 0).await.is_err());
+    assert!(read_file(&files, 1, 6).await.is_err());
+
+    std::fs::write(folder.join("notes.txt"), "changed since").unwrap();
+    let changed = read_file(&files, 1, 0).await.unwrap_err();
+    assert_eq!(changed.kind(), std::io::ErrorKind::NotFound);
+
+    // Another file with the same name and size is another copy, though its list is the same,
+    // and it takes the place of the one on offer.
+    let (first, second) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut offers = Vec::new();
+    for (count, dir, text) in [(2, &first, "first"), (3, &second, "other")] {
+        std::fs::write(dir.path().join("a.txt"), text).unwrap();
+        mac.copy_files(&[&dir.path().join("a.txt")]);
+        eventually("the copy reaches the PC", || pc.written().len() == count).await;
+        offers.push(pc.remote_files().unwrap());
+    }
+    assert_eq!(read_file(&offers[1], 0, 0).await.unwrap(), b"other");
+    assert!(read_file(&offers[0], 0, 0).await.is_err());
+    // A link put in a copied file's place is not followed, even to a file that looks the same.
+    #[cfg(unix)]
+    {
+        let copied = second.path().join("a.txt");
+        let lookalike = dir.path().join("SECRET.txt");
+        std::fs::write(&lookalike, "fives").unwrap();
+        let modified = std::fs::metadata(&copied).unwrap().modified().unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&lookalike)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        std::fs::remove_file(&copied).unwrap();
+        std::os::unix::fs::symlink(&lookalike, &copied).unwrap();
+        assert!(read_file(&offers[1], 0, 0).await.is_err());
+    }
+    session.close();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_paste_stops_for_good_when_sharing_stops() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("big.bin");
+    patterned(&path, 20 << 20);
+    let (mac, pc) = (FakeClipboard::default(), FakeClipboard::default());
+    let (fixture, identity, _known, session, _incoming) = sharing_session(mac.clone(), &pc).await;
+    // Each side in turn stops sharing and starts again at once, while a paste waits: too soon
+    // for anything watching the setting to see it off.
+    let toggles: [Box<dyn Fn(bool)>; 2] = [
+        Box::new(|clipboard| {
+            fixture
+                .host
+                .set_sharing(identity.fingerprint(), Sharing { clipboard })
+                .unwrap();
+        }),
+        Box::new(|clipboard| session.sharing.set(Sharing { clipboard })),
+    ];
+    for (round, toggle) in toggles.iter().enumerate() {
+        // A copy made while the last round's toggle still settles is not shared, as on a real
+        // machine, so the Mac copies again if the PC does not have it after a second. Not
+        // sooner: a later copy takes the place of the one pasted.
+        let copied = async {
+            loop {
+                mac.copy_files(&[&path]);
+                let arrived = async {
+                    while pc.written().len() <= round {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                };
+                if tokio::time::timeout(Duration::from_secs(1), arrived)
+                    .await
+                    .is_ok()
+                {
+                    break;
+                }
+            }
+        };
+        tokio::time::timeout(WAIT, copied)
+            .await
+            .expect("the list reaches the PC in time");
+        // A paste takes a byte, so the Mac sends what credit allows and waits for more.
+        let files = pc.remote_files().unwrap();
+        let mut reader = on_a_thread(move || {
+            let mut reader = files.open(0, 0);
+            std::io::Read::read_exact(&mut reader, &mut [0]).unwrap();
+            reader
+        })
+        .await;
+        toggle(false);
+        toggle(true);
+        let rest = on_a_thread(move || {
+            std::io::Read::read_exact(&mut reader, &mut vec![0; (20 << 20) - 1])
+        })
+        .await;
+        assert!(rest.is_err(), "the file kept coming after sharing stopped");
+    }
+    session.close();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pastes_that_stall_never_hold_up_the_video() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("big.bin");
+    patterned(&path, 64 << 20);
+    let (mac, pc) = (FakeClipboard::default(), FakeClipboard::default());
+    let (_fixture, _identity, _known, session, incoming) = sharing_session(mac.clone(), &pc).await;
+    let latest = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let seen = Arc::clone(&latest);
+    let mut frames = incoming.frames;
+    tokio::spawn(async move {
+        while let Some(frame) = frames.recv().await {
+            let index = u64::from_le_bytes(frame.data[..8].try_into().unwrap());
+            seen.store(index, Ordering::Release);
+        }
+    });
+    eventually("both clipboards open", || mac.is_open() && pc.is_open()).await;
+    mac.copy_files(&[&path]);
+    eventually("the list reaches the PC", || pc.remote_files().is_some()).await;
+
+    // As many pastes as may run at once each take a byte and stop, as a paste to a stalled
+    // disk would. Without credit, each could fill its stream's window, and together the
+    // connection's, which video needs.
+    let files = pc.remote_files().unwrap();
+    let readers = tokio::task::spawn_blocking(move || {
+        (0..macstream_proto::share::MAX_TRANSFERS)
+            .map(|_| {
+                let mut reader = files.open(0, 0);
+                std::io::Read::read_exact(&mut reader, &mut [0]).unwrap();
+                reader
+            })
+            .collect::<Vec<_>>()
+    })
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let before = latest.load(Ordering::Acquire);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let after = latest.load(Ordering::Acquire);
+    assert!(
+        after > before + 50,
+        "video stalled behind the pastes: frame {before}, then {after}"
+    );
+    drop(readers);
+    session.close();
 }

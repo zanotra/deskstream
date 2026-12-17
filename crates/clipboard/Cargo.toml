@@ -21,13 +21,21 @@ objc2-foundation = "0.3.2"
 windows = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
     "Win32_System_DataExchange",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_Ole",
+    "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
 windows-core = "0.101"
+
+[target.'cfg(windows)'.dev-dependencies]
+# A test pastes through the folder's drop target, as Explorer does.
+windows = { version = "0.101", features = ["Win32_System_SystemServices"] }
 
 [lints]
 workspace = true

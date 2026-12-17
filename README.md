@@ -156,8 +156,9 @@ speakers reach its microphone.
 
 Sessions share the clipboard: copy on the Mac and paste on the PC, or the other way round. Plain
 text, rich text (HTML and RTF, from browsers, Word, Pages or TextEdit) and images, such as
-screenshots, go across; files are still to come. Images over 16384 pixels a side or 64
-megapixels stay behind. When a session starts, what the PC's clipboard holds goes to the Mac.
+screenshots, go across. Files and folders copied in Finder paste in Explorer, crossing as the
+paste reads them, while the session lasts; files from the PC to the Mac are still to come.
+Images over 16384 pixels a side or 64 megapixels stay behind. When a session starts, what the PC's clipboard holds goes to the Mac.
 A copy over 64 MiB goes as its plain text alone, or stays where it was copied. Copies that a
 password manager marks private never leave the machine.
 

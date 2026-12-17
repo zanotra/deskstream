@@ -1,14 +1,17 @@
 //! The Windows clipboard. A hidden message-only window on a thread of its own hears each change
 //! (`AddClipboardFormatListener`), and reads and writes for the session too: the clipboard
 //! belongs to the window that empties it, and one thread keeps the opens from racing each other.
+//! Files from the other machine go on the clipboard from a second thread ([`files`]).
+
+mod files;
 
 use std::cell::RefCell;
-use std::sync::Mutex;
 use std::sync::mpsc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use macstream_net::{Clipboard, ClipboardChanges, Copied, LocalClipboard};
+use macstream_net::{Clipboard, ClipboardChanges, Copied, LocalClipboard, RemoteFiles};
 use macstream_proto::share::{ClipboardItem, MAX_CLIPBOARD_BYTES};
 use tracing::warn;
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, WPARAM};
@@ -22,10 +25,13 @@ use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
 use windows::Win32::System::Ole::{CF_DIBV5, CF_UNICODETEXT};
+use windows::Win32::UI::Shell::{
+    CFSTR_FILECONTENTS, CFSTR_FILEDESCRIPTORW, CFSTR_PREFERREDDROPEFFECT,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, HWND_MESSAGE,
     KillTimer, MSG, PostMessageW, PostQuitMessage, RegisterClassExW, SetTimer, WM_APP,
-    WM_CLIPBOARDUPDATE, WM_CLOSE, WM_DESTROY, WM_TIMER, WNDCLASSEXW,
+    WM_CLIPBOARDUPDATE, WM_CLOSE, WM_DESTROY, WM_TIMER, WNDCLASSEXW, WNDPROC,
 };
 use windows_core::{PCWSTR, w};
 
@@ -50,27 +56,15 @@ pub struct WindowsClipboard;
 
 impl Clipboard for WindowsClipboard {
     fn open(&self, changes: ClipboardChanges) -> Result<Box<dyn LocalClipboard>, String> {
-        let (requests, requested) = mpsc::channel();
-        let (ready, started) = mpsc::channel();
-        let thread = std::thread::Builder::new()
-            .name("macstream-clipboard".into())
-            .spawn(move || run(changes, requested, &ready))
-            .map_err(|error| format!("could not start watching the clipboard: {error}"))?;
-        let window = match started.recv() {
-            Ok(Ok(window)) => window,
-            Ok(Err(reason)) => {
-                let _ = thread.join();
-                return Err(reason);
-            }
-            Err(_) => {
-                let _ = thread.join();
-                return Err("watching the clipboard crashed while starting".to_owned());
-            }
-        };
         Ok(Box::new(Watching {
-            window,
-            requests: Mutex::new(requests),
-            thread: Some(thread),
+            files: Mutex::new(None),
+            watcher: Worker::start(
+                "the clipboard watcher",
+                "macstream-clipboard",
+                |requests, ready| {
+                    run(changes, requests, ready);
+                },
+            )?,
         }))
     }
 }
@@ -81,8 +75,84 @@ impl Clipboard for WindowsClipboard {
 struct Window(isize);
 
 impl Window {
+    fn of(hwnd: HWND) -> Self {
+        Self(hwnd.0 as isize)
+    }
+
     fn hwnd(self) -> HWND {
         HWND(self.0 as *mut _)
+    }
+}
+
+/// A thread with a window that takes requests of type `R` and goes when this is dropped.
+struct Worker<R> {
+    /// What it is, for errors.
+    what: &'static str,
+    window: Window,
+    requests: Mutex<mpsc::Sender<R>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl<R: Send + 'static> Worker<R> {
+    /// Starts `run` on a thread named `name`, which reports its window, or why it has none, on
+    /// `ready` before taking requests.
+    fn start(
+        what: &'static str,
+        name: &str,
+        run: impl FnOnce(mpsc::Receiver<R>, &mpsc::Sender<Result<Window, String>>) + Send + 'static,
+    ) -> Result<Self, String> {
+        let (requests, requested) = mpsc::channel();
+        let (ready, started) = mpsc::channel();
+        let thread = std::thread::Builder::new()
+            .name(name.into())
+            .spawn(move || run(requested, &ready))
+            .map_err(|error| format!("could not start {what}: {error}"))?;
+        let window = match started.recv() {
+            Ok(Ok(window)) => window,
+            Ok(Err(reason)) => {
+                let _ = thread.join();
+                return Err(reason);
+            }
+            Err(_) => {
+                let _ = thread.join();
+                return Err(format!("{what} crashed while starting"));
+            }
+        };
+        Ok(Self {
+            what,
+            window,
+            requests: Mutex::new(requests),
+            thread: Some(thread),
+        })
+    }
+
+    fn ask(&self, request: R) -> Result<(), String> {
+        let requests = self.requests.lock().unwrap_or_else(PoisonError::into_inner);
+        requests
+            .send(request)
+            .map_err(|_| format!("{} stopped", self.what))?;
+        // SAFETY: posting to a window that may be gone fails harmlessly.
+        unsafe { PostMessageW(Some(self.window.hwnd()), WM_REQUEST, WPARAM(0), LPARAM(0)) }
+            .map_err(|error| format!("could not reach {}: {error}", self.what))
+    }
+
+    /// Asks with a reply channel and waits for the reply.
+    fn call<T>(&self, request: impl FnOnce(mpsc::Sender<T>) -> R) -> Result<T, String> {
+        let (reply, answer) = mpsc::channel();
+        self.ask(request(reply))?;
+        answer.recv().map_err(|_| format!("{} stopped", self.what))
+    }
+}
+
+impl<R> Drop for Worker<R> {
+    fn drop(&mut self) {
+        // SAFETY: posting to a window that may be gone fails harmlessly.
+        let _ = unsafe { PostMessageW(Some(self.window.hwnd()), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+        if let Some(thread) = self.thread.take()
+            && thread.join().is_err()
+        {
+            warn!("{} crashed", self.what);
+        }
     }
 }
 
@@ -92,55 +162,50 @@ enum Request {
 }
 
 struct Watching {
-    window: Window,
-    requests: Mutex<mpsc::Sender<Request>>,
-    thread: Option<JoinHandle<()>>,
+    /// Started at the first copy with files. Dropped first, so the files it offered leave the
+    /// clipboard with the session.
+    files: Mutex<Option<Worker<files::Offer>>>,
+    watcher: Worker<Request>,
 }
 
 impl Watching {
-    fn ask(&self, request: Request) -> Result<(), String> {
-        let requests = self
-            .requests
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        requests
-            .send(request)
-            .map_err(|_| "the clipboard watcher stopped".to_owned())?;
-        // SAFETY: posting to a window that may be gone fails harmlessly.
-        unsafe { PostMessageW(Some(self.window.hwnd()), WM_REQUEST, WPARAM(0), LPARAM(0)) }
-            .map_err(|error| format!("could not reach the clipboard watcher: {error}"))
+    fn offer(&self, text: Option<String>, files: Arc<dyn RemoteFiles>) -> Result<(), String> {
+        let mut started = self.files.lock().unwrap_or_else(PoisonError::into_inner);
+        let worker = match &mut *started {
+            Some(worker) => worker,
+            none => none.insert(Worker::start(
+                "the file offer",
+                "macstream-files",
+                files::run,
+            )?),
+        };
+        worker.call(|reply| files::Offer { text, files, reply })?
     }
 }
 
 impl LocalClipboard for Watching {
     fn read(&self) -> Option<Copied> {
-        let (reply, answer) = mpsc::channel();
-        self.ask(Request::Read(reply)).ok()?;
-        answer.recv().ok().flatten()
+        self.watcher.call(Request::Read).ok().flatten()
     }
 
-    fn write(&self, item: &ClipboardItem) -> Result<(), String> {
-        let (reply, answer) = mpsc::channel();
-        self.ask(Request::Write(item.clone(), reply))?;
-        answer
-            .recv()
-            .map_err(|_| "the clipboard watcher stopped".to_owned())?
-    }
-}
-
-impl Drop for Watching {
-    fn drop(&mut self) {
-        // SAFETY: posting to a window that may be gone fails harmlessly.
-        let _ = unsafe { PostMessageW(Some(self.window.hwnd()), WM_CLOSE, WPARAM(0), LPARAM(0)) };
-        if let Some(thread) = self.thread.take()
-            && thread.join().is_err()
-        {
-            warn!("the clipboard watcher crashed");
+    /// A copy with files goes on as virtual files with its text beside them; the Mac sends nothing
+    /// else with files.
+    fn write(
+        &self,
+        item: &ClipboardItem,
+        files: Option<Arc<dyn RemoteFiles>>,
+    ) -> Result<(), String> {
+        match files {
+            Some(files) => self.offer(item.text.clone(), files),
+            None => self
+                .watcher
+                .call(|reply| Request::Write(item.clone(), reply))?,
         }
     }
 }
 
 /// The formats this layer reads and writes, registered once per thread.
+#[derive(Clone, Copy)]
 struct Formats {
     html: u32,
     rtf: u32,
@@ -155,6 +220,11 @@ struct Formats {
     /// devices.
     history: u32,
     cloud: u32,
+    /// Explorer's virtual files: their names, and each one's bytes.
+    descriptor: u32,
+    contents: u32,
+    /// Whether a paste copies or moves.
+    drop_effect: u32,
 }
 
 impl Formats {
@@ -171,6 +241,9 @@ impl Formats {
                 )),
                 history: RegisterClipboardFormatW(w!("CanIncludeInClipboardHistory")),
                 cloud: RegisterClipboardFormatW(w!("CanUploadToCloudClipboard")),
+                descriptor: RegisterClipboardFormatW(CFSTR_FILEDESCRIPTORW),
+                contents: RegisterClipboardFormatW(CFSTR_FILECONTENTS),
+                drop_effect: RegisterClipboardFormatW(CFSTR_PREFERREDDROPEFFECT),
             }
         }
     }
@@ -213,7 +286,13 @@ fn run(
         let _ = ready.send(Err(format!("could not listen to the clipboard: {error}")));
         return;
     }
-    let _ = ready.send(Ok(Window(window.0 as isize)));
+    let _ = ready.send(Ok(Window::of(window)));
+    pump();
+    CONTEXT.with(|context| context.borrow_mut().take());
+}
+
+/// Runs this thread's messages until its window goes.
+fn pump() {
     // SAFETY: a standard message loop on the thread that owns the window.
     unsafe {
         let mut message = MSG::default();
@@ -221,25 +300,29 @@ fn run(
             DispatchMessageW(&message);
         }
     }
-    CONTEXT.with(|context| context.borrow_mut().take());
 }
 
 fn create() -> Result<HWND, String> {
+    message_window(w!("macstream.clipboard"), Some(window_proc))
+}
+
+/// A message-only window of `class`, which `procedure` handles, on this thread.
+fn message_window(class: PCWSTR, procedure: WNDPROC) -> Result<HWND, String> {
     // SAFETY: the class and window are made on this thread with valid, static arguments.
     unsafe {
         let instance = GetModuleHandleW(None).map_err(|error| error.to_string())?;
-        let class = WNDCLASSEXW {
+        let description = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            lpfnWndProc: Some(window_proc),
+            lpfnWndProc: procedure,
             hInstance: instance.into(),
-            lpszClassName: w!("macstream.clipboard"),
+            lpszClassName: class,
             ..Default::default()
         };
         // Registering twice in one process fails harmlessly; the first registration stays.
-        RegisterClassExW(&class);
+        RegisterClassExW(&description);
         CreateWindowExW(
             Default::default(),
-            PCWSTR(w!("macstream.clipboard").as_ptr()),
+            class,
             w!(""),
             Default::default(),
             0,
@@ -251,7 +334,7 @@ fn create() -> Result<HWND, String> {
             Some(instance.into()),
             None,
         )
-        .map_err(|error| format!("could not make the clipboard's window: {error}"))
+        .map_err(|error| format!("could not make a window for the clipboard: {error}"))
     }
 }
 
@@ -370,18 +453,10 @@ impl Open {
 
     /// Puts `bytes` on the clipboard as `format`.
     fn set(&self, format: u32, bytes: &[u8]) -> Result<(), String> {
-        // SAFETY: the memory is allocated, filled within its size, and handed to the clipboard,
-        // which owns it after a successful SetClipboardData; it is freed here otherwise.
+        let memory = global(bytes)?;
+        // SAFETY: the clipboard owns the memory after a successful SetClipboardData; it is freed
+        // here otherwise.
         unsafe {
-            let memory = GlobalAlloc(GMEM_MOVEABLE, bytes.len().max(1))
-                .map_err(|error| format!("could not allocate {} bytes: {error}", bytes.len()))?;
-            let pointer = GlobalLock(memory);
-            if pointer.is_null() {
-                let _ = GlobalFree(Some(memory));
-                return Err("could not lock clipboard memory".to_owned());
-            }
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), pointer.cast::<u8>(), bytes.len());
-            let _ = GlobalUnlock(memory);
             if let Err(error) = SetClipboardData(format, Some(HANDLE(memory.0))) {
                 let _ = GlobalFree(Some(memory));
                 return Err(format!("the clipboard refused format {format}: {error}"));
@@ -389,6 +464,32 @@ impl Open {
         }
         Ok(())
     }
+}
+
+/// Movable memory holding `bytes`, which the caller hands on or frees.
+fn global(bytes: &[u8]) -> Result<HGLOBAL, String> {
+    // SAFETY: the memory is allocated, then filled within its size while locked.
+    unsafe {
+        let memory = GlobalAlloc(GMEM_MOVEABLE, bytes.len().max(1))
+            .map_err(|error| format!("could not allocate {} bytes: {error}", bytes.len()))?;
+        let pointer = GlobalLock(memory);
+        if pointer.is_null() {
+            let _ = GlobalFree(Some(memory));
+            return Err("could not lock clipboard memory".to_owned());
+        }
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), pointer.cast::<u8>(), bytes.len());
+        let _ = GlobalUnlock(memory);
+        Ok(memory)
+    }
+}
+
+/// `text` as CF_UNICODETEXT holds it: UTF-16 with CRLF line ends and a NUL.
+fn wide_text(text: &str) -> Vec<u8> {
+    text::to_crlf(text)
+        .encode_utf16()
+        .chain([0])
+        .flat_map(u16::to_le_bytes)
+        .collect()
 }
 
 impl Drop for Open {
@@ -461,8 +562,10 @@ fn read(formats: &Formats, hwnd: HWND) -> Option<Reading> {
             html,
             rtf,
             png,
+            files: None,
         },
         oversized,
+        files: Vec::new(),
     })
 }
 
@@ -495,12 +598,7 @@ fn write(formats: &Formats, hwnd: HWND, item: &ClipboardItem) -> Result<(), Stri
         open.set(formats.html, &bytes)?;
     }
     if let Some(text) = &item.text {
-        let bytes: Vec<u8> = text::to_crlf(text)
-            .encode_utf16()
-            .chain([0])
-            .flat_map(u16::to_le_bytes)
-            .collect();
-        open.set(CF_UNICODETEXT.0.into(), &bytes)?;
+        open.set(CF_UNICODETEXT.0.into(), &wide_text(text))?;
     }
     open.set(formats.marker, &[0])
 }
@@ -531,8 +629,9 @@ mod tests {
             html: Some("<html><body><b>Grüße</b></body></html>".into()),
             rtf: Some(b"{\\rtf1\\ansi Gr\\'fc\\'dfe}".to_vec()),
             png: None,
+            files: None,
         };
-        local.write(&item).unwrap();
+        local.write(&item, None).unwrap();
         std::thread::sleep(Duration::from_millis(300));
         assert!(!rx.has_changed().unwrap(), "our own copy was reported");
         assert_eq!(local.read(), None, "what macstream wrote reads as its own");
@@ -570,7 +669,7 @@ mod tests {
         assert_eq!(read.text.as_deref(), Some("one\ntwo"));
 
         // Our copy, read raw, is what Windows apps expect.
-        local.write(&item).unwrap();
+        local.write(&item, None).unwrap();
         let check = std::thread::spawn(|| {
             let hwnd = create().unwrap();
             let open = Open::new(hwnd).unwrap();
@@ -716,7 +815,7 @@ mod tests {
             png: Some(png),
             ..ClipboardItem::default()
         };
-        local.write(&item).unwrap();
+        local.write(&item, None).unwrap();
         let check_written = || {
             std::thread::spawn(|| {
                 let hwnd = create().unwrap();
@@ -749,7 +848,7 @@ mod tests {
             text: Some("beside it".to_owned()),
             ..ClipboardItem::default()
         };
-        assert!(local.write(&broken).is_err());
+        assert!(local.write(&broken, None).is_err());
         let (written, _) = check_written();
         assert_eq!(Image::from_png(&written).unwrap().rgba(), pixels);
         drop(local);
