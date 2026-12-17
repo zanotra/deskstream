@@ -272,6 +272,8 @@ pub fn spawn<P: Pipeline>(
 enum Wake {
     Frame(Option<VideoFrame>),
     Poke,
+    /// A notice to show.
+    Notice(String),
     /// Time to bring the overlay's numbers up to date, or to look for trouble.
     Refresh,
 }
@@ -284,6 +286,17 @@ async fn changed<T>(
         Some(receiver) => receiver.changed().await,
         None => std::future::pending().await,
     }
+}
+
+/// The next text `receiver` holds once it changes, or None when it changes to none or closes,
+/// which also drops it. Read as it wakes: waiting marks the value seen, so a later look cannot
+/// tell it is new.
+async fn next_notice(receiver: &mut Option<watch::Receiver<Option<String>>>) -> Option<String> {
+    if changed(receiver).await.is_err() {
+        *receiver = None;
+        return None;
+    }
+    receiver.as_ref()?.borrow().clone()
 }
 
 fn render<P: Pipeline>(
@@ -346,12 +359,9 @@ fn render<P: Pipeline>(
                     }
                     Wake::Poke
                 }
-                changed = changed(&mut refused) => {
-                    if changed.is_err() {
-                        refused = None;
-                    }
-                    Wake::Poke
-                }
+                reason = next_notice(&mut refused) => reason.map_or(Wake::Poke, |reason| {
+                    Wake::Notice(format!("{host_name} could not switch: {reason}"))
+                }),
                 // Keeps the overlay's numbers current while the picture stands still, and looks
                 // for trouble then too, since a still desktop sends no frames to look on.
                 () = tokio::time::sleep(OVERLAY_REFRESH), if was_visible || shown.warnings => {
@@ -366,9 +376,11 @@ fn render<P: Pipeline>(
         }
         let mut timed = None;
         let refresh = matches!(wake, Wake::Refresh);
+        let mut told = None;
         match wake {
             Wake::Frame(None) => break,
             Wake::Poke | Wake::Refresh => {}
+            Wake::Notice(text) => told = Some(text),
             Wake::Frame(Some(frame)) => {
                 let decode_start_us = clock.now_us();
                 if stats.startup.first_frame_ms.is_none() {
@@ -445,17 +457,8 @@ fn render<P: Pipeline>(
             }
             *before = status;
         }
-        let refusal = match &mut refused {
-            Some(refused) if refused.has_changed().unwrap_or(false) => {
-                refused.borrow_and_update().clone()
-            }
-            _ => None,
-        };
-        if let Some(reason) = refusal {
-            notice = Some((
-                format!("{host_name} could not switch: {reason}"),
-                now + NOTICE_TIME.as_micros() as u64,
-            ));
+        if let Some(text) = told {
+            notice = Some((text, now + NOTICE_TIME.as_micros() as u64));
             overlay_written = None;
         }
         if notice.as_ref().is_some_and(|(_, until)| now >= *until) {
@@ -737,5 +740,21 @@ fn overlay_stats(
         microphone: audio.microphone(),
         clipboard: sharing
             .map(|(status, host)| (status.shared().clipboard, sharing::line(status, host))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_refusal_reaches_the_notice() {
+        let (refusals, receiver) = watch::channel(None);
+        let mut refused = Some(receiver);
+        refusals.send_replace(Some("the display went away".to_owned()));
+        let reason = tokio::time::timeout(Duration::from_secs(1), next_notice(&mut refused))
+            .await
+            .expect("the loop wakes for it");
+        assert_eq!(reason.as_deref(), Some("the display went away"));
     }
 }
