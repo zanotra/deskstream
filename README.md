@@ -98,6 +98,11 @@ yet.
 The Windows key acts as Command and Alt as Option. While the window is in front it captures
 system shortcuts such as Alt+Tab, so they reach the Mac.
 
+On a Mac host, the pointer changes shape and web links react to hover only over the app in
+front: macOS sends hover to the active app alone. Over a window of another app the pointer stays an
+arrow and nothing highlights; a click in that window brings its app to the front, and hover follows
+from then on.
+
 ## Displays
 
 Sessions show the Mac's main display. `macstream displays <mac>` lists them all, numbered from 1
