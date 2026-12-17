@@ -111,6 +111,14 @@ Both sides present self-signed certificates; trust is by SHA-256 fingerprint, pi
 The first bidirectional stream the client opens is the control stream. Its first message,
 `ClientOpening`, says what the connection is for.
 
+Both endpoints ask for 4 MiB socket buffers. Linux's default, about 200 KB, holds under 2 ms of a
+gigabit transfer (the Mac's, 768 KB, about 6 ms), so packets arriving while the network task is
+busy are dropped, and the sender slows down at each drop as if the network were congested. A transfer stream moves at most its receive window each round
+trip, so the host gives each stream a file's credit, 4 MiB, and the credit alone bounds what a
+file has on the way. `crates/clipboard/examples/files_bench.rs` measures a transfer
+and the video's latency during it, on loopback through a relay that delays packets, or between
+two machines.
+
 ## Pairing
 
 The host opens a two-minute window and shows a six-digit PIN (menu bar, or `macstream-host pair`
@@ -161,9 +169,10 @@ The host serves one person, so it bounds what strangers on the network can make 
 - At most 32 handshakes run at once, 4 per IPv4 address or IPv6 /64, each within 5 seconds.
 - After the handshake, paired clients go straight on. Unpaired peers can only pair; at most 4 are
   handled at once (more are closed with `CloseCode::Busy`), each within one 10-second deadline.
-- The host lets a client open one bidirectional stream and no unidirectional ones, with small
-  receive windows. Once a paired client's session starts, it may open four more bidirectional
-  streams, for [transfers](#clipboard).
+- The host lets a client open one bidirectional stream and no unidirectional ones, and have at
+  most 512 KiB on the way unread across the connection. Once a paired client's session starts,
+  it may open four more bidirectional streams, for [transfers](#clipboard), and have 20 MiB on
+  the way, each transfer's credit and the control stream's window.
 - A paired client's session holds at most one made display, of 640x480 to 7680x4320 pixels at 24
   to 240 Hz (`VirtualMode::check`); other shapes are refused before the host makes anything.
 

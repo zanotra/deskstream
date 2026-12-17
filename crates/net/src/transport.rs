@@ -4,8 +4,10 @@ use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
+use macstream_proto::share::{FILE_CREDIT, MAX_TRANSFERS};
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use socket2::{Domain, Protocol, Socket, Type};
+use tracing::warn;
 
 use crate::error::{NetError, Result};
 use crate::identity::{Fingerprint, Identity};
@@ -14,6 +16,13 @@ use crate::tls;
 /// The name every client connects to. Certificates are pinned by fingerprint, so it is never
 /// checked; it only has to be a valid DNS name for the TLS handshake.
 const SERVER_NAME: &str = "macstream";
+
+/// Room in each endpoint socket for packets the network task has not read yet.
+const SOCKET_BUFFER: usize = 4 << 20;
+
+/// What the host lets a paired client in session have on the way at once: every transfer's
+/// credit, and the control stream's window beside them.
+pub(crate) const SESSION_RECEIVE_WINDOW: u32 = (1 + MAX_TRANSFERS) * FILE_CREDIT;
 
 fn common_config() -> quinn::TransportConfig {
     let mut config = quinn::TransportConfig::default();
@@ -30,13 +39,15 @@ fn common_config() -> quinn::TransportConfig {
 }
 
 /// What the host lets a client send: one control stream, and datagrams with pointer moves and the
-/// microphone. Small windows, so a
-/// stranger that has not proven anything yet cannot make the host buffer much.
+/// microphone. The connection's window is small, so a stranger that has not proven anything yet
+/// cannot make the host buffer much; a paired client's session gets [`SESSION_RECEIVE_WINDOW`].
 fn host_transport() -> quinn::TransportConfig {
     let mut config = common_config();
     config.max_concurrent_bidi_streams(quinn::VarInt::from_u32(1));
     config.max_concurrent_uni_streams(quinn::VarInt::from_u32(0));
-    config.stream_receive_window(quinn::VarInt::from_u32(256 << 10));
+    // A file's credit, not this window, bounds what a transfer has on the way: a transfer moves
+    // at most one window each round trip, so a smaller one would slow files to the host.
+    config.stream_receive_window(quinn::VarInt::from_u32(FILE_CREDIT));
     config.receive_window(quinn::VarInt::from_u32(512 << 10));
     config.datagram_receive_buffer_size(Some(64 << 10));
     // Room for several keyframes in flight to the client.
@@ -64,6 +75,15 @@ fn bind(addr: SocketAddr) -> std::io::Result<std::net::UdpSocket> {
     let socket = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
     if addr.is_ipv6() {
         socket.set_only_v6(false)?;
+    }
+    // Linux's default, about 200 KB, holds under 2 ms of a gigabit transfer: packets arriving
+    // while the network task is busy for longer are dropped, and the sender takes each drop as
+    // congestion. Systems may cap the size lower, which only costs speed.
+    if let Err(error) = socket.set_recv_buffer_size(SOCKET_BUFFER) {
+        warn!(%error, "could not enlarge the socket's receive buffer");
+    }
+    if let Err(error) = socket.set_send_buffer_size(SOCKET_BUFFER) {
+        warn!(%error, "could not enlarge the socket's send buffer");
     }
     socket.bind(&addr.into())?;
     Ok(socket.into())

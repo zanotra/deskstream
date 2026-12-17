@@ -35,6 +35,7 @@ use crate::share::{
 use crate::store::{PairedClient, PairedClients};
 use crate::switch::{check_target, names, show_displays};
 use crate::tls::peer_fingerprint;
+use crate::transport;
 
 /// How long a connection has to finish its TLS handshake.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -791,9 +792,10 @@ impl Inner {
         // Without sound the packets are dropped before the client hears, which closes the
         // platform's sink.
         let sound_packets = audio.sound.then_some(sound_packets);
-        // Transfer streams only for a paired client in session: before this a connection may
-        // open the control stream alone.
+        // Transfer streams, and the window to fill them, only for a paired client in session:
+        // before this a connection may open the control stream alone.
         connection.set_max_concurrent_bi_streams(quinn::VarInt::from_u32(1 + MAX_TRANSFERS));
+        connection.set_receive_window(quinn::VarInt::from_u32(transport::SESSION_RECEIVE_WINDOW));
         let allowed = *controls.mine.borrow();
         // Subscribed before reading, so a change from here on reaches the client too. Read
         // before sending: a guard held across the send would make the future unsendable.
