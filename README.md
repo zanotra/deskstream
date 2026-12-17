@@ -159,7 +159,8 @@ speakers reach its microphone.
 Sessions share the clipboard: copy on the Mac and paste on the PC, or the other way round. Plain
 text, rich text (HTML and RTF, from browsers, Word, Pages or TextEdit) and images, such as
 screenshots, go across. Files and folders copied in Finder paste in Explorer, crossing as the
-paste reads them, while the session lasts.
+paste reads them, while the session lasts. Files pasted this way carry no Mark of the Web, so
+Windows does not warn before opening them as it does for downloads.
 
 To send files and folders from the PC to the Mac, drop them on the session window, or copy them
 in Explorer and press Ctrl+Alt+Shift+V. They land in `Downloads/macstream` on the Mac, marked as

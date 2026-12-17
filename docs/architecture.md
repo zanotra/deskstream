@@ -469,7 +469,13 @@ clipboard and allows no sharing, so its sessions share nothing.
   read in between makes that app's copy fail. The Mac's files go on the clipboard as virtual
   files (`FileGroupDescriptorW` and `FileContents` as one `IStream` per file) through
   `OleSetClipboard`, from a second thread, since OLE serves a paste on the thread that offered
-  it and each read waits on the network. Names Windows refuses are changed (`:` and the like to
+  it and each read waits on the network. Files pasted this way carry no Mark of the Web, unlike
+  files the Mac receives, which it quarantines: Explorer writes no `Zone.Identifier` on files
+  it pastes from virtual files, and it reads the shell's `ZoneIdentifier` format
+  (`CFSTR_ZONEIDENTIFIER`) but writes no mark from it. One more virtual file per file, named
+  `<file>:Zone.Identifier`, would make Explorer write the mark, but a paste onto a FAT or exFAT
+  drive would end in an error, Keep both would mark the file already there instead of the copy,
+  and other apps reading virtual files would see the marks as files. Names Windows refuses are changed (`:` and the like to
   `_`, device names such as `CON`, `CONIN$` or `COM¹` prefixed) and a path longer than `MAX_PATH` is left out. The
   offer leaves the clipboard when the session ends, since nothing could serve it after. Files
   copied in Explorer are read as `CF_HDROP` only when Ctrl+Alt+Shift+V sends them, so a copy
