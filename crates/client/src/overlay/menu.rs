@@ -8,7 +8,8 @@ use super::{BORDER, BORDER_STRONG, CARD, Color, FG, Image, MUTED_FG, Painter, pa
 use macstream_proto::control::DisplayId;
 
 use crate::menu::{
-    BUTTON, INSET, Item, Layout, Looks, Part, Point, Rect, Status, Toggle, Video, WIDTH,
+    ACTION, ACTION_GAP, BUTTON, INSET, Item, Layout, Looks, Part, Point, Rect, Status, Toggle,
+    Video, WIDTH,
 };
 
 const MUTED: Color = Color::rgb(0x26, 0x26, 0x26);
@@ -290,18 +291,39 @@ fn panel(canvas: &mut Canvas, at: Point, layout: &Layout, status: &Status, looks
                 canvas.round(at, *rect, 10.0, Some(CARD), Some(BORDER_STRONG));
             }
             Part::ListRule { rect } => canvas.fill(at, *rect, BORDER),
-            Part::Option { rect, item, on } => {
-                option(
-                    canvas,
-                    at,
-                    *rect,
-                    *item,
-                    *on,
-                    status,
-                    looks.hovered_item == Some(*item),
-                );
+            Part::Option {
+                rect,
+                item,
+                on,
+                columns,
+            } => {
+                // The row stays lit while the pointer is on one of its actions.
+                let hovered = looks.hovered_item.is_some_and(|hovered| {
+                    hovered == *item || row_of(*item).is_some_and(|id| row_of(hovered) == Some(id))
+                });
+                option(canvas, at, *rect, *item, (*on, *columns), status, hovered);
                 if looks.focus == Some(*item) {
                     canvas.round(at, *rect, 7.0, None, Some(FOCUS));
+                }
+            }
+            Part::Action { rect, item } => {
+                let lit = looks.hovered_item == Some(*item);
+                // Over a hovered row's fill too, which a chip of that fill would vanish into.
+                if lit {
+                    canvas.round(at, *rect, 6.0, Some(BORDER_STRONG), None);
+                }
+                let icon = match item {
+                    Item::Remove(_) => Icon::Trash,
+                    _ => Icon::AppWindow,
+                };
+                let middle = (
+                    rect.x + (rect.width - 16.0) / 2.0,
+                    rect.y + rect.height / 2.0,
+                );
+                let shown = lit || looks.focus == Some(*item);
+                canvas.icon(at, icon, middle, 16.0, if shown { FG } else { MUTED_FG });
+                if looks.focus == Some(*item) {
+                    canvas.round(at, *rect, 6.0, None, Some(FOCUS));
                 }
             }
             Part::Choice { rect, item, on } => {
@@ -430,12 +452,22 @@ fn field(
 }
 
 /// A row of the open list: a display, checked when shown, or New display.
+/// The display whose row an item is or acts on.
+fn row_of(item: Item) -> Option<DisplayId> {
+    match item {
+        Item::Display(id) | Item::OpenWindow(id) | Item::Remove(id) => Some(id),
+        _ => None,
+    }
+}
+
+/// A row of the display list, `on` when its display is shown, its name clear of `columns` of
+/// actions.
 fn option(
     canvas: &mut Canvas,
     at: Point,
     rect: Rect,
     item: Item,
-    on: bool,
+    (on, columns): (bool, usize),
     status: &Status,
     hovered: bool,
 ) {
@@ -465,7 +497,7 @@ fn option(
         (Face::Regular, 14.0),
         words,
         color,
-        rect.width - 40.0,
+        rect.width - 40.0 - (ACTION + ACTION_GAP) * columns as f32,
     );
 }
 

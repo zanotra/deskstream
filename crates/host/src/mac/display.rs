@@ -118,6 +118,7 @@ fn list(mtm: MainThreadMarker, made: &MadeDisplays) -> Vec<control::Display> {
                 refresh_hz: display.refresh_hz.round() as u32,
                 main: CGDisplayIsMain(id),
                 for_session: made.goes_with_session(id),
+                yours: false,
             }
         })
         .collect()

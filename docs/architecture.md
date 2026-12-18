@@ -70,8 +70,8 @@ platform notes); the RTX 4090 decodes all of them through D3D11 (DXVA HEVC Main 
        host, and keeping them after the session on the Mac's say.
     3. Several displays at once: a stream per display on one connection, each in its own window
        or spread over the PC's monitors, with input going to the display under the pointer.
-       The protocol and the Mac host are done ([Several streams](#several-streams)); next the
-       Windows client's windows.
+       Done in the protocol, the Mac host and the Windows client, up to 4 windows
+       ([Several streams](#several-streams)); the Mac client keeps one window.
     4. The Mac client switching displays during a session, with the same shortcuts held as
        Control+Option+Shift. Done.
 
@@ -270,7 +270,17 @@ host captured and encoded on its own, in the session's formats.
   and show, and dropping it stops its capture. The Mac host keeps the sound, the pointer, the
   keyboard and mouse, and the made displays per session, and the display each stream shows for
   its input. The Windows host streams one display and refuses another stream with a reason.
-
+- The Windows client opens each stream other than 0 in a window of its own, with its own renderer
+  and GPU device, menu, fullscreen and input; the sound, the microphone, the clipboard and the
+  host's pointer are the session's. The first window shows stream 0 and is the session's: closing
+  it, or Disconnect in any window, ends the session; closing another closes its stream. A window
+  opens for a display no window shows (Ctrl+Alt+Shift+W takes the next in the host's order, the
+  menu's window icon a given one), on the monitor of the window that asked and sized to it, beside
+  that window; with Windows set to One for each made display, each display made at the start
+  other than stream 0's gets one, filling the monitor it was made for when made for each
+  monitor. The video choice applies to every window's stream. A stream the host closes, or one
+  that cannot be shown, closes its window with a notice in the first. Only the first window's
+  picture keeps the sound in step.
 ### Latency rules
 
 - The host queues at most two encoded frames (`FrameSink`). When the network has not taken them, the
@@ -601,11 +611,18 @@ from 1 in that order, which `macstream displays`, `--display` and Ctrl+Alt+Shift
   a second copy makes none; the same serial keeps macOS's settings for each. A session asking
   for shapes at the start takes kept ones of each shape first and makes only the rest; kept ones
   it did not ask for stay listed and reachable. The menu lists each made display with Remove,
-  then Remove All. One the session shows goes once every stream showing it has moved to the
-  main display: the platform asks through `FrameSink::show_main`, which switches as a client's
-  `Show` would and tells the client. One that is itself the main display goes at once, and its
-  streams are treated as for a display that went away. Turning keeping off removes the made displays the running session
-  neither made nor showed; the rest go when it ends.
+  then Remove All. One the session shows goes once no stream shows it: stream 0 moves to the
+  main display, as the platform asks through `FrameSink::show_main`, which switches as a
+  client's `Show` would and tells the client, and another stream closes, as for a display that
+  went away. One that is itself the main display goes at once, and its streams are treated as
+  for a display that went away. Turning keeping off removes the made displays the running
+  session neither made nor showed; the rest go when it ends.
+- Removing from the client: the host records which client each display was made for, and saves
+  it with kept ones; one kept before it recorded that has none. In a session the list marks the
+  client's own `yours`, asking the platform session for each, and `ClientMessage::Remove`
+  removes one as the menu does. The host refuses any other display, before any platform code
+  runs, with `RemoveRefused` and a lower-case reason; a host that makes no displays has none of
+  the client's.
 - Each made display lives in a child process, the host's own program run as
   `macstream-host make-display`. macOS puts a new display wherever it likes, moving the user's
   displays aside, so the child moves it right of every other display, which puts theirs back;
@@ -703,7 +720,8 @@ pages and the command line (`macstream sound`, `macstream microphone`, `macstrea
   3 ms margin queued), the stats overlay's corner and detail, the warnings, clipboard sharing,
   the lock and idle requests, the [displays to make](#displays) (`make`): none, one for each
   monitor, or a set number with the count and shape kept apart from that choice, so a device can
-  choose the set number and take every device's count and shape, and whether the session menu's
+  choose the set number and take every device's count and shape, the windows they open in (one,
+  or one for each made display, also per device), and whether the session menu's
   button shows. The session writes one value itself: where its menu's button was dragged, as a
   fraction of the window, loading the file again first so nothing else changes. `--stats` and `--format` override the file for one run; a benchmark runs with the
   defaults so runs on any PC compare.
@@ -739,10 +757,14 @@ panel into one more bitmap over the picture only when what they show changes.
 - The panel names the device and the stream, then a dropdown of the displays, the video choice,
   the toggles and Disconnect. The dropdown's field shows the display shown and its place among
   them; it unrolls its list inline, with New last on the Windows client when the host makes
-  displays, and the panel keeps its place as it grows. Esc closes the list before the panel. Toggles do what their shortcuts do; a display or video choice and
+  displays, and the panel keeps its place as it grows. On the Windows client a display no window
+  shows has a window icon at its row's end while a window may open, and one the host made for
+  this client a trash icon, which sends `ClientMessage::Remove`: 24 by 24 each, a column per
+  kind, reached with Left and Right from the row. Esc closes the list before the panel. Toggles
+  do what their shortcuts do; a display or video choice and
   Disconnect close the panel.
-- The video choice sends `ClientMessage::Formats` for the window's stream with the formats this
-  client offers for that preset, and is offered only when the two would start with different formats on this machine.
+- The video choice sends `ClientMessage::Formats` for each window's stream, and for each window
+  opened after, with the formats this client offers for that preset, and is offered only when the two would start with different formats on this machine.
   The choice marked is the one whose first format the stream has, so it shows the stream as it is
   after a refusal or a fallback. The host tries the formats in order and stops without a restart
   at the one the stream has, saying why any before it failed. A refusal of the formats, or of a

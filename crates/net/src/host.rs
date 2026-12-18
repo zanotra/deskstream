@@ -99,6 +99,23 @@ pub trait PlatformSession: Send + Sync + 'static {
     /// could not make.
     fn made(&self) -> Vec<Option<DisplayId>>;
 
+    /// Whether display `id` was made for this session's client, in this session or kept from an
+    /// earlier one, so the client may remove it. Called on the network's thread, so it must not
+    /// block.
+    fn yours(&self, id: DisplayId) -> bool {
+        let _ = id;
+        false
+    }
+
+    /// Removes display `id`, which [`PlatformSession::yours`] says is the client's. Stream 0
+    /// showing it moves to the main display, as when a display goes away, and another stream
+    /// showing it closes; it goes once no stream shows it. Called on the network's thread, so it
+    /// must not block. The error is a lower-case reason shown to the client after a colon.
+    fn remove(&self, id: DisplayId) -> Result<(), String> {
+        let _ = id;
+        Err("this host makes no displays".to_owned())
+    }
+
     /// Starts capturing `view` and encoding it into `sink` as stream `slot`, never while the
     /// slot's last stream is still being dropped. Called on a blocking thread, so it may wait for
     /// the capture to start. The platform calls
@@ -869,7 +886,7 @@ impl Inner {
                 stream: info,
                 audio,
                 sharing: allowed,
-                displays,
+                displays: marked(&*platform, displays),
                 makes_displays: self.platform.makes_displays(),
                 made,
             },
@@ -894,6 +911,7 @@ impl Inner {
 
         let control_out = tokio::spawn(write_control(
             send,
+            Arc::clone(&platform),
             cursor_updates,
             display_changes,
             messages_rx,
@@ -930,7 +948,7 @@ impl Inner {
             platform: &*platform,
             order: &order,
             activity: &activity,
-            pongs: Pongs {
+            replies: Replies {
                 tx: messages,
                 epoch,
             },
@@ -1181,7 +1199,8 @@ impl PointerOrder {
 /// one every half second.
 const MESSAGE_QUEUE: usize = 4;
 
-struct Pongs {
+/// Answers to the client on the control stream, and the session clock pongs read.
+struct Replies {
     tx: mpsc::Sender<HostMessage>,
     epoch: std::time::Instant,
 }
@@ -1191,6 +1210,7 @@ struct Pongs {
 /// session share when that changes, and `messages`.
 async fn write_control(
     mut send: quinn::SendStream,
+    platform: Arc<dyn PlatformSession>,
     mut cursor: watch::Receiver<Option<CursorImage>>,
     mut displays: watch::Receiver<Vec<Display>>,
     mut messages: mpsc::Receiver<HostMessage>,
@@ -1213,7 +1233,7 @@ async fn write_control(
                     listing = false;
                     continue;
                 }
-                HostMessage::Displays(displays.borrow_and_update().clone())
+                HostMessage::Displays(marked(&*platform, displays.borrow_and_update().clone()))
             }
             message = messages.recv() => match message {
                 Some(message) => message,
@@ -1260,7 +1280,7 @@ struct Control<'a> {
     platform: &'a dyn PlatformSession,
     order: &'a PointerOrder,
     activity: &'a Activity,
-    pongs: Pongs,
+    replies: Replies,
     sound_on: watch::Sender<bool>,
     /// What the client lets the session share.
     theirs: watch::Sender<Sharing>,
@@ -1283,10 +1303,10 @@ impl Control<'_> {
                     .apply_event(&event, pointer_seq, || platform.input(slot, event));
             }
             ClientMessage::Ping { client_us } => {
-                let host_us = micros(self.pongs.epoch.elapsed());
+                let host_us = micros(self.replies.epoch.elapsed());
                 // A pong that cannot queue is one sample fewer; the next ping replaces it.
                 let _ = self
-                    .pongs
+                    .replies
                     .tx
                     .try_send(HostMessage::Pong { client_us, host_us });
             }
@@ -1303,8 +1323,35 @@ impl Control<'_> {
             ClientMessage::RequestKeyframe { slot } => streams.request_keyframe(slot),
             ClientMessage::Open { slot, target, fit } => streams.ask_open(slot, target, fit).await,
             ClientMessage::Close { slot } => streams.close(slot),
+            ClientMessage::Remove(id) => {
+                let removed = if self.platform.yours(id) {
+                    self.platform.remove(id)
+                } else {
+                    Err(format!("display {} was not made for this device", id.0))
+                };
+                if let Err(reason) = removed {
+                    warn!(display = id.0, %reason, "did not remove a display");
+                    // A client gone meanwhile ends the session on its own.
+                    let _ = self
+                        .replies
+                        .tx
+                        .send(HostMessage::RemoveRefused {
+                            display: id,
+                            reason,
+                        })
+                        .await;
+                }
+            }
         }
     }
+}
+
+/// `displays` as the session's client sees them: with the ones made for it marked.
+fn marked(platform: &dyn PlatformSession, mut displays: Vec<Display>) -> Vec<Display> {
+    for display in &mut displays {
+        display.yours = platform.yours(display.id);
+    }
+    displays
 }
 
 /// When the client last sent input, for its idle timeout.

@@ -571,6 +571,9 @@ impl SessionView {
             Item::Display(display) => {
                 self.with_state(|state| state.show(|_, _| Some(display)));
             }
+            Item::OpenWindow(_) | Item::Remove(_) => {
+                debug!("a Mac session keeps one window and offers no Remove");
+            }
             Item::NewDisplay => self.perform(Shortcut::MadeDisplay),
             // The menu opens and closes its own list.
             Item::Displays => {}
@@ -602,8 +605,8 @@ impl SessionView {
             Shortcut::ToggleClipboard | Shortcut::SendFiles | Shortcut::CancelFiles => {
                 debug!("a Mac session shares no clipboard");
             }
-            Shortcut::MadeDisplay => {
-                debug!("a Mac session does not ask for a made display");
+            Shortcut::MadeDisplay | Shortcut::NewWindow => {
+                debug!("a Mac session asks for no made display or other window");
             }
             Shortcut::NextDisplay => {
                 self.with_state(|state| state.show(displays::next));

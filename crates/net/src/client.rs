@@ -74,6 +74,8 @@ pub struct ClientSession {
     /// The name of the display stream 0 showed when it last went away, and the host moved the
     /// stream to its main display.
     pub moved: watch::Receiver<Option<String>>,
+    /// The display the host last did not remove when asked, and why.
+    pub remove_refused: watch::Receiver<Option<(DisplayId, String)>>,
     /// Whether the host can make a display for the session, [`Target::Virtual`].
     pub makes_displays: bool,
     /// The displays made for [`SessionOptions::make`], in its order: None for each the host
@@ -313,6 +315,7 @@ enum Outgoing {
     },
     Close(Slot),
     Formats(Slot, Vec<VideoFormat>),
+    Remove(DisplayId),
 }
 
 /// Sends input to the host over one stream. Callable from any thread without blocking.
@@ -361,6 +364,12 @@ impl InputSender {
     /// first.
     pub fn formats(&self, formats: Vec<VideoFormat>) {
         let _ = self.tx.send(Outgoing::Formats(self.slot, formats));
+    }
+
+    /// Asks the host to remove `display`, one it made for this client. Whichever stream shows
+    /// it, this goes for the session.
+    pub fn remove(&self, display: DisplayId) {
+        let _ = self.tx.send(Outgoing::Remove(display));
     }
 }
 
@@ -439,6 +448,7 @@ impl Connected {
         let (stream_tx, stream_rx) = watch::channel(stream);
         let (displays_tx, displays_rx) = watch::channel(displays);
         let (cursor_tx, cursor_rx) = watch::channel(None);
+        let (remove_refused_tx, remove_refused_rx) = watch::channel(None);
         let (input_tx, input_rx) = mpsc::unbounded_channel();
         let input = InputSender {
             tx: input_tx,
@@ -482,6 +492,7 @@ impl Connected {
                 routes: Arc::clone(&routes),
                 displays: displays_tx,
                 cursor: cursor_tx,
+                remove_refused: remove_refused_tx,
                 sharing: theirs_tx,
                 clock: Arc::clone(&clock),
             },
@@ -513,6 +524,7 @@ impl Connected {
                 displays: displays_rx,
                 refused: refused_rx,
                 moved: moved_rx,
+                remove_refused: remove_refused_rx,
                 makes_displays,
                 made,
                 cursor: cursor_rx,
@@ -671,6 +683,7 @@ async fn send_one(
         Outgoing::Open { slot, target, fit } => ClientMessage::Open { slot, target, fit },
         Outgoing::Close(slot) => ClientMessage::Close { slot },
         Outgoing::Formats(slot, formats) => ClientMessage::Formats { slot, formats },
+        Outgoing::Remove(display) => ClientMessage::Remove(display),
     };
     match framing::send(send, &message).await {
         Ok(()) => true,
@@ -686,6 +699,7 @@ struct Control {
     routes: Routes,
     displays: watch::Sender<Vec<Display>>,
     cursor: watch::Sender<Option<CursorImage>>,
+    remove_refused: watch::Sender<Option<(DisplayId, String)>>,
     sharing: watch::Sender<Sharing>,
     clock: Arc<SessionClock>,
 }
@@ -695,6 +709,7 @@ async fn read_control(mut recv: quinn::RecvStream, control: Control) {
         routes,
         displays,
         cursor,
+        remove_refused,
         sharing,
         clock,
     } = control;
@@ -737,6 +752,14 @@ async fn read_control(mut recv: quinn::RecvStream, control: Control) {
                 if let Some(route) = lock(&routes).get(&slot) {
                     route.refused.send_replace(Some(reason));
                 }
+            }
+            Ok(Some(HostMessage::RemoveRefused {
+                display: id,
+                reason,
+            })) => {
+                let reason = crate::names::clean_reason(&reason);
+                warn!(display = id.0, %reason, "the host did not remove the display");
+                remove_refused.send_replace(Some((id, reason)));
             }
             Ok(Some(HostMessage::Opened {
                 slot,

@@ -39,6 +39,9 @@ const FIELD_GAP: f32 = 6.0;
 const LIST_GAP: (f32, f32) = (4.0, 8.0);
 const LIST_PAD: f32 = 4.0;
 const OPTION: f32 = 32.0;
+/// A display row's action: a square centred in the row, and the room either side of it.
+pub const ACTION: f32 = 24.0;
+pub const ACTION_GAP: f32 = 4.0;
 const LIST_RULE: f32 = 9.0;
 const ITEM: f32 = 32.0;
 const END: f32 = 40.0;
@@ -135,6 +138,10 @@ pub enum Item {
     /// The display dropdown's field, which opens and closes its list.
     Displays,
     Display(DisplayId),
+    /// Shows a display in a window of its own, from its row's action.
+    OpenWindow(DisplayId),
+    /// Removes a display the host made for this client, from its row's action.
+    Remove(DisplayId),
     /// A display the host makes for the session.
     NewDisplay,
     Video(Video),
@@ -149,6 +156,10 @@ pub struct Offers {
     pub displays: bool,
     /// A display the host makes for the session.
     pub new_display: bool,
+    /// Opening a display in a window of its own.
+    pub windows: bool,
+    /// Removing a display the host made for this client.
+    pub remove: bool,
 }
 
 /// What the menu offers, from the session as it is now.
@@ -162,6 +173,11 @@ pub struct Status {
     /// switch them.
     pub displays: Vec<(DisplayId, String)>,
     pub shown: Option<DisplayId>,
+    /// The displays that can open in a window of their own: shown in no window, while the
+    /// session has room for another.
+    pub open_new: Vec<DisplayId>,
+    /// The displays the host made for this client, which it may remove.
+    pub removable: Vec<DisplayId>,
     /// Whether the host can make a display for the session.
     pub new_display: bool,
     /// The video choices offered and the one in use; None when the client offers none, and no
@@ -197,12 +213,18 @@ pub enum Part {
     List {
         rect: Rect,
     },
-    /// A display in the open list, or New display. A row leaves its right end free for an
-    /// action of its own.
+    /// A display in the open list, or New display. A display's row ends in its actions.
     Option {
         rect: Rect,
         item: Item,
         on: bool,
+        /// How many action columns from the row's end its name keeps clear of.
+        columns: usize,
+    },
+    /// One of a display row's actions, over the row's right end.
+    Action {
+        rect: Rect,
+        item: Item,
     },
     /// The rule before New display.
     ListRule {
@@ -279,12 +301,45 @@ impl Layout {
                     width: width - 2.0 * LIST_PAD,
                     height: OPTION,
                 };
+                // Each kind of action keeps its column down the list: Remove at the row's end,
+                // and the window's left of it when any row can be removed.
+                let listed =
+                    |ids: &[DisplayId]| status.displays.iter().any(|(id, _)| ids.contains(id));
+                let window_column = usize::from(listed(&status.removable));
                 for (id, _) in &status.displays {
+                    let rect = row(y);
+                    let column = |at: usize| Rect {
+                        x: rect.x + rect.width - (ACTION_GAP + ACTION) * (at + 1) as f32,
+                        y: rect.y + (OPTION - ACTION) / 2.0,
+                        width: ACTION,
+                        height: ACTION,
+                    };
+                    let actions: Vec<(usize, Item)> = [
+                        status
+                            .open_new
+                            .contains(id)
+                            .then_some((window_column, Item::OpenWindow(*id))),
+                        status
+                            .removable
+                            .contains(id)
+                            .then_some((0, Item::Remove(*id))),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .collect();
                     parts.push(Part::Option {
-                        rect: row(y),
+                        rect,
                         item: Item::Display(*id),
                         on: status.shown == Some(*id),
+                        columns: actions.iter().map(|(at, _)| at + 1).max().unwrap_or(0),
                     });
+                    // In reading order, left to right.
+                    for (at, item) in actions {
+                        parts.push(Part::Action {
+                            rect: column(at),
+                            item,
+                        });
+                    }
                     y += OPTION;
                 }
                 if status.new_display {
@@ -300,6 +355,7 @@ impl Layout {
                         rect: row(y),
                         item: Item::NewDisplay,
                         on: false,
+                        columns: 0,
                     });
                     y += OPTION;
                 }
@@ -391,20 +447,26 @@ impl Layout {
         }
     }
 
-    /// What acts at `point`, from the panel's top left.
+    /// What acts at `point`, from the panel's top left: a row's action before the row.
     fn item_at(&self, point: Point) -> Option<Item> {
-        self.parts.iter().find_map(|part| match part {
-            Part::Field { rect, .. } if rect.contains(point) => Some(Item::Displays),
-            Part::Choice { rect, item, .. } | Part::Option { rect, item, .. }
-                if rect.contains(point) =>
-            {
-                Some(*item)
-            }
-            Part::Toggle { rect, toggle, .. } if rect.contains(point) => {
-                Some(Item::Toggle(*toggle))
-            }
-            Part::Disconnect { rect } if rect.contains(point) => Some(Item::Disconnect),
+        let action = self.parts.iter().find_map(|part| match part {
+            Part::Action { rect, item } if rect.contains(point) => Some(*item),
             _ => None,
+        });
+        action.or_else(|| {
+            self.parts.iter().find_map(|part| match part {
+                Part::Field { rect, .. } if rect.contains(point) => Some(Item::Displays),
+                Part::Choice { rect, item, .. } | Part::Option { rect, item, .. }
+                    if rect.contains(point) =>
+                {
+                    Some(*item)
+                }
+                Part::Toggle { rect, toggle, .. } if rect.contains(point) => {
+                    Some(Item::Toggle(*toggle))
+                }
+                Part::Disconnect { rect } if rect.contains(point) => Some(Item::Disconnect),
+                _ => None,
+            })
         })
     }
 
@@ -414,9 +476,11 @@ impl Layout {
             .iter()
             .filter_map(|part| match part {
                 Part::Field { rect, .. } => Some((Item::Displays, rect.y)),
+                // An action takes its row's line, so Left and Right walk into it and back.
                 Part::Choice { rect, item, .. } | Part::Option { rect, item, .. } => {
                     Some((*item, rect.y))
                 }
+                Part::Action { rect, item } => Some((*item, rect.y - (OPTION - ACTION) / 2.0)),
                 Part::Toggle { rect, toggle, .. } => Some((Item::Toggle(*toggle), rect.y)),
                 Part::Disconnect { rect } => Some((Item::Disconnect, rect.y)),
                 _ => None,
@@ -829,7 +893,10 @@ impl Menu {
     /// Closes the display list, giving the keyboard back to its field when it was in the list.
     fn close_list(&mut self) {
         self.list = false;
-        if matches!(self.focus, Some(Item::Display(_) | Item::NewDisplay)) {
+        if matches!(
+            self.focus,
+            Some(Item::Display(_) | Item::OpenWindow(_) | Item::Remove(_) | Item::NewDisplay)
+        ) {
             self.focus = Some(Item::Displays);
         }
     }
@@ -931,6 +998,8 @@ mod tests {
                 (DisplayId(2), "Studio Display".to_owned()),
             ],
             shown: Some(DisplayId(1)),
+            open_new: vec![DisplayId(2)],
+            removable: Vec::new(),
             new_display: true,
             video: Some(Some(Video::Quality)),
             toggles: vec![(Toggle::Fullscreen, false), (Toggle::Stats, true)],

@@ -32,6 +32,7 @@ pub mod stop;
 pub mod wheel;
 #[cfg(windows)]
 mod win;
+pub mod windows;
 pub mod yuv;
 
 #[cfg(target_os = "macos")]

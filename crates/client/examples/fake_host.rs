@@ -222,6 +222,7 @@ fn displays(size: (u32, u32)) -> Vec<Display> {
         refresh_hz: FPS,
         main,
         for_session: false,
+        yours: false,
     };
     vec![
         display(1, "File", 0, true),

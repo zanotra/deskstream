@@ -160,6 +160,7 @@ pub fn list() -> Vec<control::Display> {
             refresh_hz: display.refresh_hz.round() as u32,
             main: display.primary(),
             for_session: false,
+            yours: false,
         })
         .collect()
 }

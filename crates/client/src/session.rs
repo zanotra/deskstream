@@ -49,6 +49,8 @@ pub struct Opened<D> {
     pub offered: ClientAudio,
     /// The formats to ask for to change the video mid-session, when there is a choice.
     pub videos: Option<Videos>,
+    /// The window stream 0 was asked for, which other streams follow on their own monitors.
+    pub fit: Fit,
     pub startup: Startup,
 }
 
@@ -177,14 +179,15 @@ pub fn open<G: Gpu>(
                 measured.offer(view.settings.format.only())?
             }
         };
+        let fit = Fit {
+            max_width: screen.width,
+            max_height: screen.height,
+            max_fps: view.settings.max_fps(screen.refresh),
+            max_frame_bytes: view.max_frame_bytes.or(limit),
+        };
         let options = SessionOptions {
             formats,
-            fit: Fit {
-                max_width: screen.width,
-                max_height: screen.height,
-                max_fps: view.settings.max_fps(screen.refresh),
-                max_frame_bytes: view.max_frame_bytes.or(limit),
-            },
+            fit,
             max_bitrate: view.settings.max_bitrate(),
             audio: offered,
             sharing: if clipboard.is_some() {
@@ -203,13 +206,13 @@ pub fn open<G: Gpu>(
             .start(options)
             .await
             .with_context(|| format!("could not start a session with {}", host.name))?;
-        anyhow::Ok((session, incoming, offered))
+        anyhow::Ok((session, incoming, offered, fit))
     });
     let accepted = Instant::now();
     // Joined even when connecting failed, so the measurement is saved before the process exits
     // and a retry after a refusal offers what the GPU decodes now.
     let joined = device.join();
-    let (session, incoming, offered) = connected?;
+    let (session, incoming, offered, fit) = connected?;
     startup.accepted_ms = startup.at(accepted);
     let (device, made, measured) =
         joined.map_err(|_| anyhow::anyhow!("making the GPU device crashed"))?;
@@ -238,6 +241,7 @@ pub fn open<G: Gpu>(
     );
     Ok(Opened {
         videos: Videos::offered(&measured),
+        fit,
         session,
         incoming,
         device,

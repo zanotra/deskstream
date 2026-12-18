@@ -8,6 +8,7 @@ use std::sync::{Arc, Barrier, Mutex, MutexGuard, Weak};
 
 use macstream_net::FrameSink;
 use macstream_net::host::{Host, SessionClient};
+use macstream_net::identity::Fingerprint;
 use macstream_proto::control::{DisplayId, MAX_MADE_DISPLAYS, Slot, Target, VirtualMode};
 use objc2_core_graphics::CGDirectDisplayID;
 use serde::{Deserialize, Serialize};
@@ -40,10 +41,16 @@ struct State {
     streams: Vec<Watcher>,
     /// Saved displays not made again yet.
     saved: Vec<SavedDisplay>,
+    /// The serial and client of the display being made, which macOS lists before it is in
+    /// `displays`.
+    coming: Option<(u32, Option<Fingerprint>)>,
 }
 
 struct Entry {
     display: MadeDisplay,
+    /// The client it was made for, which may remove it; None for one kept from before the host
+    /// recorded that.
+    client: Option<Fingerprint>,
     /// The running session made or showed it, so turning keeping off leaves it until the
     /// session ends.
     used: bool,
@@ -86,6 +93,8 @@ struct SavedDisplay {
     mode: VirtualMode,
     serial: u32,
     name: String,
+    #[serde(default)]
+    client: Option<Fingerprint>,
 }
 
 /// A made display as the menu lists it.
@@ -111,6 +120,7 @@ impl MadeDisplays {
                     keep: saved.keep,
                     displays: Vec::new(),
                     streams: Vec::new(),
+                    coming: None,
                     saved: if saved.keep {
                         saved.displays
                     } else {
@@ -166,39 +176,9 @@ impl MadeDisplays {
             .collect()
     }
 
-    /// Removes the made displays `ids`. One a stream of the running session shows goes once
-    /// every stream showing it has moved to the main display; when it is the main display, it
-    /// goes now, as a lost one does.
+    /// Removes the made displays `ids`, as [`Shared::remove`] does.
     pub fn remove(&self, ids: &[CGDirectDisplayID]) {
-        let mut state = self.shared.lock();
-        let mut taken = Vec::new();
-        for id in ids {
-            let Some(at) = state
-                .displays
-                .iter()
-                .position(|entry| entry.display.id == *id)
-            else {
-                continue;
-            };
-            let main = display::is_main(*id);
-            let mut shown = false;
-            for stream in state.shown(*id) {
-                if main {
-                    stream.sink.display_gone(DisplayId(*id));
-                } else {
-                    stream.sink.show_main();
-                }
-                shown = true;
-            }
-            if shown && !main {
-                state.displays[at].removing = true;
-            } else {
-                taken.push(state.displays.remove(at).display);
-            }
-        }
-        self.shared.save(&state);
-        drop(state);
-        drop_later(taken);
+        self.shared.remove(ids);
     }
 
     /// Starts holding displays for a session.
@@ -268,6 +248,41 @@ impl Shared {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    /// Removes the made displays `ids`. Stream 0 showing one moves to the main display, and
+    /// another stream showing it closes; it goes once no stream shows it. A display that is the
+    /// main one goes now, as a lost one does, and stream 0 moves off it the same way.
+    fn remove(&self, ids: &[CGDirectDisplayID]) {
+        let mut state = self.lock();
+        let mut taken = Vec::new();
+        for id in ids {
+            let Some(at) = state
+                .displays
+                .iter()
+                .position(|entry| entry.display.id == *id)
+            else {
+                continue;
+            };
+            let main = display::is_main(*id);
+            let mut shown = false;
+            for stream in state.shown(*id) {
+                if main || stream.slot != 0 {
+                    stream.sink.display_gone(DisplayId(*id));
+                } else {
+                    stream.sink.show_main();
+                }
+                shown = true;
+            }
+            if shown && !main {
+                state.displays[at].removing = true;
+            } else {
+                taken.push(state.displays.remove(at).display);
+            }
+        }
+        self.save(&state);
+        drop(state);
+        drop_later(taken);
+    }
+
     /// Writes whether to keep displays and, when keeping, every one there or not made again yet.
     fn save(&self, state: &State) {
         if let Err(error) = self.write(state) {
@@ -282,6 +297,7 @@ impl Shared {
                 mode: entry.display.mode,
                 serial: entry.display.serial,
                 name: entry.display.name.clone(),
+                client: entry.client,
             })
             .chain(state.saved.iter().cloned())
             .collect()
@@ -303,11 +319,14 @@ impl Shared {
                 if !state.keep || state.saved.is_empty() {
                     break;
                 }
-                state.saved.remove(0)
+                let next = state.saved.remove(0);
+                state.coming = Some((next.serial, next.client));
+                next
             };
             let made =
                 MadeDisplay::new(next.mode, next.serial, next.name.clone(), self.when_lost());
             let mut state = self.lock();
+            state.coming = None;
             if !state.keep {
                 drop(state);
                 drop(made);
@@ -316,6 +335,7 @@ impl Shared {
             match made {
                 Ok(display) => state.displays.push(Entry {
                     display,
+                    client: next.client,
                     used: false,
                     removing: false,
                 }),
@@ -327,11 +347,15 @@ impl Shared {
         }
     }
 
-    /// Makes a display of `mode` for `client`, numbered after the client's others. The caller
-    /// holds `making`.
-    fn make(self: &Arc<Self>, mode: VirtualMode, client: &SessionClient) -> Result<Entry, String> {
+    /// Makes and adds a display of `mode` for `client`, numbered after the client's others. The
+    /// caller holds `making`.
+    fn make(
+        self: &Arc<Self>,
+        mode: VirtualMode,
+        client: &SessionClient,
+    ) -> Result<Display, String> {
         let (serial, name) = {
-            let state = self.lock();
+            let mut state = self.lock();
             let count = state
                 .displays
                 .iter()
@@ -366,14 +390,22 @@ impl Shared {
                 0 => format!("macstream for {}", client.name),
                 _ => format!("macstream {} for {}", place + 1, client.name),
             };
-            (first.wrapping_add(place), name)
+            let serial = first.wrapping_add(place);
+            state.coming = Some((serial, Some(client.fingerprint)));
+            (serial, name)
         };
-        let display = MadeDisplay::new(mode, serial, name, self.when_lost())?;
-        Ok(Entry {
+        let made = MadeDisplay::new(mode, serial, name, self.when_lost());
+        let mut state = self.lock();
+        state.coming = None;
+        let display = made?;
+        let shown = display.display();
+        state.displays.push(Entry {
             display,
+            client: Some(client.fingerprint),
             used: true,
             removing: false,
-        })
+        });
+        Ok(shown)
     }
 
     /// What to do when a made display goes without the host asking: stop each stream that shows
@@ -434,11 +466,7 @@ impl SessionDisplays {
                     return Some(DisplayId(kept.id));
                 }
                 match self.shared.make(mode, &self.client) {
-                    Ok(entry) => {
-                        let id = entry.display.id;
-                        self.shared.lock().displays.push(entry);
-                        Some(DisplayId(id))
-                    }
+                    Ok(display) => Some(DisplayId(display.id)),
                     Err(error) => {
                         warn!(%mode, %error, "could not make a display for the session");
                         None
@@ -463,11 +491,8 @@ impl SessionDisplays {
                 if let Some(made) = self.reuse(|entry| entry.display.mode == mode) {
                     return Ok(made);
                 }
-                let entry = self.shared.make(mode, &self.client)?;
-                let display = entry.display.display();
-                let mut state = self.shared.lock();
-                state.displays.push(entry);
-                self.shared.save(&state);
+                let display = self.shared.make(mode, &self.client)?;
+                self.shared.save(&self.shared.lock());
                 Ok(display)
             }
         }
@@ -483,6 +508,36 @@ impl SessionDisplays {
             .find(|entry| entry.is_there() && wanted(entry))?;
         entry.used = true;
         Some(entry.display.display())
+    }
+
+    /// Whether display `id` is one made for this session's client, now or kept from before, or
+    /// being made for it.
+    pub fn yours(&self, id: CGDirectDisplayID) -> bool {
+        let state = self.shared.lock();
+        let client = Some(self.client.fingerprint);
+        self.owns(&state, id)
+            || state.coming.is_some_and(|(serial, made_for)| {
+                made_for == client && made::is_made_with(id, serial)
+            })
+    }
+
+    fn owns(&self, state: &State, id: CGDirectDisplayID) -> bool {
+        state.displays.iter().any(|entry| {
+            entry.display.id == id
+                && entry.is_there()
+                && entry.client == Some(self.client.fingerprint)
+        })
+    }
+
+    /// Removes display `id` for the session's client, as [`Shared::remove`] does, or says why
+    /// not.
+    pub fn remove(&self, id: CGDirectDisplayID) -> Result<(), String> {
+        if !self.owns(&self.shared.lock(), id) {
+            return Err(format!("display {id} was not made for this device"));
+        }
+        info!(display = id, client = %self.client.name, "the client removed a made display");
+        self.shared.remove(&[id]);
+        Ok(())
     }
 
     /// A stream has moved off display `id`: one removed while shown goes now, unless another

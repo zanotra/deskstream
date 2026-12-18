@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use macstream_client::settings::{
     self, AudioDevice, Bitrate, Close, Corner, Detail, DeviceList, DeviceSettings, Format,
-    FrameRate, Made, OnOpen, Preset, Settings, SoundDelay, Theme,
+    FrameRate, Made, MadeWindows, OnOpen, Preset, Settings, SoundDelay, Theme,
 };
 use macstream_net::identity::Fingerprint;
 use macstream_proto::control::VideoFormat;
@@ -161,6 +161,15 @@ const DEVICE_MADE: Options<Option<Made>> = &[
     (Some(Made::Off), "None"),
     (Some(Made::PerMonitor), "One for each monitor"),
     (Some(Made::Count), "The set number in Displays"),
+];
+const WINDOWS: Options<MadeWindows> = &[
+    (MadeWindows::One, "One"),
+    (MadeWindows::Each, "One for each made display"),
+];
+const DEVICE_WINDOWS: Options<Option<MadeWindows>> = &[
+    (None, EVERY),
+    (Some(MadeWindows::One), "One"),
+    (Some(MadeWindows::Each), "One for each made display"),
 ];
 const MADE_COUNTS: [u32; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
 const MADE_SIZES: [(u32, u32); 5] = [
@@ -481,6 +490,16 @@ pub fn rows(section: Section, settings: &Settings, system: &System) -> Vec<Setti
                     choice("made-refresh", "Refresh rate", "", &rates, rate),
                 ]);
             }
+            if displays.made != Made::Off {
+                rows.push(choose(
+                    "made-windows",
+                    "Windows",
+                    "Up to 4. Ctrl+Alt+Shift+W, or the window icon by a display in the session \
+                     menu, opens another in a new window.",
+                    WINDOWS,
+                    displays.windows,
+                ));
+            }
             rows
         }
         Section::Overlay => vec![
@@ -580,7 +599,22 @@ pub fn device_rows(settings: &Settings, fingerprint: Fingerprint) -> Vec<Setting
         own.made,
     );
     made.overridden = own.made.is_some();
-    vec![format, bitrate, sound, swap, made]
+    let mut windows = choose(
+        "device-windows",
+        "Windows",
+        &every(windows_name(settings.displays.windows).into()),
+        DEVICE_WINDOWS,
+        own.windows,
+    );
+    windows.overridden = own.windows.is_some();
+    vec![format, bitrate, sound, swap, made, windows]
+}
+
+fn windows_name(windows: MadeWindows) -> &'static str {
+    match windows {
+        MadeWindows::One => "one window",
+        MadeWindows::Each => "a window for each made display",
+    }
 }
 
 /// Whether the row `id` is one of a device's own, from [`device_rows`].
@@ -617,6 +651,9 @@ pub fn overrides(settings: &Settings, fingerprint: Fingerprint) -> String {
             Made::PerMonitor => "a made display per monitor".into(),
             Made::Count => format!("{} made displays", settings.displays.count),
         });
+    }
+    if let Some(windows) = own.windows {
+        parts.push(windows_name(windows).into());
     }
     if parts.is_empty() {
         return String::new();
@@ -709,6 +746,9 @@ fn apply_every(
         ("detail", Change::Chosen(index)) => settings.overlay.detail = chosen(index, DETAILS)?,
         ("warnings", Change::Toggled(on)) => settings.overlay.warnings = on,
         ("made", Change::Chosen(index)) => settings.displays.made = chosen(index, MADE)?,
+        ("made-windows", Change::Chosen(index)) => {
+            settings.displays.windows = chosen(index, WINDOWS)?;
+        }
         // The value from the file, listed last when it is not one offered, stays as it is.
         ("made-count", Change::Chosen(index)) => {
             if let Ok(count) = pick(index, &MADE_COUNTS) {
@@ -756,6 +796,10 @@ fn apply_device(own: &mut DeviceSettings, id: &str, change: Change) -> Result<()
         }
         ("device-made", Change::Reset) => own.made = None,
         ("device-made", Change::Chosen(index)) => own.made = chosen(index, DEVICE_MADE)?,
+        ("device-windows", Change::Reset) => own.windows = None,
+        ("device-windows", Change::Chosen(index)) => {
+            own.windows = chosen(index, DEVICE_WINDOWS)?;
+        }
         (id, change) => return Err(format!("the setting {id} does not take {change:?}")),
     }
     Ok(())
@@ -1289,10 +1333,18 @@ mod tests {
             Change::Chosen(3),
         )
         .unwrap();
+        apply(
+            &mut settings,
+            &system,
+            device,
+            "device-windows",
+            Change::Chosen(2),
+        )
+        .unwrap();
         assert_eq!(
             overrides(&settings, STUDIO),
             "Own settings: H.264 4:2:0, 40 Mb/s, sound off, Command and Control swapped, \
-             2 made displays"
+             2 made displays, a window for each made display"
         );
         assert!(settings.for_device(STUDIO).swap_command_control);
         let rows = device_rows(&settings, STUDIO);
@@ -1316,6 +1368,10 @@ mod tests {
             row(&rows, "device-made").explanation,
             "Every device: No made displays"
         );
+        assert_eq!(
+            row(&rows, "device-windows").explanation,
+            "Every device: one window"
+        );
         assert_eq!(rename(&mut settings, STUDIO, " Studio "), Outcome::Changed);
         assert_eq!(settings.display_name(STUDIO, "Mac Studio"), "Studio");
         for id in [
@@ -1324,6 +1380,7 @@ mod tests {
             "device-sound",
             "device-swap",
             "device-made",
+            "device-windows",
         ] {
             apply(&mut settings, &system, device, id, Change::Reset).unwrap();
         }
@@ -1418,7 +1475,13 @@ mod tests {
         apply(&mut settings, &system, every, "made", Change::Chosen(2)).unwrap();
         assert_eq!(
             ids(&settings),
-            ["made", "made-count", "made-size", "made-refresh"]
+            [
+                "made",
+                "made-count",
+                "made-size",
+                "made-refresh",
+                "made-windows"
+            ]
         );
         apply(
             &mut settings,
@@ -1466,7 +1529,7 @@ mod tests {
         assert_eq!(settings.displays.width, 2000);
 
         apply(&mut settings, &system, every, "made", Change::Chosen(1)).unwrap();
-        assert_eq!(ids(&settings), ["made"]);
+        assert_eq!(ids(&settings), ["made", "made-windows"]);
         assert_eq!(
             summary(Section::Displays, &settings, &system),
             "One for each monitor"

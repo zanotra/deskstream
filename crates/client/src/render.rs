@@ -4,7 +4,7 @@
 //! sound how late the picture is. The platform's [`Pipeline`] does the decoding and drawing.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -20,6 +20,7 @@ use crate::session::Videos;
 use crate::settings;
 use crate::sharing;
 use crate::stats::{MicrophoneState, Shown, SoundState, Startup, Stats, Summary, Warning};
+use crate::windows::Windows;
 
 /// How often the overlay's numbers change, slow enough to read.
 const OVERLAY_REFRESH: Duration = Duration::from_millis(500);
@@ -97,6 +98,8 @@ pub struct Shared {
     /// The formats for each video choice in the menu, when there is a choice.
     videos: Option<Videos>,
     menu: Mutex<Menu>,
+    /// A notice from the window, waiting for the render thread.
+    notice: Mutex<Option<String>>,
     pub wake: Notify,
 }
 
@@ -112,6 +115,7 @@ impl Shared {
             fullscreen: AtomicBool::new(false),
             videos,
             menu: Mutex::new(menu),
+            notice: Mutex::new(None),
             wake: Notify::new(),
         }
     }
@@ -208,6 +212,19 @@ impl Shared {
         self.sizes().quit = true;
         self.wake.notify_one();
     }
+
+    /// Shows `text` over the picture for a while.
+    pub fn tell(&self, text: String) {
+        *self.notice.lock().unwrap_or_else(PoisonError::into_inner) = Some(text);
+        self.wake.notify_one();
+    }
+
+    fn take_notice(&self) -> Option<String> {
+        self.notice
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
 }
 
 /// What the render thread needs from the session.
@@ -228,6 +245,9 @@ pub struct Feed {
     /// What the session shares, for the overlay and notices, or None when this platform shares
     /// no clipboard.
     pub sharing: Option<watch::Receiver<ShareStatus>>,
+    /// Whether this window tells when what the session shares changes. One window tells it for
+    /// the session.
+    pub tells_sharing: bool,
     /// What the overlay shows, and whether warnings show without it.
     pub overlay: settings::Overlay,
     /// A notice to show as the session starts.
@@ -238,6 +258,8 @@ pub struct Feed {
     pub refused: watch::Receiver<Option<String>>,
     /// The display that went away when the host last moved the stream to its main display.
     pub moved: watch::Receiver<Option<String>>,
+    /// What the session's windows show, for the menu to offer the displays they do not.
+    pub windows: Arc<Windows>,
 }
 
 /// Starts the render thread, which makes its pipeline with `make` and ends with the session's
@@ -322,11 +344,13 @@ fn render<P: Pipeline>(
         startup: _,
         audio,
         mut sharing,
+        tells_sharing,
         overlay: shown,
         notice: opening,
         offers,
         refused,
         moved,
+        windows,
     } = feed;
     let mut refused = Some(refused);
     let mut moved = Some(moved);
@@ -464,13 +488,14 @@ fn render<P: Pipeline>(
         let now = clock.now_us();
         if let (Some(sharing), Some(before)) = (&mut sharing, &mut share_status) {
             let status = *sharing.borrow_and_update();
-            if let Some(text) = sharing::notice(before, &status, &host_name) {
+            let change = sharing::notice(before, &status, &host_name).filter(|_| tells_sharing);
+            if let Some(text) = change {
                 notice = Some((text, now + NOTICE_TIME.as_micros() as u64));
                 overlay_written = None;
             }
             *before = status;
         }
-        if let Some(text) = told {
+        if let Some(text) = told.or_else(|| shared.take_notice()) {
             notice = Some((text, now + NOTICE_TIME.as_micros() as u64));
             overlay_written = None;
         }
@@ -533,6 +558,7 @@ fn render<P: Pipeline>(
                     &stream.borrow(),
                     &displays.borrow(),
                     offers,
+                    &windows,
                     shared,
                     audio.as_ref(),
                     share_status.as_ref(),
@@ -667,11 +693,13 @@ impl MenuPainted {
 
 /// What the menu offers now: the device, its stream and displays, the video choice, and the
 /// toggles the session has.
+#[allow(clippy::too_many_arguments)]
 fn menu_status(
     host: &str,
     info: &StreamInfo,
     displays: &[Display],
     offers: menu::Offers,
+    windows: &Windows,
     shared: &Shared,
     audio: &dyn Audio,
     sharing: Option<&ShareStatus>,
@@ -718,6 +746,25 @@ fn menu_status(
             Vec::new()
         },
         shown: Some(info.display),
+        open_new: if offers.windows && windows.room() {
+            let shown = windows.shown();
+            displays
+                .iter()
+                .map(|display| display.id)
+                .filter(|id| !shown.contains(id))
+                .collect()
+        } else {
+            Vec::new()
+        },
+        removable: if offers.remove {
+            displays
+                .iter()
+                .filter(|display| display.yours)
+                .map(|display| display.id)
+                .collect()
+        } else {
+            Vec::new()
+        },
         new_display: offers.new_display,
         video: shared
             .videos

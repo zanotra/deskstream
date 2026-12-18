@@ -299,6 +299,7 @@ fn start_host(dir: &Path, listen: SocketAddr, folder: PathBuf) -> Result<(Host, 
         refresh_hz: FPS,
         main: true,
         for_session: false,
+        yours: false,
     }]);
     let endpoint = transport::host_endpoint(&identity, listen)?;
     Ok((host, endpoint))

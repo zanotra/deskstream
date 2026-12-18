@@ -15,6 +15,7 @@ const Q: u16 = 0x14;
 const S: u16 = 0x16;
 const SPACE: u16 = 0x2c;
 const V: u16 = 0x19;
+const W: u16 = 0x1a;
 const X: u16 = 0x1b;
 /// The digits 1 to 9 on the main keys, in order; 0 follows 9.
 const DIGIT_1: u16 = 0x1e;
@@ -50,6 +51,8 @@ pub enum Shortcut {
     MadeDisplay,
     /// Ctrl+Alt+Shift+Space: open the session menu, or close it.
     Menu,
+    /// Ctrl+Alt+Shift+W: the host's next display that no window shows, in a new window.
+    NewWindow,
 }
 
 /// What a key event is for.
@@ -111,6 +114,7 @@ impl Held {
             DIGIT_1..=DIGIT_9 if chord => Shortcut::ShowDisplay((usage - DIGIT_1 + 1) as u8),
             DIGIT_0 if chord => Shortcut::MadeDisplay,
             SPACE if chord => Shortcut::Menu,
+            W if chord => Shortcut::NewWindow,
             _ => {
                 self.keys.insert(usage);
                 return KeyUse::Host;
@@ -201,6 +205,7 @@ mod tests {
             KeyUse::Shortcut(Shortcut::MadeDisplay)
         );
         assert_eq!(held.key(SPACE, true), KeyUse::Shortcut(Shortcut::Menu));
+        assert_eq!(held.key(W, true), KeyUse::Shortcut(Shortcut::NewWindow));
         held.key(ALT_LEFT, false);
         held.key(Q, false);
         assert_eq!(held.key(Q, true), KeyUse::Host);

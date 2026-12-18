@@ -155,6 +155,9 @@ pub struct Display {
     /// Made for the session running now, and gone when it ends, so a new session cannot open on
     /// it.
     pub for_session: bool,
+    /// Made for the client this list goes to, in this session or a kept one from before, so it
+    /// may remove it. Only set in a session.
+    pub yours: bool,
 }
 
 /// What a session shows.
@@ -437,6 +440,10 @@ pub enum ClientMessage {
         slot: Slot,
         formats: Vec<VideoFormat>,
     },
+    /// Removes a display the host made for this client, kept or not. Stream 0 showing it moves
+    /// to the main display, and another stream showing it closes. The host answers a display it
+    /// did not make for this client with `RemoveRefused`; a removal shows in `Displays`.
+    Remove(DisplayId),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -479,6 +486,8 @@ pub enum HostMessage {
     /// The host could not stream any of the formats the client asked for a stream, for a
     /// lower-case reason; the stream carries on.
     FormatsRefused { slot: Slot, reason: String },
+    /// The host did not remove `display`, for a lower-case reason.
+    RemoveRefused { display: DisplayId, reason: String },
     /// The host's pointer changed shape, or None when it is hidden. The host leaves the pointer
     /// out of the video and the client draws it as its own, so it moves without waiting for a
     /// frame.
@@ -703,6 +712,7 @@ mod tests {
             refresh_hz: 60,
             main: false,
             for_session: false,
+            yours: false,
         };
         let mut displays = vec![display(1, 0, 0), display(2, -100, 0), display(3, 0, -100)];
         displays.extend((10..30).map(|id| display(id, 1000, 0)));

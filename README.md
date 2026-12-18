@@ -84,6 +84,7 @@ In the session window:
 | Ctrl+Alt+Shift+D | Show the Mac's next display |
 | Ctrl+Alt+Shift+1 to 9 | Show the Mac's display with that number |
 | Ctrl+Alt+Shift+0 | Show a display the Mac makes for the session, sized to this monitor |
+| Ctrl+Alt+Shift+W | Open the Mac's next display that no window shows in a new window |
 | Ctrl+Alt+Shift+Space | Open or close the session menu |
 
 The small button at the top of the session window, faint until the pointer comes near, opens the
@@ -128,6 +129,14 @@ With Keep Displays Made for Sessions on in the Mac's menu bar item (or
 Displays Made for Sessions in the same menu or macstream Host quits, and the host makes them again
 when it next starts. A session that asks for displays as it starts takes kept ones of the same
 shape first. Removing the display a session shows moves the session to the Mac's main display.
+
+Up to 4 of the Mac's displays show at once, each in its own window on the PC. Ctrl+Alt+Shift+W
+opens the next display no window shows, and the window icon beside a display in the session menu
+opens that one. With Windows set to One for each made display in Settings > Displays, each display
+made as the session starts opens in a window of its own, filling the monitor it was made for.
+Closing the first window ends the session; closing another closes only its display's stream. The
+trash icon beside a display the Mac made for this PC, kept ones included, removes it: the first
+window moves to the Mac's main display, and another window showing it closes.
 
 ## Settings
 

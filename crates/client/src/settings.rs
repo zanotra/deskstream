@@ -245,6 +245,8 @@ pub struct Session {
 #[serde(default)]
 pub struct Displays {
     pub made: Made,
+    /// How many windows the displays made at connect open in.
+    pub windows: MadeWindows,
     /// How many to make, and their shape, with [`Made::Count`]. Kept while another choice is
     /// made, so choosing it again brings them back.
     pub count: u32,
@@ -257,6 +259,7 @@ impl Default for Displays {
     fn default() -> Self {
         Self {
             made: Made::Off,
+            windows: MadeWindows::One,
             count: 2,
             width: 1920,
             height: 1080,
@@ -272,6 +275,16 @@ pub enum Made {
     Off,
     PerMonitor,
     Count,
+}
+
+/// The windows a session's made displays open in, on a client that opens several.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MadeWindows {
+    /// The session's window alone, showing the first.
+    #[default]
+    One,
+    /// A window for each, as many as a session streams.
+    Each,
 }
 
 /// The displays to make as a session starts. Each is a desktop of its own on the device, which
@@ -374,6 +387,7 @@ pub struct DeviceSettings {
     pub sound: Option<bool>,
     pub swap_command_control: Option<bool>,
     pub made: Option<Made>,
+    pub windows: Option<MadeWindows>,
 }
 
 impl DeviceSettings {
@@ -396,6 +410,7 @@ pub struct SessionSettings {
     pub sharing: share::Sharing,
     pub requests: SessionRequests,
     pub made_displays: MadeDisplays,
+    pub made_windows: MadeWindows,
 }
 
 impl SessionSettings {
@@ -455,6 +470,7 @@ impl Settings {
                     refresh_hz: self.displays.refresh_hz,
                 },
             },
+            made_windows: device.windows.unwrap_or(self.displays.windows),
         }
     }
 
@@ -683,9 +699,11 @@ mod tests {
                 sound: Some(false),
                 swap_command_control: Some(!settings.input.swap_command_control),
                 made: Some(Made::Count),
+                windows: Some(MadeWindows::Each),
             },
         );
         let studio = settings.for_device(STUDIO);
+        assert_eq!(studio.made_windows, MadeWindows::Each);
         assert_eq!(studio.format, Format::Only(VideoFormat::H264));
         assert_eq!(studio.max_bitrate(), Some(40_000_000));
         assert!(!studio.sound.play);
@@ -715,6 +733,7 @@ mod tests {
             settings.input.swap_command_control
         );
         assert_eq!(other.made_displays, MadeDisplays::PerMonitor);
+        assert_eq!(other.made_windows, MadeWindows::One);
         assert_eq!(settings.display_name(Fingerprint([4; 32]), "iMac"), "iMac");
     }
 

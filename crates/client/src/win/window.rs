@@ -1,17 +1,21 @@
-//! The session window: a Win32 window on the main thread showing the host's screen, with the
-//! keyboard captured through a low-level hook while it has focus so system shortcuts reach the
-//! host, and the mouse taken from the window's own messages. The host's pointer is drawn as a local
-//! cursor rather than in the video, so it moves without waiting for the network.
+//! The session's windows: Win32 windows on the main thread, each showing one of the session's
+//! streams, with the keyboard captured through a low-level hook while one has focus so system
+//! shortcuts reach the host, and the mouse taken from each window's own messages. The host's
+//! pointer is drawn as a local cursor rather than in the video, so it moves without waiting for
+//! the network.
+//!
+//! The first window shows stream 0 and is the session's: closing it ends the session. Each other
+//! window shows a stream of its own, which closing it closes.
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use anyhow::{Context, Result};
-use macstream_net::client::{ClientSession, InputSender, SharingControl};
+use macstream_net::client::{ClientSession, ClientStream, InputSender, SharingControl};
 use macstream_proto::control::{
-    CursorImage, Display, DisplayId, Os, StreamInfo, Target, VirtualMode,
+    CursorImage, Display, DisplayId, Fit, Os, Slot, StreamInfo, Target, VideoFormat, VirtualMode,
 };
 use macstream_proto::input::{InputEvent, MouseButton};
 use macstream_proto::share::Sharing;
@@ -31,24 +35,29 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::{DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWL_STYLE,
-    GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongW,
-    GetWindowPlacement, HC_ACTION, HCURSOR, HTCLIENT, HWND_TOP, IDC_ARROW, KBDLLHOOKSTRUCT,
-    LLKHF_EXTENDED, LLKHF_UP, LoadCursorW, LoadIconW, MSG, PostMessageW, PostQuitMessage,
-    RegisterClassExW, SPI_GETCLIENTAREAANIMATION, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-    SetCursor, SetWindowLongW, SetWindowPlacement, SetWindowPos, SetWindowsHookExW, ShowWindow,
-    SystemParametersInfoW, TranslateMessage, UnhookWindowsHookEx, WA_INACTIVE, WH_KEYBOARD_LL,
-    WINDOWPLACEMENT, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES,
-    WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE,
-    WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WS_EX_ACCEPTFILES, WS_OVERLAPPEDWINDOW, XBUTTON1,
+    CallNextHookEx, CreateWindowExW, DefWindowProcW, DispatchMessageW, GWL_STYLE, GetClientRect,
+    GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongW, GetWindowPlacement, HC_ACTION,
+    HCURSOR, HTCLIENT, HWND_TOP, IDC_ARROW, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_UP, LoadCursorW,
+    LoadIconW, MSG, PostMessageW, PostQuitMessage, RegisterClassExW, SPI_GETCLIENTAREAANIMATION,
+    SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
+    SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetCursor, SetWindowLongW,
+    SetWindowPlacement, SetWindowPos, SetWindowsHookExW, ShowWindow, SystemParametersInfoW,
+    TranslateMessage, UnhookWindowsHookEx, WA_INACTIVE, WH_KEYBOARD_LL, WINDOWPLACEMENT,
+    WM_ACTIVATE, WM_APP, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_XBUTTONDOWN,
+    WM_XBUTTONUP, WNDCLASSEXW, WS_EX_ACCEPTFILES, WS_OVERLAPPEDWINDOW, XBUTTON1,
 };
 use windows_core::{HSTRING, PCWSTR, w};
+
+mod others;
+
+use others::{Event, Place, close_window, handle_events, open_window, tell_main};
 
 use super::cursor::OwnedCursor;
 use super::d3d::Device;
 use super::microphone::Microphone;
+use super::monitor::Monitor;
 use super::render::{WinPipeline, WindowHandle};
 use super::sound::Sound;
 use crate::data::Data;
@@ -59,27 +68,38 @@ use crate::menu::{self, Item, Menu, Outcome};
 use crate::pointer;
 use crate::render::{self, Feed, Shared};
 use crate::session::Videos;
+use crate::settings::{SessionSettings, Window as WindowSettings};
+use crate::stats::Summary;
+use crate::windows::Windows;
 use crate::{Ended, View};
 
 /// Posted by other threads when the session ends without the user closing the window.
 const WM_SESSION_ENDED: u32 = WM_APP + 1;
 /// Posted when the host's pointer changes shape or hides, or the video changes size.
 const WM_POINTER_CHANGED: u32 = WM_APP + 2;
+/// Posted to the session's window when [`Event`]s wait for it.
+const WM_EVENTS: u32 = WM_APP + 3;
 /// The pointer left the window. The windows crate has it only with the large common controls
 /// feature.
 const WM_MOUSELEAVE: u32 = 0x02a3;
+/// How far a new window sits from the one that asked for it, in pixels.
+const CASCADE: i32 = 32;
 
-/// Tells the window to remake the host's pointer, from any thread.
-fn pointer_changed(window: WindowHandle) {
+/// Posts `message` to `window`, from any thread.
+fn post(window: WindowHandle, message: u32) {
     // SAFETY: posting to a window that may already be gone fails harmlessly.
     let _ = unsafe {
         PostMessageW(
             Some(HWND(window.0 as *mut _)),
-            WM_POINTER_CHANGED,
+            message,
             WPARAM(0),
             LPARAM(0),
         )
     };
+}
+
+fn handle(hwnd: HWND) -> WindowHandle {
+    WindowHandle(hwnd.0 as isize)
 }
 
 /// The window's pixels per DIP, from its display's scale.
@@ -118,8 +138,10 @@ pub fn enable_dpi_awareness() {
     let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
 }
 
+/// One window and the stream it shows.
 struct State {
     hwnd: HWND,
+    slot: Slot,
     input: InputSender,
     /// Whether Ctrl and the Windows key trade places on their way to the host, fixed for the
     /// session so each key's release goes out as its press did.
@@ -145,6 +167,16 @@ struct State {
     /// Whether Windows will say when the pointer leaves the window, which the menu's button
     /// fades on.
     leave_tracked: bool,
+    /// The stream of a window other than the session's, which dropping closes.
+    own: Option<Own>,
+}
+
+/// What a window other than the session's holds of its stream.
+struct Own {
+    stream: ClientStream,
+    renderer: std::thread::JoinHandle<Summary>,
+    /// Closes the window when the host closes its stream.
+    closed: tokio::task::JoinHandle<()>,
 }
 
 enum HostPointer {
@@ -167,79 +199,148 @@ impl HostPointer {
     }
 }
 
-thread_local! {
-    static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
-}
-
-/// Runs `f` on the window state. Win32 calls that send messages re-enter the window procedure,
-/// so `f` must not make them; a re-entrant call finds the state busy and does nothing.
-fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
-    STATE.with(|state| state.try_borrow_mut().ok()?.as_mut().map(f))
-}
-
-/// Shows the session until the user closes the window or the session ends.
-#[allow(clippy::too_many_arguments)]
-pub fn run(
-    runtime: &tokio::runtime::Runtime,
-    session: &ClientSession,
-    device: Device,
-    feed: Feed,
-    view: View,
-    work_area: Rect,
-    sound: Option<Sound>,
-    microphone: Option<Microphone>,
-    made: Option<VirtualMode>,
+/// The session's windows, and what a new one needs.
+struct App {
+    session: Arc<ClientSession>,
+    runtime: tokio::runtime::Handle,
+    /// The session's window, showing stream 0.
+    main: HWND,
+    windows: Vec<State>,
+    shown: Arc<Windows>,
+    events: Arc<Mutex<Vec<Event>>>,
+    settings: SessionSettings,
     videos: Option<Videos>,
-    data: &Data,
-) -> Result<Ended> {
+    offers: menu::Offers,
+    /// The frame size limit stream 0 was asked for, which every stream keeps.
+    max_frame_bytes: Option<u32>,
+    /// The window that asked to remove a display last, which hears if the host would not.
+    removing: Option<HWND>,
+    /// The formats of the video chosen in a menu, which a window opened later asks for too.
+    formats: Option<Vec<VideoFormat>>,
+    /// Render threads of windows that closed, joined once the session ends.
+    closed: Vec<std::thread::JoinHandle<Summary>>,
+}
+
+thread_local! {
+    static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+}
+
+/// Runs `f` on the session's windows. Win32 calls that send messages re-enter the window
+/// procedure, so `f` must not make them; a re-entrant call finds the state busy and does nothing.
+fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
+    APP.with(|app| app.try_borrow_mut().ok()?.as_mut().map(f))
+}
+
+/// Runs `f` on window `hwnd`, as [`with_app`] does.
+fn with_state<R>(hwnd: HWND, f: impl FnOnce(&mut State) -> R) -> Option<R> {
+    with_app(|app| app.window(hwnd).map(f)).flatten()
+}
+
+/// What the session's first window starts from.
+pub struct Start {
+    pub session: Arc<ClientSession>,
+    pub device: Device,
+    pub feed: Feed,
+    pub view: View,
+    pub work_area: Rect,
+    pub sound: Option<Sound>,
+    pub microphone: Option<Microphone>,
+    pub made: Option<VirtualMode>,
+    pub videos: Option<Videos>,
+    pub fit: Fit,
+    /// Each display made at connect with the monitor it was sized for, when it was sized for
+    /// one, for a window of its own there.
+    pub made_for: Vec<(DisplayId, Option<Monitor>)>,
+}
+
+/// Shows the session until the user closes its window or the session ends.
+pub fn run(runtime: &tokio::runtime::Runtime, start: Start, data: &Data) -> Result<Ended> {
+    let Start {
+        session,
+        device,
+        feed,
+        view,
+        work_area,
+        sound,
+        microphone,
+        made,
+        videos,
+        fit,
+        made_for,
+    } = start;
+    let offers = feed.offers;
+    let shown = Arc::clone(&feed.windows);
     let stream = *feed.stream.borrow();
-    let window_settings = view.settings.window;
-    let menu = Menu::new(
-        window_settings.menu_button_at,
-        window_settings.menu_button,
-        reduced_motion(),
-    );
-    let shared = Arc::new(Shared::new((stream.width, stream.height), menu, videos));
-    if view.settings.overlay.at_start {
-        shared.toggle_stats();
-    }
-    let hwnd = create(&format!("{} (macstream)", session.host_name), work_area)?;
+    let shared = Arc::new(new_shared(
+        &view.settings,
+        (stream.width, stream.height),
+        videos.clone(),
+    ));
+    let hwnd = create(&title(&session.host_name), work_area.centered(1280, 720))?;
     let mut client = RECT::default();
     // SAFETY: valid window and out pointer.
     unsafe { GetClientRect(hwnd, &mut client) }.context("could not size the window")?;
     shared.set_window((client.right as u32, client.bottom as u32), scale(hwnd));
-    let window = WindowHandle(hwnd.0 as isize);
-    STATE.with(|state| {
-        *state.borrow_mut() = Some(State {
-            hwnd,
-            input: session.input.clone(),
-            swap: crate::keymap::swaps(
-                view.settings.swap_command_control,
-                Os::Windows,
-                session.host_os,
-            ),
-            shared: Arc::clone(&shared),
-            held: Held::default(),
-            last_pointer: None,
-            windowed: None,
-            host_pointer: session.cursor.clone(),
-            shown_pointer: HostPointer::Hidden,
-            pointer_scale: 0.0,
-            sound: sound.clone(),
-            microphone,
-            sharing: session.sharing.clone(),
-            displays: session.displays.clone(),
-            stream: session.stream.clone(),
-            made,
-            data: data.clone(),
-            leave_tracked: false,
+    let window = handle(hwnd);
+    let events = Arc::new(Mutex::new(Vec::new()));
+    APP.with(|app| {
+        *app.borrow_mut() = Some(App {
+            session: Arc::clone(&session),
+            runtime: runtime.handle().clone(),
+            main: hwnd,
+            windows: vec![State {
+                hwnd,
+                slot: 0,
+                input: session.input.clone(),
+                swap: crate::keymap::swaps(
+                    view.settings.swap_command_control,
+                    Os::Windows,
+                    session.host_os,
+                ),
+                shared: Arc::clone(&shared),
+                held: Held::default(),
+                last_pointer: None,
+                windowed: None,
+                host_pointer: session.cursor.clone(),
+                shown_pointer: HostPointer::Hidden,
+                pointer_scale: 0.0,
+                sound: sound.clone(),
+                microphone,
+                sharing: session.sharing.clone(),
+                displays: session.displays.clone(),
+                stream: session.stream.clone(),
+                made,
+                data: data.clone(),
+                leave_tracked: false,
+                own: None,
+            }],
+            shown,
+            events: Arc::clone(&events),
+            settings: view.settings.clone(),
+            videos,
+            offers,
+            max_frame_bytes: fit.max_frame_bytes,
+            removing: None,
+            formats: None,
+            closed: Vec::new(),
         })
     });
     let pointer_changes = {
         let mut changes = session.cursor.clone();
         runtime.spawn(async move {
             while changes.changed().await.is_ok() {
-                pointer_changed(window);
+                post(window, WM_POINTER_CHANGED);
+            }
+        })
+    };
+    let remove_refusals = {
+        let (mut refused, events) = (session.remove_refused.clone(), Arc::clone(&events));
+        runtime.spawn(async move {
+            while refused.changed().await.is_ok() {
+                let Some((display, reason)) = refused.borrow_and_update().clone() else {
+                    continue;
+                };
+                tell_main(&events, window, Event::RemoveRefused(display, reason));
             }
         })
     };
@@ -251,17 +352,9 @@ pub fn run(
         move |why: String| {
             reason
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .unwrap_or_else(PoisonError::into_inner)
                 .get_or_insert(why);
-            // SAFETY: posting to a window that may already be gone fails harmlessly.
-            let _ = unsafe {
-                PostMessageW(
-                    Some(HWND(window.0 as *mut _)),
-                    WM_SESSION_ENDED,
-                    WPARAM(0),
-                    LPARAM(0),
-                )
-            };
+            post(window, WM_SESSION_ENDED);
         }
     };
     let renderer = render::spawn(
@@ -272,22 +365,12 @@ pub fn run(
         runtime.handle().clone(),
         feed,
         Arc::clone(&shared),
-        move || pointer_changed(window),
+        move || post(window, WM_POINTER_CHANGED),
         end.clone(),
     )
     .context("could not start the render thread")?;
     // As the Disconnect shortcut closes it.
-    let close = move || {
-        // SAFETY: posting to a window that may already be gone fails harmlessly.
-        let _ = unsafe {
-            PostMessageW(
-                Some(HWND(window.0 as *mut _)),
-                WM_CLOSE,
-                WPARAM(0),
-                LPARAM(0),
-            )
-        };
-    };
+    let close = move || post(window, WM_CLOSE);
     let timed_out = Arc::new(AtomicBool::new(false));
     let timer = view.close_after.map(|after| {
         let timed_out = Arc::clone(&timed_out);
@@ -323,9 +406,18 @@ pub fn run(
             }
         });
         toggle_fullscreen(hwnd);
-        // SAFETY: standard message loop on the thread that owns the window.
+        // SAFETY: plain call on our own window.
+        let _ = unsafe { ShowWindow(hwnd, SW_SHOW) };
+        // The session's window shows the first; each other made display opens in its own.
+        if view.settings.made_windows == crate::settings::MadeWindows::Each {
+            for (display, monitor) in made_for.into_iter().filter(|(id, _)| *id != stream.display) {
+                let place =
+                    monitor.map_or(Place::Beside(window), |monitor| Place::filling(&monitor));
+                open_window(hwnd, Some(display), place);
+            }
+        }
+        // SAFETY: standard message loop on the thread that owns the windows.
         unsafe {
-            let _ = ShowWindow(hwnd, SW_SHOW);
             let mut message = MSG::default();
             while GetMessageW(&mut message, None, 0, 0).0 > 0 {
                 let _ = TranslateMessage(&message);
@@ -334,7 +426,7 @@ pub fn run(
         }
         if reason
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .is_none()
         {
             user_quit.store(true, Ordering::Release);
@@ -346,9 +438,15 @@ pub fn run(
     // goes on running, and this one is about to exit.
     let _ = unsafe { UnhookWindowsHookEx(hook) };
     pointer_changes.abort();
+    remove_refusals.abort();
     stop.abort();
     if let Some(timer) = timer {
         timer.abort();
+    }
+    let others = with_app(|app| std::mem::take(&mut app.closed)).unwrap_or_default();
+    // Their frames ended with the session.
+    for other in others {
+        let _ = other.join();
     }
     // A panicked render thread already lost its frame; the session is over either way.
     let summary = renderer.join().ok().map(|mut summary| {
@@ -359,21 +457,38 @@ pub fn run(
             .and_then(|heard| summary.startup.at(heard));
         summary
     });
-    STATE.with(|state| state.borrow_mut().take());
+    APP.with(|app| app.borrow_mut().take());
     Ok(Ended {
-        reason: reason
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take(),
+        reason: reason.lock().unwrap_or_else(PoisonError::into_inner).take(),
         summary,
         timed_out: timed_out.load(Ordering::Acquire),
         stream: *session.stream.borrow(),
     })
 }
 
-/// The session window, centered in `work_area`, on the monitor it belongs to.
-fn create(title: &str, work_area: Rect) -> Result<HWND> {
-    let placed = work_area.centered(1280, 720);
+fn title(host: &str) -> String {
+    format!("{host} (macstream)")
+}
+
+/// A window's render state, with the menu and stats as the settings start them.
+fn new_shared(settings: &SessionSettings, video: (u32, u32), videos: Option<Videos>) -> Shared {
+    let WindowSettings {
+        menu_button,
+        menu_button_at,
+    } = settings.window;
+    let shared = Shared::new(
+        video,
+        Menu::new(menu_button_at, menu_button, reduced_motion()),
+        videos,
+    );
+    if settings.overlay.at_start {
+        shared.toggle_stats();
+    }
+    shared
+}
+
+/// A session window at `placed`, on the monitor it belongs to.
+fn create(title: &str, placed: Rect) -> Result<HWND> {
     // SAFETY: the class and window are created on this thread with valid, static arguments.
     unsafe {
         let instance = GetModuleHandleW(None)?;
@@ -431,7 +546,7 @@ fn dropped(drop: HDROP) -> Vec<std::path::PathBuf> {
 
 /// Switches between a normal window and borderless fullscreen on its monitor.
 fn toggle_fullscreen(hwnd: HWND) {
-    let saved = with_state(|state| state.windowed.take()).flatten();
+    let saved = with_state(hwnd, |state| state.windowed.take()).flatten();
     // SAFETY: Win32 calls on our own window with valid structures.
     unsafe {
         let style = GetWindowLongW(hwnd, GWL_STYLE);
@@ -478,21 +593,23 @@ fn toggle_fullscreen(hwnd: HWND) {
                     area.bottom - area.top,
                     SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
                 );
-                with_state(|state| state.windowed = Some(placement));
+                with_state(hwnd, |state| state.windowed = Some(placement));
             }
         }
     }
-    with_state(|state| state.shared.set_fullscreen(state.windowed.is_some()));
+    with_state(hwnd, |state| {
+        state.shared.set_fullscreen(state.windowed.is_some());
+    });
 }
 
 fn perform(shortcut: Shortcut, hwnd: HWND) {
     match shortcut {
         Shortcut::ToggleFullscreen => toggle_fullscreen(hwnd),
         Shortcut::ToggleStats => {
-            with_state(|state| state.shared.toggle_stats());
+            with_state(hwnd, |state| state.shared.toggle_stats());
         }
         Shortcut::ToggleMute => {
-            with_state(|state| match &state.sound {
+            with_state(hwnd, |state| match &state.sound {
                 Some(sound) => {
                     let muted = sound.toggle_mute();
                     debug!(muted, "sound toggled");
@@ -501,7 +618,7 @@ fn perform(shortcut: Shortcut, hwnd: HWND) {
             });
         }
         Shortcut::ToggleMicrophone => {
-            with_state(|state| match &state.microphone {
+            with_state(hwnd, |state| match &state.microphone {
                 Some(microphone) => {
                     let muted = microphone.toggle_mute();
                     debug!(muted, "microphone toggled");
@@ -511,41 +628,43 @@ fn perform(shortcut: Shortcut, hwnd: HWND) {
         }
         Shortcut::ToggleClipboard => {
             // The render thread hears the change and says what it did.
-            with_state(|state| {
+            with_state(hwnd, |state| {
                 let shared = state.sharing.status().mine.clipboard;
                 state.sharing.set(Sharing { clipboard: !shared });
             });
         }
         Shortcut::SendFiles => {
-            with_state(|state| {
+            with_state(hwnd, |state| {
                 let sharing = state.sharing.clone();
                 // Reading the clipboard may wait for another app; the window does not.
                 std::thread::spawn(move || sharing.send_files(macstream_clipboard::copied_files()));
             });
         }
         Shortcut::CancelFiles => {
-            with_state(|state| state.sharing.cancel_files());
+            with_state(hwnd, |state| state.sharing.cancel_files());
         }
         Shortcut::NextDisplay => {
-            with_state(|state| state.show(displays::next));
+            with_state(hwnd, |state| state.show(displays::next));
         }
         Shortcut::ShowDisplay(number) => {
-            with_state(|state| {
+            with_state(hwnd, |state| {
                 state.show(|displays, _| displays::numbered_at(displays, number.into()));
             });
         }
         Shortcut::MadeDisplay => {
-            with_state(|state| match state.made {
+            with_state(hwnd, |state| match state.made {
                 Some(mode) => state.input.show(Target::Virtual(mode)),
                 None => debug!("the host cannot make a display for the session"),
             });
         }
-        // SAFETY: posting to our own window.
+        Shortcut::NewWindow => open_window(hwnd, None, Place::Beside(handle(hwnd))),
         Shortcut::Disconnect => {
-            let _ = unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+            if let Some(main) = with_app(|app| app.main) {
+                post(handle(main), WM_CLOSE);
+            }
         }
         Shortcut::Menu => {
-            with_state(|state| state.menu(|menu, _| menu.toggle()));
+            with_state(hwnd, |state| state.menu(|menu, _| menu.toggle()));
         }
     }
 }
@@ -555,23 +674,47 @@ fn perform(shortcut: Shortcut, hwnd: HWND) {
 fn act(item: Item, hwnd: HWND) {
     match item {
         Item::Display(display) => {
-            with_state(|state| state.show(|_, _| Some(display)));
+            with_state(hwnd, |state| state.show(|_, _| Some(display)));
+        }
+        Item::OpenWindow(display) => {
+            open_window(hwnd, Some(display), Place::Beside(handle(hwnd)));
+        }
+        Item::Remove(display) => {
+            with_app(|app| {
+                app.removing = Some(hwnd);
+                app.session.input.remove(display);
+            });
         }
         Item::NewDisplay => perform(Shortcut::MadeDisplay, hwnd),
         // The menu opens and closes its own list.
         Item::Displays => {}
         Item::Video(video) => {
-            with_state(|state| match state.shared.video_formats(video) {
-                Some(formats) => state.input.formats(formats),
-                None => debug!("this session has no choice of video"),
+            // The choice is the session's: every window's stream follows it.
+            with_app(|app| {
+                let Some(formats) = app
+                    .window(hwnd)
+                    .and_then(|state| state.shared.video_formats(video))
+                else {
+                    return debug!("this session has no choice of video");
+                };
+                for state in &app.windows {
+                    state.input.formats(formats.clone());
+                }
+                app.formats = Some(formats);
             });
         }
         Item::Toggle(toggle) => {
             perform(toggle.shortcut(), hwnd);
             // The open panel shows the new state; sound and the microphone wake nothing else.
-            with_state(|state| state.shared.wake.notify_one());
+            with_state(hwnd, |state| state.shared.wake.notify_one());
         }
         Item::Disconnect => perform(Shortcut::Disconnect, hwnd),
+    }
+}
+
+impl App {
+    fn window(&mut self, hwnd: HWND) -> Option<&mut State> {
+        self.windows.iter_mut().find(|state| state.hwnd == hwnd)
     }
 }
 
@@ -770,10 +913,6 @@ impl State {
     }
 
     fn key(&mut self, event: &KBDLLHOOKSTRUCT) -> KeyAction {
-        // SAFETY: plain query.
-        if unsafe { GetForegroundWindow() } != self.hwnd {
-            return KeyAction::Pass;
-        }
         let extended = event.flags.0 & LLKHF_EXTENDED.0 != 0;
         let down = event.flags.0 & LLKHF_UP.0 == 0;
         // SAFETY: plain conversion call.
@@ -813,17 +952,20 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
     if code == HC_ACTION as i32 {
         // SAFETY: for HC_ACTION, lparam points at the event for the duration of the call.
         let event = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
-        match with_state(|state| (state.key(event), state.hwnd)) {
-            Some((KeyAction::Consume, _)) => return LRESULT(1),
-            Some((KeyAction::Shortcut(shortcut), hwnd)) => {
-                perform(shortcut, hwnd);
+        // SAFETY: plain query.
+        let front = unsafe { GetForegroundWindow() };
+        // Keys go to the session's window in front, if one is.
+        match with_state(front, |state| state.key(event)) {
+            Some(KeyAction::Consume) => return LRESULT(1),
+            Some(KeyAction::Shortcut(shortcut)) => {
+                perform(shortcut, front);
                 return LRESULT(1);
             }
-            Some((KeyAction::Menu(item), hwnd)) => {
-                act(item, hwnd);
+            Some(KeyAction::Menu(item)) => {
+                act(item, front);
                 return LRESULT(1);
             }
-            _ => {}
+            Some(KeyAction::Pass) | None => {}
         }
     }
     // SAFETY: passes the event on unchanged.
@@ -857,7 +999,7 @@ unsafe extern "system" fn window_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     if let Some((which, down)) = button(message, wparam) {
-        let pressed = with_state(|state| state.button(which, down, client(lparam)));
+        let pressed = with_state(hwnd, |state| state.button(which, down, client(lparam)));
         // SAFETY: capture keeps a drag going outside the window; both calls are on our window.
         unsafe {
             match pressed {
@@ -882,15 +1024,15 @@ unsafe extern "system" fn window_proc(
             let paths = dropped(drop);
             // SAFETY: the drop Windows gave this message, freed once read.
             unsafe { DragFinish(drop) };
-            with_state(|state| state.sharing.send_files(paths));
+            with_state(hwnd, |state| state.sharing.send_files(paths));
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
-            with_state(|state| state.moved(client(lparam)));
+            with_state(hwnd, |state| state.moved(client(lparam)));
             LRESULT(0)
         }
         WM_MOUSELEAVE => {
-            with_state(|state| {
+            with_state(hwnd, |state| {
                 state.leave_tracked = false;
                 state.menu(|menu, window| menu.left(window, Instant::now()));
             });
@@ -903,7 +1045,7 @@ unsafe extern "system" fn window_proc(
             } else {
                 (delta, 0)
             };
-            with_state(|state| {
+            with_state(hwnd, |state| {
                 // The wheel's place is on the screen.
                 let mut at = POINT {
                     x: client(lparam).0,
@@ -918,18 +1060,23 @@ unsafe extern "system" fn window_proc(
             LRESULT(0)
         }
         WM_SETCURSOR if (lparam.0 & 0xffff) as u32 == HTCLIENT => {
-            let cursor = with_state(|state| state.cursor());
+            let cursor = with_state(hwnd, |state| state.cursor());
             // SAFETY: plain call with a live cursor or none.
             unsafe { SetCursor(cursor.flatten()) };
             LRESULT(1)
         }
         WM_POINTER_CHANGED => {
-            with_state(|state| state.update_pointer());
+            // One pointer for the whole session, drawn at each window's scale.
+            with_app(|app| app.windows.iter_mut().for_each(State::update_pointer));
+            LRESULT(0)
+        }
+        WM_EVENTS => {
+            handle_events();
             LRESULT(0)
         }
         WM_SIZE => {
             let (width, height) = (lparam.0 as u16 as u32, (lparam.0 >> 16) as u16 as u32);
-            with_state(|state| {
+            with_state(hwnd, |state| {
                 state.shared.set_window((width, height), scale(state.hwnd));
                 state.update_pointer();
             });
@@ -938,7 +1085,7 @@ unsafe extern "system" fn window_proc(
         WM_DPICHANGED => {
             // A window keeps its size in pixels on a display of another scale unless it takes
             // the size Windows suggests; a fullscreen one already fills its display.
-            if with_state(|state| state.windowed.is_none()) == Some(true) {
+            if with_state(hwnd, |state| state.windowed.is_none()) == Some(true) {
                 // SAFETY: lparam points to the suggested window rectangle for the new scale.
                 let suggested = unsafe { *(lparam.0 as *const RECT) };
                 // SAFETY: plain call on our own window; resizing sends WM_SIZE, outside the
@@ -956,7 +1103,7 @@ unsafe extern "system" fn window_proc(
                 };
             }
             // The size may not have changed, so the scale is set here too.
-            with_state(|state| {
+            with_state(hwnd, |state| {
                 let size = state.shared.window_size();
                 state.shared.set_window(size, scale(state.hwnd));
             });
@@ -964,7 +1111,7 @@ unsafe extern "system" fn window_proc(
         }
         WM_ACTIVATE => {
             if wparam.0 as u16 as u32 == WA_INACTIVE {
-                with_state(|state| {
+                with_state(hwnd, |state| {
                     state.menu(|menu, _| menu.close());
                     state.release_all();
                 });
@@ -973,14 +1120,15 @@ unsafe extern "system" fn window_proc(
         }
         WM_ERASEBKGND => LRESULT(1),
         WM_SESSION_ENDED | WM_CLOSE => {
-            // SAFETY: destroying our own window.
-            let _ = unsafe { DestroyWindow(hwnd) };
+            close_window(hwnd);
             LRESULT(0)
         }
         WM_DESTROY => {
-            with_state(State::release_all);
-            // SAFETY: plain call ending the message loop.
-            unsafe { PostQuitMessage(0) };
+            if with_app(|app| app.main) == Some(hwnd) {
+                with_state(hwnd, State::release_all);
+                // SAFETY: plain call ending the message loop.
+                unsafe { PostQuitMessage(0) };
+            }
             LRESULT(0)
         }
         // SAFETY: default handling for everything else.

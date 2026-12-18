@@ -82,10 +82,12 @@ fn frame_limit(device: &d3d::Device, format: VideoFormat, screen: (u32, u32)) ->
         .ok()
 }
 
-/// The session's sound and microphone, for the render thread.
+/// The session's sound and microphone, for a window's render thread.
 struct WinAudio {
     sound: Option<sound::Sound>,
     microphone: Option<microphone::Microphone>,
+    /// Whether the sound keeps in step with this window's picture: one window's only.
+    syncs: bool,
 }
 
 impl Audio for WinAudio {
@@ -102,7 +104,7 @@ impl Audio for WinAudio {
     }
 
     fn sync_to(&self, total_us: u64) {
-        if let Some(sound) = &self.sound {
+        if let Some(sound) = self.sound.as_ref().filter(|_| self.syncs) {
             sound.sync_to(total_us);
         }
     }
@@ -125,9 +127,10 @@ pub fn connect(
     let settings = &view.settings;
     let monitors = match settings.made_displays {
         MadeDisplays::PerMonitor => monitor::all(&monitor),
-        _ => vec![monitor.screen],
+        _ => vec![monitor],
     };
-    let make = crate::displays::to_make(settings.made_displays, &monitors);
+    let screens: Vec<session::Screen> = monitors.iter().map(|monitor| monitor.screen).collect();
+    let make = crate::displays::to_make(settings.made_displays, &screens);
     let asked = make.len();
     let verdicts = wasapi::Verdicts::load(data);
     if settings.sound.play {
@@ -164,8 +167,10 @@ pub fn connect(
         device,
         offered,
         videos,
+        fit,
         startup,
     } = opened;
+    let session = Arc::new(session);
     // The window thread is single-threaded COM, which clipboard and drag and drop will need.
     // SAFETY: plain initialization call; S_FALSE (already initialized) counts as success.
     if let Err(error) = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.ok() {
@@ -229,28 +234,48 @@ pub fn connect(
         audio: Box::new(WinAudio {
             sound: sound.clone(),
             microphone: mic.clone(),
+            syncs: true,
         }),
         sharing: Some(session.sharing.watch()),
+        tells_sharing: true,
         overlay: settings.overlay,
         notice: crate::displays::made_notice(asked, session.makes_displays, &session.made),
         offers: crate::menu::Offers {
             displays: true,
             new_display: made.is_some(),
+            windows: true,
+            remove: true,
         },
         refused: session.refused.clone(),
         moved: session.moved.clone(),
+        windows: Arc::new(crate::windows::Windows::new(session.stream.clone())),
     };
+    // A display made for a monitor opens on it; one of a set shape beside the session's window.
+    let per_monitor = settings.made_displays == MadeDisplays::PerMonitor;
+    let made_for = session
+        .made
+        .iter()
+        .enumerate()
+        .filter_map(|(at, id)| {
+            let monitor = monitors.get(at).copied().filter(|_| per_monitor);
+            Some(((*id)?, monitor))
+        })
+        .collect();
     let outcome = window::run(
         &runtime,
-        &session,
-        device,
-        feed,
-        view,
-        monitor.work_area,
-        sound,
-        mic,
-        made,
-        videos,
+        window::Start {
+            session: Arc::clone(&session),
+            device,
+            feed,
+            view,
+            work_area: monitor.work_area,
+            sound,
+            microphone: mic,
+            made,
+            videos,
+            fit,
+            made_for,
+        },
         data,
     );
     drop(microphone);

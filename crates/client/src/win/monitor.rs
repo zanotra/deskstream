@@ -1,10 +1,11 @@
-//! The monitor the session opens on, and the others.
+//! The monitor the session opens on, and the others, where windows open.
 
 use anyhow::{Context, Result};
-use windows::Win32::Foundation::{LPARAM, POINT, RECT};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
     DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplayMonitors, EnumDisplaySettingsW, GetMonitorInfoW,
     HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MONITORINFOEXW, MonitorFromPoint,
+    MonitorFromWindow,
 };
 use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
 use windows_core::{BOOL, PCWSTR};
@@ -12,23 +13,33 @@ use windows_core::{BOOL, PCWSTR};
 use crate::geometry::Rect;
 use crate::session::Screen;
 
-/// The monitor under the pointer, where the user is, which the window opens on.
+/// A monitor: its mode, and where it sits on the desktop.
+#[derive(Clone, Copy)]
 pub struct Monitor {
     pub screen: Screen,
     /// The part of it outside the taskbar, in physical pixels.
     pub work_area: Rect,
+    /// All of it, in physical pixels.
+    pub bounds: Rect,
     handle: HMONITOR,
 }
 
 /// The mode and work area of the monitor under the pointer, in physical pixels.
 pub fn under_pointer() -> Result<Monitor> {
-    let (monitor, _) = read(pointed()).context("could not read the monitor under the pointer")?;
-    Ok(monitor)
+    read(pointed()).context("could not read the monitor under the pointer")
 }
 
-/// Every monitor's mode: `first` first, then the others left to right and top to bottom. One
-/// that cannot be read is left out.
-pub fn all(first: &Monitor) -> Vec<Screen> {
+/// The monitor with most of `window` on it.
+pub fn of_window(window: HWND) -> Result<Monitor> {
+    // SAFETY: plain call; a window that is gone gives the nearest monitor to nothing, the
+    // primary one.
+    let handle = unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) };
+    read(handle).context("could not read the window's monitor")
+}
+
+/// Every monitor: `first` first, then the others left to right and top to bottom. One that
+/// cannot be read is left out.
+pub fn all(first: &Monitor) -> Vec<Monitor> {
     let mut handles: Vec<HMONITOR> = Vec::new();
     // SAFETY: the callback runs during the call, and the LPARAM points at `handles`, which
     // outlives it.
@@ -46,14 +57,12 @@ pub fn all(first: &Monitor) -> Vec<Screen> {
     let mut others = Vec::new();
     for handle in handles.into_iter().filter(|&handle| handle != first.handle) {
         match read(handle) {
-            Ok((monitor, bounds)) => others.push(((bounds.left, bounds.top), monitor.screen)),
+            Ok(monitor) => others.push(monitor),
             Err(error) => tracing::warn!("leaving a monitor out: {error:#}"),
         }
     }
-    others.sort_by_key(|(at, _)| *at);
-    std::iter::once(first.screen)
-        .chain(others.into_iter().map(|(_, screen)| screen))
-        .collect()
+    others.sort_by_key(|monitor| (monitor.bounds.left, monitor.bounds.top));
+    std::iter::once(*first).chain(others).collect()
 }
 
 unsafe extern "system" fn collect(handle: HMONITOR, _: HDC, _: *mut RECT, list: LPARAM) -> BOOL {
@@ -74,8 +83,8 @@ fn pointed() -> HMONITOR {
     unsafe { MonitorFromPoint(pointer, MONITOR_DEFAULTTONEAREST) }
 }
 
-/// `monitor`'s mode and work area, and where it sits on the desktop.
-fn read(monitor: HMONITOR) -> Result<(Monitor, RECT)> {
+/// `monitor`'s mode, work area and bounds.
+fn read(monitor: HMONITOR) -> Result<Monitor> {
     // SAFETY: the structures are sized for the calls and outlive them.
     unsafe {
         let mut info = MONITORINFOEXW::default();
@@ -97,8 +106,13 @@ fn read(monitor: HMONITOR) -> Result<(Monitor, RECT)> {
         )
         .ok()
         .context("could not read a monitor's mode")?;
-        let work = info.monitorInfo.rcWork;
-        let monitor = Monitor {
+        let rect = |rect: RECT| Rect {
+            left: rect.left,
+            top: rect.top,
+            width: rect.right - rect.left,
+            height: rect.bottom - rect.top,
+        };
+        Ok(Monitor {
             screen: Screen {
                 width: mode.dmPelsWidth,
                 height: mode.dmPelsHeight,
@@ -109,14 +123,9 @@ fn read(monitor: HMONITOR) -> Result<(Monitor, RECT)> {
                     60
                 },
             },
-            work_area: Rect {
-                left: work.left,
-                top: work.top,
-                width: work.right - work.left,
-                height: work.bottom - work.top,
-            },
+            work_area: rect(info.monitorInfo.rcWork),
+            bounds: rect(info.monitorInfo.rcMonitor),
             handle: monitor,
-        };
-        Ok((monitor, info.monitorInfo.rcMonitor))
+        })
     }
 }

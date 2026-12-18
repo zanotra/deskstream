@@ -70,6 +70,8 @@ struct FakePlatform {
     placed: Arc<Mutex<Vec<(DisplayId, InputEvent)>>>,
     /// A display it lists but cannot capture, like one that went away a moment ago.
     unshowable: Option<DisplayId>,
+    /// Every display a client removed, in order.
+    removed: Arc<Mutex<Vec<DisplayId>>>,
     /// Times the host locked the screen.
     locks: AtomicUsize,
     /// Whether it can make displays, and every one it made.
@@ -105,6 +107,7 @@ fn fake_displays() -> Vec<Display> {
         refresh_hz: 60,
         main,
         for_session: false,
+        yours: false,
     };
     vec![
         display(MAIN, "Built-in", 0, true),
@@ -310,6 +313,7 @@ impl Default for FakePlatform {
             clipboard: FakeClipboard::default(),
             placed: Arc::default(),
             unshowable: None,
+            removed: Arc::default(),
             locks: AtomicUsize::default(),
             makes_displays: true,
             made: Arc::default(),
@@ -381,6 +385,7 @@ struct FakeSession {
     inputs: Arc<Mutex<Vec<InputEvent>>>,
     placed: Arc<Mutex<Vec<(DisplayId, InputEvent)>>>,
     unshowable: Option<DisplayId>,
+    removed: Arc<Mutex<Vec<DisplayId>>>,
     made: Arc<Mutex<Vec<VirtualMode>>>,
     made_at_start: Vec<Option<DisplayId>>,
     microphone: Arc<Mutex<Vec<MicrophonePacket>>>,
@@ -409,6 +414,15 @@ impl PlatformSession for FakeSession {
 
     fn made(&self) -> Vec<Option<DisplayId>> {
         self.made_at_start.clone()
+    }
+
+    fn yours(&self, id: DisplayId) -> bool {
+        self.made_at_start.contains(&Some(id))
+    }
+
+    fn remove(&self, id: DisplayId) -> Result<(), String> {
+        self.removed.lock().unwrap().push(id);
+        Ok(())
     }
 
     fn open(
@@ -605,6 +619,7 @@ impl HostPlatform for FakePlatform {
             inputs: Arc::clone(&self.inputs),
             placed: Arc::clone(&self.placed),
             unshowable: self.unshowable,
+            removed: Arc::clone(&self.removed),
             made: Arc::clone(&self.made),
             made_at_start,
             microphone: Arc::clone(&self.microphone),
@@ -3480,6 +3495,7 @@ async fn a_new_session_cannot_open_on_a_display_made_for_the_running_one() {
         name: "macstream for probe".into(),
         main: false,
         for_session: true,
+        yours: false,
         ..listed[0].clone()
     });
     fixture.host.set_displays(listed);
@@ -3498,5 +3514,71 @@ async fn a_new_session_cannot_open_on_a_display_made_for_the_running_one() {
         fixture.platform.requests.lock().unwrap().len(),
         1,
         "the running session stays"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_removes_only_the_displays_made_for_it() {
+    let fixture = start_host(FakePlatform::default());
+    let (client, known) = paired(&fixture).await;
+    let options = SessionOptions {
+        make: vec![SIZED],
+        ..options()
+    };
+    let (session, incoming) = open_session(&client, &known, options).await.unwrap();
+    let mut frames = incoming.frames;
+    next_frame(&mut frames).await;
+    let mut listed = fake_displays();
+    listed.push(Display {
+        id: MADE,
+        name: "macstream for Test PC".into(),
+        main: false,
+        for_session: true,
+        ..listed[0].clone()
+    });
+    fixture.host.set_displays(listed);
+    let mut displays = session.displays.clone();
+    let displays = tokio::time::timeout(
+        WAIT,
+        displays.wait_for(|listed| listed.iter().any(|display| display.id == MADE)),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .clone();
+    let yours: Vec<DisplayId> = displays
+        .iter()
+        .filter(|display| display.yours)
+        .map(|display| display.id)
+        .collect();
+    assert_eq!(
+        yours,
+        [MADE],
+        "only the display made for this client is its own"
+    );
+
+    session.input.remove(LEFT);
+    let mut refused = session.remove_refused.clone();
+    let (display, reason) = tokio::time::timeout(WAIT, refused.wait_for(Option::is_some))
+        .await
+        .unwrap()
+        .unwrap()
+        .clone()
+        .unwrap();
+    assert_eq!(display, LEFT);
+    assert_eq!(reason, "display 7 was not made for this device");
+
+    session.input.remove(MADE);
+    tokio::time::timeout(WAIT, async {
+        while fixture.platform.removed.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the host removes the display made for the client");
+    assert_eq!(*fixture.platform.removed.lock().unwrap(), [MADE]);
+    assert!(
+        !refused.has_changed().unwrap(),
+        "no refusal for its own display"
     );
 }

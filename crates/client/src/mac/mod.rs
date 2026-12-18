@@ -106,15 +106,19 @@ pub fn connect(
         startup: opened.startup,
         audio: Box::new(Silent),
         sharing: None,
+        tells_sharing: false,
         overlay: view.settings.overlay,
         notice: None,
         offers: crate::menu::Offers {
             displays: true,
-            // A Mac session does not ask for a made display.
+            // A Mac session neither asks for a made display nor removes one.
             new_display: false,
+            windows: false,
+            remove: false,
         },
         refused: opened.session.refused.clone(),
         moved: opened.session.moved.clone(),
+        windows: std::sync::Arc::new(crate::windows::Windows::new(opened.session.stream.clone())),
     };
     let outcome = window::run(
         mtm,

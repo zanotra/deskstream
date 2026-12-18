@@ -210,6 +210,7 @@ mod tests {
             refresh_hz: 60,
             main: id == 1,
             for_session: false,
+            yours: false,
         };
         vec![display(5, "Virtual 2", -2560), display(1, "Virtual 1", 0)]
     }

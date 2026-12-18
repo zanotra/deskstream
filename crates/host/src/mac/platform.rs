@@ -354,6 +354,14 @@ impl PlatformSession for MacSession {
         self.made_at_start.clone()
     }
 
+    fn yours(&self, id: DisplayId) -> bool {
+        self.shared.displays.yours(id.0)
+    }
+
+    fn remove(&self, id: DisplayId) -> Result<(), String> {
+        self.shared.displays.remove(id.0)
+    }
+
     fn open(
         &self,
         slot: Slot,

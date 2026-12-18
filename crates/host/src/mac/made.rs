@@ -28,7 +28,8 @@ use objc2_core_foundation::CGSize;
 use objc2_core_graphics::{
     CGBeginDisplayConfiguration, CGCancelDisplayConfiguration, CGCompleteDisplayConfiguration,
     CGConfigureDisplayOrigin, CGConfigureOption, CGDirectDisplayID, CGDisplayBounds,
-    CGDisplayConfigRef, CGDisplayModelNumber, CGDisplayVendorNumber, CGError,
+    CGDisplayConfigRef, CGDisplayModelNumber, CGDisplaySerialNumber, CGDisplayVendorNumber,
+    CGError,
 };
 use objc2_foundation::{NSArray, NSString};
 use tracing::{info, warn};
@@ -91,6 +92,11 @@ fn class(name: &CStr) -> Result<&'static AnyClass, String> {
 /// Whether the host made display `id`.
 pub fn is_made(id: CGDirectDisplayID) -> bool {
     CGDisplayVendorNumber(id) == VENDOR && CGDisplayModelNumber(id) == PRODUCT
+}
+
+/// Whether display `id` is the one the host made with `serial`.
+pub fn is_made_with(id: CGDirectDisplayID, serial: u32) -> bool {
+    is_made(id) && CGDisplaySerialNumber(id) == serial
 }
 
 /// A display the host made, in its own child process. Dropping it removes the display.
