@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use macstream_client::settings::{
     self, AudioDevice, Bitrate, Close, Corner, Detail, DeviceList, DeviceSettings, Format,
-    FrameRate, OnOpen, Preset, Settings, SoundDelay, Theme,
+    FrameRate, Made, OnOpen, Preset, Settings, SoundDelay, Theme,
 };
 use macstream_net::identity::Fingerprint;
 use macstream_proto::control::VideoFormat;
@@ -21,17 +21,19 @@ pub enum Section {
     Sound,
     Input,
     Session,
+    Displays,
     Overlay,
     Sharing,
 }
 
 impl Section {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::General,
         Self::Video,
         Self::Sound,
         Self::Input,
         Self::Session,
+        Self::Displays,
         Self::Overlay,
         Self::Sharing,
     ];
@@ -43,6 +45,7 @@ impl Section {
             Self::Sound => "Sound",
             Self::Input => "Keyboard",
             Self::Session => "Session",
+            Self::Displays => "Displays",
             Self::Overlay => "Stats overlay",
             Self::Sharing => "Clipboard and files",
         }
@@ -60,6 +63,10 @@ impl Section {
                 "How this PC's keys reach the device. Changes apply from the next session."
             }
             Self::Session => "What the device does around a session.",
+            Self::Displays => {
+                "Desktops a Mac makes for each session, which go when it ends. Changes apply from \
+                 the next session."
+            }
             Self::Overlay => {
                 "Latency and frame rate over the picture. Ctrl+Alt+Shift+S shows or hides it."
             }
@@ -144,6 +151,26 @@ const CORNERS: Options<Corner> = &[
 const DETAILS: Options<Detail> = &[(Detail::Compact, "Compact"), (Detail::Full, "Full")];
 const DEVICE_ON_OFF: Options<Option<bool>> =
     &[(None, EVERY), (Some(true), "On"), (Some(false), "Off")];
+const MADE: Options<Made> = &[
+    (Made::Off, "None"),
+    (Made::PerMonitor, "One for each monitor"),
+    (Made::Count, "A set number"),
+];
+const DEVICE_MADE: Options<Option<Made>> = &[
+    (None, EVERY),
+    (Some(Made::Off), "None"),
+    (Some(Made::PerMonitor), "One for each monitor"),
+    (Some(Made::Count), "The set number in Displays"),
+];
+const MADE_COUNTS: [u32; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
+const MADE_SIZES: [(u32, u32); 5] = [
+    (1280, 720),
+    (1920, 1080),
+    (2560, 1440),
+    (3440, 1440),
+    (3840, 2160),
+];
+const MADE_RATES: [u32; 4] = [60, 120, 144, 240];
 
 /// The index page: each section and its values in a few words.
 pub fn links(settings: &Settings, system: &System) -> Vec<SectionLink> {
@@ -236,6 +263,7 @@ fn summary(section: Section, settings: &Settings, system: &System) -> String {
             }
             .into(),
         ],
+        Section::Displays => vec![made_name(settings.displays.made, settings)],
         Section::Overlay => vec![
             if settings.overlay.at_start {
                 "Shown at start"
@@ -408,6 +436,53 @@ pub fn rows(section: Section, settings: &Settings, system: &System) -> Vec<Setti
                 settings.window.menu_button,
             ),
         ],
+        Section::Displays => {
+            let displays = &settings.displays;
+            let mut rows = vec![choose(
+                "made",
+                "Make displays at connect",
+                "One for each monitor matches each monitor's size and refresh rate. A Windows \
+                 device cannot make displays. Ctrl+Alt+Shift+0 makes one for this monitor \
+                 during a session.",
+                MADE,
+                displays.made,
+            )];
+            if displays.made == Made::Count {
+                let (sizes, size) = offered(
+                    MADE_SIZES
+                        .iter()
+                        .map(|(width, height)| format!("{width}x{height}")),
+                    MADE_SIZES
+                        .iter()
+                        .position(|size| *size == (displays.width, displays.height)),
+                    format!("{}x{}", displays.width, displays.height),
+                );
+                let (rates, rate) = offered(
+                    MADE_RATES.iter().map(|hz| format!("{hz} Hz")),
+                    MADE_RATES.iter().position(|hz| *hz == displays.refresh_hz),
+                    format!("{} Hz", displays.refresh_hz),
+                );
+                let (counts, count) = offered(
+                    MADE_COUNTS.iter().map(u32::to_string),
+                    MADE_COUNTS
+                        .iter()
+                        .position(|count| *count == displays.count),
+                    displays.count.to_string(),
+                );
+                rows.extend([
+                    choice("made-count", "How many", "", &counts, count),
+                    choice(
+                        "made-size",
+                        "Size",
+                        "In points: at two pixels per point when the Mac can, for sharp text.",
+                        &sizes,
+                        size,
+                    ),
+                    choice("made-refresh", "Refresh rate", "", &rates, rate),
+                ]);
+            }
+            rows
+        }
         Section::Overlay => vec![
             toggle(
                 "stats",
@@ -497,7 +572,15 @@ pub fn device_rows(settings: &Settings, fingerprint: Fingerprint) -> Vec<Setting
         own.swap_command_control,
     );
     swap.overridden = own.swap_command_control.is_some();
-    vec![format, bitrate, sound, swap]
+    let mut made = choose(
+        "device-made",
+        "Make displays at connect",
+        &every(made_name(settings.displays.made, settings)),
+        DEVICE_MADE,
+        own.made,
+    );
+    made.overridden = own.made.is_some();
+    vec![format, bitrate, sound, swap, made]
 }
 
 /// Whether the row `id` is one of a device's own, from [`device_rows`].
@@ -527,6 +610,13 @@ pub fn overrides(settings: &Settings, fingerprint: Fingerprint) -> String {
             }
             .into(),
         );
+    }
+    if let Some(made) = own.made {
+        parts.push(match made {
+            Made::Off => "no made displays".into(),
+            Made::PerMonitor => "a made display per monitor".into(),
+            Made::Count => format!("{} made displays", settings.displays.count),
+        });
     }
     if parts.is_empty() {
         return String::new();
@@ -618,6 +708,23 @@ fn apply_every(
         ("corner", Change::Chosen(index)) => settings.overlay.corner = chosen(index, CORNERS)?,
         ("detail", Change::Chosen(index)) => settings.overlay.detail = chosen(index, DETAILS)?,
         ("warnings", Change::Toggled(on)) => settings.overlay.warnings = on,
+        ("made", Change::Chosen(index)) => settings.displays.made = chosen(index, MADE)?,
+        // The value from the file, listed last when it is not one offered, stays as it is.
+        ("made-count", Change::Chosen(index)) => {
+            if let Ok(count) = pick(index, &MADE_COUNTS) {
+                settings.displays.count = count;
+            }
+        }
+        ("made-size", Change::Chosen(index)) => {
+            if let Ok((width, height)) = pick(index, &MADE_SIZES) {
+                (settings.displays.width, settings.displays.height) = (width, height);
+            }
+        }
+        ("made-refresh", Change::Chosen(index)) => {
+            if let Ok(hz) = pick(index, &MADE_RATES) {
+                settings.displays.refresh_hz = hz;
+            }
+        }
         ("clipboard", Change::Toggled(on)) => settings.sharing.clipboard = on,
         (id, change) => return Err(format!("the setting {id} does not take {change:?}")),
     }
@@ -647,6 +754,8 @@ fn apply_device(own: &mut DeviceSettings, id: &str, change: Change) -> Result<()
         ("device-swap", Change::Chosen(index)) => {
             own.swap_command_control = chosen(index, DEVICE_ON_OFF)?;
         }
+        ("device-made", Change::Reset) => own.made = None,
+        ("device-made", Change::Chosen(index)) => own.made = chosen(index, DEVICE_MADE)?,
         (id, change) => return Err(format!("the setting {id} does not take {change:?}")),
     }
     Ok(())
@@ -738,6 +847,34 @@ fn bitrate_name(bitrate: Bitrate) -> String {
         Bitrate::Auto => "Auto bitrate".into(),
         Bitrate::Limit(mbps) => format!("{mbps} Mb/s"),
     }
+}
+
+/// What `made` makes, in a few words, with every device's count and shape.
+fn made_name(made: Made, settings: &Settings) -> String {
+    let displays = &settings.displays;
+    match made {
+        Made::Off => "No made displays".into(),
+        Made::PerMonitor => "One for each monitor".into(),
+        Made::Count => format!(
+            "{} at {}x{}, {} Hz",
+            displays.count, displays.width, displays.height, displays.refresh_hz
+        ),
+    }
+}
+
+/// The options shown, `chosen` among them, or the value from the file added last when it is
+/// not one of them.
+fn offered(
+    options: impl Iterator<Item = String>,
+    chosen: Option<usize>,
+    from_file: String,
+) -> (Vec<String>, usize) {
+    let mut options: Vec<String> = options.collect();
+    let index = chosen.unwrap_or_else(|| {
+        options.push(from_file);
+        options.len() - 1
+    });
+    (options, index)
 }
 
 fn minutes_name(minutes: u32) -> String {
@@ -1144,9 +1281,18 @@ mod tests {
             Change::Chosen(1),
         )
         .unwrap();
+        apply(
+            &mut settings,
+            &system,
+            device,
+            "device-made",
+            Change::Chosen(3),
+        )
+        .unwrap();
         assert_eq!(
             overrides(&settings, STUDIO),
-            "Own settings: H.264 4:2:0, 40 Mb/s, sound off, Command and Control swapped"
+            "Own settings: H.264 4:2:0, 40 Mb/s, sound off, Command and Control swapped, \
+             2 made displays"
         );
         assert!(settings.for_device(STUDIO).swap_command_control);
         let rows = device_rows(&settings, STUDIO);
@@ -1166,6 +1312,10 @@ mod tests {
             row(&rows, "device-swap").explanation,
             format!("Every device: {every_swap}")
         );
+        assert_eq!(
+            row(&rows, "device-made").explanation,
+            "Every device: No made displays"
+        );
         assert_eq!(rename(&mut settings, STUDIO, " Studio "), Outcome::Changed);
         assert_eq!(settings.display_name(STUDIO, "Mac Studio"), "Studio");
         for id in [
@@ -1173,6 +1323,7 @@ mod tests {
             "device-bitrate",
             "device-sound",
             "device-swap",
+            "device-made",
         ] {
             apply(&mut settings, &system, device, id, Change::Reset).unwrap();
         }
@@ -1244,10 +1395,81 @@ mod tests {
                     "Session",
                     "Stays unlocked · Ends after 1 hour idle · Menu button"
                 ),
+                ("Displays", "No made displays"),
                 ("Stats overlay", "Hidden at start · Top left · Full"),
                 ("Clipboard and files", "Clipboard shared"),
             ]
             .map(|(title, summary)| (title.to_owned(), summary.to_owned()))
+        );
+    }
+
+    #[test]
+    fn a_set_number_of_made_displays_shows_its_count_size_and_rate() {
+        let system = system();
+        let mut settings = Settings::default();
+        let ids = |settings: &Settings| -> Vec<String> {
+            rows(Section::Displays, settings, &system)
+                .iter()
+                .map(|row| row.id.to_string())
+                .collect()
+        };
+        assert_eq!(ids(&settings), ["made"]);
+        let every = Target::Every;
+        apply(&mut settings, &system, every, "made", Change::Chosen(2)).unwrap();
+        assert_eq!(
+            ids(&settings),
+            ["made", "made-count", "made-size", "made-refresh"]
+        );
+        apply(
+            &mut settings,
+            &system,
+            every,
+            "made-count",
+            Change::Chosen(2),
+        )
+        .unwrap();
+        apply(
+            &mut settings,
+            &system,
+            every,
+            "made-size",
+            Change::Chosen(2),
+        )
+        .unwrap();
+        apply(
+            &mut settings,
+            &system,
+            every,
+            "made-refresh",
+            Change::Chosen(3),
+        )
+        .unwrap();
+        assert_eq!(
+            summary(Section::Displays, &settings, &system),
+            "3 at 2560x1440, 240 Hz"
+        );
+
+        // A size set in the file, not one offered, is listed last and kept.
+        settings.displays.width = 2000;
+        let rows = rows(Section::Displays, &settings, &system);
+        let size = row(&rows, "made-size");
+        assert_eq!(size.chosen, 5);
+        assert_eq!(size.options.row_data(5).unwrap(), "2000x1440");
+        apply(
+            &mut settings,
+            &system,
+            every,
+            "made-size",
+            Change::Chosen(5),
+        )
+        .unwrap();
+        assert_eq!(settings.displays.width, 2000);
+
+        apply(&mut settings, &system, every, "made", Change::Chosen(1)).unwrap();
+        assert_eq!(ids(&settings), ["made"]);
+        assert_eq!(
+            summary(Section::Displays, &settings, &system),
+            "One for each monitor"
         );
     }
 }

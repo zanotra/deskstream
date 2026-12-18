@@ -51,6 +51,7 @@ struct FileSession {
     audio: HostAudio,
     stop: Arc<AtomicBool>,
     microphone: Option<Arc<Speaker>>,
+    made: Vec<Option<DisplayId>>,
 }
 
 impl PlatformSession for FileSession {
@@ -90,6 +91,10 @@ impl PlatformSession for FileSession {
         self.sink.request_keyframe();
         Ok(*info)
     }
+
+    fn made(&self) -> Vec<Option<DisplayId>> {
+        self.made.clone()
+    }
 }
 
 impl FileSession {
@@ -114,6 +119,7 @@ fn displays(size: (u32, u32)) -> Vec<Display> {
         pixels: size,
         refresh_hz: FPS,
         main,
+        for_session: false,
     };
     vec![
         display(1, "File", 0, true),
@@ -288,6 +294,11 @@ impl HostPlatform for FilePlatform {
             }
             println!("stream stopped after {sent} frames");
         });
+        for mode in &request.make {
+            println!("making a display {mode}");
+        }
+        // Each made display stands for MADE, which the file shows whatever is asked.
+        let made = vec![Some(MADE); request.make.len()];
         Ok(Box::new(FileSession {
             info: Mutex::new(StreamInfo {
                 format: self.format,
@@ -297,7 +308,8 @@ impl HostPlatform for FilePlatform {
                 display: match request.show {
                     Some(Target::Display(display)) => display,
                     Some(Target::Virtual(_)) => MADE,
-                    None => DisplayId(1),
+                    None if made.is_empty() => DisplayId(1),
+                    None => MADE,
                 },
             }),
             sink: streaming,
@@ -307,6 +319,7 @@ impl HostPlatform for FilePlatform {
             },
             stop,
             microphone,
+            made,
         }))
     }
 }

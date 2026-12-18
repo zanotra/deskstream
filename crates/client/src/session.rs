@@ -12,7 +12,7 @@ use macstream_net::Clipboard;
 use macstream_net::client::{ClientSession, Incoming, SessionOptions};
 use macstream_net::store::KnownHost;
 use macstream_proto::audio::ClientAudio;
-use macstream_proto::control::VideoFormat;
+use macstream_proto::control::{VideoFormat, VirtualMode};
 use macstream_proto::share::Sharing;
 
 use crate::data::Data;
@@ -94,9 +94,10 @@ impl Videos {
     }
 }
 
-/// Connects to `host` and starts a session for `screen`. `audio` says what sound this client
-/// offers; it runs once the handshake is done, while the GPU's device is still being made. The
-/// session shares `clipboard` as Settings say, or nothing when it is None.
+/// Connects to `host` and starts a session for `screen`, asking the host to make the displays in
+/// `make`. `audio` says what sound this client offers; it runs once the handshake is done, while
+/// the GPU's device is still being made. The session shares `clipboard` as Settings say, or
+/// nothing when it is None.
 #[allow(clippy::too_many_arguments)]
 pub fn open<G: Gpu>(
     data: &Data,
@@ -104,6 +105,7 @@ pub fn open<G: Gpu>(
     runtime: &tokio::runtime::Runtime,
     view: &View,
     screen: Screen,
+    make: Vec<VirtualMode>,
     mut startup: Startup,
     audio: impl FnOnce() -> ClientAudio,
     clipboard: Option<Arc<dyn Clipboard>>,
@@ -192,6 +194,7 @@ pub fn open<G: Gpu>(
             show: view
                 .show
                 .map(|wanted| wanted.target(crate::displays::sized_to(size, screen.refresh))),
+            make,
             requests: view.settings.requests,
         };
         let (session, incoming) = connected

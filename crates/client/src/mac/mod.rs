@@ -88,6 +88,8 @@ pub fn connect(
         &runtime,
         &view,
         screen.size,
+        // Only the Windows client asks for made displays so far.
+        Vec::new(),
         startup,
         ClientAudio::default,
         // Not shared from a Mac client yet, so the host keeps its clipboard to itself.
@@ -105,6 +107,7 @@ pub fn connect(
         audio: Box::new(Silent),
         sharing: None,
         overlay: view.settings.overlay,
+        notice: None,
         offers: crate::menu::Offers {
             displays: true,
             // A Mac session does not ask for a made display.

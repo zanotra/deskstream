@@ -230,6 +230,8 @@ pub struct Feed {
     pub sharing: Option<watch::Receiver<ShareStatus>>,
     /// What the overlay shows, and whether warnings show without it.
     pub overlay: settings::Overlay,
+    /// A notice to show as the session starts.
+    pub notice: Option<String>,
     /// The displays the session menu offers.
     pub offers: menu::Offers,
     /// Why the host last could not switch the display or the video.
@@ -319,6 +321,7 @@ fn render<P: Pipeline>(
         audio,
         mut sharing,
         overlay: shown,
+        notice: opening,
         offers,
         refused,
     } = feed;
@@ -347,7 +350,8 @@ fn render<P: Pipeline>(
         ..*sharing.borrow_and_update()
     });
     // A notice and when it goes, on the session clock.
-    let mut notice: Option<(String, u64)> = None;
+    let mut notice: Option<(String, u64)> =
+        opening.map(|text| (text, clock.now_us() + NOTICE_TIME.as_micros() as u64));
     loop {
         let wake = runtime.block_on(async {
             tokio::select! {

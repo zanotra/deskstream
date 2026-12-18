@@ -9,8 +9,9 @@ use std::time::Duration;
 
 use macstream_proto::audio::{AudioPacket, ClientAudio, HostAudio, MAX_PACKET_BYTES};
 use macstream_proto::control::{
-    ClientHello, ClientMessage, ClientOpening, CursorImage, Datagram, Display, HostHello,
-    HostMessage, Machine, Os, PairRefusal, Presence, StreamInfo, Streaming, Target, VideoFormat,
+    ClientHello, ClientMessage, ClientOpening, CursorImage, Datagram, Display, DisplayId,
+    HostHello, HostMessage, Machine, Os, PairRefusal, Presence, StreamInfo, Streaming, Target,
+    VideoFormat, VirtualMode,
 };
 use macstream_proto::input::InputEvent;
 use macstream_proto::share::{MAX_TRANSFERS, Sharing};
@@ -33,7 +34,7 @@ use crate::share::{
     self, Announcements, Clipboard, FilesCommand, ReceivedFiles, ShareLink, ShareStatus,
 };
 use crate::store::{PairedClient, PairedClients};
-use crate::switch::{check_target, names, show_displays};
+use crate::switch::{check_make, check_target, names, show_displays};
 use crate::tls::peer_fingerprint;
 use crate::transport;
 
@@ -64,8 +65,11 @@ pub struct StreamRequest {
     pub audio: ClientAudio,
     /// What to show: a display the host lists, or one to make that passed
     /// [`VirtualMode::check`] on a platform that [`HostPlatform::makes_displays`]. None for the
-    /// main display.
+    /// first display made from `make`, else the main display.
     pub show: Option<Target>,
+    /// Displays to make as the session starts, each checked, on a platform that
+    /// [`HostPlatform::makes_displays`]; empty on any other.
+    pub make: Vec<VirtualMode>,
     /// Who the session is for, so a display made for it can carry the client's name and be
     /// recognised by the OS the next time.
     pub client: SessionClient,
@@ -99,10 +103,14 @@ pub trait PlatformSession: Send + Sync + 'static {
 
     /// Moves the stream to `target`, in the format and at the bitrate it has, sized to fit the
     /// client as at the start, and returns the new stream. Input from here on lands on that
-    /// display. A made display replaces the one made before, if any, which goes once the stream
-    /// has left it. The ordering of frames is as for [`PlatformSession::restart`]. Called on a
-    /// blocking thread. On an error the stream carries on as it was.
+    /// display. Displays made for the session stay until it ends, and asking for the shape of
+    /// one shows it again. The ordering of frames is as for [`PlatformSession::restart`]. Called
+    /// on a blocking thread. On an error the stream carries on as it was.
     fn show(&self, target: Target) -> Result<StreamInfo, String>;
+
+    /// The displays made for [`StreamRequest::make`], in its order: None for each the platform
+    /// could not make.
+    fn made(&self) -> Vec<Option<DisplayId>>;
 }
 
 /// Capture, encoding and input injection on the host machine.
@@ -721,6 +729,21 @@ impl Inner {
             if let Err(reason) = check_target(target, &displays, self.platform.makes_displays()) {
                 return refuse(&connection, &mut send, reason).await;
             }
+            // Taking over that session would remove the display.
+            if let Target::Display(id) = target
+                && displays
+                    .iter()
+                    .any(|listed| listed.id == *id && listed.for_session)
+            {
+                let reason = format!(
+                    "display {} was made for the session running now and goes when it ends",
+                    id.0
+                );
+                return refuse(&connection, &mut send, reason).await;
+            }
+        }
+        if let Err(reason) = check_make(&hello.make, hello.show.as_ref()) {
+            return refuse(&connection, &mut send, reason).await;
         }
 
         let Some((client, mut registration, controls)) =
@@ -750,6 +773,11 @@ impl Inner {
             max_fps: hello.max_fps,
             audio: hello.audio,
             show: hello.show,
+            make: if self.platform.makes_displays() {
+                hello.make.clone()
+            } else {
+                Vec::new()
+            },
             client: SessionClient {
                 name: client.name.clone(),
                 fingerprint,
@@ -812,6 +840,11 @@ impl Inner {
                 sharing: allowed,
                 displays,
                 makes_displays: self.platform.makes_displays(),
+                made: if self.platform.makes_displays() {
+                    platform.made()
+                } else {
+                    vec![None; hello.make.len()]
+                },
             },
         )
         .await?;

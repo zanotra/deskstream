@@ -2,12 +2,13 @@
 //!
 //!     cargo run -p macstream-net --example probe -- --dir <dir> pair <address> <pin>
 //!     cargo run -p macstream-net --example probe -- --dir <dir> displays <address>
-//!     cargo run -p macstream-net --example probe -- --dir <dir> record <address> <frames> <out> [--format <id>] [--display <id or shape>] [--show <id or shape>] [--sound <wav>] [--microphone] [--seconds <n>]
+//!     cargo run -p macstream-net --example probe -- --dir <dir> record <address> <frames> <out> [--format <id>] [--display <id or shape>] [--show <id or shape>] [--make <shape>]... [--sound <wav>] [--microphone] [--seconds <n>]
 //!
 //! `displays` lists the host's displays by id. `record --display` streams that display instead of
 //! the main one, and `--show` switches to another halfway through the frames, reporting how long
 //! the host took from the ask to the new display's first keyframe. Either takes a shape such as
-//! `1280x720@120,hidpi` instead of an id, for a display the host makes for the session.
+//! `1280x720@120,hidpi` instead of an id, for a display the host makes for the session. Each
+//! `--make` asks the host to make a display of that shape as the session starts.
 //! The identity and known hosts live in `--dir`, so the probe never touches a real client's data.
 //! `record` writes the Annex B stream as received, ready for ffprobe or a decoder test, and stops
 //! after `<frames>`, or after `--seconds` when the screen is too still to send that many. With
@@ -32,7 +33,7 @@ use macstream_proto::audio::ClientAudio;
 use macstream_proto::control::{DisplayId, SessionRequests, Target, VideoFormat, VirtualMode};
 use macstream_proto::share::Sharing;
 
-const USAGE: &str = "usage: probe --dir <dir> pair <address> <pin>\n       probe --dir <dir> displays <address>\n       probe --dir <dir> record <address> <frames> <out> [--format <id>] [--display <id or shape>] [--show <id or shape>] [--sound <wav>] [--microphone] [--seconds <n>]";
+const USAGE: &str = "usage: probe --dir <dir> pair <address> <pin>\n       probe --dir <dir> displays <address>\n       probe --dir <dir> record <address> <frames> <out> [--format <id>] [--display <id or shape>] [--show <id or shape>] [--make <shape>]... [--sound <wav>] [--microphone] [--seconds <n>]";
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -71,11 +72,16 @@ async fn run(mut args: Vec<String>) -> Result<(), String> {
                 )
             }),
     };
+    let mut make = Vec::new();
+    while let Some(shape) = take_option(&mut args, "--make") {
+        make.push(shape.parse::<VirtualMode>()?);
+    }
     let displays = Displays {
         first: take_option(&mut args, "--display")
             .map(target)
             .transpose()?,
         then: take_option(&mut args, "--show").map(target).transpose()?,
+        make,
     };
     let dir = take_option(&mut args, "--dir").ok_or(USAGE)?;
     let dir = PathBuf::from(dir);
@@ -170,6 +176,7 @@ async fn record(
         sharing: Sharing::NONE,
         clipboard: None,
         show: displays.first,
+        make: displays.make.clone(),
         max_bitrate: None,
         requests: SessionRequests::default(),
     };
@@ -202,6 +209,20 @@ async fn record(
         stream.fps,
         stream.display.0
     );
+    if !displays.make.is_empty() {
+        let made: Vec<String> = session
+            .made
+            .iter()
+            .zip(&displays.make)
+            .map(|(made, mode)| {
+                made.map_or_else(
+                    || format!("{mode}: not made"),
+                    |id| format!("{mode}: {}", id.0),
+                )
+            })
+            .collect();
+        println!("made {}", made.join(", "));
+    }
     // When the switch was asked for, and when the other display's first keyframe came.
     let mut switch: Option<(Instant, Option<Duration>)> = None;
     let mut data = Vec::new();
@@ -333,6 +354,8 @@ fn percentiles(mut micros: Vec<u32>) -> String {
 struct Displays {
     first: Option<Target>,
     then: Option<Target>,
+    /// Displays for the host to make as the session starts.
+    make: Vec<VirtualMode>,
 }
 
 /// When `record` stops.

@@ -2,8 +2,12 @@
 //! name, and stepping from one to the next; or a display the host makes for the session.
 
 use macstream_proto::control::{
-    Display, DisplayId, Target, VIRTUAL_PIXELS_MAX, VIRTUAL_REFRESH_HZ, VirtualMode,
+    Display, DisplayId, MAX_MADE_DISPLAYS, Target, VIRTUAL_PIXELS_MAX, VIRTUAL_REFRESH_HZ,
+    VirtualMode,
 };
+
+use crate::session::Screen;
+use crate::settings::MadeDisplays;
 
 /// A display named on the command line.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,6 +46,55 @@ pub fn sized_to(monitor: (u32, u32), refresh_hz: u32) -> VirtualMode {
         height: monitor.1,
         refresh_hz: refresh_hz.clamp(*VIRTUAL_REFRESH_HZ.start(), *VIRTUAL_REFRESH_HZ.end()),
         hidpi: doubled.0 <= VIRTUAL_PIXELS_MAX.0 && doubled.1 <= VIRTUAL_PIXELS_MAX.1,
+    }
+}
+
+/// The displays for the host to make as a session starts, by `made`, for `monitors`: this PC's,
+/// the one the window opens on first, so the session opens on its display. Shapes no host makes,
+/// as a hand-edited settings file can hold, are left out.
+pub fn to_make(made: MadeDisplays, monitors: &[Screen]) -> Vec<VirtualMode> {
+    let modes: Vec<VirtualMode> = match made {
+        MadeDisplays::Off => Vec::new(),
+        MadeDisplays::PerMonitor => monitors
+            .iter()
+            .map(|screen| sized_to((screen.width, screen.height), screen.refresh))
+            .collect(),
+        MadeDisplays::Count {
+            count,
+            width,
+            height,
+            refresh_hz,
+        } => vec![sized_to((width, height), refresh_hz); (count as usize).min(MAX_MADE_DISPLAYS)],
+    };
+    modes
+        .into_iter()
+        .filter(|mode| match mode.check() {
+            Ok(()) => true,
+            Err(reason) => {
+                tracing::warn!(%mode, %reason, "not asking for a made display");
+                false
+            }
+        })
+        .take(MAX_MADE_DISPLAYS)
+        .collect()
+}
+
+/// What to tell the person when the host made fewer of the `asked` displays than asked for,
+/// `made` being what it made of each, or None when it made them all.
+pub fn made_notice(
+    asked: usize,
+    makes_displays: bool,
+    made: &[Option<DisplayId>],
+) -> Option<String> {
+    let count = made.iter().flatten().count();
+    if asked == 0 || count >= asked {
+        None
+    } else if !makes_displays {
+        Some("This device cannot make displays; the session shows its own".to_owned())
+    } else {
+        Some(format!(
+            "The device made {count} of the {asked} displays asked for"
+        ))
     }
 }
 
@@ -95,7 +148,8 @@ pub fn pick(displays: &[Display], makes_displays: bool, choice: &Choice) -> Resu
 }
 
 /// The display after `current` in the host's order, wrapping round, or the first when `current`
-/// is not listed, as a display made for the session is not. None when that is `current` itself.
+/// is not listed, as a display made a moment ago may not be yet. None when that is `current`
+/// itself.
 pub fn next(displays: &[Display], current: DisplayId) -> Option<DisplayId> {
     let at = displays.iter().position(|display| display.id == current);
     let next = at.map_or(0, |at| (at + 1) % displays.len());
@@ -155,6 +209,7 @@ mod tests {
             pixels: (5120, 2880),
             refresh_hz: 60,
             main: id == 1,
+            for_session: false,
         };
         vec![display(5, "Virtual 2", -2560), display(1, "Virtual 1", 0)]
     }
@@ -235,5 +290,54 @@ mod tests {
         let too_big: Choice = "virtual=9000x1080@60".parse().unwrap();
         assert!(pick(&displays, true, &too_big).is_err());
         assert!("virtual=big".parse::<Choice>().is_err());
+    }
+
+    #[test]
+    fn displays_to_make_follow_the_setting_and_this_pcs_monitors() {
+        let screen = |width, height, refresh| Screen {
+            width,
+            height,
+            refresh,
+        };
+        let monitors = [screen(2560, 1440, 540), screen(1920, 1080, 60)];
+        assert!(to_make(MadeDisplays::Off, &monitors).is_empty());
+        assert_eq!(
+            to_make(MadeDisplays::PerMonitor, &monitors),
+            [sized_to((2560, 1440), 540), sized_to((1920, 1080), 60)]
+        );
+        assert_eq!(
+            to_make(MadeDisplays::PerMonitor, &monitors)[0].refresh_hz,
+            240
+        );
+        let count = |count, width| MadeDisplays::Count {
+            count,
+            width,
+            height: 1080,
+            refresh_hz: 120,
+        };
+        assert_eq!(
+            to_make(count(3, 1920), &monitors),
+            [sized_to((1920, 1080), 120); 3]
+        );
+        assert_eq!(to_make(count(20, 1920), &monitors).len(), MAX_MADE_DISPLAYS);
+        assert!(
+            to_make(count(2, 9000), &monitors).is_empty(),
+            "a shape no host makes"
+        );
+    }
+
+    #[test]
+    fn a_notice_says_when_fewer_displays_were_made() {
+        let made = Some(DisplayId(100));
+        assert_eq!(made_notice(0, false, &[]), None);
+        assert_eq!(made_notice(2, true, &[made, made]), None);
+        assert_eq!(
+            made_notice(2, true, &[made, None]).as_deref(),
+            Some("The device made 1 of the 2 displays asked for")
+        );
+        assert_eq!(
+            made_notice(2, false, &[None, None]).as_deref(),
+            Some("This device cannot make displays; the session shows its own")
+        );
     }
 }

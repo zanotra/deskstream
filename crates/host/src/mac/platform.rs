@@ -4,7 +4,9 @@ use std::sync::{Arc, Mutex};
 use macstream_net::host::{HostPlatform, PlatformSession, StreamRequest};
 use macstream_net::{AudioSink, Clipboard, CursorSink, FrameSink, MicrophonePacket, ReceivedFiles};
 use macstream_proto::audio::HostAudio;
-use macstream_proto::control::{DisplayId, StreamInfo, Target, VideoFormat};
+use macstream_proto::control::{
+    DisplayId, MAX_MADE_DISPLAYS, StreamInfo, Target, VideoFormat, VirtualMode,
+};
 use macstream_proto::input::InputEvent;
 use objc2_core_graphics::{CGDirectDisplayID, CGDisplayBounds};
 use tracing::{info, warn};
@@ -44,23 +46,34 @@ impl MacPlatform {
     }
 }
 
-/// The display `target` names, and the display made for it when it is one to make. A display
-/// made before is shown again when it has the shape asked for and is still there.
+/// The display `target` names. A display the session made in the shape asked for is shown
+/// again while it is there; otherwise one is made and kept with the session's others.
 fn resolve(
     target: Target,
-    made: Option<&MadeDisplay>,
+    made: &mut Vec<MadeDisplay>,
     stream: &Stream,
-) -> Result<(Display, Option<MadeDisplay>), String> {
+) -> Result<Display, String> {
     match target {
-        Target::Display(id) => Ok((display::find(Some(id))?, None)),
-        Target::Virtual(mode) => match made {
-            Some(made) if made.mode == mode && !made.is_gone() => Ok((made.display(), None)),
-            _ => {
-                let fresh =
-                    MadeDisplay::new(mode, &stream.request.client, made, stream.when_lost())?;
-                Ok((fresh.display(), Some(fresh)))
-            }
+        Target::Display(DisplayId(id)) => match made.iter().find(|made| made.id == id) {
+            // Sized by its shape, which macOS may not report yet.
+            Some(made) if !made.is_gone() => Ok(made.display()),
+            _ => display::find(Some(DisplayId(id))),
         },
+        Target::Virtual(mode) => {
+            made.retain(|made| !made.is_gone());
+            if let Some(made) = made.iter().find(|made| made.mode == mode) {
+                return Ok(made.display());
+            }
+            if made.len() >= MAX_MADE_DISPLAYS {
+                return Err(format!(
+                    "the session already has {MAX_MADE_DISPLAYS} made displays, the most it may"
+                ));
+            }
+            let fresh = stream.make(mode, made)?;
+            let display = fresh.display();
+            made.push(fresh);
+            Ok(display)
+        }
     }
 }
 
@@ -90,6 +103,15 @@ struct Running {
 }
 
 impl Stream {
+    /// Makes a display of `mode` for the session, in the first slot none of `made` holds.
+    fn make(&self, mode: VirtualMode, made: &[MadeDisplay]) -> Result<MadeDisplay, String> {
+        let mut slot = 0;
+        while made.iter().any(|made| made.slot == slot) {
+            slot += 1;
+        }
+        MadeDisplay::new(mode, &self.request.client, slot, self.when_lost())
+    }
+
     /// What to do when a made display goes without the host asking: end the session if the
     /// capture shows it. One not shown is only made again when asked for.
     fn when_lost(&self) -> impl FnOnce(CGDirectDisplayID) + Send + 'static {
@@ -208,9 +230,11 @@ struct MacSession {
     stream: Stream,
     audio: HostAudio,
     running: Mutex<Running>,
-    /// The display made for the session, if any, which stays until the session ends or another
-    /// replaces it. Locked only while `running` is.
-    made: Mutex<Option<MadeDisplay>>,
+    /// The displays made for the session, which stay until it ends. Locked only while `running`
+    /// is.
+    made: Mutex<Vec<MadeDisplay>>,
+    /// Those made for the request's `make`, in its order.
+    made_at_start: Vec<Option<DisplayId>>,
     cursor: Option<CursorMonitor>,
     injector: Injector,
     /// The Mac's sound lives beside the video capture, so restarting that leaves it playing.
@@ -268,26 +292,25 @@ impl PlatformSession for MacSession {
             .made
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let (display, fresh) = resolve(target, made.as_ref(), &self.stream)?;
+        let display = resolve(target, &mut made, &self.stream)?;
         let (format, divisor) = (running.format, running.bitrate_divisor);
         if display.id == running.display.id {
             return Ok(running.settings.info(format));
         }
         let settings = self.stream.settings(&display);
-        // A display made here and not shown goes again with `fresh`.
         let encoder = Arc::new(self.stream.encoder(&settings, format, divisor)?);
         self.stream
             .replace(&mut running, display, settings, format, divisor, encoder)?;
-        if fresh.is_some() {
-            // The one made before goes once the stream has left it.
-            *made = fresh;
-        }
         // Under the lock, so input and the pointer follow the capture in step.
         self.injector.set_display(display.id);
         if let Some(cursor) = &self.cursor {
             cursor.set_scale(pointer_scale(&display, &settings));
         }
         Ok(settings.info(format))
+    }
+
+    fn made(&self) -> Vec<Option<DisplayId>> {
+        self.made_at_start.clone()
     }
 }
 
@@ -348,9 +371,27 @@ impl HostPlatform for MacPlatform {
             sink,
             shown: Arc::new(AtomicU32::new(0)),
         };
-        let (screen, made) = match request.show {
-            Some(target) => resolve(target, None, &stream)?,
-            None => (display::find(None)?, None),
+        // One at a time: each is placed right of every display there already.
+        let mut made = Vec::new();
+        let made_at_start = request
+            .make
+            .iter()
+            .map(|&mode| match stream.make(mode, &made) {
+                Ok(display) => {
+                    let id = DisplayId(display.id);
+                    made.push(display);
+                    Some(id)
+                }
+                Err(error) => {
+                    warn!(%mode, %error, "could not make a display for the session");
+                    None
+                }
+            })
+            .collect();
+        let screen = match (request.show, made.first()) {
+            (Some(target), _) => resolve(target, &mut made, &stream)?,
+            (None, Some(first)) => first.display(),
+            (None, None) => display::find(None)?,
         };
         stream.shown.store(screen.id, Ordering::Release);
         let settings = stream.settings(&screen);
@@ -400,6 +441,7 @@ impl HostPlatform for MacPlatform {
                 capture: Some(capture),
             }),
             made: Mutex::new(made),
+            made_at_start,
             audio,
             cursor: monitor,
             injector: Injector::new(screen.id),

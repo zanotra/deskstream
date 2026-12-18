@@ -34,6 +34,7 @@ pub struct Settings {
     pub sound: Sound,
     pub input: Input,
     pub session: Session,
+    pub displays: Displays,
     pub overlay: Overlay,
     pub sharing: Sharing,
     pub window: Window,
@@ -239,6 +240,58 @@ pub struct Session {
     pub idle_timeout_minutes: Option<u32>,
 }
 
+/// Displays a device that can make them makes for a session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Displays {
+    pub made: Made,
+    /// How many to make, and their shape, with [`Made::Count`]. Kept while another choice is
+    /// made, so choosing it again brings them back.
+    pub count: u32,
+    pub width: u32,
+    pub height: u32,
+    pub refresh_hz: u32,
+}
+
+impl Default for Displays {
+    fn default() -> Self {
+        Self {
+            made: Made::Off,
+            count: 2,
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+        }
+    }
+}
+
+/// Which displays to make as a session starts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Made {
+    #[default]
+    Off,
+    PerMonitor,
+    Count,
+}
+
+/// The displays to make as a session starts. Each is a desktop of its own on the device, which
+/// stays until the session ends.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MadeDisplays {
+    /// None: the session shows the device's own displays.
+    #[default]
+    Off,
+    /// One for each of this PC's monitors, at its size and refresh rate.
+    PerMonitor,
+    /// `count` displays, each `width` by `height` at `refresh_hz`.
+    Count {
+        count: u32,
+        width: u32,
+        height: u32,
+        refresh_hz: u32,
+    },
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Overlay {
@@ -320,6 +373,7 @@ pub struct DeviceSettings {
     pub bitrate: Option<Bitrate>,
     pub sound: Option<bool>,
     pub swap_command_control: Option<bool>,
+    pub made: Option<Made>,
 }
 
 impl DeviceSettings {
@@ -341,6 +395,7 @@ pub struct SessionSettings {
     pub window: Window,
     pub sharing: share::Sharing,
     pub requests: SessionRequests,
+    pub made_displays: MadeDisplays,
 }
 
 impl SessionSettings {
@@ -389,6 +444,16 @@ impl Settings {
                     .session
                     .idle_timeout_minutes
                     .map(|minutes| minutes.saturating_mul(60)),
+            },
+            made_displays: match device.made.unwrap_or(self.displays.made) {
+                Made::Off => MadeDisplays::Off,
+                Made::PerMonitor => MadeDisplays::PerMonitor,
+                Made::Count => MadeDisplays::Count {
+                    count: self.displays.count,
+                    width: self.displays.width,
+                    height: self.displays.height,
+                    refresh_hz: self.displays.refresh_hz,
+                },
             },
         }
     }
@@ -608,6 +673,7 @@ mod tests {
         let mut settings = Settings::default();
         settings.video.bitrate = Bitrate::Limit(80);
         settings.session.idle_timeout_minutes = Some(30);
+        settings.displays.made = Made::PerMonitor;
         settings.set_device(
             STUDIO,
             DeviceSettings {
@@ -616,6 +682,7 @@ mod tests {
                 bitrate: Some(Bitrate::Limit(40)),
                 sound: Some(false),
                 swap_command_control: Some(!settings.input.swap_command_control),
+                made: Some(Made::Count),
             },
         );
         let studio = settings.for_device(STUDIO);
@@ -627,6 +694,16 @@ mod tests {
             settings.input.swap_command_control
         );
         assert_eq!(studio.requests.idle_timeout_secs, Some(1_800));
+        assert_eq!(
+            studio.made_displays,
+            MadeDisplays::Count {
+                count: 2,
+                width: 1920,
+                height: 1080,
+                refresh_hz: 60
+            },
+            "its own choice, with the count and shape every device has"
+        );
         assert_eq!(settings.display_name(STUDIO, "Mac Studio"), "Studio");
 
         let other = settings.for_device(Fingerprint([4; 32]));
@@ -637,6 +714,7 @@ mod tests {
             other.swap_command_control,
             settings.input.swap_command_control
         );
+        assert_eq!(other.made_displays, MadeDisplays::PerMonitor);
         assert_eq!(settings.display_name(Fingerprint([4; 32]), "iMac"), "iMac");
     }
 

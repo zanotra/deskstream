@@ -24,8 +24,8 @@ use macstream_net::{
 use macstream_proto::CloseCode;
 use macstream_proto::audio::{ClientAudio, HostAudio};
 use macstream_proto::control::{
-    Codec, CursorImage, Display, DisplayBounds, DisplayId, Machine, Os, PairRefusal,
-    SessionRequests, StreamInfo, Streaming, Target, VideoFormat, VirtualMode,
+    Codec, CursorImage, Display, DisplayBounds, DisplayId, MAX_MADE_DISPLAYS, Machine, Os,
+    PairRefusal, SessionRequests, StreamInfo, Streaming, Target, VideoFormat, VirtualMode,
 };
 use macstream_proto::input::{InputEvent, MouseButton};
 use macstream_proto::share::{ClipboardItem, DeliveryRefusal, MAX_CLIPBOARD_BYTES, Sharing};
@@ -90,6 +90,7 @@ fn fake_displays() -> Vec<Display> {
         pixels: (5120, 2880),
         refresh_hz: 60,
         main,
+        for_session: false,
     };
     vec![
         display(MAIN, "Built-in", 0, true),
@@ -358,6 +359,7 @@ struct FakeSession {
     placed: Arc<Mutex<Vec<(DisplayId, InputEvent)>>>,
     unshowable: Option<DisplayId>,
     made: Arc<Mutex<Vec<VirtualMode>>>,
+    made_at_start: Vec<Option<DisplayId>>,
     divisor: Mutex<u32>,
     microphone: Arc<Mutex<Vec<MicrophonePacket>>>,
     running: Arc<AtomicUsize>,
@@ -421,6 +423,10 @@ impl PlatformSession for FakeSession {
         ));
         Ok(stream.0)
     }
+
+    fn made(&self) -> Vec<Option<DisplayId>> {
+        self.made_at_start.clone()
+    }
 }
 
 impl Drop for FakeSession {
@@ -480,6 +486,11 @@ impl HostPlatform for FakePlatform {
         if self.running.fetch_add(1, Ordering::AcqRel) != 0 {
             self.overlapped.store(true, Ordering::Release);
         }
+        // Made from MADE up, in the order asked for.
+        self.made.lock().unwrap().extend(&request.make);
+        let made_at_start: Vec<Option<DisplayId>> = (0..request.make.len() as u32)
+            .map(|at| Some(DisplayId(MADE.0 + at)))
+            .collect();
         let format = self.starts.unwrap_or(request.formats[0]);
         let encoder = FakeEncoder::start(sink.clone(), format, 1, self.keyframe_bytes);
         let info = StreamInfo {
@@ -487,9 +498,10 @@ impl HostPlatform for FakePlatform {
             width: FAKE_SIZE.0,
             height: FAKE_SIZE.1,
             fps: 60,
-            display: request
-                .show
-                .map_or(MAIN, |target| shown(target, &self.made)),
+            display: match request.show {
+                Some(target) => shown(target, &self.made),
+                None => made_at_start.first().copied().flatten().unwrap_or(MAIN),
+            },
         };
         Ok(Box::new(FakeSession {
             stream: Mutex::new((info, Some(encoder))),
@@ -502,6 +514,7 @@ impl HostPlatform for FakePlatform {
             placed: Arc::clone(&self.placed),
             unshowable: self.unshowable,
             made: Arc::clone(&self.made),
+            made_at_start,
             divisor: Mutex::new(1),
             microphone: Arc::clone(&self.microphone),
             running: Arc::clone(&self.running),
@@ -567,6 +580,7 @@ fn options() -> SessionOptions {
         sharing: Sharing { clipboard: true },
         clipboard: None,
         show: None,
+        make: Vec::new(),
         max_bitrate: None,
         requests: SessionRequests::default(),
     }
@@ -2930,4 +2944,117 @@ async fn a_cancel_leaves_nothing_and_a_cut_delivery_continues_where_it_stopped()
     assert_eq!(kept[0], !big[0]);
     assert!(kept[1..] == big[1..]);
     assert!(unfinished(&folder).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_makes_displays_as_it_starts_and_opens_on_the_first() {
+    let fixture = start_host(FakePlatform::default());
+    let (client, known) = paired(&fixture).await;
+    let small = VirtualMode {
+        width: 1920,
+        height: 1080,
+        refresh_hz: 60,
+        hidpi: false,
+    };
+
+    let asking = SessionOptions {
+        make: vec![small; MAX_MADE_DISPLAYS + 1],
+        ..options()
+    };
+    let error = open_session(&client, &known, asking).await.err().unwrap();
+    assert!(
+        matches!(&error, NetError::SessionRefused(reason) if reason.contains("at most 8")),
+        "{error}"
+    );
+    let asking = SessionOptions {
+        show: Some(Target::Virtual(SIZED)),
+        make: vec![small; MAX_MADE_DISPLAYS],
+        ..options()
+    };
+    let error = open_session(&client, &known, asking).await.err().unwrap();
+    assert!(
+        matches!(&error, NetError::SessionRefused(reason) if reason.contains("not 9")),
+        "{error}"
+    );
+    let asking = SessionOptions {
+        make: vec![
+            small,
+            VirtualMode {
+                width: 4096,
+                ..SIZED
+            },
+        ],
+        ..options()
+    };
+    let error = open_session(&client, &known, asking).await.err().unwrap();
+    assert!(
+        matches!(&error, NetError::SessionRefused(reason) if reason.contains("8192x2880")),
+        "{error}"
+    );
+    assert!(fixture.platform.requests.lock().unwrap().is_empty());
+
+    let asking = SessionOptions {
+        make: vec![SIZED, small],
+        ..options()
+    };
+    let (session, incoming) = open_session(&client, &known, asking).await.unwrap();
+    next_frame(&mut { incoming.frames }).await;
+    let second = DisplayId(MADE.0 + 1);
+    assert_eq!(session.made, [Some(MADE), Some(second)]);
+    assert_eq!(session.stream.borrow().display, MADE);
+    assert_eq!(*fixture.platform.made.lock().unwrap(), [SIZED, small]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_that_cannot_make_displays_starts_the_session_without_them() {
+    let fixture = start_host(FakePlatform {
+        makes_displays: false,
+        ..FakePlatform::default()
+    });
+    let (client, known) = paired(&fixture).await;
+    let asking = SessionOptions {
+        make: vec![SIZED, SIZED],
+        ..options()
+    };
+    let (session, incoming) = open_session(&client, &known, asking).await.unwrap();
+    next_frame(&mut { incoming.frames }).await;
+    assert!(!session.makes_displays);
+    assert_eq!(session.made, [None, None]);
+    assert_eq!(session.stream.borrow().display, MAIN);
+    let requests = fixture.platform.requests.lock().unwrap();
+    assert!(requests[0].make.is_empty(), "the platform is never asked");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_session_cannot_open_on_a_display_made_for_the_running_one() {
+    let fixture = start_host(FakePlatform::default());
+    let (client, known) = paired(&fixture).await;
+    let (_running, incoming) = open_session(&client, &known, options()).await.unwrap();
+    let mut frames = incoming.frames;
+    next_frame(&mut frames).await;
+    let mut listed = fake_displays();
+    listed.push(Display {
+        id: MADE,
+        name: "macstream for probe".into(),
+        main: false,
+        for_session: true,
+        ..listed[0].clone()
+    });
+    fixture.host.set_displays(listed);
+
+    let asking = SessionOptions {
+        show: Some(Target::Display(MADE)),
+        ..options()
+    };
+    let error = open_session(&client, &known, asking).await.err().unwrap();
+    assert!(
+        matches!(&error, NetError::SessionRefused(reason) if reason.contains("made for the session running now")),
+        "{error}"
+    );
+    next_frame(&mut frames).await;
+    assert_eq!(
+        fixture.platform.requests.lock().unwrap().len(),
+        1,
+        "the running session stays"
+    );
 }

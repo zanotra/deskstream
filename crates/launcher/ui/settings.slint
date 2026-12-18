@@ -208,7 +208,8 @@ export component SelectField inherits Rectangle {
     property <bool> keyboard-focus;
 
     height: 32px;
-    width: 200px;
+    preferred-width: 200px;
+    min-width: 120px;
     horizontal-stretch: 0;
     border-radius: 10px;
     border-width: 1px;
@@ -271,7 +272,7 @@ export component NumberField inherits HorizontalLayout {
     changed value => { input.text = root.value; }
 
     spacing: 8px;
-    width: 200px;
+    preferred-width: 200px;
     height: 32px;
     alignment: end;
     Rectangle {
@@ -325,12 +326,30 @@ export component NumberField inherits HorizontalLayout {
     }
 }
 
+// How wide the widest of `labels` draws in a segment. Takes no room.
+component Widest inherits Rectangle {
+    in property <[string]> labels;
+    out property <length> value: column.preferred-width;
+    width: 0px;
+    height: 0px;
+    column := VerticalLayout {
+        visible: false;
+        for label in root.labels: Text {
+            text: label;
+            font-weight: 500;
+        }
+    }
+}
+
 // One setting: its label and explanation, and the control that changes it.
 export component Setting inherits VerticalLayout {
     in property <SettingRow> setting;
     // On a device's own page, where a value that follows every device is dimmed.
     in property <bool> per-device;
     in property <bool> open;
+    // The width the page gives each row. Taken from the window rather than this row's own
+    // width, which depends on the control chosen here.
+    in property <length> room;
     callback toggled(bool);
     callback chosen(int);
     callback entered(string);
@@ -340,6 +359,16 @@ export component Setting inherits VerticalLayout {
 
     // Spaced by hand: the options of a closed select take no room, not even a gap.
     spacing: 0px;
+
+    // A choice shows side by side while its widest label fits a segment with room to spare,
+    // and as a select otherwise.
+    widest := Widest {
+        labels: root.setting.control == Control.choice ? root.setting.options : [];
+    }
+    property <bool> segmented: root.setting.control == Control.choice
+        && widest.value + 16px <= (root.room - 6px - 2px * (root.setting.options.length - 1)) / max(1, root.setting.options.length);
+    property <bool> dropdown: root.setting.control == Control.select
+        || (root.setting.control == Control.choice && !root.segmented);
 
     if root.setting.control == Control.toggle: Toggle {
         label: root.setting.label;
@@ -357,6 +386,7 @@ export component Setting inherits VerticalLayout {
                 text: root.setting.label;
                 color: Theme.fg;
                 font-weight: 500;
+                wrap: word-wrap;
             }
             if root.setting.explanation != "": Text {
                 text: root.setting.explanation;
@@ -389,17 +419,25 @@ export component Setting inherits VerticalLayout {
             typed(text) => { root.typed(text); }
         }
     }
+    // Under the label across the row, as a select when the segments do not fit.
     if root.setting.control == Control.choice: VerticalLayout {
         padding-top: 10px;
-        Segmented {
+        if root.segmented: Segmented {
             label: root.setting.label;
             options: root.setting.options;
             chosen: root.setting.chosen;
             choose(index) => { root.chosen(index); }
         }
+        if !root.segmented: SelectField {
+            label: root.setting.label;
+            value: root.setting.options[root.setting.chosen];
+            quiet: root.per-device && !root.setting.overridden;
+            open: root.open;
+            clicked => { root.open-changed(!root.open); }
+        }
     }
     // The select's options, inline under it, unrolling as it opens.
-    if root.setting.control == Control.select: Rectangle {
+    if root.dropdown: Rectangle {
         property <float> openness: root.open ? 1 : 0;
         animate openness {
             duration: Motion.reduced ? 0ms : root.open ? 160ms : 120ms;

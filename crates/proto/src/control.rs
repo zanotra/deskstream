@@ -152,6 +152,9 @@ pub struct Display {
     /// The display with the menu bar or the taskbar, which a session shows unless asked
     /// otherwise.
     pub main: bool,
+    /// Made for the session running now, and gone when it ends, so a new session cannot open on
+    /// it.
+    pub for_session: bool,
 }
 
 /// What a session shows.
@@ -160,8 +163,8 @@ pub enum Target {
     /// One of the displays the host lists.
     Display(DisplayId),
     /// A display the host makes for this session alone and removes when the session ends, so
-    /// the client gets a desktop of its own shape. Only from a host that `makes_displays`; a
-    /// session keeps one such display at a time.
+    /// the client gets a desktop of its own shape. Only from a host that `makes_displays`. A
+    /// display the session already made in this shape is shown again rather than made twice.
     Virtual(VirtualMode),
 }
 
@@ -175,6 +178,9 @@ pub struct VirtualMode {
     /// Two pixels per point, as on a Retina display, so text stays sharp.
     pub hidpi: bool,
 }
+
+/// The most displays a host makes for one session.
+pub const MAX_MADE_DISPLAYS: usize = 8;
 
 /// The fewest and most pixels a made display may have in each direction, and its refresh rates.
 pub const VIRTUAL_PIXELS_MIN: (u32, u32) = (640, 480);
@@ -310,8 +316,11 @@ pub struct ClientHello {
     pub max_frame_bytes: Option<u32>,
     /// What the client lets this session share.
     pub sharing: Sharing,
-    /// What to show, or None for the host's main display.
+    /// What to show, or None for the first display made from `make`, else the host's main one.
     pub show: Option<Target>,
+    /// Displays for the host to make as the session starts, at most [`MAX_MADE_DISPLAYS`]. A
+    /// host that cannot make displays makes none, and the session goes on without them.
+    pub make: Vec<VirtualMode>,
     /// The most bits per second the video may take, below what the host would choose.
     pub max_bitrate: Option<u32>,
     /// What the host does around this session at the client's request.
@@ -351,6 +360,9 @@ pub enum HostHello {
         displays: Vec<Display>,
         /// Whether the client may ask for [`Target::Virtual`].
         makes_displays: bool,
+        /// The displays made for the hello's `make`, in its order: None for each the host could
+        /// not make.
+        made: Vec<Option<DisplayId>>,
     },
     Refused {
         protocol: u32,
@@ -615,6 +627,7 @@ mod tests {
             pixels: (100, 100),
             refresh_hz: 60,
             main: false,
+            for_session: false,
         };
         let mut displays = vec![display(1, 0, 0), display(2, -100, 0), display(3, 0, -100)];
         displays.extend((10..30).map(|id| display(id, 1000, 0)));

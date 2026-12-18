@@ -475,6 +475,10 @@ export component Launcher inherits Window {
     min-width: 360px;
     min-height: 440px;
 
+    // The width a settings row has: the pages' column less its padding. From the window, not
+    // the column's laid-out width, so a row's choice of control cannot feed back into it.
+    property <length> row-room: min(root.width, 640px) - 32px;
+
     // Whether the last page change went back towards the list, which slides the next page in
     // from the left.
     property <bool> went-back;
@@ -813,6 +817,7 @@ export component Launcher inherits Window {
                                     if index > 0: Rule { }
                                     Setting {
                                         setting: row;
+                                        room: root.row-room;
                                         open: root.open-select == row.id;
                                         toggled(on) => { root.setting-toggled(row.id, on); }
                                         chosen(choice) => {
@@ -859,6 +864,7 @@ export component Launcher inherits Window {
                                     Rule { }
                                     Setting {
                                         setting: row;
+                                        room: root.row-room;
                                         per-device: true;
                                         open: root.open-select == row.id;
                                         toggled(on) => { root.setting-toggled(row.id, on); }

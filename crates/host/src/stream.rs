@@ -106,6 +106,7 @@ mod tests {
             max_fps: fps,
             audio: ClientAudio::default(),
             show: None,
+            make: Vec::new(),
             client: SessionClient {
                 name: "PC".into(),
                 fingerprint: Fingerprint([7; 32]),

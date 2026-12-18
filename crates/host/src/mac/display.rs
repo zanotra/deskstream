@@ -93,9 +93,6 @@ fn list(mtm: MainThreadMarker) -> Vec<control::Display> {
     let names = names(mtm);
     shown()
         .into_iter()
-        // A session reaches the display made for it as `Target::Virtual`; listed, another
-        // client could pick it and so end the session it belongs to.
-        .filter(|&id| !super::made::is_made(id))
         .map(|id| {
             let display = Display::read(id);
             let bounds = CGDisplayBounds(id);
@@ -114,6 +111,7 @@ fn list(mtm: MainThreadMarker) -> Vec<control::Display> {
                 pixels: display.pixels,
                 refresh_hz: display.refresh_hz.round() as u32,
                 main: CGDisplayIsMain(id),
+                for_session: super::made::is_made(id),
             }
         })
         .collect()

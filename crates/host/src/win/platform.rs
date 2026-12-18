@@ -229,6 +229,11 @@ impl PlatformSession for WinSession {
             .set_monitor(screen.rect, display::virtual_screen());
         Ok(source.settings.info(format))
     }
+
+    fn made(&self) -> Vec<Option<DisplayId>> {
+        // Never asked to make any: it does not make displays.
+        Vec::new()
+    }
 }
 
 impl Drop for WinSession {

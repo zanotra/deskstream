@@ -3,8 +3,9 @@
 
 use macstream_proto::audio::{ClientAudio, HostAudio, MAX_PACKET_BYTES};
 use macstream_proto::control::{
-    ClientHello, ClientMessage, ClientOpening, CursorImage, Datagram, Display, HostHello,
-    HostMessage, Os, SessionRequests, StreamInfo, Target, VideoFormat, encode_datagram,
+    ClientHello, ClientMessage, ClientOpening, CursorImage, Datagram, Display, DisplayId,
+    HostHello, HostMessage, Os, SessionRequests, StreamInfo, Target, VideoFormat, VirtualMode,
+    encode_datagram,
 };
 use macstream_proto::input::InputEvent;
 use macstream_proto::share::{MAX_TRANSFERS, Sharing};
@@ -51,8 +52,10 @@ pub struct SessionOptions {
     pub sharing: Sharing,
     /// This machine's clipboard, or None when it has none to share.
     pub clipboard: Option<Arc<dyn Clipboard>>,
-    /// What to show, or None for the host's main display.
+    /// What to show, or None for the first display made from `make`, else the host's main one.
     pub show: Option<Target>,
+    /// Displays for the host to make as the session starts.
+    pub make: Vec<VirtualMode>,
     /// The most bits per second the video may take, or None for what the host chooses.
     pub max_bitrate: Option<u32>,
     pub requests: SessionRequests,
@@ -71,6 +74,9 @@ pub struct ClientSession {
     pub refused: watch::Receiver<Option<String>>,
     /// Whether the host can make a display for the session, [`Target::Virtual`].
     pub makes_displays: bool,
+    /// The displays made for [`SessionOptions::make`], in its order: None for each the host
+    /// could not make.
+    pub made: Vec<Option<DisplayId>>,
     /// The host's pointer to draw over the video, or None to show none: either it is hidden,
     /// or the host draws it into the video itself and never sends one.
     pub cursor: watch::Receiver<Option<CursorImage>>,
@@ -224,6 +230,7 @@ impl Connected {
             max_frame_bytes: options.max_frame_bytes,
             sharing: options.sharing,
             show: options.show,
+            make: options.make,
             max_bitrate: options.max_bitrate,
             requests: options.requests,
         };
@@ -238,31 +245,34 @@ impl Connected {
             // A host that refuses an unpaired client closes the connection with the reason.
             Err(error) => return Err(error),
         };
-        let (host_name, host_os, stream, audio, displays, makes_displays, theirs) = match reply {
-            HostHello::Accepted {
-                host_name,
-                os,
-                stream,
-                audio,
-                displays,
-                sharing,
-                makes_displays,
-                ..
-            } => (
-                crate::names::clean_name(&host_name),
-                os,
-                stream,
-                audio,
-                crate::names::clean_displays(displays),
-                makes_displays,
-                sharing,
-            ),
-            HostHello::Refused { reason, .. } => {
-                return Err(NetError::SessionRefused(crate::names::clean_reason(
-                    &reason,
-                )));
-            }
-        };
+        let (host_name, host_os, stream, audio, displays, makes_displays, made, theirs) =
+            match reply {
+                HostHello::Accepted {
+                    host_name,
+                    os,
+                    stream,
+                    audio,
+                    displays,
+                    sharing,
+                    makes_displays,
+                    made,
+                    ..
+                } => (
+                    crate::names::clean_name(&host_name),
+                    os,
+                    stream,
+                    audio,
+                    crate::names::clean_displays(displays),
+                    makes_displays,
+                    made,
+                    sharing,
+                ),
+                HostHello::Refused { reason, .. } => {
+                    return Err(NetError::SessionRefused(crate::names::clean_reason(
+                        &reason,
+                    )));
+                }
+            };
         let audio = audio.within(options.audio);
 
         let (stream_tx, stream_rx) = watch::channel(stream);
@@ -336,6 +346,7 @@ impl Connected {
                 displays: displays_rx,
                 refused: refused_rx,
                 makes_displays,
+                made,
                 cursor: cursor_rx,
                 clock,
                 video_bytes,

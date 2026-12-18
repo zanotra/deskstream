@@ -265,6 +265,7 @@ fn options() -> SessionOptions {
         sharing: Sharing { clipboard: true },
         clipboard: Some(Arc::new(Marking)),
         show: None,
+        make: Vec::new(),
         max_bitrate: None,
         requests: SessionRequests::default(),
     }
@@ -293,6 +294,7 @@ fn start_host(dir: &Path, listen: SocketAddr, folder: PathBuf) -> Result<(Host, 
         pixels: SIZE,
         refresh_hz: FPS,
         main: true,
+        for_session: false,
     }]);
     let endpoint = transport::host_endpoint(&identity, listen)?;
     Ok((host, endpoint))
@@ -401,6 +403,10 @@ impl PlatformSession for Streaming {
 
     fn show(&self, _: Target) -> Result<StreamInfo, String> {
         Ok(self.info)
+    }
+
+    fn made(&self) -> Vec<Option<DisplayId>> {
+        Vec::new()
     }
 }
 

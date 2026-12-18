@@ -45,8 +45,7 @@ const REPORTED_WITHIN: Duration = Duration::from_secs(5);
 /// How long a child told to go may take before it is killed.
 const EXITS_WITHIN: Duration = Duration::from_secs(1);
 
-/// "MS" and "VD": any pair works. Together with the serial they name the display to macOS, and
-/// they tell the host's own displays apart from the user's.
+/// "MS" and "VD": any pair works. Together with the serial they name the display to macOS.
 const VENDOR: u32 = 0x4d53;
 const PRODUCT: u32 = 0x5644;
 
@@ -79,11 +78,6 @@ fn methods() -> [(&'static CStr, Sel); 14] {
     ]
 }
 
-/// Whether the host made display `id`, for this or any session.
-pub fn is_made(id: CGDirectDisplayID) -> bool {
-    CGDisplayVendorNumber(id) == VENDOR && CGDisplayModelNumber(id) == PRODUCT
-}
-
 /// Whether this macOS has the classes, in the shape this module expects.
 pub fn available() -> bool {
     methods().iter().all(|(class, method)| {
@@ -95,11 +89,17 @@ fn class(name: &CStr) -> Result<&'static AnyClass, String> {
     AnyClass::get(name).ok_or_else(|| "this macOS cannot make displays".to_owned())
 }
 
+/// Whether the host made display `id` for a session.
+pub fn is_made(id: CGDirectDisplayID) -> bool {
+    CGDisplayVendorNumber(id) == VENDOR && CGDisplayModelNumber(id) == PRODUCT
+}
+
 /// A display made for one session, in its own child process. Dropping it removes the display.
 pub struct MadeDisplay {
     pub id: CGDirectDisplayID,
     pub mode: VirtualMode,
-    serial: u32,
+    /// Its place among the session's made displays, from 0, which names it and sets its serial.
+    pub slot: u32,
     _holder: Holder,
     /// Set once the child has gone.
     gone: Arc<AtomicBool>,
@@ -117,26 +117,26 @@ struct Holder {
 
 impl MadeDisplay {
     /// Makes a display of `mode` for `client` and waits until macOS shows it. Its serial number
-    /// comes from the client's fingerprint, so macOS keeps that client's settings for it, and
-    /// differs from that of `replacing`, which still exists meanwhile: macOS needs displays
-    /// that exist together to have different serials. When the child goes without being asked,
-    /// `lost` is called with the display's id.
+    /// comes from the client's fingerprint and `slot`, so macOS keeps that client's settings for
+    /// each, and the session's displays differ, as macOS needs of displays that exist together.
+    /// When the child goes without being asked, `lost` is called with the display's id.
     pub fn new(
         mode: VirtualMode,
         client: &SessionClient,
-        replacing: Option<&MadeDisplay>,
+        slot: u32,
         lost: impl FnOnce(CGDirectDisplayID) + Send + 'static,
     ) -> Result<Self, String> {
         let fingerprint = client.fingerprint.0;
-        let base = u32::from_le_bytes([
+        let serial = u32::from_le_bytes([
             fingerprint[0],
             fingerprint[1],
             fingerprint[2],
             fingerprint[3],
-        ]);
-        let serial = match replacing {
-            Some(old) if old.serial == base => base ^ 1,
-            _ => base,
+        ])
+        .wrapping_add(slot);
+        let name = match slot {
+            0 => format!("macstream for {}", client.name),
+            _ => format!("macstream {} for {}", slot + 1, client.name),
         };
         let program = std::env::current_exe()
             .map_err(|error| format!("cannot find the host's own program: {error}"))?;
@@ -146,7 +146,7 @@ impl MadeDisplay {
             .arg("--serial")
             .arg(serial.to_string())
             .arg("--name")
-            .arg(format!("macstream for {}", client.name))
+            .arg(name)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -178,7 +178,7 @@ impl MadeDisplay {
                 Ok(Self {
                     id,
                     mode,
-                    serial,
+                    slot,
                     _holder: holder,
                     gone,
                 })
@@ -252,7 +252,9 @@ fn watch(
 
 impl Drop for MadeDisplay {
     fn drop(&mut self) {
-        info!(display = self.id, mode = %self.mode, "removing the display made for the session");
+        if !self.is_gone() {
+            info!(display = self.id, mode = %self.mode, "removing the display made for the session");
+        }
     }
 }
 

@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use macstream_proto::control::{Display, HostMessage, Target};
+use macstream_proto::control::{Display, HostMessage, MAX_MADE_DISPLAYS, Target, VirtualMode};
 use tokio::sync::{Mutex, mpsc, watch};
 use tracing::{info, warn};
 
@@ -77,6 +77,22 @@ pub(crate) async fn show_displays(
             return;
         }
     }
+}
+
+/// Whether a host makes displays of every shape in `make`, and of `show` when that is another
+/// shape, as many as that, or why not.
+pub(crate) fn check_make(make: &[VirtualMode], show: Option<&Target>) -> Result<(), String> {
+    let another = match show {
+        Some(Target::Virtual(mode)) => !make.contains(mode),
+        _ => false,
+    };
+    let count = make.len() + usize::from(another);
+    if count > MAX_MADE_DISPLAYS {
+        return Err(format!(
+            "a session has at most {MAX_MADE_DISPLAYS} made displays, not {count}"
+        ));
+    }
+    make.iter().try_for_each(VirtualMode::check)
 }
 
 /// Whether a session may show `target`, or why not, in lower case.

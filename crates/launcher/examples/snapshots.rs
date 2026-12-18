@@ -2,7 +2,7 @@
 //! same rows the app builds. The devices are made up. The clock is the example's own, so it also
 //! draws frames in the middle of a transition.
 //!
-//! cargo run -p macstream-launcher --example snapshots -- <dir> [scale]
+//! cargo run -p macstream-launcher --example snapshots -- <dir> [scale] [width]
 
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
@@ -47,6 +47,8 @@ struct Camera {
     ui: Launcher,
     clock: Rc<Cell<Duration>>,
     dir: PathBuf,
+    /// The window's width for every state but the card's own widths.
+    width: f32,
 }
 
 impl Camera {
@@ -72,8 +74,12 @@ impl Camera {
 
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
-    let dir = PathBuf::from(args.next().context("usage: snapshots <dir> [scale]")?);
+    let dir = PathBuf::from(
+        args.next()
+            .context("usage: snapshots <dir> [scale] [width]")?,
+    );
     let scale: f32 = args.next().map_or(Ok(1.0), |scale| scale.parse())?;
+    let width: f32 = args.next().map_or(Ok(540.0), |width| width.parse())?;
     std::fs::create_dir_all(&dir)?;
 
     let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
@@ -86,11 +92,16 @@ fn main() -> Result<()> {
     window.dispatch_event(WindowEvent::ScaleFactorChanged {
         scale_factor: scale,
     });
-    window.set_size(slint::LogicalSize::new(540.0, 600.0));
+    window.set_size(slint::LogicalSize::new(width, 600.0));
     let ui = Launcher::new()?;
     ui.show()?;
     ui.set_version("0.1.0".into());
-    let camera = Camera { ui, clock, dir };
+    let camera = Camera {
+        ui,
+        clock,
+        dir,
+        width,
+    };
     let ui = &camera.ui;
 
     let now = SystemTime::now();
@@ -317,7 +328,7 @@ fn settings_pages(camera: &Camera, list: &[HostEntry], now: SystemTime) -> Resul
     for light in [false, true] {
         let theme = if light { "light" } else { "dark" };
         ui.global::<Theme>().set_light(light);
-        window.set_size(slint::LogicalSize::new(540.0, 600.0));
+        window.set_size(slint::LogicalSize::new(camera.width, 600.0));
         ui.set_page(Page::Settings);
         camera.settled(&format!("{theme}-settings"))?;
         if !light {
@@ -421,7 +432,7 @@ fn settings_pages(camera: &Camera, list: &[HostEntry], now: SystemTime) -> Resul
             window.set_size(slint::LogicalSize::new(width, 600.0));
             camera.settled(&format!("{theme}-card-{width}"))?;
         }
-        window.set_size(slint::LogicalSize::new(540.0, 600.0));
+        window.set_size(slint::LogicalSize::new(camera.width, 600.0));
 
         ui.set_page(Page::Device);
         ui.set_device_title("Studio".into());
@@ -434,6 +445,10 @@ fn settings_pages(camera: &Camera, list: &[HostEntry], now: SystemTime) -> Resul
         );
         update(&device_rows, pages::device_rows(&settings, studio));
         camera.settled(&format!("{theme}-device"))?;
+        // A choice too wide for its segments, shown as a select and opened.
+        ui.set_open_select("device-made".into());
+        camera.settled(&format!("{theme}-device-made-open"))?;
+        ui.set_open_select("".into());
     }
     ui.global::<Theme>().set_light(false);
     Ok(())

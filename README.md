@@ -116,9 +116,12 @@ Virtual displays, from BetterDisplay for example, count like any other.
 The Mac can also make a display for the session alone, which goes when the session ends:
 `--display virtual` makes one with as many points as the PC's monitor has pixels, at its refresh
 rate and two pixels per point, and `--display virtual=1920x1080@120` (add `,hidpi` for two pixels
-per point) one of that shape. Ctrl+Alt+Shift+0 asks for the monitor-sized one mid-session, and
-Ctrl+Alt+Shift+D or a number goes back to the Mac's own displays, which are numbered without it.
-A Windows host cannot make displays.
+per point) one of that shape. Ctrl+Alt+Shift+0 asks for the monitor-sized one mid-session. Made
+displays are numbered after the Mac's own, so Ctrl+Alt+Shift+D and the numbers reach them too, and
+they stay until the session ends. Settings > Displays can have the Mac make them as each session
+starts: one for each of this PC's monitors, at its size and refresh rate, or a set number of up
+to 8 of one size; the session opens on the one for the monitor its window opens on. A Windows host
+cannot make displays; the session then shows its own and says so once.
 
 ## Settings
 
@@ -138,12 +141,14 @@ The gear in the launcher's title bar opens Settings, in sections:
 - Session: lock the device when a session ends (a Mac host does; a Windows host not yet), end
   a session after 15 minutes to an hour without input, and whether the session menu's button
   shows (Ctrl+Alt+Shift+Space opens the menu either way).
+- Displays: none, one for each monitor or a set number of [displays the Mac makes](#displays) as
+  each session starts.
 - Stats overlay: show it at the start of each session, its corner, Compact or Full, and warnings
   over the picture when the network or this PC is in trouble, even with the overlay hidden.
 - Clipboard and files: whether sessions share the [clipboard](#clipboard).
 
-The sliders button on a device's card gives it a nickname and a format, bitrate limit, sound or
-Command and Control swap of its own; the card then says what differs, and the arrow beside a setting puts it back. Changes
+The sliders button on a device's card gives it a nickname and a format, bitrate limit, sound,
+Command and Control swap or made displays of its own; the card then says what differs, and the arrow beside a setting puts it back. Changes
 apply from the next session. Forgetting a device forgets its own settings too.
 
 Everything lives in one `settings.json` beside the client's identity, which Open settings file

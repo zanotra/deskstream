@@ -38,7 +38,7 @@ use crate::decoding::Decoding;
 use crate::geometry::letterbox;
 use crate::render::{Audio, Feed};
 use crate::session::{self, Gpu};
-use crate::settings::DeviceList;
+use crate::settings::{DeviceList, MadeDisplays};
 use crate::stats::{MicrophoneState, SoundState, Startup};
 use crate::{Ended, View};
 
@@ -123,6 +123,12 @@ pub fn connect(
     window::enable_dpi_awareness();
     let monitor = monitor::under_pointer()?;
     let settings = &view.settings;
+    let monitors = match settings.made_displays {
+        MadeDisplays::PerMonitor => monitor::all(&monitor),
+        _ => vec![monitor.screen],
+    };
+    let make = crate::displays::to_make(settings.made_displays, &monitors);
+    let asked = make.len();
     let verdicts = wasapi::Verdicts::load(data);
     if settings.sound.play {
         // Alongside the handshake and the GPU's setup.
@@ -134,6 +140,7 @@ pub fn connect(
         &runtime,
         &view,
         monitor.screen,
+        make,
         startup,
         || {
             // Finding the devices takes milliseconds, which making the GPU device outlasts.
@@ -225,6 +232,7 @@ pub fn connect(
         }),
         sharing: Some(session.sharing.watch()),
         overlay: settings.overlay,
+        notice: crate::displays::made_notice(asked, session.makes_displays, &session.made),
         offers: crate::menu::Offers {
             displays: true,
             new_display: made.is_some(),

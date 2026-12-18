@@ -63,8 +63,11 @@ platform notes); the RTX 4090 decodes all of them through D3D11 (DXVA HEVC Main 
     2. Virtual displays on the Mac: the host makes a display of the size and refresh rate the
        client asks for, removed when the session ends, so the stream is the PC's native size
        with no dummy plug (`--display virtual`, Ctrl+Alt+Shift+0). Done in the client and the Mac
-       host; the launcher offers it once it chooses displays at all. A Windows host says it
-       cannot make one, and the client does not offer it there.
+       host. A Windows host says it cannot make one, and the client does not offer it there.
+       Then displays made as each session starts, one for each of the PC's monitors or a set
+       number of one shape, from Settings for every device or one; switched between with D and
+       1 to 9 until several show at once. Done in the Windows client, the launcher and the Mac
+       host. Next: keeping them after the session on the Mac's say.
     3. Several displays at once: a stream per display on one connection, each in its own window
        or spread over the PC's monitors, with input going to the display under the pointer.
     4. The Mac client switching displays during a session, with the same shortcuts held as
@@ -176,8 +179,10 @@ The host serves one person, so it bounds what strangers on the network can make 
   most 512 KiB on the way unread across the connection. Once a paired client's session starts,
   it may open four more bidirectional streams, for [transfers](#clipboard), and have 20 MiB on
   the way, each transfer's credit and the control stream's window.
-- A paired client's session holds at most one made display, of 640x480 to 7680x4320 pixels at 24
-  to 240 Hz (`VirtualMode::check`); other shapes are refused before the host makes anything.
+- A paired client's session holds at most 8 made displays (`MAX_MADE_DISPLAYS`), each of 640x480
+  to 7680x4320 pixels at 24 to 240 Hz (`VirtualMode::check`); a hello asking for more, counting
+  a shown shape it does not list in `make`, or other shapes, is refused before the host makes
+  anything.
 
 ## Session
 
@@ -195,10 +200,11 @@ The host serves one person, so it bounds what strangers on the network can make 
    for the device. If the host picks a format the GPU turns out not to decode any more, the
    session ends asking to connect again. The hello also names the display to show, or none for
    the main one; a display the host does not list refuses the session before any capture starts.
+   It can list [displays to make](#displays) as the session starts (`make`).
 2. Host starts capture and encoding through `HostPlatform::start_session`, in the first format of
    the client's list it can encode, sized to fit the client's monitor, and replies
    `HostHello::Accepted` with its operating system, the format, size, frame rate and display it
-   chose, the audio it will send and take, and its displays. It wakes the Mac's display first and keeps it awake until the session ends, since a
+   chose, the audio it will send and take, its displays, and the ids of the displays it made. It wakes the Mac's display first and keeps it awake until the session ends, since a
    display that is off gives the capture nothing and a quiet session would otherwise let it sleep.
    One session runs at a time: a new one closes the old with `CloseCode::Replaced` and starts only
    once the old capture has stopped and its input is released.
@@ -527,23 +533,30 @@ from 1 in that order, which `macstream displays`, `--display` and Ctrl+Alt+Shift
   pixels per point. Hosts say in `Presence` and the hello whether they make displays; the Mac
   host does when this macOS has CoreGraphics' private `CGVirtualDisplay` classes (looked up at
   start, each method checked, as BetterDisplay uses them), the Windows host never, and the host
-  refuses the ask with a reason before any platform code runs. A session keeps one made display:
-  asking for another shape makes a new one and removes the old once the stream has left it,
-  asking for the same shape shows it again, and showing a listed display leaves it in place
-  until the session ends. macOS lists it like any display, under "macstream for" and the client's
-  name, with macstream's vendor and product numbers and a serial number from the client's
-  fingerprint, flipped in its lowest bit for a display that replaces one with the same serial,
-  since macOS needs displays that exist together to differ. The host leaves displays with those
-  numbers out of the displays it lists, so no other client can pick one and end the session it
-  belongs to. They live beside BetterDisplay's screens, which keep a Mac with its lid closed
-  awake between sessions.
+  refuses the ask with a reason before any platform code runs. A session's made displays stay
+  until it ends: asking for a shape it has made shows that one again, and showing another
+  display leaves it in place. The host lists them like any display, so D and 1 to 9 reach them,
+  each named "macstream for" and the client's name, with its number from the second on, and
+  carrying macstream's vendor and product numbers and a serial number from the client's
+  fingerprint plus its place among the session's made displays, since macOS needs displays that
+  exist together to differ. The list marks them `for_session`: a hello naming one is refused
+  before it replaces the session, since that would remove the display. They live beside
+  BetterDisplay's screens, which keep a Mac with its lid closed awake between sessions.
+- Displays made at the start: `ClientHello.make` lists shapes for the host to make before the
+  stream starts, at most 8. The Windows client asks for them as [Settings](#settings) say: one
+  for each of the PC's monitors, sized as for Ctrl+Alt+Shift+0 and the monitor the window opens
+  on first, or a set number of one shape. The Mac host makes them one at a time, since each is
+  placed right of the displays already there, and `HostHello::Accepted.made` returns their ids
+  in the same order, None for one it could not make, whose reason goes to its log. Unless the
+  hello names another display the session opens on the first one made, else the main display.
+  A host that cannot make displays makes none and starts the session as if none were asked for;
+  the client then says so over the picture once, as it does when fewer were made.
 - Each made display lives in a child process, the host's own program run as
   `macstream-host make-display`. macOS puts a new display wherever it likes, moving the user's
   displays aside, so the child moves it right of every other display, which puts theirs back;
   but once a process has moved a display, it stays until that process exits, even when
   released. So the child makes the display, places it for itself only, writes its id on stdout
-  and waits for stdin to close. The host closes it when the session ends or replaces the
-  display, and the child exits, which removes the display and undoes the placement; if the host
+  and waits for stdin to close. The host closes it when the session ends, and the child exits, which removes the display and undoes the placement; if the host
   dies, the pipe closes and the child exits the same way. A child that exits on its own takes its
   display with it: the session ends with `CloseCode::DisplayGone` when that display is shown,
   and the host makes a new one the next time that shape is asked for. The host takes a made
@@ -620,7 +633,7 @@ pages and the command line (`macstream sound`, `macstream microphone`, `macstrea
 `macstream settings`) edit it, and each session reads it as it starts, so a change applies from the next session.
 
 - Values for every device, and per device only what differs: a nickname, the format, the bitrate
-  limit and whether to play its sound. They are keyed by the device's certificate fingerprint, so
+  limit, whether to play its sound and which displays it makes. They are keyed by the device's certificate fingerprint, so
   pairing it again at another address keeps them; forgetting it deletes them. A device that
   follows every setting keeps no entry.
 - The quality preset is not stored: Highest quality is Auto format at Auto bitrate, Lowest
@@ -630,9 +643,11 @@ pages and the command line (`macstream sound`, `macstream microphone`, `macstrea
   microphone (by WASAPI endpoint id, falling back to the default while the chosen one is
   missing and moving back when it returns), the sound delay (Steadier keeps 20 ms more than the
   3 ms margin queued), the stats overlay's corner and detail, the warnings, clipboard sharing,
-  the lock and idle requests, and whether the session menu's button shows. The session writes
-  one value itself: where its menu's button was dragged, as a fraction of the window, loading
-  the file again first so nothing else changes. `--stats` and `--format` override the file for one run; a benchmark runs with the
+  the lock and idle requests, the [displays to make](#displays) (`make`): none, one for each
+  monitor, or a set number with the count and shape kept apart from that choice, so a device can
+  choose the set number and take every device's count and shape, and whether the session menu's
+  button shows. The session writes one value itself: where its menu's button was dragged, as a
+  fraction of the window, loading the file again first so nothing else changes. `--stats` and `--format` override the file for one run; a benchmark runs with the
   defaults so runs on any PC compare.
 - Warnings name trouble over the picture even with the overlay hidden: frames lost on the
   network or dropped by the host (3 or more in a second), a round trip of 40 ms or more, frames
