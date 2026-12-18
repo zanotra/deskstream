@@ -138,14 +138,20 @@ pub trait PlatformStream: Send + Sync + 'static {
     /// The stream being sent now.
     fn info(&self) -> StreamInfo;
 
-    /// Starts encoding again in `format`, one of the formats requested, at the bitrate it would
-    /// choose divided by `bitrate_divisor`, and returns the new stream. Every frame from before
-    /// reaches the sink before [`FrameSink::begin_stream`], which comes before any frame from
-    /// after. Called on a blocking thread. On an error the stream carries on as it was.
-    fn restart(&self, format: VideoFormat, bitrate_divisor: u32) -> Result<StreamInfo, String>;
+    /// Starts encoding again in `format`, one of the formats requested, sized to `fit`, at the
+    /// bitrate it would choose divided by `bitrate_divisor`, and returns the new stream. Every
+    /// frame from before reaches the sink before [`FrameSink::begin_stream`], which comes before
+    /// any frame from after. Called on a blocking thread. On an error the stream carries on as it
+    /// was.
+    fn restart(
+        &self,
+        format: VideoFormat,
+        fit: Fit,
+        bitrate_divisor: u32,
+    ) -> Result<StreamInfo, String>;
 
     /// Moves the stream to `target`, in the format and at the bitrate divisor it has, sized to
-    /// fit its window as at the start, and returns the new stream. Input for its slot lands on
+    /// the fit it has, and returns the new stream. Input for its slot lands on
     /// that display from here on. Displays made for the session stay until it ends, and asking
     /// for the shape of one shows it again. The ordering of frames is as for
     /// [`PlatformStream::restart`]. Called on a blocking thread. On an error the stream carries
@@ -1320,7 +1326,7 @@ impl Control<'_> {
                     .send_if_modified(|current| std::mem::replace(current, sharing) != sharing);
             }
             ClientMessage::Show { slot, target } => streams.show(slot, target).await,
-            ClientMessage::Formats { slot, formats } => streams.formats(slot, formats).await,
+            ClientMessage::Video { slot, formats, fit } => streams.video(slot, formats, fit).await,
             ClientMessage::RequestKeyframe { slot } => streams.request_keyframe(slot),
             ClientMessage::Open { slot, target, fit } => streams.ask_open(slot, target, fit).await,
             ClientMessage::Close { slot } => streams.close(slot),

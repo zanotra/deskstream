@@ -15,7 +15,7 @@ use std::time::Instant;
 use anyhow::{Context, Result};
 use macstream_net::client::{ClientSession, ClientStream, InputSender, SharingControl};
 use macstream_proto::control::{
-    CursorImage, Display, DisplayId, Fit, Os, Slot, StreamInfo, Target, VideoFormat, VirtualMode,
+    CursorImage, Display, DisplayId, Os, Slot, StreamInfo, Target, VirtualMode,
 };
 use macstream_proto::input::{InputEvent, MouseButton};
 use macstream_proto::share::Sharing;
@@ -209,14 +209,11 @@ struct App {
     shown: Arc<Windows>,
     events: Arc<Mutex<Vec<Event>>>,
     settings: SessionSettings,
-    videos: Option<Videos>,
+    /// What each video mode asks for on the session's screen.
+    videos: Videos,
     offers: menu::Offers,
-    /// The frame size limit stream 0 was asked for, which every stream keeps.
-    max_frame_bytes: Option<u32>,
     /// The window that asked to remove a display last, which hears if the host would not.
     removing: Option<HWND>,
-    /// The formats of the video chosen in a menu, which a window opened later asks for too.
-    formats: Option<Vec<VideoFormat>>,
     /// Render threads of windows that closed, joined once the session ends.
     closed: Vec<std::thread::JoinHandle<Summary>>,
 }
@@ -246,8 +243,7 @@ pub struct Start {
     pub sound: Option<Sound>,
     pub microphone: Option<Microphone>,
     pub made: Option<VirtualMode>,
-    pub videos: Option<Videos>,
-    pub fit: Fit,
+    pub videos: Videos,
     /// Each display made at connect with the monitor it was sized for, when it was sized for
     /// one, for a window of its own there.
     pub made_for: Vec<(DisplayId, Option<Monitor>)>,
@@ -265,7 +261,6 @@ pub fn run(runtime: &tokio::runtime::Runtime, start: Start, data: &Data) -> Resu
         microphone,
         made,
         videos,
-        fit,
         made_for,
     } = start;
     let offers = feed.offers;
@@ -319,9 +314,7 @@ pub fn run(runtime: &tokio::runtime::Runtime, start: Start, data: &Data) -> Resu
             settings: view.settings.clone(),
             videos,
             offers,
-            max_frame_bytes: fit.max_frame_bytes,
             removing: None,
-            formats: None,
             closed: Vec::new(),
         })
     });
@@ -471,7 +464,7 @@ fn title(host: &str) -> String {
 }
 
 /// A window's render state, with the menu and stats as the settings start them.
-fn new_shared(settings: &SessionSettings, video: (u32, u32), videos: Option<Videos>) -> Shared {
+fn new_shared(settings: &SessionSettings, video: (u32, u32), videos: Videos) -> Shared {
     let WindowSettings {
         menu_button,
         menu_button_at,
@@ -689,18 +682,14 @@ fn act(item: Item, hwnd: HWND) {
         // The menu opens and closes its own list.
         Item::Displays => {}
         Item::Video(video) => {
-            // The choice is the session's: every window's stream follows it.
+            // The choice is the session's: each window's stream follows it on its own monitor.
             with_app(|app| {
-                let Some(formats) = app
-                    .window(hwnd)
-                    .and_then(|state| state.shared.video_formats(video))
-                else {
-                    return debug!("this session has no choice of video");
-                };
                 for state in &app.windows {
-                    state.input.formats(formats.clone());
+                    match state.shared.ask_video(video) {
+                        Some(choice) => state.input.video(choice.formats, choice.fit),
+                        None => debug!(slot = state.slot, "this window has no choice of video"),
+                    }
                 }
-                app.formats = Some(formats);
             });
         }
         Item::Toggle(toggle) => {

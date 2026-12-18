@@ -10,14 +10,14 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use macstream_net::client::InputSender;
 use macstream_net::{Frames, SessionClock, ShareStatus, VideoFrame};
-use macstream_proto::control::{Codec, Display, StreamInfo, VideoFormat};
+use macstream_proto::control::{Codec, Display, StreamInfo};
 use tokio::sync::{Notify, watch};
 use tracing::{debug, warn};
 
 use crate::menu::{self, Menu};
 use crate::overlay::{self, Painter};
-use crate::session::Videos;
-use crate::settings;
+use crate::session::{Choice, Videos};
+use crate::settings::{self, Mode};
 use crate::sharing;
 use crate::stats::{MicrophoneState, Shown, SoundState, Startup, Stats, Summary, Warning};
 use crate::windows::Windows;
@@ -95,8 +95,8 @@ pub struct Shared {
     sizes: Mutex<Sizes>,
     stats_visible: AtomicBool,
     fullscreen: AtomicBool,
-    /// The formats for each video choice in the menu, when there is a choice.
-    videos: Option<Videos>,
+    /// What each video mode in the menu asks for.
+    videos: Videos,
     menu: Mutex<Menu>,
     /// A notice from the window, waiting for the render thread.
     notice: Mutex<Option<String>>,
@@ -104,7 +104,7 @@ pub struct Shared {
 }
 
 impl Shared {
-    pub fn new(video_size: (u32, u32), menu: Menu, videos: Option<Videos>) -> Self {
+    pub fn new(video_size: (u32, u32), menu: Menu, videos: Videos) -> Self {
         Self {
             sizes: Mutex::new(Sizes {
                 video: video_size,
@@ -165,10 +165,10 @@ impl Shared {
         self.wake.notify_one();
     }
 
-    /// The formats to ask the host for to stream `video`; None when the session has no choice
-    /// of video.
-    pub fn video_formats(&self, video: menu::Video) -> Option<Vec<VideoFormat>> {
-        Some(self.videos.as_ref()?.formats(video))
+    /// What to ask the host for to stream in `mode`; None when the session has no choice of
+    /// video.
+    pub fn ask_video(&self, mode: Mode) -> Option<Choice> {
+        self.videos.ask(mode)
     }
 
     pub fn toggle_stats(&self) {
@@ -768,8 +768,8 @@ fn menu_status(
         new_display: offers.new_display,
         video: shared
             .videos
-            .as_ref()
-            .map(|videos| videos.in_use(info.format)),
+            .offers_choice()
+            .then(|| shared.videos.in_use(info)),
         toggles,
     }
 }

@@ -157,7 +157,7 @@ mod tests {
             ..request((2560, 1440), 60)
         };
         let settings = Settings::new(DisplayId(1), (2560, 1440), 60.0, &capped, None);
-        // 33 Mb/s chosen for 4:4:4 at this size; HEVC 4:2:0's 22 Mb/s is near the cap.
+        // 88 Mb/s chosen for 4:4:4 at this size.
         assert_eq!(settings.bitrate(VideoFormat::HevcMain444_10, 1), 20_000_000);
         assert_eq!(settings.bitrate(VideoFormat::HevcMain444_10, 2), 10_000_000);
         let settings = Settings::new(DisplayId(1), (640, 360), 30.0, &capped, None);

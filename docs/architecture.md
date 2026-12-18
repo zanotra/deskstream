@@ -194,9 +194,10 @@ The host serves one person, so it bounds what strangers on the network can make 
 ## Session
 
 1. Client sends `ClientHello`: protocol version, the video formats it can decode and show in
-   order of preference, the size of the monitor under the pointer, where its window opens, and the
-   highest frame rate it wants (that monitor's refresh rate, or the limit in [Settings](#settings)
-   when lower), the most bytes one frame of a stream that size may take for its decoder, the most
+   order of preference, where its window opens, and its `Fit`: the largest picture and highest
+   frame rate it wants (the monitor under the pointer and its refresh rate, cut to the video
+   mode's pixels and rate, or to the limit in [Settings](#settings) when lower) and the most bytes
+   one frame of a stream that size may take for its decoder. Then the most
    bits per second it wants (`max_bitrate`, None for the host's choice), which [audio](#audio) it
    takes and offers, and its `SessionRequests`: whether to lock the screen when the session ends
    and how long the session may go without input. Finding those out needs the GPU device, which
@@ -660,10 +661,22 @@ Main 4:4:4, HEVC Main (4:2:0) and H.264 High (4:2:0).
 - The Windows host captures BGRA and NVENC converts it to the stream's chroma and depth on the
   GPU, signalled as BT.601 video range (FFmpeg's choice for RGB input; colour bars decode within
   one level of what was captured).
-- Bitrate is bits per pixel at the stream's size and frame rate: 0.14 for H.264, 0.1 for HEVC
-  4:2:0, 0.15 for 4:4:4, between 8 and 200 Mbps. 2560x1440 at 60 fps in 4:4:4 is 33 Mbps, 5K is
-  133 Mbps, both well within a gigabit LAN. A client's `max_bitrate` caps each stream, and the host's own
-  override too; the restarts for frames too large halve from the capped rate.
+- Bitrate is bits per pixel at the stream's size and frame rate: 0.37 for H.264, 0.27 for HEVC
+  4:2:0, 0.4 for 4:4:4, between 8 and 400 Mbps. 3840x2160 at 60 fps in 4:4:4 is 199 Mbps,
+  2304x1296 at 120 fps in 4:2:0 is 97 Mbps. The Mac's low-latency rate control drops a frame
+  rather than overshoot: at 75 Mbps it lost two frames of three of a busy 4K60 picture, at 200 it
+  kept them all. A client's `max_bitrate` caps it, and the host's own override too; the restarts
+  for frames too large halve from the capped rate.
+- The Mac's encoder takes time in proportion to the pixels, whatever the format or rate control:
+  about 16 ms for a 3840x2160 frame on an M5 Pro, 8 to 9 ms for 2560x1440, one engine shared by
+  every stream. A side that is not a multiple of 16 costs about 2 ms more (2400x1350 took 10.5 ms,
+  2304x1296 8.2 ms), so a stream smaller than its display is a multiple of 16 on both sides; one
+  at the display's size stays 1:1. Capture costs next to nothing, scaling included. ScreenCaptureKit gets no minimum
+  frame interval when the stream runs at the display's rate, since a minimum of exactly one frame
+  dropped about one frame in twenty. Below the display's rate the minimum is exactly one frame:
+  at 4K60 on a 120 Hz display nine tenths of a frame let 61 fps through to a 15.8 ms encoder, and
+  frames waited in the capture queue, 27 ms from the display stamp to sending at the median against
+  15 ms.
 
 ### Frames too large for the decoder
 
@@ -675,8 +688,8 @@ Desktop pictures make keyframes of about 0.1 to 0.5 bytes a pixel in 10-bit 4:4:
 of dense coloured text reached 1.66, which no picture of that size could decode.
 
 - The client measures its decoder's buffer at its monitor's size for each format it offers and
-  sends the smallest as `ClientHello::max_frame_bytes`. A smaller stream gets a share in
-  proportion to its pixels.
+  sends the smallest, shared down to the fit's size, as `Fit::max_frame_bytes`. A smaller stream
+  gets a share in proportion to its pixels.
 - The platform tells the `FrameSink` each encoder's picture size (`begin_stream`) before its first
   frame. The sink drops a frame over the limit, and everything after it until a keyframe, and
   reports it to the session rather than asking for a keyframe, which would be as large.
@@ -692,13 +705,13 @@ of dense coloured text reached 1.66, which no picture of that size could decode.
   frame already arriving or a stream that failed to stop, so no frame of the old format follows. The Mac's sound has a tap of its own and plays on
   through it. The client's FFmpeg decoder follows the switch at the
   new keyframe's parameter sets, and the stats overlay names the format being sent.
-- The client can ask for other formats for one stream mid-session with `ClientMessage::Formats`,
-  a slot and a list most preferred first as in its hello. The same task that fits that stream's
-  frames to the client restarts it in the first of them the host encodes, keeping the bitrate
-  divisor it reached, and answers with `StreamChanged`, or with `FormatsRefused` and a reason
-  while the stream carries on. A stream already in that format is left alone, and the session's
-  other streams are untouched. Later fitting falls back within the new list. A stream opened
-  later starts in the hello's formats.
+- The client can ask for other video for one stream mid-session with `ClientMessage::Video`, a
+  slot, formats most preferred first and a `Fit`, as in its hello. The same task that fits that
+  stream's frames to the client restarts it in the first of the formats the host encodes, sized
+  to the new fit and keeping the bitrate divisor it reached, and answers with `StreamChanged`, or
+  with `VideoRefused` and a reason while the stream carries on at its own fit. A stream already in
+  that format at that fit is left alone, and the session's other streams are untouched. Later
+  fitting falls back within the new list. A stream opened later starts in the hello's formats.
 
 ## Settings
 
@@ -707,14 +720,18 @@ identity and paired hosts. The client owns the file (`macstream_client::settings
 pages and the command line (`macstream sound`, `macstream microphone`, `macstream clipboard`,
 `macstream settings`) edit it, and each session reads it as it starts, so a change applies from the next session.
 
-- Values for every device, and per device only what differs: a nickname, the format, the bitrate
-  limit, whether to play its sound and which displays it makes. They are keyed by the device's certificate fingerprint, so
+- Values for every device, and per device only what differs: a nickname, the video mode, the
+  format, the maximum bitrate, whether to play its sound and which displays it makes. They are keyed by the device's certificate fingerprint, so
   pairing it again at another address keeps them; forgetting it deletes them. A device that
   follows every setting keeps no entry.
-- The quality preset is not stored: Highest quality is Auto format at Auto bitrate, Lowest
-  latency is HEVC 4:2:0 at Auto bitrate, and anything else shows as Custom.
-- The session applies the format (the only one offered), the bitrate limit (`max_bitrate`), the
-  frame rate limit (`max_fps`), vsync (present on the refresh instead of at once), the speaker and
+- The video mode spends the host encoder's frame time, which follows pixels. Highest quality asks
+  for the sharpest format both can do, up to 3840x2160 worth of pixels at up to 60 fps; Lowest
+  latency for HEVC 4:2:0, up to 2304x1296 worth at the monitor's rate, which a Mac encodes within
+  1/120 s. Both keep the monitor's aspect (3440x1440 gets 2670x1118 in Lowest latency). A format
+  chosen in Settings replaces the mode's; the maximum bitrate and frame rate limit apply to both.
+  A file from before the modes with HEVC 4:2:0 as its format loads as Lowest latency with Auto.
+- The session applies the mode and format (the only format offered when one is chosen), the
+  maximum bitrate (`max_bitrate`), the frame rate limit (in the fit's `max_fps`), vsync (present on the refresh instead of at once), the speaker and
   microphone (by WASAPI endpoint id, falling back to the default while the chosen one is
   missing and moving back when it returns), the sound delay (Steadier keeps 20 ms more than the
   3 ms margin queued), the stats overlay's corner and detail, the warnings, clipboard sharing,
@@ -763,12 +780,14 @@ panel into one more bitmap over the picture only when what they show changes.
   kind, reached with Left and Right from the row. Esc closes the list before the panel. Toggles
   do what their shortcuts do; a display or video choice and
   Disconnect close the panel.
-- The video choice sends `ClientMessage::Formats` for each window's stream, and for each window
-  opened after, with the formats this client offers for that preset, and is offered only when the two would start with different formats on this machine.
-  The choice marked is the one whose first format the stream has, so it shows the stream as it is
-  after a refusal or a fallback. The host tries the formats in order and stops without a restart
-  at the one the stream has, saying why any before it failed. A refusal of the formats, or of a
-  display, shows as a notice over the picture.
+- The video choice sends `ClientMessage::Video` for each window's stream, and for each window
+  opened after, with the formats and the fit for that window's monitor this client asks for in
+  that mode, and is offered only when the two modes ask for different video on this machine. The
+  choice marked is the one whose first format, size and rate the stream has, the one asked for
+  last when both fit, so it shows the stream as it is after a refusal or a fallback. The host
+  tries the formats in order and stops without a restart at the one the stream has at the fit it
+  has, saying why any before it failed. A refusal of the video, or of a display, shows as a notice
+  over the picture.
 - Known gap: the panel is a bitmap, so it has no UI Automation or NSAccessibility tree and screen
   readers do not see it. Every item has a shortcut except the displays by name and the video
   choice.

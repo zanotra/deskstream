@@ -10,7 +10,7 @@ use std::time::Instant;
 
 use bytes::Bytes;
 use macstream_proto::CloseCode;
-use macstream_proto::control::{Codec, DisplayId};
+use macstream_proto::control::{Codec, DisplayId, Fit};
 use tokio::sync::{Notify, mpsc};
 
 /// One encoded picture from the host's encoder, in Annex B form with parameter sets ahead of
@@ -46,9 +46,8 @@ struct SinkState {
     display_gone: Mutex<Option<DisplayId>>,
     /// The platform wants the stream on the main display.
     main_wanted: Notify,
-    /// The client's decoder limit as bytes for a picture of so many pixels, and what that
-    /// leaves one frame of the picture size the encoder last reported, `usize::MAX` for none.
-    client_limit: Option<(u64, u64)>,
+    limits: Mutex<Limits>,
+    /// What [`Limits`] leave one frame, `usize::MAX` for no limit.
     frame_limit: AtomicUsize,
     /// The size of the last frame too large for the client, 0 once the session has seen it.
     oversized: AtomicUsize,
@@ -69,6 +68,37 @@ impl Stop {
             Self::DisplayGone(_) => CloseCode::DisplayGone,
         }
     }
+}
+
+/// What decides how large a frame the client's decoder takes.
+#[derive(Debug)]
+struct Limits {
+    /// The decoder's limit as bytes for a picture of so many pixels.
+    client: Option<(u64, u64)>,
+    /// The picture size the encoder last reported.
+    size: Option<(u32, u32)>,
+}
+
+impl Limits {
+    fn frame_limit(&self) -> usize {
+        match (self.client, self.size) {
+            (Some((bytes, pixels)), Some((width, height))) => {
+                let share = bytes * u64::from(width) * u64::from(height) / pixels;
+                usize::try_from(share).unwrap_or(usize::MAX)
+            }
+            _ => usize::MAX,
+        }
+    }
+}
+
+/// The decoder limit `fit` gives, as [`FrameSink::limited`] takes it.
+pub(crate) fn client_limit(fit: &Fit) -> Option<(u32, u64)> {
+    fit.max_frame_bytes
+        .map(|bytes| (bytes, u64::from(fit.max_width) * u64::from(fit.max_height)))
+}
+
+fn per_pixels((bytes, pixels): (u32, u64)) -> (u64, u64) {
+    (u64::from(bytes), pixels.max(1))
 }
 
 /// Where the host's encoder delivers frames. Cheap to clone and safe to call from the encoder's
@@ -102,7 +132,10 @@ impl FrameSink {
             capture_ended: AtomicBool::new(false),
             display_gone: Mutex::new(None),
             main_wanted: Notify::new(),
-            client_limit: client_limit.map(|(bytes, pixels)| (u64::from(bytes), pixels.max(1))),
+            limits: Mutex::new(Limits {
+                client: client_limit.map(per_pixels),
+                size: None,
+            }),
             frame_limit: AtomicUsize::new(usize::MAX),
             oversized: AtomicUsize::new(0),
             oversized_signal: Notify::new(),
@@ -115,16 +148,28 @@ impl FrameSink {
     /// before a replacement does: frames too large from before say nothing about the new one,
     /// and its first frame is a keyframe.
     pub fn begin_stream(&self, width: u32, height: u32) {
-        let limit = self
-            .state
-            .client_limit
-            .map_or(usize::MAX, |(bytes, pixels)| {
-                let share = bytes * u64::from(width) * u64::from(height) / pixels;
-                usize::try_from(share).unwrap_or(usize::MAX)
-            });
-        self.state.frame_limit.store(limit, Ordering::Release);
+        self.update_limits(|limits| limits.size = Some((width, height)));
         self.state.oversized.store(0, Ordering::Release);
         self.request_keyframe();
+    }
+
+    /// Replaces the client's decoder limit, as [`FrameSink::limited`] takes it, for the stream
+    /// there is now and every one after.
+    pub(crate) fn set_client_limit(&self, client_limit: Option<(u32, u64)>) {
+        self.update_limits(|limits| limits.client = client_limit.map(per_pixels));
+    }
+
+    fn update_limits(&self, change: impl FnOnce(&mut Limits)) {
+        let mut limits = self
+            .state
+            .limits
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        change(&mut limits);
+        // Under the lock, so the stored limit is always the latest change's.
+        self.state
+            .frame_limit
+            .store(limits.frame_limit(), Ordering::Release);
     }
 
     /// The most bytes a frame may take for the client to decode it.
@@ -523,6 +568,18 @@ mod tests {
             3,
             "one before the keyframe, one too many, one broken"
         );
+    }
+
+    #[test]
+    fn a_failed_restart_holds_the_stream_to_its_own_limit_again() {
+        let (sink, _rx) = FrameSink::limited(2, Some((1_000, 100)));
+        sink.begin_stream(10, 10);
+        assert_eq!(sink.frame_limit(), 1_000);
+        // A restart at another fit that fails: the platform begins the old stream again.
+        sink.set_client_limit(Some((1_000, 400)));
+        sink.begin_stream(10, 10);
+        sink.set_client_limit(Some((1_000, 100)));
+        assert_eq!(sink.frame_limit(), 1_000);
     }
 
     #[test]

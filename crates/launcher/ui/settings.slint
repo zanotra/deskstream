@@ -268,7 +268,7 @@ export component NumberField inherits HorizontalLayout {
     callback typed(string);
 
     // Shows the stored value again after an entry, refused or not, and after a change made
-    // elsewhere, such as a preset.
+    // elsewhere.
     changed value => { input.text = root.value; }
 
     spacing: 8px;

@@ -9,8 +9,9 @@ use macstream_proto::control::DisplayId;
 
 use crate::menu::{
     ACTION, ACTION_GAP, BUTTON, INSET, Item, Layout, Looks, Part, Point, Rect, Status, Toggle,
-    Video, WIDTH,
+    WIDTH,
 };
+use crate::settings::Mode;
 
 const MUTED: Color = Color::rgb(0x26, 0x26, 0x26);
 /// A hovered row, a step above the card so an off switch's track still shows on it.
@@ -381,8 +382,8 @@ fn panel(canvas: &mut Canvas, at: Point, layout: &Layout, status: &Status, looks
 /// A video choice in its well, lit when chosen.
 fn choice(canvas: &mut Canvas, at: Point, rect: Rect, item: Item, on: bool, hovered: bool) {
     let words = match item {
-        Item::Video(Video::Quality) => "Quality",
-        Item::Video(Video::Latency) => "Low latency",
+        Item::Video(Mode::Quality) => "Quality",
+        Item::Video(Mode::Latency) => "Low latency",
         _ => return,
     };
     if on {

@@ -167,7 +167,6 @@ pub fn connect(
         device,
         offered,
         videos,
-        fit,
         startup,
     } = opened;
     let session = Arc::new(session);
@@ -273,7 +272,6 @@ pub fn connect(
             microphone: mic,
             made,
             videos,
-            fit,
             made_for,
         },
         data,

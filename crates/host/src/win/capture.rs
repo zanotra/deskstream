@@ -9,6 +9,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use macstream_net::host::View;
 use macstream_net::{CursorSink, EncodedFrame, FrameSink};
 use macstream_proto::control::CursorImage;
 use tracing::{info, warn};
@@ -38,9 +39,15 @@ const POLL: Duration = Duration::from_millis(100);
 const RETRY: Duration = Duration::from_millis(250);
 
 /// What every capture of one session shares.
+#[derive(Clone)]
 pub struct Source {
     pub device: Arc<Device>,
     pub output: IDXGIOutput5,
+    /// The display's size in pixels and refresh rate, to size the stream again.
+    pub pixels: (u32, u32),
+    pub refresh_hz: f64,
+    /// What the client asked the stream to be.
+    pub view: View,
     pub settings: Settings,
     /// Stream pixels per desktop pixel, for the pointer's size.
     pub scale: f64,

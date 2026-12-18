@@ -380,7 +380,7 @@ fn settings_pages(camera: &Camera, list: &[HostEntry], now: SystemTime) -> Resul
                 &mut latency,
                 &system,
                 Target::Every,
-                "preset",
+                "mode",
                 Change::Chosen(1),
             )
             .map_err(|error| anyhow::anyhow!(error))?;

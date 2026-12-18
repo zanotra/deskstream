@@ -578,8 +578,8 @@ impl SessionView {
             // The menu opens and closes its own list.
             Item::Displays => {}
             Item::Video(video) => {
-                self.with_state(|state| match state.shared.video_formats(video) {
-                    Some(formats) => state.input.formats(formats),
+                self.with_state(|state| match state.shared.ask_video(video) {
+                    Some(choice) => state.input.video(choice.formats, choice.fit),
                     None => debug!("this session has no choice of video"),
                 });
             }
@@ -743,7 +743,7 @@ pub fn run(
     feed: Feed,
     view: View,
     screen: SessionScreen,
-    videos: Option<Videos>,
+    videos: Videos,
     data: &Data,
 ) -> Result<Ended> {
     let app = NSApplication::sharedApplication(mtm);

@@ -93,7 +93,7 @@ or Lowest latency, fullscreen, the stats overlay, sound, the microphone, the cli
 Disconnect. Each toggle names its shortcut's key. Drag the button to move it; it stays there in
 later sessions. While the menu is open, clicks and keys go to it, not the Mac: the arrow keys move
 between its items, Enter or Space chooses one, and Esc closes the display list, then the menu.
-Changing the video restarts the Mac's stream in the new format. Screen readers do not see the menu
+Changing the video restarts the Mac's stream in the other mode's format, size and frame rate. Screen readers do not see the menu
 yet.
 
 The Windows key acts as Command and Alt as Option. With Swap Command and Control on, under
@@ -146,9 +146,10 @@ The gear in the launcher's title bar opens Settings, in sections:
   whether starting the launcher connects to the device used last once it answers (starting it
   again while it waits in the tray counts; starting at sign-in and opening it from the tray do
   not).
-- Video: Highest quality or Lowest latency in one step, or the format, a bitrate limit and a frame
-  rate limit one by one, and whether to wait for the display's refresh, which stops tearing for up
-  to a refresh more delay.
+- Video: Highest quality, the sharpest format up to 3840×2160 at 60 fps, or Lowest latency, HEVC
+  4:2:0 up to 2304×1296 at the display's rate; a format of its own instead of the mode's; a
+  maximum bitrate; a frame rate limit; and whether to wait for the display's refresh, which stops
+  tearing for up to a refresh more delay.
 - Sound: the device's sound and the speaker it plays on, this PC's microphone and which one, and
   Steadier sound, 20 ms later, for Wi-Fi.
 - Keyboard: swap Command and Control, so Ctrl acts as Command on a Mac and the Windows key as
@@ -162,9 +163,22 @@ The gear in the launcher's title bar opens Settings, in sections:
   over the picture when the network or this PC is in trouble, even with the overlay hidden.
 - Clipboard and files: whether sessions share the [clipboard](#clipboard).
 
-The sliders button on a device's card gives it a nickname and a format, bitrate limit, sound,
-Command and Control swap or made displays of its own; the card then says what differs, and the arrow beside a setting puts it back. Changes
+The sliders button on a device's card gives it a nickname and a video mode, format, maximum
+bitrate, sound, Command and Control swap or made displays of its own; the card then says what differs, and the arrow beside a setting puts it back. Changes
 apply from the next session. Forgetting a device forgets its own settings too.
+
+The two modes share out what the Mac's encoder can do in a frame's time, which follows the pixels
+it encodes, whatever the format: on an M5 Pro about 16 ms for a 3840×2160 picture, nearly all of a
+frame at 60 fps, and about 8 ms for 2304×1296, within a frame at 120. So Highest quality stops at
+60 fps and Lowest latency sends fewer pixels to keep up with a faster display. Both keep the
+monitor's shape: a 3440×1440 monitor gets up to 2670×1118 in Lowest latency. A picture made
+smaller than the Mac's display is a multiple of 16 pixels on each side, which the encoder takes
+about 2 ms a frame faster.
+
+Highest quality at 3840×2160 and 60 fps sends about 200 Mbps, which the Mac's encoder needs to
+keep busy pictures whole rather than drop frames. A USB 2.0 Ethernet adapter on the Mac carries
+well under a gigabit, and busy frames queue behind it: there the adapter is the limit, not
+macstream, so set a maximum bitrate or use Lowest latency.
 
 Everything lives in one `settings.json` beside the client's identity, which Open settings file
 opens. `macstream settings` prints where it is and every value, defaults included.

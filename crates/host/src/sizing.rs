@@ -6,7 +6,9 @@ use macstream_proto::control::VideoFormat;
 pub const MAX_FPS: u32 = 120;
 
 /// The capture size: the display's pixel size scaled down to fit the client's monitor, keeping the
-/// aspect ratio, never scaled up, and even on both axes because 4:2:0 video needs it.
+/// aspect ratio, never scaled up. Even on both axes because 4:2:0 video needs it; a scaled size,
+/// which has no pixels to keep 1:1, also a multiple of 16 on both, since the Mac's encoder took
+/// 10.5 ms for a 2400x1350 frame and 8.2 ms for 2304x1296.
 pub fn capture_size(display: (u32, u32), client_max: (u32, u32)) -> (u32, u32) {
     let (width, height) = (u64::from(display.0.max(2)), u64::from(display.1.max(2)));
     let (max_width, max_height) = (
@@ -14,42 +16,62 @@ pub fn capture_size(display: (u32, u32), client_max: (u32, u32)) -> (u32, u32) {
         u64::from(client_max.1.max(2)),
     );
     // Integer arithmetic, so the limiting side lands exactly on the client's size.
-    let (width, height) = if width <= max_width && height <= max_height {
-        (width, height)
+    let (width, height, step) = if width <= max_width && height <= max_height {
+        (width, height, 2)
     } else if width * max_height > max_width * height {
-        (max_width, height * max_width / width)
+        (max_width, height * max_width / width, 16)
     } else {
-        (width * max_height / height, max_height)
+        (width * max_height / height, max_height, 16)
     };
-    let even = |value: u64| (u32::try_from(value).unwrap_or(u32::MAX) & !1).max(2);
-    (even(width), even(height))
+    let round = |value: u64| {
+        let value = u32::try_from(value).unwrap_or(u32::MAX);
+        (value - value % step).max(step)
+    };
+    (round(width), round(height))
 }
 
 /// The frame rate: the slower of the display and the client's monitor, capped at [`MAX_FPS`].
 /// Displays that report no refresh rate (some external and virtual ones) count as 60 Hz.
 pub fn frame_rate(display_hz: f64, client_max: u32) -> u32 {
-    let display = if display_hz >= 1.0 {
+    display_rate(display_hz).min(client_max.max(1)).min(MAX_FPS)
+}
+
+fn display_rate(display_hz: f64) -> u32 {
+    if display_hz >= 1.0 {
         display_hz.round() as u32
     } else {
         60
-    };
-    display.min(client_max.max(1)).min(MAX_FPS)
+    }
 }
 
-/// Average bitrate in bits per second, clamped to 8..=200 Mbps: 0.1 bits per pixel per frame for
+/// The shortest time between captured frames, as a fraction of a second `(value, timescale)`, for
+/// a stream of `fps` from a display refreshing at `display_hz`. A minimum of exactly one frame
+/// makes ScreenCaptureKit drop the frames that arrive a hair early: a 60 fps stream of a 60 Hz
+/// display got 57.3 frames a second, and none lost with no minimum. So a stream at the display's
+/// rate has none. A slower one keeps exactly its frame: less lets frames come faster than the
+/// stream's rate, which at 4K is faster than the encoder, and they wait in the capture queue.
+pub fn capture_interval(fps: u32, display_hz: f64) -> (i64, i32) {
+    if fps >= display_rate(display_hz) {
+        (0, 1)
+    } else {
+        (1, i32::try_from(fps.max(1)).unwrap_or(i32::MAX))
+    }
+}
+
+/// Average bitrate in bits per second, clamped to 8..=400 Mbps: 0.27 bits per pixel per frame for
 /// HEVC 4:2:0, 40% more for H.264, and half as much again for 4:4:4, which carries twice the
-/// colour samples. Desktop content is sharp text and flat colour that must stay crisp at low
-/// latency, which needs more than film-like content: 2560x1440 at 60 fps gets 22 Mbps in 4:2:0
-/// and 33 Mbps in 4:4:4, the Mac's native 5K at 60 fps 133 Mbps in 4:4:4. The ceiling keeps a
-/// frame's time on a gigabit LAN near 3 ms at 60 fps.
+/// colour samples. The Mac's low-latency encoder drops frames rather than miss its rate, so busy
+/// desktop content needs this much to arrive whole: at 75 Mbps it lost two frames of three of a
+/// busy 3840x2160 at 60 fps in 4:4:4, which now gets 199 Mbps and keeps them all. 2560x1440 at
+/// 120 fps in 4:2:0 gets 119 Mbps; the ceiling covers the Mac's native 5K at 60 fps in 4:4:4.
 pub fn bitrate(size: (u32, u32), fps: u32, format: VideoFormat) -> u32 {
     let pixels_per_second = f64::from(size.0) * f64::from(size.1) * f64::from(fps);
     let bits_per_pixel = match format {
-        VideoFormat::H264 => 0.14,
-        VideoFormat::HevcMain => 0.1,
-        VideoFormat::HevcMain444 | VideoFormat::HevcMain444_10 => 0.15,
+        VideoFormat::H264 => 0.37,
+        VideoFormat::HevcMain => 0.27,
+        VideoFormat::HevcMain444 | VideoFormat::HevcMain444_10 => 0.4,
     };
-    (pixels_per_second * bits_per_pixel).clamp(8e6, 200e6) as u32
+    (pixels_per_second * bits_per_pixel).clamp(8e6, 400e6) as u32
 }
 
 /// The most pixels a second one session's streams capture and encode together, so that each
@@ -89,8 +111,14 @@ mod tests {
     #[test]
     fn fits_the_client_keeping_aspect() {
         assert_eq!(capture_size((5120, 2880), (2560, 1440)), (2560, 1440));
-        assert_eq!(capture_size((3024, 1964), (1920, 1080)), (1662, 1080));
-        assert_eq!(capture_size((3456, 2234), (3840, 2160)), (3340, 2160));
+        assert_eq!(capture_size((3024, 1964), (1920, 1080)), (1648, 1072));
+        assert_eq!(capture_size((3456, 2234), (3840, 2160)), (3328, 2160));
+        assert_eq!(
+            capture_size((5120, 2880), (2400, 1350)),
+            (2400, 1344),
+            "a scaled size is a multiple of 16"
+        );
+        assert_eq!(capture_size((2560, 1440), (2304, 1296)), (2304, 1296));
     }
 
     #[test]
@@ -126,13 +154,30 @@ mod tests {
     }
 
     #[test]
+    fn capture_waits_only_below_the_display_rate() {
+        assert_eq!(capture_interval(60, 60.0), (0, 1));
+        assert_eq!(capture_interval(120, 119.88), (0, 1));
+        assert_eq!(
+            capture_interval(60, 0.0),
+            (0, 1),
+            "an unknown rate counts as 60 Hz"
+        );
+        assert_eq!(capture_interval(60, 120.0), (1, 60));
+        assert_eq!(
+            capture_interval(120, 144.0),
+            (1, 120),
+            "above the stream's top rate"
+        );
+    }
+
+    #[test]
     fn bitrate_follows_pixels_and_format() {
         use VideoFormat::*;
-        assert_eq!(bitrate((2560, 1440), 60, HevcMain), 22_118_400);
+        assert_eq!(bitrate((3840, 2160), 60, HevcMain444_10), 199_065_600);
+        assert_eq!(bitrate((2560, 1440), 120, HevcMain), 119_439_360);
         assert!(bitrate((2560, 1440), 60, H264) > bitrate((2560, 1440), 60, HevcMain));
-        assert_eq!(bitrate((2560, 1440), 60, HevcMain444_10), 33_177_600);
-        assert_eq!(bitrate((5120, 2880), 60, HevcMain444_10), 132_710_400);
+        assert_eq!(bitrate((5120, 2880), 60, HevcMain444_10), 353_894_400);
         assert_eq!(bitrate((640, 360), 30, HevcMain), 8_000_000);
-        assert_eq!(bitrate((7680, 4320), 120, HevcMain444_10), 200_000_000);
+        assert_eq!(bitrate((7680, 4320), 120, HevcMain444_10), 400_000_000);
     }
 }

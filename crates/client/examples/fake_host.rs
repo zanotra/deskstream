@@ -33,7 +33,8 @@ use macstream_net::{
 };
 use macstream_proto::audio::HostAudio;
 use macstream_proto::control::{
-    Codec, Display, DisplayBounds, DisplayId, Machine, Os, Slot, StreamInfo, Target, VideoFormat,
+    Codec, Display, DisplayBounds, DisplayId, Fit, Machine, Os, Slot, StreamInfo, Target,
+    VideoFormat,
 };
 use macstream_proto::input::InputEvent;
 
@@ -141,7 +142,7 @@ impl PlatformStream for FileStream {
         *self.info()
     }
 
-    fn restart(&self, _: VideoFormat, _: u32) -> Result<StreamInfo, String> {
+    fn restart(&self, _: VideoFormat, _: Fit, _: u32) -> Result<StreamInfo, String> {
         Err("a file cannot be encoded again".to_owned())
     }
 

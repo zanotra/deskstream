@@ -68,8 +68,8 @@ pub struct ClientSession {
     pub stream: watch::Receiver<StreamInfo>,
     /// The host's displays, in the order it numbers them.
     pub displays: watch::Receiver<Vec<Display>>,
-    /// Why the host last could not do what was asked of stream 0: show a display, or stream in
-    /// the formats asked for.
+    /// Why the host last could not do what was asked of stream 0: show a display, or stream the
+    /// video asked for.
     pub refused: watch::Receiver<Option<String>>,
     /// The name of the display stream 0 showed when it last went away, and the host moved the
     /// stream to its main display.
@@ -107,7 +107,7 @@ pub struct ClientStream {
     pub slot: Slot,
     pub info: watch::Receiver<StreamInfo>,
     /// Why the host last could not do what was asked of this stream: show a display, or stream
-    /// in the formats asked for.
+    /// the video asked for.
     pub refused: watch::Receiver<Option<String>>,
     /// Why the host ended the stream, once it has; its frames end then too.
     pub closed: watch::Receiver<Option<String>>,
@@ -314,7 +314,7 @@ enum Outgoing {
         fit: Fit,
     },
     Close(Slot),
-    Formats(Slot, Vec<VideoFormat>),
+    Video(Slot, Vec<VideoFormat>, Fit),
     Remove(DisplayId),
 }
 
@@ -361,9 +361,9 @@ impl InputSender {
     }
 
     /// Asks the host to stream this stream in the first of `formats` it can, most preferred
-    /// first.
-    pub fn formats(&self, formats: Vec<VideoFormat>) {
-        let _ = self.tx.send(Outgoing::Formats(self.slot, formats));
+    /// first, sized to `fit`.
+    pub fn video(&self, formats: Vec<VideoFormat>, fit: Fit) {
+        let _ = self.tx.send(Outgoing::Video(self.slot, formats, fit));
     }
 
     /// Asks the host to remove `display`, one it made for this client. Whichever stream shows
@@ -682,7 +682,7 @@ async fn send_one(
         Outgoing::Show(slot, target) => ClientMessage::Show { slot, target },
         Outgoing::Open { slot, target, fit } => ClientMessage::Open { slot, target, fit },
         Outgoing::Close(slot) => ClientMessage::Close { slot },
-        Outgoing::Formats(slot, formats) => ClientMessage::Formats { slot, formats },
+        Outgoing::Video(slot, formats, fit) => ClientMessage::Video { slot, formats, fit },
         Outgoing::Remove(display) => ClientMessage::Remove(display),
     };
     match framing::send(send, &message).await {
@@ -746,9 +746,9 @@ async fn read_control(mut recv: quinn::RecvStream, control: Control) {
                     route.refused.send_replace(Some(reason));
                 }
             }
-            Ok(Some(HostMessage::FormatsRefused { slot, reason })) => {
+            Ok(Some(HostMessage::VideoRefused { slot, reason })) => {
                 let reason = crate::names::clean_reason(&reason);
-                warn!(slot, %reason, "the host could not stream the formats asked for");
+                warn!(slot, %reason, "the host could not stream the video asked for");
                 if let Some(route) = lock(&routes).get(&slot) {
                     route.refused.send_replace(Some(reason));
                 }

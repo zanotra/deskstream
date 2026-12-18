@@ -317,20 +317,24 @@ impl Encoder {
             encoder.set(kVTCompressionPropertyKey_AverageBitRate, &bitrate, true)?;
             encoder.set(kVTCompressionPropertyKey_ExpectedFrameRate, &fps, false)?;
             encoder.set(
-                kVTCompressionPropertyKey_MaximumRealTimeFrameRate,
-                &fps,
-                false,
-            )?;
-            encoder.set(
                 kVTCompressionPropertyKey_MaxKeyFrameInterval,
                 &unlimited,
                 false,
             )?;
-            encoder.set(
-                kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
-                yes,
-                false,
-            )?;
+            // Low-latency rate control refuses these two (-12900) and runs as fast as it can
+            // anyway; the ordinary rate control this falls back to takes them.
+            if !low_latency {
+                encoder.set(
+                    kVTCompressionPropertyKey_MaximumRealTimeFrameRate,
+                    &fps,
+                    false,
+                )?;
+                encoder.set(
+                    kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
+                    yes,
+                    false,
+                )?;
+            }
         }
         // SAFETY: the session is valid.
         let status = unsafe { encoder.session.prepare_to_encode_frames() };

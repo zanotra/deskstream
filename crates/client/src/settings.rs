@@ -78,8 +78,9 @@ pub enum OnOpen {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(from = "StoredVideo")]
 pub struct Video {
+    pub mode: Mode,
     pub format: Format,
     pub bitrate: Bitrate,
     pub frame_rate: FrameRate,
@@ -87,22 +88,98 @@ pub struct Video {
     pub vsync: bool,
 }
 
+/// [`Video`] as files keep it, which before the modes had no mode.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct StoredVideo {
+    mode: Option<Mode>,
+    format: Format,
+    bitrate: Bitrate,
+    frame_rate: FrameRate,
+    vsync: bool,
+}
+
+impl From<StoredVideo> for Video {
+    /// A file from before the modes asked for HEVC 4:2:0 to stream with less delay, which Low
+    /// latency now does with more besides.
+    fn from(stored: StoredVideo) -> Self {
+        let (mode, format) = match (stored.mode, stored.format) {
+            (Some(mode), format) => (mode, format),
+            (None, Format::Only(Mode::LATENCY_FORMAT)) => (Mode::Latency, Format::Auto),
+            (None, format) => (Mode::Quality, format),
+        };
+        Self {
+            mode,
+            format,
+            bitrate: stored.bitrate,
+            frame_rate: stored.frame_rate,
+            vsync: stored.vsync,
+        }
+    }
+}
+
+/// How to spend what the host's encoder can do in a frame's time, which follows the pixels it
+/// encodes: a Mac's takes about 16 ms for 3840x2160 whatever the format, and 8 to 9 ms for
+/// 2560x1440.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Mode {
+    /// The sharpest format both machines can do, up to 3840x2160 worth of pixels at up to 60
+    /// frames a second.
+    #[default]
+    Quality,
+    /// HEVC 4:2:0, up to 2304x1296 worth of pixels at up to the monitor's rate, so a Mac
+    /// encodes each frame within 1/120 s. Its frames are smaller and decode sooner; text is
+    /// softer.
+    Latency,
+}
+
+impl Mode {
+    const LATENCY_FORMAT: VideoFormat = VideoFormat::HevcMain;
+
+    /// The format Auto stands for, or None for the sharpest both machines can do.
+    pub fn format(self) -> Option<VideoFormat> {
+        match self {
+            Self::Quality => None,
+            Self::Latency => Some(Self::LATENCY_FORMAT),
+        }
+    }
+
+    /// The most pixels a frame may have.
+    fn pixels(self) -> u64 {
+        match self {
+            Self::Quality => 3840 * 2160,
+            Self::Latency => 2304 * 1296,
+        }
+    }
+
+    /// The fastest frame rate it streams.
+    fn max_fps(self) -> u32 {
+        match self {
+            Self::Quality => 60,
+            Self::Latency => u32::MAX,
+        }
+    }
+
+    /// The largest picture to ask for on a monitor of `size` pixels: the monitor itself, or
+    /// within the mode's pixels at the monitor's aspect.
+    pub fn size(self, size: (u32, u32)) -> (u32, u32) {
+        let (width, height) = (u64::from(size.0.max(1)), u64::from(size.1.max(1)));
+        let pixels = width * height;
+        if pixels <= self.pixels() {
+            return size;
+        }
+        let scale = (self.pixels() as f64 / pixels as f64).sqrt();
+        let side = |side: u64| ((side as f64 * scale).floor() as u32).max(2);
+        (side(width), side(height))
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Format {
-    /// The sharpest both machines can do.
+    /// What the mode streams.
     #[default]
     Auto,
     Only(VideoFormat),
-}
-
-impl Format {
-    /// The one format to ask for, or None to offer every one this PC shows.
-    pub fn only(self) -> Option<VideoFormat> {
-        match self {
-            Self::Auto => None,
-            Self::Only(format) => Some(format),
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -121,39 +198,6 @@ pub enum FrameRate {
     Display,
     /// At most this many frames a second, and never faster than the display.
     Limit(u32),
-}
-
-/// A choice of video settings in one step, as the Video section offers it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Preset {
-    /// Full chroma when both machines can, at the host's bitrate.
-    Quality,
-    /// HEVC 4:2:0: a third fewer bytes a frame than 4:4:4, so each arrives sooner, and it
-    /// decodes faster. Text is softer.
-    Latency,
-    /// Format or bitrate set some other way.
-    Custom,
-}
-
-impl Preset {
-    const LATENCY_FORMAT: VideoFormat = VideoFormat::HevcMain;
-
-    pub fn of(format: Format, bitrate: Bitrate) -> Self {
-        match (format, bitrate) {
-            (Format::Auto, Bitrate::Auto) => Self::Quality,
-            (Format::Only(Self::LATENCY_FORMAT), Bitrate::Auto) => Self::Latency,
-            _ => Self::Custom,
-        }
-    }
-
-    /// The format and bitrate it stands for; None for Custom, which stands for none.
-    pub fn video(self) -> Option<(Format, Bitrate)> {
-        match self {
-            Self::Quality => Some((Format::Auto, Bitrate::Auto)),
-            Self::Latency => Some((Format::Only(Self::LATENCY_FORMAT), Bitrate::Auto)),
-            Self::Custom => None,
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -382,6 +426,7 @@ impl Default for Sharing {
 #[serde(default)]
 pub struct DeviceSettings {
     pub nickname: Option<String>,
+    pub mode: Option<Mode>,
     pub format: Option<Format>,
     pub bitrate: Option<Bitrate>,
     pub sound: Option<bool>,
@@ -399,6 +444,7 @@ impl DeviceSettings {
 /// Everything a session with one device follows, its overrides applied.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SessionSettings {
+    pub mode: Mode,
     pub format: Format,
     pub bitrate: Bitrate,
     pub frame_rate: FrameRate,
@@ -422,12 +468,21 @@ impl SessionSettings {
         }
     }
 
-    /// The fastest frame rate to ask for on a display refreshing at `refresh`.
-    pub fn max_fps(&self, refresh: u32) -> u32 {
-        match self.frame_rate {
-            FrameRate::Display => refresh,
-            FrameRate::Limit(fps) => fps.min(refresh).max(1),
+    /// The one format to ask for in `mode`, or None to offer every one this machine shows.
+    pub fn format(&self, mode: Mode) -> Option<VideoFormat> {
+        match self.format {
+            Format::Auto => mode.format(),
+            Format::Only(format) => Some(format),
         }
+    }
+
+    /// The fastest frame rate to ask for in `mode` on a display refreshing at `refresh`.
+    pub fn max_fps(&self, mode: Mode, refresh: u32) -> u32 {
+        let limit = match self.frame_rate {
+            FrameRate::Display => refresh,
+            FrameRate::Limit(fps) => fps.min(refresh),
+        };
+        limit.min(mode.max_fps()).max(1)
     }
 }
 
@@ -440,6 +495,7 @@ impl Settings {
             sound.play = play;
         }
         SessionSettings {
+            mode: device.mode.unwrap_or(self.video.mode),
             format: device.format.unwrap_or(self.video.format),
             bitrate: device.bitrate.unwrap_or(self.video.bitrate),
             frame_rate: self.video.frame_rate,
@@ -694,6 +750,7 @@ mod tests {
             STUDIO,
             DeviceSettings {
                 nickname: Some("  Studio  ".into()),
+                mode: Some(Mode::Latency),
                 format: Some(Format::Only(VideoFormat::H264)),
                 bitrate: Some(Bitrate::Limit(40)),
                 sound: Some(false),
@@ -704,6 +761,7 @@ mod tests {
         );
         let studio = settings.for_device(STUDIO);
         assert_eq!(studio.made_windows, MadeWindows::Each);
+        assert_eq!(studio.mode, Mode::Latency);
         assert_eq!(studio.format, Format::Only(VideoFormat::H264));
         assert_eq!(studio.max_bitrate(), Some(40_000_000));
         assert!(!studio.sound.play);
@@ -725,6 +783,7 @@ mod tests {
         assert_eq!(settings.display_name(STUDIO, "Mac Studio"), "Studio");
 
         let other = settings.for_device(Fingerprint([4; 32]));
+        assert_eq!(other.mode, Mode::Quality);
         assert_eq!(other.format, Format::Auto);
         assert_eq!(other.max_bitrate(), Some(80_000_000));
         assert!(other.sound.play);
@@ -770,23 +829,61 @@ mod tests {
     }
 
     #[test]
-    fn presets_name_their_format_and_bitrate() {
-        for preset in [Preset::Quality, Preset::Latency] {
-            let (format, bitrate) = preset.video().unwrap();
-            assert_eq!(Preset::of(format, bitrate), preset);
-        }
-        assert_eq!(Preset::of(Format::Auto, Bitrate::Limit(20)), Preset::Custom);
-        assert_eq!(Preset::Custom.video(), None);
+    fn a_file_from_before_the_modes_turns_hevc_into_low_latency_once() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(FILE),
+            r#"{ "video": { "format": { "Only": "HevcMain" }, "bitrate": { "Limit": 40 } } }"#,
+        )
+        .unwrap();
+        let settings = load(dir.path()).unwrap();
+        assert_eq!(settings.video.mode, Mode::Latency);
+        assert_eq!(settings.video.format, Format::Auto);
+        assert_eq!(settings.video.bitrate, Bitrate::Limit(40));
+        // Chosen again after the move, the format stays an override of Quality.
+        let mut chosen = settings;
+        chosen.video.mode = Mode::Quality;
+        chosen.video.format = Format::Only(VideoFormat::HevcMain);
+        save(dir.path(), &chosen).unwrap();
+        assert_eq!(load(dir.path()).unwrap(), chosen);
+
+        let other = tempfile::tempdir().unwrap();
+        std::fs::write(
+            other.path().join(FILE),
+            r#"{ "video": { "format": { "Only": "H264" } } }"#,
+        )
+        .unwrap();
+        let settings = load(other.path()).unwrap();
+        assert_eq!(settings.video.mode, Mode::Quality);
+        assert_eq!(settings.video.format, Format::Only(VideoFormat::H264));
+    }
+
+    #[test]
+    fn modes_spend_their_pixels_at_the_monitors_aspect() {
+        assert_eq!(Mode::Quality.size((3840, 2160)), (3840, 2160));
+        assert_eq!(Mode::Quality.size((5120, 2880)), (3840, 2160));
+        assert_eq!(Mode::Quality.size((3440, 1440)), (3440, 1440));
+        assert_eq!(Mode::Latency.size((3840, 2160)), (2304, 1296));
+        assert_eq!(Mode::Latency.size((2560, 1440)), (2304, 1296));
+        assert_eq!(Mode::Latency.size((3440, 1440)), (2670, 1118));
+        assert_eq!(Mode::Latency.size((2560, 1600)), (2185, 1366));
+        assert_eq!(Mode::Latency.size((1920, 1080)), (1920, 1080));
     }
 
     #[test]
     fn frame_rates_and_bitrates_are_bounded() {
         let mut settings = Settings::default().for_device(STUDIO);
-        assert_eq!(settings.max_fps(144), 144);
+        assert_eq!(settings.max_fps(Mode::Latency, 144), 144);
+        assert_eq!(settings.max_fps(Mode::Quality, 144), 60);
+        assert_eq!(settings.max_fps(Mode::Quality, 50), 50);
         settings.frame_rate = FrameRate::Limit(240);
-        assert_eq!(settings.max_fps(144), 144, "never past the display");
-        settings.frame_rate = FrameRate::Limit(60);
-        assert_eq!(settings.max_fps(144), 60);
+        assert_eq!(
+            settings.max_fps(Mode::Latency, 144),
+            144,
+            "never past the display"
+        );
+        settings.frame_rate = FrameRate::Limit(30);
+        assert_eq!(settings.max_fps(Mode::Latency, 144), 30);
         assert_eq!(parse_bitrate(" 40 "), Some(40));
         assert_eq!(parse_bitrate("1"), None);
         assert_eq!(parse_bitrate("forty"), None);

@@ -54,8 +54,9 @@ struct FakePlatform {
     /// How many bytes a keyframe takes in a format at a bitrate divisor; 8 like every other
     /// frame when None.
     keyframe_bytes: Option<fn(VideoFormat, u32) -> usize>,
-    /// Every restart asked for, in order.
+    /// Every restart asked for, in order, and the fit each asked for.
     restarts: Arc<Mutex<Vec<(VideoFormat, u32)>>>,
+    fits: Arc<Mutex<Vec<Fit>>>,
     /// Sessions running now, and whether a session ever started while another still ran.
     running: Arc<AtomicUsize>,
     overlapped: AtomicBool,
@@ -304,6 +305,7 @@ impl Default for FakePlatform {
             starts: None,
             keyframe_bytes: None,
             restarts: Arc::default(),
+            fits: Arc::default(),
             running: Arc::default(),
             overlapped: AtomicBool::default(),
             sinks: Arc::default(),
@@ -326,6 +328,8 @@ impl Default for FakePlatform {
 }
 
 const FAKE_SIZE: (u32, u32) = (640, 360);
+/// The display a restarted stream is sized from: what the fit allows of 1920x1080 at 120 Hz.
+const FAKE_DISPLAY: (u32, u32, u32) = (1920, 1080, 120);
 
 /// Stands in for an encoder fed by a capture: a thread pushing numbered frames until stopped.
 struct FakeEncoder {
@@ -381,6 +385,7 @@ struct FakeSession {
     bitrate: u32,
     keyframe_bytes: Option<fn(VideoFormat, u32) -> usize>,
     restarts: Arc<Mutex<Vec<(VideoFormat, u32)>>>,
+    fits: Arc<Mutex<Vec<Fit>>>,
     audio: HostAudio,
     inputs: Arc<Mutex<Vec<InputEvent>>>,
     placed: Arc<Mutex<Vec<(DisplayId, InputEvent)>>>,
@@ -464,6 +469,7 @@ impl PlatformSession for FakeSession {
             sink,
             keyframe_bytes: self.keyframe_bytes,
             restarts: Arc::clone(&self.restarts),
+            fits: Arc::clone(&self.fits),
             unshowable: self.unshowable,
             made: Arc::clone(&self.made),
             divisor: Mutex::new(1),
@@ -494,6 +500,7 @@ struct FakeStream {
     sink: FrameSink,
     keyframe_bytes: Option<fn(VideoFormat, u32) -> usize>,
     restarts: Arc<Mutex<Vec<(VideoFormat, u32)>>>,
+    fits: Arc<Mutex<Vec<Fit>>>,
     unshowable: Option<DisplayId>,
     made: Arc<Mutex<Vec<VirtualMode>>>,
     divisor: Mutex<u32>,
@@ -505,16 +512,25 @@ impl PlatformStream for FakeStream {
         self.stream.lock().unwrap().0
     }
 
-    fn restart(&self, format: VideoFormat, bitrate_divisor: u32) -> Result<StreamInfo, String> {
+    fn restart(
+        &self,
+        format: VideoFormat,
+        fit: Fit,
+        bitrate_divisor: u32,
+    ) -> Result<StreamInfo, String> {
         self.restarts
             .lock()
             .unwrap()
             .push((format, bitrate_divisor));
+        self.fits.lock().unwrap().push(fit);
         let mut stream = self.stream.lock().unwrap();
         if let Some(encoder) = stream.1.take() {
             encoder.finish();
         }
         stream.0.format = format;
+        stream.0.width = fit.max_width.min(FAKE_DISPLAY.0);
+        stream.0.height = fit.max_height.min(FAKE_DISPLAY.1);
+        stream.0.fps = fit.max_fps.min(FAKE_DISPLAY.2);
         *self.divisor.lock().unwrap() = bitrate_divisor;
         stream.1 = Some(FakeEncoder::start(
             self.sink.clone(),
@@ -614,6 +630,7 @@ impl HostPlatform for FakePlatform {
             bitrate: self.bitrate,
             keyframe_bytes: self.keyframe_bytes,
             restarts: Arc::clone(&self.restarts),
+            fits: Arc::clone(&self.fits),
             // Claims everything it can, as a careless platform might; the host narrows it.
             audio: self.audio,
             inputs: Arc::clone(&self.inputs),
@@ -1314,7 +1331,7 @@ async fn keyframes_still_too_large_switch_full_chroma_to_4_2_0() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn each_stream_changes_format_on_its_own() {
+async fn each_stream_changes_video_on_its_own() {
     let platform = FakePlatform {
         encodes: Some(vec![VideoFormat::HevcMain444_10, VideoFormat::HevcMain]),
         ..FakePlatform::default()
@@ -1330,7 +1347,7 @@ async fn each_stream_changes_format_on_its_own() {
         .unwrap();
     next_frame(&mut left_frames).await;
 
-    left.input.formats(vec![VideoFormat::HevcMain]);
+    left.input.video(vec![VideoFormat::HevcMain], FIT);
     let mut changed = left.info.clone();
     tokio::time::timeout(
         WAIT,
@@ -1347,7 +1364,7 @@ async fn each_stream_changes_format_on_its_own() {
 
     let mut refused = session.refused.clone();
     refused.mark_unchanged();
-    session.input.formats(vec![VideoFormat::H264]);
+    session.input.video(vec![VideoFormat::H264], FIT);
     tokio::time::timeout(WAIT, refused.changed())
         .await
         .expect("stream 0 hears why it could not")
@@ -1357,7 +1374,7 @@ async fn each_stream_changes_format_on_its_own() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_session_changes_format_when_the_client_asks() {
+async fn a_session_changes_video_when_the_client_asks() {
     let platform = FakePlatform {
         encodes: Some(vec![VideoFormat::HevcMain444_10, VideoFormat::HevcMain]),
         ..FakePlatform::default()
@@ -1368,11 +1385,19 @@ async fn a_session_changes_format_when_the_client_asks() {
     let mut frames = incoming.frames;
     next_frame(&mut frames).await;
     assert_eq!(session.stream.borrow().format, VideoFormat::HevcMain444_10);
+    let quality = FIT;
+    let latency = Fit {
+        max_width: 1280,
+        max_height: 720,
+        max_fps: 240,
+        ..quality
+    };
 
+    // Low latency: another format, smaller and faster.
     session
         .input
-        .formats(vec![VideoFormat::H264, VideoFormat::HevcMain]);
-    tokio::time::timeout(
+        .video(vec![VideoFormat::H264, VideoFormat::HevcMain], latency);
+    let changed = tokio::time::timeout(
         WAIT,
         session
             .stream
@@ -1380,7 +1405,12 @@ async fn a_session_changes_format_when_the_client_asks() {
     )
     .await
     .expect("the stream moves to the first format the host encodes")
-    .unwrap();
+    .unwrap()
+    .to_owned();
+    assert_eq!(
+        (changed.width, changed.height, changed.fps),
+        (1280, 720, 120)
+    );
     tokio::time::timeout(WAIT, async {
         while next_frame(&mut frames).await.codec != Codec::Hevc {}
     })
@@ -1391,9 +1421,10 @@ async fn a_session_changes_format_when_the_client_asks() {
         [(VideoFormat::HevcMain, 1)]
     );
 
+    // A format the host does not encode is refused, and the stream stays as it was.
     let mut refused = session.refused.clone();
     refused.mark_unchanged();
-    session.input.formats(vec![VideoFormat::H264]);
+    session.input.video(vec![VideoFormat::H264], quality);
     tokio::time::timeout(WAIT, refused.changed())
         .await
         .expect("the host says it could not")
@@ -1407,21 +1438,20 @@ async fn a_session_changes_format_when_the_client_asks() {
         "{:?}",
         refused.borrow()
     );
-    assert_eq!(session.stream.borrow().format, VideoFormat::HevcMain);
+    assert_eq!(*session.stream.borrow(), changed);
 
-    // Asking for the format it has, first, restarts nothing.
-    session.input.formats(vec![VideoFormat::HevcMain]);
-    session.input.formats(VideoFormat::ALL.to_vec());
-    tokio::time::timeout(
-        WAIT,
-        session
-            .stream
-            .wait_for(|stream| stream.format == VideoFormat::HevcMain444_10),
-    )
-    .await
-    .expect("the stream moves back")
-    .unwrap();
-    assert_eq!(fixture.platform.restarts.lock().unwrap().len(), 2);
+    // The format and fit it has restart nothing; the same format at another fit does.
+    session.input.video(vec![VideoFormat::HevcMain], latency);
+    session.input.video(vec![VideoFormat::HevcMain], quality);
+    tokio::time::timeout(WAIT, session.stream.wait_for(|stream| stream.width == 1920))
+        .await
+        .expect("the stream grows")
+        .unwrap();
+    assert_eq!(
+        *fixture.platform.restarts.lock().unwrap(),
+        [(VideoFormat::HevcMain, 1), (VideoFormat::HevcMain, 1)]
+    );
+    assert_eq!(*fixture.platform.fits.lock().unwrap(), [latency, quality]);
     session.close();
 }
 

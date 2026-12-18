@@ -418,7 +418,7 @@ impl PlatformStream for Streaming {
         self.info
     }
 
-    fn restart(&self, _: VideoFormat, _: u32) -> Result<StreamInfo, String> {
+    fn restart(&self, _: VideoFormat, _: Fit, _: u32) -> Result<StreamInfo, String> {
         Ok(self.info)
     }
 

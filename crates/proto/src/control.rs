@@ -315,10 +315,11 @@ pub const MAX_SESSION_BITRATE: u32 = 400_000_000;
 /// The fewest bits per second worth opening a stream for.
 pub const MIN_STREAM_BITRATE: u32 = 8_000_000;
 
-/// What one stream may be, from the client window that shows it.
+/// What one stream may be, from the client window that shows it and the video mode chosen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Fit {
-    /// The largest picture worth sending: the window's monitor in pixels.
+    /// The largest picture worth sending: the window's monitor in pixels, or less when the mode
+    /// spends fewer pixels to keep a higher frame rate.
     pub max_width: u32,
     pub max_height: u32,
     /// The monitor's refresh rate: the highest frame rate the stream asks for. A Windows host
@@ -432,13 +433,14 @@ pub enum ClientMessage {
     },
     /// Closes a stream other than 0, which lasts as long as the session.
     Close { slot: Slot },
-    /// The formats the client wants for a stream from now on, most preferred first, as in its
-    /// hello. The host restarts the stream in the first of them it can encode, at the bitrate it
-    /// has, and answers with `StreamChanged`, or with `FormatsRefused` and the stream as it was.
-    /// A stream already in that format is left alone.
-    Formats {
+    /// The formats and fit the client wants for a stream from now on, as in its hello: the
+    /// person switched video mode. The host restarts the stream in the first of the formats it
+    /// can encode, sized to the fit, and answers with `StreamChanged`, or with `VideoRefused` and
+    /// the stream as it was. A stream already in that format at that fit is left alone.
+    Video {
         slot: Slot,
         formats: Vec<VideoFormat>,
+        fit: Fit,
     },
     /// Removes a display the host made for this client, kept or not. Stream 0 showing it moves
     /// to the main display, and another stream showing it closes. The host answers a display it
@@ -483,9 +485,9 @@ pub enum HostMessage {
         opening: u32,
         reason: String,
     },
-    /// The host could not stream any of the formats the client asked for a stream, for a
-    /// lower-case reason; the stream carries on.
-    FormatsRefused { slot: Slot, reason: String },
+    /// The host could not stream the video the client asked for a stream, for a lower-case
+    /// reason; the stream carries on.
+    VideoRefused { slot: Slot, reason: String },
     /// The host did not remove `display`, for a lower-case reason.
     RemoveRefused { display: DisplayId, reason: String },
     /// The host's pointer changed shape, or None when it is hidden. The host leaves the pointer

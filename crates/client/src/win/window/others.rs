@@ -7,9 +7,7 @@ use std::time::Instant;
 use anyhow::{Context, Result};
 use macstream_net::Frames;
 use macstream_net::client::{ClientSession, ClientStream};
-use macstream_proto::control::{
-    DisplayId, Fit, MAX_STREAMS, Slot, Target, VideoFormat, VirtualMode,
-};
+use macstream_proto::control::{DisplayId, MAX_STREAMS, Slot, Target, VirtualMode};
 use tokio::sync::watch;
 use tracing::{info, warn};
 use windows::Win32::Foundation::{HWND, RECT};
@@ -28,7 +26,7 @@ use crate::held::Held;
 use crate::menu;
 use crate::render::{self, Feed, Shared};
 use crate::session::{Screen, Videos};
-use crate::settings::SessionSettings;
+use crate::settings::{Mode, SessionSettings};
 use crate::stats::{Startup, Summary};
 use crate::win::WinAudio;
 use crate::win::d3d::Device;
@@ -64,6 +62,10 @@ pub(super) enum Event {
         display: DisplayId,
         asked: WindowHandle,
         place: Place,
+        /// What each video mode asks for on the window's monitor, and the mode whose fit the
+        /// stream was opened at.
+        videos: Videos,
+        mode: Mode,
         opened: std::result::Result<(ClientStream, Frames), String>,
     },
     /// `window`'s stream ended: the host closed it, or it could not be shown.
@@ -125,13 +127,16 @@ pub(super) fn open_window(asked: HWND, display: Option<DisplayId>, place: Place)
                 format!("A session shows at most {MAX_STREAMS} displays at once"),
             );
         };
-        app.menus_changed();
-        let fit = Fit {
-            max_width: screen.width,
-            max_height: screen.height,
-            max_fps: app.settings.max_fps(screen.refresh),
-            max_frame_bytes: app.max_frame_bytes,
+        let videos = app.videos.on(screen);
+        let mode = videos.asked();
+        let fit = match videos.choice(mode) {
+            Ok(choice) => choice.fit,
+            Err(error) => {
+                app.shown.release(slot);
+                return app.tell(asked, format!("{error:#}"));
+            }
         };
+        app.menus_changed();
         info!(slot, display = id.0, "opening a display in a new window");
         let (session, events, main) = (
             Arc::clone(&app.session),
@@ -146,6 +151,8 @@ pub(super) fn open_window(asked: HWND, display: Option<DisplayId>, place: Place)
                 display: id,
                 asked,
                 place,
+                videos,
+                mode,
                 opened,
             };
             tell_main(&events, main, event);
@@ -166,11 +173,14 @@ pub(super) fn handle_events() {
                 display: id,
                 asked,
                 place,
+                videos,
+                mode,
                 opened,
             } => {
                 let asked = HWND(asked.0 as *mut _);
                 let added = opened.and_then(|(stream, frames)| {
-                    add_window(slot, stream, frames, place).map_err(|error| format!("{error:#}"))
+                    add_window(slot, stream, frames, place, videos, mode)
+                        .map_err(|error| format!("{error:#}"))
                 });
                 if let Err(reason) = added {
                     warn!(slot, display = id.0, %reason, "could not open a window");
@@ -211,7 +221,6 @@ pub(super) fn handle_events() {
 struct Common {
     session: Arc<ClientSession>,
     settings: SessionSettings,
-    videos: Option<Videos>,
     offers: menu::Offers,
     shown: Arc<Windows>,
     events: Arc<Mutex<Vec<Event>>>,
@@ -221,12 +230,19 @@ struct Common {
     microphone: Option<Microphone>,
     made: Option<VirtualMode>,
     data: Data,
-    formats: Option<Vec<VideoFormat>>,
     swap: bool,
 }
 
-/// Makes a window for stream `slot`, which the host opened.
-fn add_window(slot: Slot, stream: ClientStream, frames: Frames, place: Place) -> Result<()> {
+/// Makes a window for stream `slot`, which the host opened in the hello's formats at the fit of
+/// `mode`, with `videos` for its monitor.
+fn add_window(
+    slot: Slot,
+    stream: ClientStream,
+    frames: Frames,
+    place: Place,
+    videos: Videos,
+    mode: Mode,
+) -> Result<()> {
     let Some(common) = with_app(|app| app.common()) else {
         anyhow::bail!("the session is ending");
     };
@@ -246,15 +262,19 @@ fn add_window(slot: Slot, stream: ClientStream, frames: Frames, place: Place) ->
             }
         }
     };
-    if let Some(formats) = &common.formats {
-        stream.input.formats(formats.clone());
+    // A mode chosen in a menu, before the window was asked for or since, asks for its own.
+    let asked = videos.asked();
+    if (asked != common.settings.mode || asked != mode)
+        && let Some(choice) = videos.ask(asked)
+    {
+        stream.input.video(choice.formats, choice.fit);
     }
     let device = Device::new().context("could not make a GPU device for the window")?;
     let info = *stream.info.borrow();
     let shared = Arc::new(new_shared(
         &common.settings,
         (info.width, info.height),
-        common.videos.clone(),
+        videos,
     ));
     let hwnd = create(&title(&common.session.host_name), placed)?;
     let (renderer, closed) = match start_window(hwnd, &stream, frames, &shared, device, &common) {
@@ -430,7 +450,6 @@ impl App {
         Common {
             session: Arc::clone(&self.session),
             settings: self.settings.clone(),
-            videos: self.videos.clone(),
             offers: self.offers,
             shown: Arc::clone(&self.shown),
             events: Arc::clone(&self.events),
@@ -440,7 +459,6 @@ impl App {
             microphone: first.microphone.clone(),
             made: first.made,
             data: first.data.clone(),
-            formats: self.formats.clone(),
             swap: first.swap,
         }
     }

@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use macstream_proto::control::DisplayId;
 
 use crate::held::Shortcut;
+use crate::settings::Mode;
 
 /// The button's side.
 pub const BUTTON: f32 = 28.0;
@@ -82,13 +83,6 @@ impl Rect {
     }
 }
 
-/// The two ways to stream the video.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Video {
-    Quality,
-    Latency,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Toggle {
     Fullscreen,
@@ -144,7 +138,7 @@ pub enum Item {
     Remove(DisplayId),
     /// A display the host makes for the session.
     NewDisplay,
-    Video(Video),
+    Video(Mode),
     Toggle(Toggle),
     Disconnect,
 }
@@ -182,7 +176,7 @@ pub struct Status {
     pub new_display: bool,
     /// The video choices offered and the one in use; None when the client offers none, and no
     /// choice in use when the session's settings match neither.
-    pub video: Option<Option<Video>>,
+    pub video: Option<Option<Mode>>,
     /// The toggles this session has, and whether each is on.
     pub toggles: Vec<(Toggle, bool)>,
 }
@@ -390,7 +384,7 @@ impl Layout {
                 height: CHOICES - 6.0,
             };
             parts.push(Part::Well { rect: well });
-            let videos = [Video::Quality, Video::Latency];
+            let videos = [Mode::Quality, Mode::Latency];
             let width = (well.width - 4.0) / videos.len() as f32;
             for (at, video) in videos.into_iter().enumerate() {
                 parts.push(Part::Choice {
@@ -1001,7 +995,7 @@ mod tests {
             open_new: vec![DisplayId(2)],
             removable: Vec::new(),
             new_display: true,
-            video: Some(Some(Video::Quality)),
+            video: Some(Some(Mode::Quality)),
             toggles: vec![(Toggle::Fullscreen, false), (Toggle::Stats, true)],
         }
     }
@@ -1225,11 +1219,11 @@ mod tests {
         assert_eq!(menu.focus, Some(Item::Displays));
         menu.key(Key::Down);
         menu.key(Key::Right);
-        assert_eq!(menu.focus, Some(Item::Video(Video::Latency)));
+        assert_eq!(menu.focus, Some(Item::Video(Mode::Latency)));
         menu.key(Key::Right);
         assert_eq!(
             menu.focus,
-            Some(Item::Video(Video::Latency)),
+            Some(Item::Video(Mode::Latency)),
             "the end of its line"
         );
         menu.key(Key::Down);
@@ -1239,7 +1233,7 @@ mod tests {
         menu.key(Key::Up);
         assert_eq!(
             menu.focus,
-            Some(Item::Video(Video::Quality)),
+            Some(Item::Video(Mode::Quality)),
             "the start of the line above"
         );
         menu.key(Key::Up);

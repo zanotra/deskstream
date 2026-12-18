@@ -179,6 +179,8 @@ pub struct Format {
     pub width: u32,
     pub height: u32,
     pub fps: u32,
+    /// How often the display refreshes, 0 when it does not say.
+    pub refresh_hz: f64,
     /// The pixels' layout as a Core Video four-character code.
     pub pixel_format: u32,
     /// Draw the pointer into the video, for when the client cannot draw it itself.
@@ -196,6 +198,7 @@ pub fn start(
         width,
         height,
         fps,
+        refresh_hz,
         pixel_format,
         shows_cursor,
     } = format;
@@ -220,7 +223,8 @@ pub fn start(
         config.setPixelFormat(pixel_format);
         // Left in the display's own colour space: converting it to sRGB here cost about 1.9 ms a
         // frame at 2560x1440.
-        config.setMinimumFrameInterval(CMTime::new(1, fps.max(1) as i32));
+        let (value, timescale) = crate::sizing::capture_interval(fps, refresh_hz);
+        config.setMinimumFrameInterval(CMTime::new(value, timescale));
         // Few buffers: a frame waiting in a queue is latency.
         config.setQueueDepth(3);
         config.setShowsCursor(shows_cursor);

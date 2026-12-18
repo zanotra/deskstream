@@ -5,7 +5,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use macstream_net::host::{HostPlatform, PlatformSession, PlatformStream, SessionRequest, View};
 use macstream_net::{AudioSink, Clipboard, CursorSink, FrameSink, MicrophonePacket, ReceivedFiles};
 use macstream_proto::audio::HostAudio;
-use macstream_proto::control::{DisplayId, MAX_STREAMS, Slot, StreamInfo, Target, VideoFormat};
+use macstream_proto::control::{
+    DisplayId, Fit, MAX_STREAMS, Slot, StreamInfo, Target, VideoFormat,
+};
 use macstream_proto::input::InputEvent;
 use objc2_core_graphics::CGDisplayBounds;
 use tracing::{info, warn};
@@ -94,6 +96,8 @@ impl Shared {
 /// What the stream shows now and the encoder and capture making it.
 struct Running {
     display: Display,
+    /// What the client asked the stream to be, which a switch of display keeps.
+    view: View,
     settings: Settings,
     format: VideoFormat,
     bitrate_divisor: u32,
@@ -106,7 +110,6 @@ struct Running {
 
 struct MacStream {
     slot: Slot,
-    view: View,
     sink: FrameSink,
     shared: Arc<Shared>,
     /// The display the capture shows, as `Running` has it, for the made displays to read
@@ -164,6 +167,7 @@ impl Maker<'_> {
                 width: settings.width,
                 height: settings.height,
                 fps: settings.fps,
+                refresh_hz: display.refresh_hz,
                 pixel_format: encoder::capture_pixel_format(format),
                 shows_cursor: self.shared.shows_cursor,
             },
@@ -174,9 +178,9 @@ impl Maker<'_> {
 }
 
 impl MacStream {
-    fn maker(&self) -> Maker<'_> {
+    fn maker<'a>(&'a self, view: &'a View) -> Maker<'a> {
         Maker {
-            view: &self.view,
+            view,
             sink: &self.sink,
             shared: &self.shared,
         }
@@ -199,7 +203,8 @@ impl MacStream {
         bitrate_divisor: u32,
         encoder: Arc<Encoder>,
     ) -> Result<(), String> {
-        let maker = self.maker();
+        let view = running.view;
+        let maker = self.maker(&view);
         // Stopping the capture first means no picture reaches the old encoder from here on,
         // and finishing it puts all its frames ahead of the new encoder's.
         running.capture = None;
@@ -210,6 +215,7 @@ impl MacStream {
                 self.shown.store(display.id, Ordering::Release);
                 *running = Running {
                     display,
+                    view,
                     settings,
                     format,
                     bitrate_divisor,
@@ -263,18 +269,41 @@ impl PlatformStream for MacStream {
             .info(running.format, running.bitrate_divisor)
     }
 
-    fn restart(&self, format: VideoFormat, bitrate_divisor: u32) -> Result<StreamInfo, String> {
+    fn restart(
+        &self,
+        format: VideoFormat,
+        fit: Fit,
+        bitrate_divisor: u32,
+    ) -> Result<StreamInfo, String> {
         let mut running = self.running();
-        let (display, settings) = (running.display, running.settings);
-        let encoder = Arc::new(self.maker().encoder(&settings, format, bitrate_divisor)?);
-        self.replace(
-            &mut running,
-            display,
-            settings,
-            format,
-            bitrate_divisor,
-            encoder,
-        )?;
+        let display = running.display;
+        let view = View {
+            fit,
+            ..running.view
+        };
+        let settings = self.maker(&view).settings(&display);
+        let was = self.shared.claim(self.slot, &settings)?;
+        let replaced = self
+            .maker(&view)
+            .encoder(&settings, format, bitrate_divisor)
+            .map(Arc::new)
+            .and_then(|encoder| {
+                self.replace(
+                    &mut running,
+                    display,
+                    settings,
+                    format,
+                    bitrate_divisor,
+                    encoder,
+                )
+            });
+        if let Err(error) = replaced {
+            self.shared.set_rate(self.slot, was);
+            return Err(error);
+        }
+        running.view = view;
+        // The pointer's scale follows the new size.
+        self.follow(&display, &settings);
         Ok(settings.info(format, bitrate_divisor))
     }
 
@@ -286,10 +315,11 @@ impl PlatformStream for MacStream {
         if display.id == left {
             return Ok(running.settings.info(format, divisor));
         }
-        let settings = self.maker().settings(&display);
+        let view = running.view;
+        let settings = self.maker(&view).settings(&display);
         let was = self.shared.claim(self.slot, &settings)?;
         let replaced = self
-            .maker()
+            .maker(&view)
             .encoder(&settings, format, divisor)
             .map(Arc::new)
             .and_then(|encoder| {
@@ -400,12 +430,12 @@ impl PlatformSession for MacSession {
             .watch(slot, Arc::clone(&shown), sink.clone());
         let stream = MacStream {
             slot,
-            view: *view,
             sink,
             shared: Arc::clone(&self.shared),
             shown,
             running: Mutex::new(Running {
                 display: screen,
+                view: *view,
                 settings,
                 format,
                 bitrate_divisor: 1,

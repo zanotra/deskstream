@@ -4,7 +4,7 @@
 //! makes the device and measures again for the next session meanwhile. Only a first session, or
 //! one after a driver or screen change, waits for the device.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use anyhow::{Context, Result};
@@ -12,11 +12,12 @@ use macstream_net::Clipboard;
 use macstream_net::client::{ClientSession, Incoming, SessionOptions};
 use macstream_net::store::KnownHost;
 use macstream_proto::audio::ClientAudio;
-use macstream_proto::control::{Fit, VideoFormat, VirtualMode};
+use macstream_proto::control::{Fit, StreamInfo, VideoFormat, VirtualMode};
 use macstream_proto::share::Sharing;
 
 use crate::data::Data;
 use crate::decoding::Decoding;
+use crate::settings::{Mode, SessionSettings};
 use crate::stats::Startup;
 use crate::{View, this_computer};
 
@@ -47,52 +48,149 @@ pub struct Opened<D> {
     pub device: D,
     /// The audio this client offered, which the host may have taken less of.
     pub offered: ClientAudio,
-    /// The formats to ask for to change the video mid-session, when there is a choice.
-    pub videos: Option<Videos>,
-    /// The window stream 0 was asked for, which other streams follow on their own monitors.
-    pub fit: Fit,
+    /// What to ask for in each video mode, on the screen the session opened on.
+    pub videos: Videos,
     pub startup: Startup,
 }
 
-/// The formats this client offers for each video choice in the session menu.
+/// What this client asks for in one video mode.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Choice {
+    pub formats: Vec<VideoFormat>,
+    pub fit: Fit,
+}
+
+impl Choice {
+    /// Whether this starts the same stream as `other`, whatever either falls back to.
+    fn starts_as(&self, other: &Self) -> bool {
+        let fit = |choice: &Self| {
+            let fit = choice.fit;
+            (fit.max_width, fit.max_height, fit.max_fps)
+        };
+        self.formats.first() == other.formats.first() && fit(self) == fit(other)
+    }
+
+    /// Whether a stream in `stream` is what this asks for.
+    fn streams(&self, stream: &StreamInfo) -> bool {
+        self.formats.first() == Some(&stream.format)
+            && stream.width <= self.fit.max_width
+            && stream.height <= self.fit.max_height
+            && stream.fps <= self.fit.max_fps
+    }
+}
+
+/// What this client asks for in each video mode on the monitor of one window. The windows of a
+/// session share the mode asked for last.
 #[derive(Clone, Debug)]
 pub struct Videos {
-    pub quality: Vec<VideoFormat>,
-    pub latency: Vec<VideoFormat>,
+    session: Arc<SessionVideos>,
+    screen: Screen,
+}
+
+/// What every window of a session asks for its video from.
+#[derive(Debug)]
+struct SessionVideos {
+    decoding: Decoding,
+    settings: SessionSettings,
+    /// The frame limit the command line set, which replaces the decoder's.
+    max_frame_bytes: Option<u32>,
+    asked: Mutex<Mode>,
 }
 
 impl Videos {
-    /// None when both choices would ask for the same format first, which leaves no choice.
-    fn offered(decoding: &Decoding) -> Option<Self> {
-        use crate::settings::Preset;
-        let formats = |preset: Preset| {
-            let (format, _) = preset.video()?;
-            decoding
-                .offer(format.only())
-                .ok()
-                .map(|(formats, _)| formats)
+    fn new(decoding: Decoding, view: &View, screen: Screen) -> Self {
+        Self {
+            session: Arc::new(SessionVideos {
+                decoding,
+                settings: view.settings.clone(),
+                max_frame_bytes: view.max_frame_bytes,
+                asked: Mutex::new(view.settings.mode),
+            }),
+            screen,
+        }
+    }
+
+    /// The same session's videos for a window on `screen`.
+    pub fn on(&self, screen: Screen) -> Self {
+        Self {
+            session: Arc::clone(&self.session),
+            screen,
+        }
+    }
+
+    /// What to ask for in `mode`, of what the GPU shows.
+    pub fn choice(&self, mode: Mode) -> Result<Choice> {
+        let session = &self.session;
+        let (formats, limit) = session.decoding.offer(session.settings.format(mode))?;
+        let (width, height) = mode.size((self.screen.width, self.screen.height));
+        // The decoder's limit is for a picture of the measured screen's size; another size
+        // gets its share.
+        let measured = session.decoding.screen;
+        let measured = (u64::from(measured.0) * u64::from(measured.1)).max(1);
+        let share = |bytes: u32| {
+            let share = u64::from(bytes) * u64::from(width) * u64::from(height);
+            u32::try_from(share / measured).unwrap_or(u32::MAX)
         };
-        let (quality, latency) = (formats(Preset::Quality)?, formats(Preset::Latency)?);
-        (quality.first() != latency.first()).then_some(Self { quality, latency })
+        Ok(Choice {
+            formats,
+            fit: Fit {
+                max_width: width,
+                max_height: height,
+                max_fps: session.settings.max_fps(mode, self.screen.refresh),
+                max_frame_bytes: session.max_frame_bytes.or(limit.map(share)),
+            },
+        })
     }
 
-    /// The choice a stream in `format` is in: the one whose favourite it is. None when it is
-    /// neither's, such as a 4:2:0 stream only a format chosen in the settings asks for.
-    pub fn in_use(&self, format: VideoFormat) -> Option<crate::menu::Video> {
-        if self.quality.first() == Some(&format) {
-            Some(crate::menu::Video::Quality)
-        } else if self.latency.first() == Some(&format) {
-            Some(crate::menu::Video::Latency)
-        } else {
-            None
-        }
+    /// The mode asked for last: at the start, the one Settings say.
+    pub fn asked(&self) -> Mode {
+        *self
+            .session
+            .asked
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    pub fn formats(&self, video: crate::menu::Video) -> Vec<VideoFormat> {
-        match video {
-            crate::menu::Video::Quality => self.quality.clone(),
-            crate::menu::Video::Latency => self.latency.clone(),
-        }
+    /// Both modes, when both can be asked for and they start different streams.
+    fn offered(&self) -> Option<[Choice; 2]> {
+        let quality = self.choice(Mode::Quality).ok()?;
+        let latency = self.choice(Mode::Latency).ok()?;
+        (!quality.starts_as(&latency)).then_some([quality, latency])
+    }
+
+    /// Whether the session menu offers a choice of video.
+    pub fn offers_choice(&self) -> bool {
+        self.offered().is_some()
+    }
+
+    /// The mode a stream in `stream` is in: the one that asks for it, the mode asked for last
+    /// when both do. None when neither does, such as after the host fell back to a smaller
+    /// format for the decoder.
+    pub fn in_use(&self, stream: &StreamInfo) -> Option<Mode> {
+        let [quality, latency] = self.offered()?;
+        let asked = self.asked();
+        let choice = |mode| match mode {
+            Mode::Quality => &quality,
+            Mode::Latency => &latency,
+        };
+        [asked, Mode::Quality, Mode::Latency]
+            .into_iter()
+            .find(|&mode| choice(mode).streams(stream))
+    }
+
+    /// What to ask the host for to stream in `mode`, which counts as asked from now on. None
+    /// when there is no choice of video.
+    pub fn ask(&self, mode: Mode) -> Option<Choice> {
+        let [quality, latency] = self.offered()?;
+        *self
+            .session
+            .asked
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = mode;
+        Some(match mode {
+            Mode::Quality => quality,
+            Mode::Latency => latency,
+        })
     }
 }
 
@@ -162,28 +260,25 @@ pub fn open<G: Gpu>(
         startup.handshake_ms = startup.at(Instant::now());
         let offered = audio();
         let gpu = gpu_rx.await.context("making the GPU device crashed")?;
+        let choice = |decoding: &Decoding| {
+            Videos::new(decoding.clone(), view, screen).choice(view.settings.mode)
+        };
         let cached = cached
             .fits(&gpu, size)
-            .then(|| cached.offer(view.settings.format.only()).ok())
+            .then(|| choice(&cached).ok())
             .flatten();
-        let (formats, limit) = match cached {
-            Some(offer) => {
+        let Choice { formats, fit } = match cached {
+            Some(choice) => {
                 startup.codecs_ms = startup.at(Instant::now());
-                offer
+                choice
             }
             None => {
                 let (measured, listed) = measured_rx
                     .await
                     .context("making the GPU device crashed")??;
                 startup.codecs_ms = startup.at(listed);
-                measured.offer(view.settings.format.only())?
+                choice(&measured)?
             }
-        };
-        let fit = Fit {
-            max_width: screen.width,
-            max_height: screen.height,
-            max_fps: view.settings.max_fps(screen.refresh),
-            max_frame_bytes: view.max_frame_bytes.or(limit),
         };
         let options = SessionOptions {
             formats,
@@ -206,13 +301,13 @@ pub fn open<G: Gpu>(
             .start(options)
             .await
             .with_context(|| format!("could not start a session with {}", host.name))?;
-        anyhow::Ok((session, incoming, offered, fit))
+        anyhow::Ok((session, incoming, offered))
     });
     let accepted = Instant::now();
     // Joined even when connecting failed, so the measurement is saved before the process exits
     // and a retry after a refusal offers what the GPU decodes now.
     let joined = device.join();
-    let (session, incoming, offered, fit) = connected?;
+    let (session, incoming, offered) = connected?;
     startup.accepted_ms = startup.at(accepted);
     let (device, made, measured) =
         joined.map_err(|_| anyhow::anyhow!("making the GPU device crashed"))?;
@@ -240,12 +335,54 @@ pub fn open<G: Gpu>(
         stream.fps
     );
     Ok(Opened {
-        videos: Videos::offered(&measured),
-        fit,
+        videos: Videos::new(measured, view, screen),
         session,
         incoming,
         device,
         offered,
         startup,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use VideoFormat::*;
+    use macstream_net::identity::Fingerprint;
+
+    fn videos(formats: &[VideoFormat], screen: Screen) -> Videos {
+        let decoding = Decoding {
+            gpu: "gpu".into(),
+            screen: (screen.width, screen.height),
+            formats: formats.iter().map(|&format| (format, None)).collect(),
+        };
+        let view = View {
+            settings: crate::settings::Settings::default().for_device(Fingerprint([3; 32])),
+            close_after: None,
+            end_with_stdin: false,
+            max_frame_bytes: None,
+            show: None,
+        };
+        Videos::new(decoding, &view, screen)
+    }
+
+    #[test]
+    fn offers_a_choice_only_when_the_modes_start_different_streams() {
+        let (small, large) = (
+            Screen {
+                width: 1920,
+                height: 1080,
+                refresh: 60,
+            },
+            Screen {
+                width: 3840,
+                height: 2160,
+                refresh: 120,
+            },
+        );
+        // Both start HEVC 4:2:0 at 1920x1080 and 60 fps; only the fallback differs.
+        assert!(!videos(&[HevcMain, H264], small).offers_choice());
+        assert!(videos(&[HevcMain, H264], large).offers_choice());
+        assert!(videos(&[HevcMain444_10, HevcMain, H264], small).offers_choice());
+    }
 }

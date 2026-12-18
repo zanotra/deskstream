@@ -1,13 +1,13 @@
-//! Restarting the encoder while a session runs: in the formats the client asks for, and when it
+//! Restarting the encoder while a session runs: in the video the client asks for, and when it
 //! makes frames larger than the client's decoder takes.
 
 use std::time::Duration;
 
-use macstream_proto::control::{HostMessage, StreamInfo, VideoFormat};
+use macstream_proto::control::{Fit, HostMessage, StreamInfo, VideoFormat};
 use tokio::sync::watch;
 use tracing::{info, warn};
 
-use crate::frames::FrameSink;
+use crate::frames::{FrameSink, client_limit};
 use crate::host::common_formats;
 use crate::streams::Changing;
 
@@ -17,24 +17,27 @@ const MAX_BITRATE_DIVISOR: u32 = 4;
 /// How long to wait before another keyframe when no setting makes frames fit the client's decoder.
 const KEYFRAME_RETRY: Duration = Duration::from_secs(1);
 
-/// Keeps a stream in the formats the client asks for, and its frames within what the client's
-/// decoder takes. `encodable` are the formats this machine encodes, and `formats` those both
-/// sides could use as the session started, the client's favourite first.
+/// Keeps a stream in the formats and fit the client asks for, and its frames within what the
+/// client's decoder takes. `encodable` are the formats this machine encodes, `formats` those both
+/// sides could use as the stream started, the client's favourite first, and `fit` what it started
+/// sized to.
 ///
 /// The first frame too large halves the bitrate, which makes keyframes smaller; the next switches
 /// a full-chroma stream to the client's favourite 4:2:0 format, whose keyframes are far smaller
 /// still; any after that halve the bitrate again, down to a quarter. The session never ends over
-/// it. A change of formats keeps the bitrate the stream has.
+/// it. A change of video keeps the bitrate divisor the stream has.
 pub(crate) async fn adapt_stream(
     changing: Changing,
     encodable: Vec<VideoFormat>,
     formats: Vec<VideoFormat>,
-    mut wanted: watch::Receiver<Option<Vec<VideoFormat>>>,
+    fit: Fit,
+    mut wanted: watch::Receiver<Option<(Vec<VideoFormat>, Fit)>>,
 ) {
     let mut state = State {
         fallback: fallback(&formats),
         changing,
         encodable,
+        fit,
         divisor: 1,
     };
     loop {
@@ -43,7 +46,7 @@ pub(crate) async fn adapt_stream(
             Ok(()) = wanted.changed() => {
                 let asked = wanted.borrow_and_update().clone();
                 match asked {
-                    Some(asked) => state.want(&asked).await,
+                    Some((formats, fit)) => state.want(&formats, fit).await,
                     None => true,
                 }
             }
@@ -57,6 +60,8 @@ pub(crate) async fn adapt_stream(
 struct State {
     changing: Changing,
     encodable: Vec<VideoFormat>,
+    /// What the stream is sized to.
+    fit: Fit,
     divisor: u32,
     /// The 4:2:0 format to fall back to, if the client takes one and the stream is not in it.
     fallback: Option<VideoFormat>,
@@ -89,7 +94,7 @@ impl State {
             bitrate_divisor = next_divisor,
             "a frame was too large for the client's decoder; restarting the encoder"
         );
-        match self.restart(format, next_divisor).await {
+        match self.restart(format, self.fit, next_divisor).await {
             Ok(restarted) => {
                 self.divisor = next_divisor;
                 self.changed(restarted).await
@@ -105,9 +110,9 @@ impl State {
         }
     }
 
-    /// Moves the stream to the first of `asked` this machine encodes. False once the session is
-    /// gone.
-    async fn want(&mut self, asked: &[VideoFormat]) -> bool {
+    /// Moves the stream to the first of `asked` this machine encodes, sized to `fit`. False once
+    /// the session is gone.
+    async fn want(&mut self, asked: &[VideoFormat], fit: Fit) -> bool {
         let formats = common_formats(asked, &self.encodable);
         if formats.is_empty() {
             let reason = format!(
@@ -118,17 +123,19 @@ impl State {
             return self.refuse(reason).await;
         }
         // As at the start of a session, the first that has a working encoder; the stream's own
-        // format needs no restart, though the client hears why the ones before it failed.
+        // format at its own fit needs no restart, though the client hears why the ones before it
+        // failed.
         let mut failed = Vec::new();
         let current = self.changing.info.borrow().format;
         for &format in &formats {
-            if format == current {
+            if format == current && fit == self.fit {
                 self.fallback = fallback(&formats);
                 return failed.is_empty() || self.refuse(failed.join("; ")).await;
             }
-            match self.restart(format, self.divisor).await {
+            match self.restart(format, fit, self.divisor).await {
                 Ok(restarted) => {
                     self.fallback = fallback(&formats);
+                    self.fit = fit;
                     return self.changed(restarted).await;
                 }
                 Err(reason) => {
@@ -140,9 +147,26 @@ impl State {
         self.refuse(failed.join("; ")).await
     }
 
-    async fn restart(&self, format: VideoFormat, divisor: u32) -> Result<StreamInfo, String> {
+    /// Restarts the stream sized to `fit`, whose frame limit holds from the restart on; on an
+    /// error the stream carries on at its own fit and limit.
+    async fn restart(
+        &self,
+        format: VideoFormat,
+        fit: Fit,
+        divisor: u32,
+    ) -> Result<StreamInfo, String> {
+        let sink = self.changing.sink.clone();
+        let (limit, before) = (client_limit(&fit), client_limit(&self.fit));
+        // Inside the lock, so a switch of display meanwhile starts its stream at the right limit.
         self.changing
-            .exclusive(move |stream| stream.restart(format, divisor))
+            .exclusive(move |stream| {
+                sink.set_client_limit(limit);
+                let restarted = stream.restart(format, fit, divisor);
+                if restarted.is_err() {
+                    sink.set_client_limit(before);
+                }
+                restarted
+            })
             .await
             .unwrap_or_else(|| Err("the restart panicked".to_owned()))
     }
@@ -163,9 +187,9 @@ impl State {
     }
 
     async fn refuse(&self, reason: String) -> bool {
-        warn!(slot = self.changing.slot, %reason, "could not stream the formats the client asked for");
+        warn!(slot = self.changing.slot, %reason, "could not stream the video the client asked for");
         self.changing
-            .tell(HostMessage::FormatsRefused {
+            .tell(HostMessage::VideoRefused {
                 slot: self.changing.slot,
                 reason,
             })

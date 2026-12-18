@@ -18,7 +18,7 @@ use tracing::{info, warn};
 
 use crate::error::{NetError, Result};
 use crate::fit::adapt_stream;
-use crate::frames::{EncodedFrame, FrameSink, HOST_QUEUE, Stop};
+use crate::frames::{EncodedFrame, FrameSink, HOST_QUEUE, Stop, client_limit};
 use crate::host::{PlatformSession, PlatformStream, View};
 use crate::switch::{check_target, move_off, show_displays, still_shows};
 
@@ -80,8 +80,8 @@ struct Open {
     opening: u32,
     changing: Changing,
     show: watch::Sender<Option<Target>>,
-    /// The formats the client asked for last, which [`adapt_stream`] restarts the stream in.
-    formats: watch::Sender<Option<Vec<VideoFormat>>>,
+    /// The video the client asked for last, which [`adapt_stream`] restarts the stream in.
+    video: watch::Sender<Option<(Vec<VideoFormat>, Fit)>>,
     keyframes: KeyframePacer,
     tasks: Vec<JoinHandle<()>>,
 }
@@ -100,6 +100,7 @@ pub(crate) struct Started {
     sink: FrameSink,
     frames: mpsc::Receiver<EncodedFrame>,
     info: StreamInfo,
+    fit: Fit,
 }
 
 pub(crate) struct Streams {
@@ -423,6 +424,7 @@ impl Streams {
             sink,
             frames,
             info,
+            fit,
         } = started;
         let changing = Changing {
             stream,
@@ -433,7 +435,7 @@ impl Streams {
             messages: self.messages.clone(),
         };
         let (show, shows) = watch::channel(None);
-        let (formats, wanted) = watch::channel(None);
+        let (video, wanted) = watch::channel(None);
         let stopped = self.stopped.clone();
         let tasks = vec![
             tokio::spawn({
@@ -455,6 +457,7 @@ impl Streams {
                 changing.clone(),
                 self.encodable.clone(),
                 self.formats.clone(),
+                fit,
                 wanted,
             )),
             tokio::spawn({
@@ -491,25 +494,25 @@ impl Streams {
                 opening,
                 changing,
                 show,
-                formats,
+                video,
                 keyframes: KeyframePacer::default(),
                 tasks,
             },
         );
     }
 
-    /// Restarts stream `slot` in the first of `formats` this machine encodes, or says it is not
-    /// open.
-    pub async fn formats(&self, slot: Slot, formats: Vec<VideoFormat>) {
+    /// Restarts stream `slot` in the first of `formats` this machine encodes, sized to `fit`, or
+    /// says it is not open.
+    pub async fn video(&self, slot: Slot, formats: Vec<VideoFormat>, fit: Fit) {
         match self.open.get(&slot) {
             Some(open) => {
-                open.formats.send_replace(Some(formats));
+                open.video.send_replace(Some((formats, fit)));
             }
             None => {
                 let reason = format!("stream {slot} is not open");
                 let _ = self
                     .messages
-                    .send(HostMessage::FormatsRefused { slot, reason })
+                    .send(HostMessage::VideoRefused { slot, reason })
                     .await;
             }
         }
@@ -631,10 +634,7 @@ async fn start(
 ) -> Result<Started, String> {
     let held = slot_lock.lock_owned().await;
     let fit = view.fit;
-    let client_limit = fit
-        .max_frame_bytes
-        .map(|bytes| (bytes, u64::from(fit.max_width) * u64::from(fit.max_height)));
-    let (sink, frames) = FrameSink::limited(HOST_QUEUE, client_limit);
+    let (sink, frames) = FrameSink::limited(HOST_QUEUE, client_limit(&fit));
     let starting = sink.clone();
     let started = tokio::task::spawn_blocking(move || {
         let _held = held;
@@ -657,6 +657,7 @@ async fn start(
         sink,
         frames,
         info,
+        fit,
     })
 }
 

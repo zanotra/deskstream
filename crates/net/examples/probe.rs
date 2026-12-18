@@ -2,7 +2,7 @@
 //!
 //!     cargo run -p macstream-net --example probe -- --dir <dir> pair <address> <pin>
 //!     cargo run -p macstream-net --example probe -- --dir <dir> displays <address>
-//!     cargo run -p macstream-net --example probe -- --dir <dir> record <address> <frames> <out> [--format <id>] [--display <id or shape>] [--show <id or shape>] [--make <shape>]... [--open <id, shape or made>]... [--sound <wav>] [--microphone] [--seconds <n>]
+//!     cargo run -p macstream-net --example probe -- --dir <dir> record <address> <frames> <out> [--format <id>] [--fit <width>x<height>@<fps>] [--display <id or shape>] [--show <id or shape>] [--make <shape>]... [--open <id, shape or made>]... [--sound <wav>] [--microphone] [--seconds <n>]
 //!
 //! `displays` lists the host's displays by id. `record --display` streams that display instead of
 //! the main one, and `--show` switches to another halfway through the frames, reporting how long
@@ -39,7 +39,7 @@ use macstream_proto::control::{
 };
 use macstream_proto::share::Sharing;
 
-const USAGE: &str = "usage: probe --dir <dir> pair <address> <pin>\n       probe --dir <dir> displays <address>\n       probe --dir <dir> record <address> <frames> <out> [--format <id>] [--display <id or shape>] [--show <id or shape>] [--make <shape>]... [--open <id, shape or made>]... [--sound <wav>] [--microphone] [--seconds <n>]";
+const USAGE: &str = "usage: probe --dir <dir> pair <address> <pin>\n       probe --dir <dir> displays <address>\n       probe --dir <dir> record <address> <frames> <out> [--format <id>] [--fit <width>x<height>@<fps>] [--display <id or shape>] [--show <id or shape>] [--make <shape>]... [--open <id, shape or made>]... [--sound <wav>] [--microphone] [--seconds <n>]";
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -57,6 +57,10 @@ async fn run(mut args: Vec<String>) -> Result<(), String> {
         Some(id) => vec![id.parse::<VideoFormat>()?],
         None => VideoFormat::ALL.to_vec(),
     };
+    let fit = take_option(&mut args, "--fit")
+        .map(|text| parse_fit(&text))
+        .transpose()?
+        .unwrap_or(FIT);
     let microphone = take_flag(&mut args, "--microphone");
     let seconds = take_option(&mut args, "--seconds")
         .map(|seconds| {
@@ -148,10 +152,33 @@ async fn run(mut args: Vec<String>) -> Result<(), String> {
             let audio = Audio { sound, microphone };
             let until = Until { frames, seconds };
             let out = PathBuf::from(out);
-            record(&identity, &host, until, &out, formats, displays, audio).await
+            record(
+                &identity,
+                &host,
+                until,
+                &out,
+                (formats, fit),
+                displays,
+                audio,
+            )
+            .await
         }
         _ => Err(USAGE.to_owned()),
     }
+}
+
+/// `<width>x<height>@<fps>`, stream 0's fit as a video mode would ask for it.
+fn parse_fit(text: &str) -> Result<Fit, String> {
+    let wrong = || format!("{text:?} is not <width>x<height>@<fps>");
+    let (size, fps) = text.split_once('@').ok_or_else(wrong)?;
+    let (width, height) = size.split_once('x').ok_or_else(wrong)?;
+    let number = |text: &str| text.parse::<u32>().map_err(|_| wrong());
+    Ok(Fit {
+        max_width: number(width)?,
+        max_height: number(height)?,
+        max_fps: number(fps)?,
+        max_frame_bytes: None,
+    })
 }
 
 fn take_flag(args: &mut Vec<String>, flag: &str) -> bool {
@@ -172,7 +199,7 @@ async fn record(
     host: &macstream_net::store::KnownHost,
     until: Until,
     out: &Path,
-    formats: Vec<VideoFormat>,
+    (formats, fit): (Vec<VideoFormat>, Fit),
     displays: Displays,
     Audio { sound, microphone }: Audio,
 ) -> Result<(), String> {
@@ -181,7 +208,7 @@ async fn record(
     }
     let options = SessionOptions {
         formats,
-        fit: FIT,
+        fit,
         audio: ClientAudio {
             sound: sound.is_some(),
             microphone,

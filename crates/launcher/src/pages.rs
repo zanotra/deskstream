@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use macstream_client::settings::{
     self, AudioDevice, Bitrate, Close, Corner, Detail, DeviceList, DeviceSettings, Format,
-    FrameRate, Made, MadeWindows, OnOpen, Preset, Settings, SoundDelay, Theme,
+    FrameRate, Made, MadeWindows, Mode, OnOpen, Settings, SoundDelay, Theme,
 };
 use macstream_net::identity::Fingerprint;
 use macstream_proto::control::VideoFormat;
@@ -126,11 +126,14 @@ const ON_OPEN: Options<OnOpen> = &[
     (OnOpen::ShowDevices, "Show your devices"),
     (OnOpen::ConnectLast, "Connect to the last device"),
 ];
-/// Custom is offered only while it is what format and bitrate make.
-const PRESETS: Options<Preset> = &[
-    (Preset::Quality, "Highest quality"),
-    (Preset::Latency, "Lowest latency"),
-    (Preset::Custom, "Custom"),
+const MODES: Options<Mode> = &[
+    (Mode::Quality, "Highest quality"),
+    (Mode::Latency, "Lowest latency"),
+];
+const DEVICE_MODES: Options<Option<Mode>> = &[
+    (None, EVERY),
+    (Some(Mode::Quality), "Highest quality"),
+    (Some(Mode::Latency), "Lowest latency"),
 ];
 const DELAYS: Options<SoundDelay> = &[
     (SoundDelay::Lowest, "Lowest"),
@@ -213,20 +216,21 @@ fn summary(section: Section, settings: &Settings, system: &System) -> String {
             }
             .into(),
         ],
-        Section::Video => vec![
-            match Preset::of(settings.video.format, settings.video.bitrate) {
-                Preset::Custom => format!(
-                    "{} · {}",
-                    format_name(settings.video.format),
-                    bitrate_name(settings.video.bitrate)
-                ),
-                preset => label(PRESETS, preset).into(),
-            },
-            match settings.video.frame_rate {
+        Section::Video => {
+            let video = &settings.video;
+            let mut parts = vec![label(MODES, video.mode).to_owned()];
+            if video.format != Format::Auto {
+                parts.push(format_name(video.format));
+            }
+            if video.bitrate != Bitrate::Auto {
+                parts.push(bitrate_name(video.bitrate));
+            }
+            parts.push(match video.frame_rate {
                 FrameRate::Display => "Display's rate".into(),
                 FrameRate::Limit(fps) => format!("Up to {fps} fps"),
-            },
-        ],
+            });
+            parts
+        }
         Section::Sound => vec![
             if settings.sound.play {
                 "Device's sound on"
@@ -323,11 +327,6 @@ pub fn rows(section: Section, settings: &Settings, system: &System) -> Vec<Setti
         ],
         Section::Video => {
             let video = &settings.video;
-            let preset = Preset::of(video.format, video.bitrate);
-            let presets = match preset {
-                Preset::Custom => PRESETS,
-                _ => &PRESETS[..2],
-            };
             let mut frame_rates = vec!["Display's rate".to_owned()];
             frame_rates.extend(FRAME_RATES.iter().map(u32::to_string));
             let fps = match video.frame_rate {
@@ -343,24 +342,25 @@ pub fn rows(section: Section, settings: &Settings, system: &System) -> Vec<Setti
             };
             vec![
                 choose(
-                    "preset",
-                    "Quality",
-                    "Lowest latency sends HEVC 4:2:0: quicker to send and decode, with softer \
-                     coloured text.",
-                    presets,
-                    preset,
+                    "mode",
+                    "Mode",
+                    "Highest quality streams up to 3840×2160 at 60 fps. Lowest latency streams \
+                     up to 2304×1296 at the display's rate in HEVC 4:2:0, with softer coloured \
+                     text.",
+                    MODES,
+                    video.mode,
                 ),
                 select(
                     "format",
                     "Format",
-                    "Auto picks the sharpest both can do.",
+                    "Auto sends what the video mode does.",
                     format_options(),
                     format_index(video.format),
                 ),
                 number(
                     "bitrate",
-                    "Bitrate limit",
-                    "Empty lets the device choose for the format, size and frame rate.",
+                    "Maximum bitrate",
+                    "Empty sends what the device picks for the size and frame rate.",
                     match video.bitrate {
                         Bitrate::Auto => String::new(),
                         Bitrate::Limit(mbps) => mbps.to_string(),
@@ -539,6 +539,14 @@ pub fn rows(section: Section, settings: &Settings, system: &System) -> Vec<Setti
 pub fn device_rows(settings: &Settings, fingerprint: Fingerprint) -> Vec<SettingRow> {
     let own = settings.device(fingerprint);
     let every = |value: String| format!("Every device: {value}");
+    let mut mode = choose(
+        "device-mode",
+        "Mode",
+        &every(label(MODES, settings.video.mode).to_lowercase()),
+        DEVICE_MODES,
+        own.mode,
+    );
+    mode.overridden = own.mode.is_some();
     // The device's own Auto differs from following every device, which may name a format.
     let mut formats = vec![EVERY.to_owned()];
     formats.extend(format_options());
@@ -552,7 +560,7 @@ pub fn device_rows(settings: &Settings, fingerprint: Fingerprint) -> Vec<Setting
     format.overridden = own.format.is_some();
     let mut bitrate = number(
         "device-bitrate",
-        "Bitrate limit",
+        "Maximum bitrate",
         &match settings.video.bitrate {
             Bitrate::Auto => every(bitrate_name(Bitrate::Auto)),
             limit => format!(
@@ -607,7 +615,7 @@ pub fn device_rows(settings: &Settings, fingerprint: Fingerprint) -> Vec<Setting
         own.windows,
     );
     windows.overridden = own.windows.is_some();
-    vec![format, bitrate, sound, swap, made, windows]
+    vec![mode, format, bitrate, sound, swap, made, windows]
 }
 
 fn windows_name(windows: MadeWindows) -> &'static str {
@@ -626,6 +634,9 @@ pub fn is_device_row(id: &str) -> bool {
 pub fn overrides(settings: &Settings, fingerprint: Fingerprint) -> String {
     let own = settings.device(fingerprint);
     let mut parts = Vec::new();
+    if let Some(mode) = own.mode {
+        parts.push(label(MODES, mode).to_lowercase());
+    }
     if let Some(format) = own.format {
         parts.push(format_name(format));
     }
@@ -696,12 +707,7 @@ fn apply_every(
         ("close", Change::Chosen(index)) => settings.general.close = chosen(index, CLOSE)?,
         ("theme", Change::Chosen(index)) => settings.general.theme = chosen(index, THEMES)?,
         ("on-open", Change::Chosen(index)) => settings.general.on_open = chosen(index, ON_OPEN)?,
-        ("preset", Change::Chosen(index)) => {
-            if let Some((format, bitrate)) = chosen(index, PRESETS)?.video() {
-                settings.video.format = format;
-                settings.video.bitrate = bitrate;
-            }
-        }
+        ("mode", Change::Chosen(index)) => settings.video.mode = chosen(index, MODES)?,
         ("format", Change::Chosen(index)) => settings.video.format = format_at(index)?,
         ("bitrate", Change::Entered(text)) => {
             settings.video.bitrate = match text.trim() {
@@ -773,6 +779,8 @@ fn apply_every(
 
 fn apply_device(own: &mut DeviceSettings, id: &str, change: Change) -> Result<(), String> {
     match (id, change) {
+        ("device-mode", Change::Reset) => own.mode = None,
+        ("device-mode", Change::Chosen(index)) => own.mode = chosen(index, DEVICE_MODES)?,
         ("device-format", Change::Chosen(0)) | ("device-format", Change::Reset) => {
             own.format = None;
         }
@@ -1129,7 +1137,6 @@ mod tests {
                             )
                             .unwrap();
                             let again = rows(section, &settings, &system);
-                            // Choosing a preset sets format and bitrate, which then name it.
                             assert_eq!(row(&again, &id).chosen, index, "{id}");
                         }
                     }
@@ -1151,30 +1158,31 @@ mod tests {
     }
 
     #[test]
-    fn the_preset_follows_format_and_bitrate() {
+    fn the_mode_is_its_own_setting_beside_format_and_bitrate() {
         let system = system();
         let mut settings = Settings::default();
-        let preset = |settings: &Settings| {
+        let mode = |settings: &Settings| {
             let rows = rows(Section::Video, settings, &system);
-            let preset = row(&rows, "preset");
-            (options(preset), preset.chosen)
+            let mode = row(&rows, "mode");
+            (options(mode), mode.chosen)
         };
-        assert_eq!(preset(&settings).1, 0);
-        assert_eq!(preset(&settings).0, ["Highest quality", "Lowest latency"]);
+        assert_eq!(
+            mode(&settings),
+            (
+                vec!["Highest quality".to_owned(), "Lowest latency".into()],
+                0
+            )
+        );
         apply(
             &mut settings,
             &system,
             Target::Every,
-            "preset",
+            "mode",
             Change::Chosen(1),
         )
         .unwrap();
-        assert_eq!(
-            settings.video.format,
-            Format::Only(VideoFormat::HevcMain),
-            "lowest latency sends 4:2:0"
-        );
-        assert_eq!(preset(&settings).1, 1);
+        assert_eq!(settings.video.mode, Mode::Latency);
+        assert_eq!(settings.video.format, Format::Auto, "the format stays Auto");
         apply(
             &mut settings,
             &system,
@@ -1183,28 +1191,7 @@ mod tests {
             Change::Entered("20".into()),
         )
         .unwrap();
-        assert_eq!(
-            preset(&settings),
-            (
-                vec![
-                    "Highest quality".to_owned(),
-                    "Lowest latency".into(),
-                    "Custom".into()
-                ],
-                2
-            )
-        );
-        // Custom stands for what is set, so choosing it changes nothing.
-        let outcome = apply(
-            &mut settings,
-            &system,
-            Target::Every,
-            "preset",
-            Change::Chosen(2),
-        )
-        .unwrap();
-        assert_eq!(outcome, Outcome::Unchanged);
-        assert_eq!(settings.video.bitrate, Bitrate::Limit(20));
+        assert_eq!(mode(&settings).1, 1, "a maximum bitrate leaves the mode");
     }
 
     #[test]
@@ -1341,10 +1328,23 @@ mod tests {
             Change::Chosen(2),
         )
         .unwrap();
+        apply(
+            &mut settings,
+            &system,
+            device,
+            "device-mode",
+            Change::Chosen(2),
+        )
+        .unwrap();
+        assert_eq!(settings.for_device(STUDIO).mode, Mode::Latency);
         assert_eq!(
             overrides(&settings, STUDIO),
-            "Own settings: H.264 4:2:0, 40 Mb/s, sound off, Command and Control swapped, \
-             2 made displays, a window for each made display"
+            "Own settings: lowest latency, H.264 4:2:0, 40 Mb/s, sound off, Command and Control \
+             swapped, 2 made displays, a window for each made display"
+        );
+        assert_eq!(
+            row(&device_rows(&settings, STUDIO), "device-mode").explanation,
+            "Every device: highest quality"
         );
         assert!(settings.for_device(STUDIO).swap_command_control);
         let rows = device_rows(&settings, STUDIO);
@@ -1375,6 +1375,7 @@ mod tests {
         assert_eq!(rename(&mut settings, STUDIO, " Studio "), Outcome::Changed);
         assert_eq!(settings.display_name(STUDIO, "Mac Studio"), "Studio");
         for id in [
+            "device-mode",
             "device-format",
             "device-bitrate",
             "device-sound",
@@ -1445,7 +1446,7 @@ mod tests {
                     "General",
                     "Starts at sign-in · Stays in the tray · Follows Windows"
                 ),
-                ("Video", "Auto format · 80 Mb/s · Display's rate"),
+                ("Video", "Highest quality · 80 Mb/s · Display's rate"),
                 ("Sound", "Device's sound on · Microphone off · Lowest delay"),
                 ("Keyboard", "Keys as they sit"),
                 (

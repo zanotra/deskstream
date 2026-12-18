@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use macstream_net::host::{HostPlatform, PlatformSession, PlatformStream, SessionRequest, View};
 use macstream_net::{AudioSink, Clipboard, CursorSink, FrameSink, MicrophonePacket, ReceivedFiles};
 use macstream_proto::audio::HostAudio;
-use macstream_proto::control::{DisplayId, Slot, StreamInfo, Target, VideoFormat};
+use macstream_proto::control::{DisplayId, Fit, Slot, StreamInfo, Target, VideoFormat};
 use macstream_proto::input::InputEvent;
 use tracing::info;
 
@@ -92,7 +92,6 @@ struct WinSession {
 
 /// The session's one stream.
 struct WinStream {
-    view: View,
     /// Overrides the bitrate [`crate::sizing::bitrate`] would pick, in bits per second.
     bitrate: Option<u32>,
     running: Mutex<Running>,
@@ -174,17 +173,37 @@ fn source(
     sink: FrameSink,
     cursor: CursorSink,
 ) -> Result<Source, String> {
-    let device = Arc::new(Device::new(&screen.adapter)?);
     let pixels = (screen.rect.width as u32, screen.rect.height as u32);
     let settings = Settings::new(screen.id, pixels, screen.refresh_hz, view, bitrate);
     Ok(Source {
-        device,
+        device: Arc::new(Device::new(&screen.adapter)?),
         output: screen.output.clone(),
+        pixels,
+        refresh_hz: screen.refresh_hz,
+        view: *view,
         settings,
         scale: f64::from(settings.width) / f64::from(pixels.0.max(1)),
         sink,
         cursor,
     })
+}
+
+/// `old`'s display on the same device, sized to `fit` instead.
+fn refit(old: &Source, fit: Fit, bitrate: Option<u32>) -> Source {
+    let view = View { fit, ..old.view };
+    let settings = Settings::new(
+        old.settings.display,
+        old.pixels,
+        old.refresh_hz,
+        &view,
+        bitrate,
+    );
+    Source {
+        view,
+        settings,
+        scale: f64::from(settings.width) / f64::from(old.pixels.0.max(1)),
+        ..old.clone()
+    }
 }
 
 impl PlatformSession for WinSession {
@@ -234,7 +253,6 @@ impl PlatformSession for WinSession {
         self.injector
             .set_monitor(screen.rect, display::virtual_screen());
         Ok(Box::new(WinStream {
-            view: *view,
             bitrate: self.bitrate,
             running: Mutex::new(Running {
                 source,
@@ -263,9 +281,14 @@ impl PlatformStream for WinStream {
             .info(running.format, running.bitrate_divisor)
     }
 
-    fn restart(&self, format: VideoFormat, bitrate_divisor: u32) -> Result<StreamInfo, String> {
+    fn restart(
+        &self,
+        format: VideoFormat,
+        fit: Fit,
+        bitrate_divisor: u32,
+    ) -> Result<StreamInfo, String> {
         let mut running = self.running();
-        let source = Arc::clone(&running.source);
+        let source = Arc::new(refit(&running.source, fit, self.bitrate));
         let next = encoder(&source, format, bitrate_divisor)?;
         Self::replace(
             &mut running,
@@ -284,7 +307,7 @@ impl PlatformStream for WinStream {
         let old = &running.source;
         let source = Arc::new(source(
             &screen,
-            &self.view,
+            &old.view,
             self.bitrate,
             old.sink.clone(),
             old.cursor.clone(),
