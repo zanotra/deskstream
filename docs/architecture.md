@@ -67,9 +67,11 @@ platform notes); the RTX 4090 decodes all of them through D3D11 (DXVA HEVC Main 
        Then displays made as each session starts, one for each of the PC's monitors or a set
        number of one shape, from Settings for every device or one; switched between with D and
        1 to 9 until several show at once. Done in the Windows client, the launcher and the Mac
-       host. Next: keeping them after the session on the Mac's say.
+       host, and keeping them after the session on the Mac's say.
     3. Several displays at once: a stream per display on one connection, each in its own window
        or spread over the PC's monitors, with input going to the display under the pointer.
+       The protocol and the Mac host are done ([Several streams](#several-streams)); next the
+       Windows client's windows.
     4. The Mac client switching displays during a session, with the same shortcuts held as
        Control+Option+Shift. Done.
 
@@ -91,7 +93,7 @@ platform notes); the RTX 4090 decodes all of them through D3D11 (DXVA HEVC Main 
 | Crate | Runs on | Owns |
 | --- | --- | --- |
 | `macstream-proto` | anywhere | Wire types: control messages, the video frame header, audio packets, input events, key tables. No I/O. |
-| `macstream-net` | anywhere | QUIC endpoints, identities, pairing, the paired-peer stores, and both sides of a session. Platform work plugs in through `HostPlatform` and its per-client `PlatformSession` on the host, and the frame channel and `InputSender` on the client. |
+| `macstream-net` | anywhere | QUIC endpoints, identities, pairing, the paired-peer stores, and both sides of a session. Platform work plugs in through `HostPlatform`, its per-client `PlatformSession` and each stream's `PlatformStream` on the host, and the frame channel and `InputSender` on the client. |
 | `macstream-clipboard` | macOS, Windows | The machine's clipboard as sessions share it: the Mac's pasteboard and the Windows clipboard, watched for copies and written with the other machine's, for hosts and clients alike. |
 | `macstream-audio` | anywhere | Opus encoding from a device at any rate, the playout that turns packets back into sound for a device on its own clock, and keeping a device's stream open as devices come and go. |
 | `macstream-host` | macOS 14.2 or later, Windows 10 or later | The host app. On the Mac: ScreenCaptureKit capture of the screen, a Core Audio process tap for the sound, VideoToolbox encoding, CGEvent input, the menu bar item and the local control socket. On Windows: Desktop Duplication capture, NVENC encoding through FFmpeg, SendInput, and the local control pipe. |
@@ -183,6 +185,11 @@ The host serves one person, so it bounds what strangers on the network can make 
   of 640x480 to 7680x4320 pixels at 24 to 240 Hz (`VirtualMode::check`); a hello asking for
   more, counting a shown shape it does not list in `make`, or other shapes, is refused before the
   host makes anything, and a shape asked of a Mac that already holds 8 is not made.
+- A session has at most 4 streams (`MAX_STREAMS`), taking at most 400 Mbps together
+  (`MAX_SESSION_BITRATE`): each stream that opens gets what the open ones leave, and none opens
+  with less than 8 Mbps left. The Mac host also bounds the pixels a second a session's streams
+  capture and encode together (`sizing::MAX_PIXEL_RATE`, one 3840x2160 stream at 60 fps, from a
+  bench), refusing a stream or a switch past it; a stream alone is never refused.
 
 ## Session
 
@@ -201,26 +208,34 @@ The host serves one person, so it bounds what strangers on the network can make 
    session ends asking to connect again. The hello also names the display to show, or none for
    the main one; a display the host does not list refuses the session before any capture starts.
    It can list [displays to make](#displays) as the session starts (`make`).
-2. Host starts capture and encoding through `HostPlatform::start_session`, in the first format of
-   the client's list it can encode, sized to fit the client's monitor, and replies
+2. Host starts the session through `HostPlatform::start_session`, which makes the displays asked
+   for and starts the sound, then opens stream 0 through `PlatformSession::open`: capture and
+   encoding in the first format of the client's list it can encode, sized to fit the client's
+   monitor. It replies
    `HostHello::Accepted` with its operating system, the format, size, frame rate and display it
    chose, the audio it will send and take, its displays, and the ids of the displays it made. It wakes the Mac's display first and keeps it awake until the session ends, since a
    display that is off gives the capture nothing and a quiet session would otherwise let it sleep.
    One session runs at a time: a new one closes the old with `CloseCode::Replaced` and starts only
    once the old capture has stopped and its input is released.
-3. Video: each encoded frame goes on its own unidirectional stream: a 32-byte `FrameHeader`, then
+3. Video: each encoded frame goes on its own unidirectional stream: a 33-byte `FrameHeader`, then
    the frame as Annex B with parameter sets ahead of every keyframe. Streams make each frame
-   reliable without making one late frame hold up the connection. The client puts finished frames
-   back in order (`Sequencer`); a keyframe that finishes early makes older frames unnecessary.
+   reliable without making one late frame hold up the connection. The header's last byte is the
+   frame's session stream (its slot), and its sequence number counts within that stream, each
+   opening of a slot from a range of its own (`first_frame`), so frames of a closed stream still
+   on their way fall behind those of the stream that takes its slot. The
+   client puts each stream's finished frames back in order (`Sequencer`); a keyframe that
+   finishes early makes older frames unnecessary.
 4. Input: key presses, buttons, scroll and `ReleaseAll` go on the control stream, in order. Pointer
    motion goes as QUIC datagrams with a sequence number, latest wins; each button event carries the
    position too, so a lost move never misplaces a click. Every control-stream event carries the
    last move's sequence number, and a button supersedes the moves sent before it, so a late move
-   cannot turn a click into a drag.
+   cannot turn a click into a drag. Each event and move names the stream it came through, and its
+   position lands on the display that stream shows.
 5. When the client closes, or the connection drops, the host drops the `PlatformSession`, which
    stops capture and releases every key and button the client held. If the capture stops on its
    own, for example when someone stops sharing on the Mac, the session ends with
-   `CloseCode::CaptureStopped`, or `CloseCode::DisplayGone` when the display it showed went away.
+   `CloseCode::CaptureStopped`. That is stream 0's capture; another stream's closes that stream
+   alone. When the display a capture showed went away, see [displays](#displays).
    - With `idle_timeout_secs` set, the host ends a session that sent no key, button, scroll or
      pointer move for that long with `CloseCode::Idle`. Pings do not count: they come on their own,
      and neither does the release of every key a client sends when its window loses focus.
@@ -231,8 +246,30 @@ The host serves one person, so it bounds what strangers on the network can make 
      shortcut for Lock Screen; the Windows host does not lock yet and logs that it did not.
 6. Pointer: the host sends `HostMessage::Cursor` on the control stream whenever the Mac's pointer
    changes shape, latest only, with `None` while it is hidden. The client turns it into a Windows
-   cursor over the video, scaled with the video. A host that cannot read the pointer leaves it in
+   cursor over the video, scaled with stream 0's video. A host that cannot read the pointer leaves it in
    the video and sends nothing, and the client then shows no cursor of its own.
+
+### Several streams
+
+A session starts with stream 0 and can open streams 1 to 3 beside it, each a display of the
+host captured and encoded on its own, in the session's formats.
+
+- `ClientMessage::Open` names the stream, what it shows (as the hello does, None for the main
+  display) and its window's size, frame rate and frame limit (`Fit`). The host checks the slot
+  and the display, then opens streams one at a time, each with the bitrate the others leave, the
+  client's `max_bitrate` at most; it answers `Opened` with the stream, or `Closed` with why.
+  Both sides count each slot's `Open`s from 1, and `Opened` and `Closed` carry that count, so a
+  stream the host closed just as the client opened the slot again never closes the new one.
+  `Close` stops one, as dropping its `ClientStream` does, unless the host closed it already;
+  stream 0 lives as long as the session. A slot opened again waits until its last stream has
+  stopped, so the platform never holds two of one slot's streams.
+- `Show`, `RequestKeyframe`, `StreamChanged`, `ShowRefused` and `Closed` name their stream, so
+  each switches, restarts after a frame too large and closes alone. The client routes frames by
+  the header's slot to each stream's own queue.
+- The host side is `PlatformSession::open`, which returns a `PlatformStream`: its info, restart
+  and show, and dropping it stops its capture. The Mac host keeps the sound, the pointer, the
+  keyboard and mouse, and the made displays per session, and the display each stream shows for
+  its input. The Windows host streams one display and refuses another stream with a reason.
 
 ### Latency rules
 
@@ -520,14 +557,20 @@ from 1 in that order, which `macstream displays`, `--display` and Ctrl+Alt+Shift
   makes the list again on the main thread, which AppKit needs for the names. The Windows host has
   no window to hear `WM_DISPLAYCHANGE` with, so it lists its monitors every 2 seconds.
 - Switching: `ClientMessage::Show` asks for another listed display. The host moves the stream
-  through `PlatformSession::show`, one switch at a time and, when asks come faster, only the
+  through `PlatformStream::show`, one switch at a time and, when asks come faster, only the
   latest: it stops the capture, finishes the encoder so its frames come first, and captures the
   other display at the size that fits the client, in the same format and at the same bitrate
   divisor, starting with a keyframe. It answers with `StreamChanged`, or `ShowRefused` with a
   reason while the stream carries on as it was. Pointer positions and the pointer's scale follow
   the display shown from then on.
-- A display that goes away while it is shown stops its capture, which ends the session with
-  `CloseCode::DisplayGone`.
+- A display that goes away while it is shown stops each capture of it, and the platform says which
+  display went. Stream 0 moves to the main display, as a `Show` of it would: the host waits up to
+  3 seconds for its list to drop the display, so the main one is the OS's new choice, and answers
+  with `StreamMoved`, which names the display that went so the client can say why the picture
+  changed. The session ends with `CloseCode::DisplayGone` only when no other display is the main
+  one or the move fails. Another stream closes with that reason. A stop reported for a display
+  the stream no longer shows, from the capture it left, changes nothing, and neither does a move
+  the client made while the host waited.
 - Made displays: instead of a listed display, the hello or `Show` can carry
   `Target::Virtual(VirtualMode)`, a shape in points with a refresh rate and whether it has two
   pixels per point. Hosts say in `Presence` and the hello whether they make displays; the Mac
@@ -558,9 +601,10 @@ from 1 in that order, which `macstream displays`, `--display` and Ctrl+Alt+Shift
   a second copy makes none; the same serial keeps macOS's settings for each. A session asking
   for shapes at the start takes kept ones of each shape first and makes only the rest; kept ones
   it did not ask for stay listed and reachable. The menu lists each made display with Remove,
-  then Remove All. One the session shows goes once the stream has moved to the main display:
-  the platform asks through `FrameSink::show_main`, which switches as a client's `Show` would
-  and tells the client. Turning keeping off removes the made displays the running session
+  then Remove All. One the session shows goes once every stream showing it has moved to the
+  main display: the platform asks through `FrameSink::show_main`, which switches as a client's
+  `Show` would and tells the client. One that is itself the main display goes at once, and its
+  streams are treated as for a display that went away. Turning keeping off removes the made displays the running session
   neither made nor showed; the rest go when it ends.
 - Each made display lives in a child process, the host's own program run as
   `macstream-host make-display`. macOS puts a new display wherever it likes, moving the user's
@@ -569,8 +613,8 @@ from 1 in that order, which `macstream displays`, `--display` and Ctrl+Alt+Shift
   released. So the child makes the display, places it for itself only, writes its id on stdout
   and waits for stdin to close. The host closes it when the display goes, and the child exits,
   which removes the display and undoes the placement; if the host dies, the pipe closes and the
-  child exits the same way. A child that exits on its own takes its display with it: the session
-  ends with `CloseCode::DisplayGone` when that display is shown, the host forgets it, kept or
+  child exits the same way. A child that exits on its own takes its display with it: a stream
+  showing it is treated as above for a display that went away, the host forgets it, kept or
   not, and makes a new one the next time that shape is asked for. The host takes a made
   display's pixels and refresh rate from the shape it asked for rather than reading them back,
   which macOS may not report yet just after the display appears.
@@ -601,7 +645,7 @@ Main 4:4:4, HEVC Main (4:2:0) and H.264 High (4:2:0).
   one level of what was captured).
 - Bitrate is bits per pixel at the stream's size and frame rate: 0.14 for H.264, 0.1 for HEVC
   4:2:0, 0.15 for 4:4:4, between 8 and 200 Mbps. 2560x1440 at 60 fps in 4:4:4 is 33 Mbps, 5K is
-  133 Mbps, both well within a gigabit LAN. A client's `max_bitrate` caps it, and the host's own
+  133 Mbps, both well within a gigabit LAN. A client's `max_bitrate` caps each stream, and the host's own
   override too; the restarts for frames too large halve from the capped rate.
 
 ### Frames too large for the decoder
@@ -619,7 +663,7 @@ of dense coloured text reached 1.66, which no picture of that size could decode.
 - The platform tells the `FrameSink` each encoder's picture size (`begin_stream`) before its first
   frame. The sink drops a frame over the limit, and everything after it until a keyframe, and
   reports it to the session rather than asking for a keyframe, which would be as large.
-- The session then restarts the encoder through `PlatformSession::restart`: first at half the
+- The session then restarts the encoder through `PlatformStream::restart`: first at half the
   bitrate, which raises the keyframe's quantiser (at 2560x1440 a 6.1 MB keyframe at QP 24 became
   4.7 MB at QP 30, about 6 dB less PSNR); then, for a full-chroma stream, in the client's favourite
   4:2:0 format at its full bitrate, sent to the client as `HostMessage::StreamChanged`; after that,
@@ -631,11 +675,13 @@ of dense coloured text reached 1.66, which no picture of that size could decode.
   frame already arriving or a stream that failed to stop, so no frame of the old format follows. The Mac's sound has a tap of its own and plays on
   through it. The client's FFmpeg decoder follows the switch at the
   new keyframe's parameter sets, and the stats overlay names the format being sent.
-- The client can ask for other formats mid-session with `ClientMessage::Formats`, a list most
-  preferred first as in its hello. The same task that fits frames to the client restarts the
-  stream in the first of them the host encodes, keeping the bitrate divisor it reached, and
-  answers with `StreamChanged`, or with `FormatsRefused` and a reason while the stream carries
-  on. A stream already in that format is left alone. Later fitting falls back within the new list.
+- The client can ask for other formats for one stream mid-session with `ClientMessage::Formats`,
+  a slot and a list most preferred first as in its hello. The same task that fits that stream's
+  frames to the client restarts it in the first of them the host encodes, keeping the bitrate
+  divisor it reached, and answers with `StreamChanged`, or with `FormatsRefused` and a reason
+  while the stream carries on. A stream already in that format is left alone, and the session's
+  other streams are untouched. Later fitting falls back within the new list. A stream opened
+  later starts in the hello's formats.
 
 ## Settings
 
@@ -695,8 +741,8 @@ panel into one more bitmap over the picture only when what they show changes.
   them; it unrolls its list inline, with New last on the Windows client when the host makes
   displays, and the panel keeps its place as it grows. Esc closes the list before the panel. Toggles do what their shortcuts do; a display or video choice and
   Disconnect close the panel.
-- The video choice sends `ClientMessage::Formats` with the formats this client offers for that
-  preset, and is offered only when the two would start with different formats on this machine.
+- The video choice sends `ClientMessage::Formats` for the window's stream with the formats this
+  client offers for that preset, and is offered only when the two would start with different formats on this machine.
   The choice marked is the one whose first format the stream has, so it shows the stream as it is
   after a refusal or a fallback. The host tries the formats in order and stops without a restart
   at the one the stream has, saying why any before it failed. A refusal of the formats, or of a

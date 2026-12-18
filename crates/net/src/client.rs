@@ -3,20 +3,21 @@
 
 use macstream_proto::audio::{ClientAudio, HostAudio, MAX_PACKET_BYTES};
 use macstream_proto::control::{
-    ClientHello, ClientMessage, ClientOpening, CursorImage, Datagram, Display, DisplayId,
-    HostHello, HostMessage, Os, SessionRequests, StreamInfo, Target, VideoFormat, VirtualMode,
-    encode_datagram,
+    ClientHello, ClientMessage, ClientOpening, CursorImage, Datagram, Display, DisplayId, Fit,
+    HostHello, HostMessage, MAX_STREAMS, Os, SessionRequests, Slot, StreamInfo, Target,
+    VideoFormat, VirtualMode, encode_datagram,
 };
 use macstream_proto::input::InputEvent;
 use macstream_proto::share::{MAX_TRANSFERS, Sharing};
-use macstream_proto::video::{FrameHeader, HEADER_LEN, MAX_FRAME_BYTES};
+use macstream_proto::video::{FrameHeader, HEADER_LEN, MAX_FRAME_BYTES, first_frame};
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use macstream_proto::{CloseCode, PROTOCOL_VERSION};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{debug, warn};
 
 use crate::audio::{CLIENT_AUDIO_QUEUE, MicrophoneSender, SoundPacket};
@@ -41,22 +42,19 @@ const PING_INTERVAL: Duration = Duration::from_millis(500);
 pub struct SessionOptions {
     /// The formats this machine decodes in hardware and shows, most preferred first.
     pub formats: Vec<VideoFormat>,
-    pub max_width: u32,
-    pub max_height: u32,
-    pub max_fps: u32,
+    /// Stream 0's window.
+    pub fit: Fit,
     pub audio: ClientAudio,
-    /// The most bytes one encoded frame of a `max_width` by `max_height` stream may take for
-    /// this machine's decoder, or None when it has no such limit.
-    pub max_frame_bytes: Option<u32>,
     /// What this client lets the session share to begin with.
     pub sharing: Sharing,
     /// This machine's clipboard, or None when it has none to share.
     pub clipboard: Option<Arc<dyn Clipboard>>,
-    /// What to show, or None for the first display made from `make`, else the host's main one.
+    /// What stream 0 shows, or None for the first display made from `make`, else the host's
+    /// main one.
     pub show: Option<Target>,
     /// Displays for the host to make as the session starts.
     pub make: Vec<VirtualMode>,
-    /// The most bits per second the video may take, or None for what the host chooses.
+    /// The most bits per second each stream may take, or None for what the host chooses.
     pub max_bitrate: Option<u32>,
     pub requests: SessionRequests,
 }
@@ -66,12 +64,16 @@ pub struct SessionOptions {
 pub struct ClientSession {
     pub host_name: String,
     pub host_os: Os,
+    /// Stream 0, which lasts as long as the session.
     pub stream: watch::Receiver<StreamInfo>,
     /// The host's displays, in the order it numbers them.
     pub displays: watch::Receiver<Vec<Display>>,
-    /// Why the host last could not do what was asked of it: show a display, or stream in the
-    /// formats asked for.
+    /// Why the host last could not do what was asked of stream 0: show a display, or stream in
+    /// the formats asked for.
     pub refused: watch::Receiver<Option<String>>,
+    /// The name of the display stream 0 showed when it last went away, and the host moved the
+    /// stream to its main display.
+    pub moved: watch::Receiver<Option<String>>,
     /// Whether the host can make a display for the session, [`Target::Virtual`].
     pub makes_displays: bool,
     /// The displays made for [`SessionOptions::make`], in its order: None for each the host
@@ -82,15 +84,91 @@ pub struct ClientSession {
     pub cursor: watch::Receiver<Option<CursorImage>>,
     /// The client's clock for this session, related to the host's.
     pub clock: Arc<SessionClock>,
-    /// Bytes of video received so far, including frames later skipped.
+    /// Bytes of video received so far in every stream, including frames later skipped.
     pub video_bytes: Arc<AtomicU64>,
+    /// Input over stream 0.
     pub input: InputSender,
     /// What the host agreed to do with sound.
     pub audio: HostAudio,
     /// Where the microphone goes, when the host takes it.
     pub microphone: Option<MicrophoneSender>,
     pub sharing: SharingControl,
+    routes: Routes,
+    /// The `Open`s sent for each slot, as [`first_frame`] counts them.
+    openings: Mutex<[u32; MAX_STREAMS]>,
     connection: quinn::Connection,
+}
+
+/// A stream other than 0, from [`ClientSession::open`]. Dropping it closes it, and its frames
+/// end.
+pub struct ClientStream {
+    pub slot: Slot,
+    pub info: watch::Receiver<StreamInfo>,
+    /// Why the host last could not do what was asked of this stream: show a display, or stream
+    /// in the formats asked for.
+    pub refused: watch::Receiver<Option<String>>,
+    /// Why the host ended the stream, once it has; its frames end then too.
+    pub closed: watch::Receiver<Option<String>>,
+    /// Input over this stream: positions land on the display it shows.
+    pub input: InputSender,
+    /// Which of its slot's openings it is.
+    opening: u32,
+    routes: Routes,
+}
+
+impl Drop for ClientStream {
+    fn drop(&mut self) {
+        let mut routes = lock(&self.routes);
+        // Gone when the host closed it, and then perhaps the slot's next opening's.
+        if routes
+            .get(&self.slot)
+            .is_none_or(|route| route.opening != self.opening)
+        {
+            return;
+        }
+        routes.remove(&self.slot);
+        // Fails only once the session is over.
+        let _ = self.input.tx.send(Outgoing::Close(self.slot));
+    }
+}
+
+/// Where each open stream's frames and news go, by slot.
+type Routes = Arc<Mutex<HashMap<Slot, Route>>>;
+
+struct Route {
+    sequencer: Sequencer,
+    frames: FrameQueue,
+    /// Which of its slot's openings it is, as the host counts them too.
+    opening: u32,
+    /// Until the host answers the `Open`.
+    answer: Option<oneshot::Sender<std::result::Result<watch::Receiver<StreamInfo>, String>>>,
+    info: Option<watch::Sender<StreamInfo>>,
+    refused: watch::Sender<Option<String>>,
+    moved: watch::Sender<Option<String>>,
+    closed: watch::Sender<Option<String>>,
+}
+
+impl Route {
+    /// A route for its slot's `opening`th stream.
+    fn new(frames: FrameQueue, opening: u32) -> Self {
+        Self {
+            sequencer: Sequencer::new(first_frame(opening)),
+            frames,
+            opening,
+            answer: None,
+            info: None,
+            refused: watch::Sender::new(None),
+            moved: watch::Sender::new(None),
+            closed: watch::Sender::new(None),
+        }
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    // Plain data, still usable after a panic elsewhere.
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// What the session shares: this side's say in it, and what has been shared.
@@ -150,30 +228,114 @@ impl ClientSession {
     pub async fn closed(&self) -> NetError {
         NetError::from_connection(self.connection.closed().await)
     }
+
+    /// Opens stream `slot` showing `target`, or the host's main display, for a window that
+    /// `fit` describes, and waits for the host to start it. The error is the host's reason.
+    pub async fn open(
+        &self,
+        slot: Slot,
+        target: Option<Target>,
+        fit: Fit,
+    ) -> std::result::Result<(ClientStream, Frames), String> {
+        let (frames_tx, frames) = decode_queue();
+        let (answer, answered) = oneshot::channel();
+        let (opening, refused, closed) = {
+            let mut routes = lock(&self.routes);
+            if routes.contains_key(&slot) {
+                return Err(format!("stream {slot} is open already"));
+            }
+            let opening = lock(&self.openings)
+                .get_mut(usize::from(slot))
+                .map_or(0, |opening| {
+                    *opening += 1;
+                    *opening
+                });
+            let mut route = Route::new(frames_tx, opening);
+            route.answer = Some(answer);
+            let receivers = (opening, route.refused.subscribe(), route.closed.subscribe());
+            routes.insert(slot, route);
+            receivers
+        };
+        let input = self.input.for_slot(slot);
+        let _ = input.tx.send(Outgoing::Open { slot, target, fit });
+        let opened = answered
+            .await
+            .map_err(|_| "the session ended".to_owned())
+            .and_then(|answer| answer);
+        let info = match opened {
+            Ok(info) => info,
+            Err(reason) => {
+                let mut routes = lock(&self.routes);
+                if routes
+                    .get(&slot)
+                    .is_some_and(|route| route.opening == opening)
+                {
+                    routes.remove(&slot);
+                }
+                return Err(reason);
+            }
+        };
+        Ok((
+            ClientStream {
+                slot,
+                info,
+                refused,
+                closed,
+                input,
+                opening,
+                routes: Arc::clone(&self.routes),
+            },
+            frames,
+        ))
+    }
 }
 
 enum Outgoing {
-    Input(InputEvent),
-    RequestKeyframe,
-    PointerMove { x: u16, y: u16 },
-    Ping { client_us: u64 },
-    Sound { on: bool },
+    Input(Slot, InputEvent),
+    RequestKeyframe(Slot),
+    PointerMove {
+        slot: Slot,
+        x: u16,
+        y: u16,
+    },
+    Ping {
+        client_us: u64,
+    },
+    Sound {
+        on: bool,
+    },
     Sharing(Sharing),
-    Show(Target),
-    Formats(Vec<VideoFormat>),
+    Show(Slot, Target),
+    Open {
+        slot: Slot,
+        target: Option<Target>,
+        fit: Fit,
+    },
+    Close(Slot),
+    Formats(Slot, Vec<VideoFormat>),
 }
 
-/// Sends input to the host. Callable from any thread without blocking.
+/// Sends input to the host over one stream. Callable from any thread without blocking.
 #[derive(Clone)]
 pub struct InputSender {
     tx: mpsc::UnboundedSender<Outgoing>,
+    slot: Slot,
 }
 
 impl InputSender {
+    /// The same sender over stream `slot`.
+    pub fn for_slot(&self, slot: Slot) -> Self {
+        Self {
+            tx: self.tx.clone(),
+            slot,
+        }
+    }
+
     pub fn send(&self, event: InputEvent) {
+        let slot = self.slot;
         let outgoing = match event {
-            InputEvent::PointerMove { x, y } => Outgoing::PointerMove { x, y },
-            event => Outgoing::Input(event),
+            InputEvent::PointerMove { x, y } => Outgoing::PointerMove { slot, x, y },
+            event => Outgoing::Input(slot, event),
         };
         // Fails only after the session ended, when input has nowhere to go.
         let _ = self.tx.send(outgoing);
@@ -181,7 +343,7 @@ impl InputSender {
 
     /// Asks the host for a keyframe, after the decoder lost its place.
     pub fn request_keyframe(&self) {
-        let _ = self.tx.send(Outgoing::RequestKeyframe);
+        let _ = self.tx.send(Outgoing::RequestKeyframe(self.slot));
     }
 
     /// Asks the host to stop or resume sending its sound.
@@ -189,14 +351,16 @@ impl InputSender {
         let _ = self.tx.send(Outgoing::Sound { on });
     }
 
-    /// Asks the host to show another of its displays, or one made for the session.
+    /// Asks the host to show another of its displays in this stream, or one made for the
+    /// session.
     pub fn show(&self, target: Target) {
-        let _ = self.tx.send(Outgoing::Show(target));
+        let _ = self.tx.send(Outgoing::Show(self.slot, target));
     }
 
-    /// Asks the host to stream in the first of `formats` it can, most preferred first.
+    /// Asks the host to stream this stream in the first of `formats` it can, most preferred
+    /// first.
     pub fn formats(&self, formats: Vec<VideoFormat>) {
-        let _ = self.tx.send(Outgoing::Formats(formats));
+        let _ = self.tx.send(Outgoing::Formats(self.slot, formats));
     }
 }
 
@@ -223,11 +387,8 @@ impl Connected {
         let hello = ClientHello {
             protocol: PROTOCOL_VERSION,
             formats: options.formats,
-            max_width: options.max_width,
-            max_height: options.max_height,
-            max_fps: options.max_fps,
+            fit: options.fit,
             audio: options.audio,
-            max_frame_bytes: options.max_frame_bytes,
             sharing: options.sharing,
             show: options.show,
             make: options.make,
@@ -277,11 +438,18 @@ impl Connected {
 
         let (stream_tx, stream_rx) = watch::channel(stream);
         let (displays_tx, displays_rx) = watch::channel(displays);
-        let (refused_tx, refused_rx) = watch::channel(None);
         let (cursor_tx, cursor_rx) = watch::channel(None);
         let (input_tx, input_rx) = mpsc::unbounded_channel();
-        let input = InputSender { tx: input_tx };
+        let input = InputSender {
+            tx: input_tx,
+            slot: 0,
+        };
         let (frames_tx, frames_rx) = decode_queue();
+        let mut first = Route::new(frames_tx, 0);
+        first.info = Some(stream_tx);
+        let refused_rx = first.refused.subscribe();
+        let moved_rx = first.moved.subscribe();
+        let routes: Routes = Arc::new(Mutex::new(HashMap::from([(0, first)])));
         let (sound_tx, sound_rx) = mpsc::channel(CLIENT_AUDIO_QUEUE);
         let clock = Arc::new(SessionClock::new());
         let video_bytes = Arc::new(AtomicU64::new(0));
@@ -311,9 +479,8 @@ impl Connected {
         tokio::spawn(read_control(
             recv,
             Control {
-                stream: stream_tx,
+                routes: Arc::clone(&routes),
                 displays: displays_tx,
-                refused: refused_tx,
                 cursor: cursor_tx,
                 sharing: theirs_tx,
                 clock: Arc::clone(&clock),
@@ -321,7 +488,7 @@ impl Connected {
         ));
         tokio::spawn(receive_video(
             connection.clone(),
-            frames_tx,
+            Arc::clone(&routes),
             input.clone(),
             Arc::clone(&clock),
             Arc::clone(&video_bytes),
@@ -345,6 +512,7 @@ impl Connected {
                 stream: stream_rx,
                 displays: displays_rx,
                 refused: refused_rx,
+                moved: moved_rx,
                 makes_displays,
                 made,
                 cursor: cursor_rx,
@@ -358,6 +526,8 @@ impl Connected {
                     status: share_status_rx,
                     files,
                 },
+                routes,
+                openings: Mutex::new([0; MAX_STREAMS]),
                 connection,
             },
             Incoming {
@@ -459,9 +629,14 @@ async fn send_one(
     outgoing: Outgoing,
 ) -> bool {
     let message = match outgoing {
-        Outgoing::PointerMove { x, y } if *datagrams => {
+        Outgoing::PointerMove { slot, x, y } if *datagrams => {
             *seq = seq.wrapping_add(1);
-            let datagram = Datagram::PointerMove { seq: *seq, x, y };
+            let datagram = Datagram::PointerMove {
+                seq: *seq,
+                slot,
+                x,
+                y,
+            };
             match connection.send_datagram(encode_datagram(&datagram).into()) {
                 Ok(()) => return true,
                 // One move lost; the next replaces it.
@@ -471,26 +646,31 @@ async fn send_one(
                     warn!(%error, "pointer moves fall back to the control stream");
                     *datagrams = false;
                     ClientMessage::Input {
+                        slot,
                         event: InputEvent::PointerMove { x, y },
                         pointer_seq: *seq,
                     }
                 }
             }
         }
-        Outgoing::PointerMove { x, y } => ClientMessage::Input {
+        Outgoing::PointerMove { slot, x, y } => ClientMessage::Input {
+            slot,
             event: InputEvent::PointerMove { x, y },
             pointer_seq: *seq,
         },
-        Outgoing::Input(event) => ClientMessage::Input {
+        Outgoing::Input(slot, event) => ClientMessage::Input {
+            slot,
             event,
             pointer_seq: *seq,
         },
-        Outgoing::RequestKeyframe => ClientMessage::RequestKeyframe,
+        Outgoing::RequestKeyframe(slot) => ClientMessage::RequestKeyframe { slot },
         Outgoing::Ping { client_us } => ClientMessage::Ping { client_us },
         Outgoing::Sound { on } => ClientMessage::Sound { on },
         Outgoing::Sharing(sharing) => ClientMessage::Sharing(sharing),
-        Outgoing::Show(target) => ClientMessage::Show(target),
-        Outgoing::Formats(formats) => ClientMessage::Formats(formats),
+        Outgoing::Show(slot, target) => ClientMessage::Show { slot, target },
+        Outgoing::Open { slot, target, fit } => ClientMessage::Open { slot, target, fit },
+        Outgoing::Close(slot) => ClientMessage::Close { slot },
+        Outgoing::Formats(slot, formats) => ClientMessage::Formats { slot, formats },
     };
     match framing::send(send, &message).await {
         Ok(()) => true,
@@ -503,9 +683,8 @@ async fn send_one(
 
 /// Where what the host says on the control stream goes.
 struct Control {
-    stream: watch::Sender<StreamInfo>,
+    routes: Routes,
     displays: watch::Sender<Vec<Display>>,
-    refused: watch::Sender<Option<String>>,
     cursor: watch::Sender<Option<CursorImage>>,
     sharing: watch::Sender<Sharing>,
     clock: Arc<SessionClock>,
@@ -513,30 +692,95 @@ struct Control {
 
 async fn read_control(mut recv: quinn::RecvStream, control: Control) {
     let Control {
-        stream,
+        routes,
         displays,
-        refused,
         cursor,
         sharing,
         clock,
     } = control;
     loop {
         match framing::recv::<HostMessage>(&mut recv).await {
-            Ok(Some(HostMessage::StreamChanged(info))) => {
-                let _ = stream.send(info);
+            Ok(Some(HostMessage::StreamChanged { slot, info })) => {
+                if let Some(route) = lock(&routes).get(&slot)
+                    && let Some(stream) = &route.info
+                {
+                    stream.send_replace(info);
+                }
+            }
+            Ok(Some(HostMessage::StreamMoved { slot, info, gone })) => {
+                let gone = crate::names::clean_name(&gone);
+                warn!(slot, %gone, display = info.display.0, "the host moved the stream off a display that went away");
+                if let Some(route) = lock(&routes).get(&slot) {
+                    if let Some(stream) = &route.info {
+                        stream.send_replace(info);
+                    }
+                    route.moved.send_replace(Some(gone));
+                }
             }
             Ok(Some(HostMessage::Displays(listed))) => {
                 displays.send_replace(crate::names::clean_displays(listed));
             }
-            Ok(Some(HostMessage::ShowRefused { target, reason })) => {
+            Ok(Some(HostMessage::ShowRefused {
+                slot,
+                target,
+                reason,
+            })) => {
                 let reason = crate::names::clean_reason(&reason);
-                warn!(?target, %reason, "the host could not show the display");
-                refused.send_replace(Some(reason));
+                warn!(slot, ?target, %reason, "the host could not show the display");
+                if let Some(route) = lock(&routes).get(&slot) {
+                    route.refused.send_replace(Some(reason));
+                }
             }
-            Ok(Some(HostMessage::FormatsRefused { reason })) => {
+            Ok(Some(HostMessage::FormatsRefused { slot, reason })) => {
                 let reason = crate::names::clean_reason(&reason);
-                warn!(%reason, "the host could not stream the formats asked for");
-                refused.send_replace(Some(reason));
+                warn!(slot, %reason, "the host could not stream the formats asked for");
+                if let Some(route) = lock(&routes).get(&slot) {
+                    route.refused.send_replace(Some(reason));
+                }
+            }
+            Ok(Some(HostMessage::Opened {
+                slot,
+                opening,
+                info,
+            })) => {
+                let mut routes = lock(&routes);
+                if let Some(route) = routes.get_mut(&slot)
+                    && route.opening == opening
+                    && let Some(answer) = route.answer.take()
+                {
+                    // Here rather than once the opener wakes, so news of the stream that comes
+                    // meanwhile reaches it.
+                    let (info_tx, info) = watch::channel(info);
+                    route.info = Some(info_tx);
+                    let _ = answer.send(Ok(info));
+                }
+            }
+            Ok(Some(HostMessage::Closed {
+                slot,
+                opening,
+                reason,
+            })) => {
+                let reason = crate::names::clean_reason(&reason);
+                let route = {
+                    let mut routes = lock(&routes);
+                    // Stream 0 lasts as long as the session, and a stream closed before the
+                    // slot's latest opening has no route left.
+                    let current = routes
+                        .get(&slot)
+                        .is_some_and(|route| slot != 0 && route.opening == opening);
+                    current.then(|| routes.remove(&slot)).flatten()
+                };
+                if let Some(mut route) = route {
+                    match route.answer.take() {
+                        Some(answer) => {
+                            let _ = answer.send(Err(reason));
+                        }
+                        None => {
+                            warn!(slot, %reason, "the host closed a stream");
+                            route.closed.send_replace(Some(reason));
+                        }
+                    }
+                }
             }
             Ok(Some(HostMessage::Cursor(image))) => {
                 if image.as_ref().is_some_and(|image| !image.is_valid()) {
@@ -551,24 +795,29 @@ async fn read_control(mut recv: quinn::RecvStream, control: Control) {
             Ok(Some(HostMessage::Sharing(allowed))) => {
                 sharing.send_if_modified(|current| std::mem::replace(current, allowed) != allowed);
             }
-            Ok(None) => return,
+            Ok(None) => break,
             Err(error) => {
                 debug!(%error, "control stream from the host ended");
-                return;
+                break;
             }
         }
+    }
+    // Nothing more will answer an open; dropping its answer tells it so.
+    for route in lock(&routes).values_mut() {
+        route.answer = None;
     }
 }
 
 /// A frame stream that ended, whole or not.
 enum Finished {
-    Frame(VideoFrame),
-    Lost,
+    Frame(Slot, VideoFrame),
+    /// Lost in a stream, or in every stream when it ended before saying which.
+    Lost(Option<Slot>),
 }
 
 async fn receive_video(
     connection: quinn::Connection,
-    out: FrameQueue,
+    routes: Routes,
     input: InputSender,
     clock: Arc<SessionClock>,
     video_bytes: Arc<AtomicU64>,
@@ -584,17 +833,17 @@ async fn receive_video(
                 let connection = connection.clone();
                 tokio::spawn(async move {
                     let outcome = match read_frame(&mut stream, &clock).await {
-                        Ok(frame) => {
+                        Ok((slot, frame)) => {
                             let bytes = (HEADER_LEN + frame.data.len()) as u64;
                             video_bytes.fetch_add(bytes, Ordering::Relaxed);
-                            Finished::Frame(frame)
+                            Finished::Frame(slot, frame)
                         }
-                        Err(error) => {
+                        Err((slot, error)) => {
                             // A frame cut off by the session ending is no loss worth reporting.
                             if connection.close_reason().is_none() {
                                 warn!(%error, "lost a video frame");
                             }
-                            Finished::Lost
+                            Finished::Lost(slot)
                         }
                     };
                     // Fails only once the session is over.
@@ -603,24 +852,53 @@ async fn receive_video(
             }
         })
     };
-    let mut sequencer = Sequencer::new();
     while let Some(finished) = finished_rx.recv().await {
-        if out.is_closed() {
-            break;
+        let mut wanted = Vec::new();
+        {
+            let mut routes = lock(&routes);
+            // Stream 0's frames have nowhere to go once the application stops reading them.
+            if routes.get(&0).is_none_or(|route| route.frames.is_closed()) {
+                break;
+            }
+            match finished {
+                Finished::Frame(slot, frame) => {
+                    // A stream closed meanwhile, or never opened, takes nothing.
+                    if let Some(route) = routes.get_mut(&slot)
+                        && route.sequencer.accept(frame, &route.frames) == Delivery::NeedKeyframe
+                    {
+                        wanted.push(slot);
+                    }
+                }
+                Finished::Lost(slot) => {
+                    for (each, route) in routes.iter_mut() {
+                        if slot.is_none_or(|slot| slot == *each)
+                            && route.sequencer.lost() == Delivery::NeedKeyframe
+                        {
+                            wanted.push(*each);
+                        }
+                    }
+                }
+            }
         }
-        let delivery = match finished {
-            Finished::Frame(frame) => sequencer.accept(frame, &out),
-            Finished::Lost => sequencer.lost(),
-        };
-        if delivery == Delivery::NeedKeyframe {
-            input.request_keyframe();
+        for slot in wanted {
+            input.for_slot(slot).request_keyframe();
         }
     }
     accept.abort();
 }
 
-async fn read_frame(stream: &mut quinn::RecvStream, clock: &SessionClock) -> Result<VideoFrame> {
-    let ended = || NetError::Protocol("video stream ended inside its header");
+/// Reads one frame and the stream it belongs to. A failure says which stream when it got that
+/// far.
+async fn read_frame(
+    stream: &mut quinn::RecvStream,
+    clock: &SessionClock,
+) -> std::result::Result<(Slot, VideoFrame), (Option<Slot>, NetError)> {
+    let ended = || {
+        (
+            None,
+            NetError::Protocol("video stream ended inside its header"),
+        )
+    };
     let mut header = [0u8; HEADER_LEN];
     let first = stream
         .read(&mut header)
@@ -632,10 +910,17 @@ async fn read_frame(stream: &mut quinn::RecvStream, clock: &SessionClock) -> Res
         .read_exact(&mut header[first..])
         .await
         .map_err(|_| ended())?;
-    let header = FrameHeader::decode(&header)
-        .map_err(|_| NetError::Protocol("video stream has a malformed header"))?;
-    let data = stream.read_to_end(MAX_FRAME_BYTES).await?;
-    Ok(VideoFrame {
+    let header = FrameHeader::decode(&header).map_err(|_| {
+        (
+            None,
+            NetError::Protocol("video stream has a malformed header"),
+        )
+    })?;
+    let data = stream
+        .read_to_end(MAX_FRAME_BYTES)
+        .await
+        .map_err(|error| (Some(header.slot), error.into()))?;
+    let frame = VideoFrame {
         number: header.number,
         codec: header.codec,
         keyframe: header.keyframe,
@@ -650,5 +935,6 @@ async fn read_frame(stream: &mut quinn::RecvStream, clock: &SessionClock) -> Res
         },
         // The sequencer counts these.
         dropped_behind: 0,
-    })
+    };
+    Ok((header.slot, frame))
 }

@@ -1,9 +1,9 @@
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use macstream_net::host::{HostPlatform, PlatformSession, StreamRequest};
+use macstream_net::host::{HostPlatform, PlatformSession, PlatformStream, SessionRequest, View};
 use macstream_net::{AudioSink, Clipboard, CursorSink, FrameSink, MicrophonePacket, ReceivedFiles};
 use macstream_proto::audio::HostAudio;
-use macstream_proto::control::{DisplayId, StreamInfo, Target, VideoFormat};
+use macstream_proto::control::{DisplayId, Slot, StreamInfo, Target, VideoFormat};
 use macstream_proto::input::InputEvent;
 use tracing::info;
 
@@ -82,14 +82,24 @@ struct Running {
 }
 
 struct WinSession {
-    request: StreamRequest,
+    /// The formats both sides support, in the client's order.
+    formats: Vec<VideoFormat>,
+    /// Overrides the bitrate [`crate::sizing::bitrate`] would pick, in bits per second.
+    bitrate: Option<u32>,
+    cursor: CursorSink,
+    injector: Arc<Injector>,
+}
+
+/// The session's one stream.
+struct WinStream {
+    view: View,
     /// Overrides the bitrate [`crate::sizing::bitrate`] would pick, in bits per second.
     bitrate: Option<u32>,
     running: Mutex<Running>,
-    injector: Injector,
+    injector: Arc<Injector>,
 }
 
-impl WinSession {
+impl WinStream {
     fn running(&self) -> MutexGuard<'_, Running> {
         self.running
             .lock()
@@ -159,14 +169,14 @@ fn encoder(source: &Source, format: VideoFormat, bitrate_divisor: u32) -> Result
 /// Everything a capture of `screen` needs, sized for the client.
 fn source(
     screen: &Display,
-    request: &StreamRequest,
+    view: &View,
     bitrate: Option<u32>,
     sink: FrameSink,
     cursor: CursorSink,
 ) -> Result<Source, String> {
     let device = Arc::new(Device::new(&screen.adapter)?);
     let pixels = (screen.rect.width as u32, screen.rect.height as u32);
-    let settings = Settings::new(screen.id, pixels, screen.refresh_hz, request, bitrate);
+    let settings = Settings::new(screen.id, pixels, screen.refresh_hz, view, bitrate);
     Ok(Source {
         device,
         output: screen.output.clone(),
@@ -178,11 +188,6 @@ fn source(
 }
 
 impl PlatformSession for WinSession {
-    fn info(&self) -> StreamInfo {
-        let running = self.running();
-        running.source.settings.info(running.format)
-    }
-
     fn audio(&self) -> HostAudio {
         HostAudio {
             sound: false,
@@ -190,11 +195,73 @@ impl PlatformSession for WinSession {
         }
     }
 
-    fn input(&self, event: InputEvent) {
-        self.injector.handle(event);
+    fn input(&self, slot: Slot, event: InputEvent) {
+        // Only stream 0 ever opens; the client sends nothing for another.
+        if slot == 0 {
+            self.injector.handle(event);
+        }
     }
 
     fn microphone(&self, _packet: MicrophonePacket) {}
+
+    fn made(&self) -> Vec<Option<DisplayId>> {
+        // Never asked to make any: it does not make displays.
+        Vec::new()
+    }
+
+    fn open(
+        &self,
+        slot: Slot,
+        view: &View,
+        sink: FrameSink,
+    ) -> Result<Box<dyn PlatformStream>, String> {
+        if slot != 0 {
+            return Err("this host streams one display at a time".to_owned());
+        }
+        let screen = display::find(view.target.map(listed).transpose()?)?;
+        let source = Arc::new(source(
+            &screen,
+            view,
+            self.bitrate,
+            sink,
+            self.cursor.clone(),
+        )?);
+        let settings = &source.settings;
+        source.sink.begin_stream(settings.width, settings.height);
+        let (format, encoder) =
+            stream::first_encoder(&self.formats, |format| encoder(&source, format, 1))?;
+        let capture = Capture::start(Arc::clone(&source), encoder)?;
+        self.injector
+            .set_monitor(screen.rect, display::virtual_screen());
+        Ok(Box::new(WinStream {
+            view: *view,
+            bitrate: self.bitrate,
+            running: Mutex::new(Running {
+                source,
+                format,
+                bitrate_divisor: 1,
+                capture: Some(capture),
+            }),
+            injector: Arc::clone(&self.injector),
+        }))
+    }
+}
+
+impl Drop for WinSession {
+    /// Lets go of whatever the client held.
+    fn drop(&mut self) {
+        self.injector.handle(InputEvent::ReleaseAll);
+    }
+}
+
+impl PlatformStream for WinStream {
+    fn info(&self) -> StreamInfo {
+        let running = self.running();
+        running
+            .source
+            .settings
+            .info(running.format, running.bitrate_divisor)
+    }
 
     fn restart(&self, format: VideoFormat, bitrate_divisor: u32) -> Result<StreamInfo, String> {
         let mut running = self.running();
@@ -207,7 +274,7 @@ impl PlatformSession for WinSession {
             bitrate_divisor,
             next,
         )?;
-        Ok(source.settings.info(format))
+        Ok(source.settings.info(format, bitrate_divisor))
     }
 
     fn show(&self, target: Target) -> Result<StreamInfo, String> {
@@ -217,7 +284,7 @@ impl PlatformSession for WinSession {
         let old = &running.source;
         let source = Arc::new(source(
             &screen,
-            &self.request,
+            &self.view,
             self.bitrate,
             old.sink.clone(),
             old.cursor.clone(),
@@ -227,24 +294,18 @@ impl PlatformSession for WinSession {
         // Under the lock, so input follows the capture in step.
         self.injector
             .set_monitor(screen.rect, display::virtual_screen());
-        Ok(source.settings.info(format))
-    }
-
-    fn made(&self) -> Vec<Option<DisplayId>> {
-        // Never asked to make any: it does not make displays.
-        Vec::new()
+        Ok(source.settings.info(format, divisor))
     }
 }
 
-impl Drop for WinSession {
-    /// Stops the capture, and with it the encoder, and lets go of whatever the client held.
+impl Drop for WinStream {
+    /// Stops the capture, and with it the encoder.
     fn drop(&mut self) {
         self.running
             .get_mut()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .capture
             .take();
-        self.injector.handle(InputEvent::ReleaseAll);
     }
 }
 
@@ -280,28 +341,17 @@ impl HostPlatform for WinPlatform {
 
     fn start_session(
         &self,
-        request: &StreamRequest,
-        sink: FrameSink,
+        request: &SessionRequest,
         cursor: CursorSink,
         _sound: AudioSink,
     ) -> Result<Box<dyn PlatformSession>, String> {
-        let screen = display::find(request.show.map(listed).transpose()?)?;
-        let source = Arc::new(source(&screen, request, self.bitrate, sink, cursor)?);
-        let settings = &source.settings;
-        source.sink.begin_stream(settings.width, settings.height);
-        let (format, encoder) =
-            stream::first_encoder(&request.formats, |format| encoder(&source, format, 1))?;
-        let capture = Capture::start(Arc::clone(&source), encoder)?;
+        let desktop = display::virtual_screen();
         Ok(Box::new(WinSession {
-            request: request.clone(),
+            formats: request.formats.clone(),
             bitrate: self.bitrate,
-            running: Mutex::new(Running {
-                source,
-                format,
-                bitrate_divisor: 1,
-                capture: Some(capture),
-            }),
-            injector: Injector::new(screen.rect, display::virtual_screen()),
+            cursor,
+            // The whole desktop until the stream opens on its monitor.
+            injector: Arc::new(Injector::new(desktop, desktop)),
         }))
     }
 }

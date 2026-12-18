@@ -238,6 +238,7 @@ pub fn connect(
             new_display: made.is_some(),
         },
         refused: session.refused.clone(),
+        moved: session.moved.clone(),
     };
     let outcome = window::run(
         &runtime,

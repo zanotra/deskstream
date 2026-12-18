@@ -2,13 +2,16 @@
 //!
 //!     cargo run -p macstream-net --example probe -- --dir <dir> pair <address> <pin>
 //!     cargo run -p macstream-net --example probe -- --dir <dir> displays <address>
-//!     cargo run -p macstream-net --example probe -- --dir <dir> record <address> <frames> <out> [--format <id>] [--display <id or shape>] [--show <id or shape>] [--make <shape>]... [--sound <wav>] [--microphone] [--seconds <n>]
+//!     cargo run -p macstream-net --example probe -- --dir <dir> record <address> <frames> <out> [--format <id>] [--display <id or shape>] [--show <id or shape>] [--make <shape>]... [--open <id, shape or made>]... [--sound <wav>] [--microphone] [--seconds <n>]
 //!
 //! `displays` lists the host's displays by id. `record --display` streams that display instead of
 //! the main one, and `--show` switches to another halfway through the frames, reporting how long
 //! the host took from the ask to the new display's first keyframe. Either takes a shape such as
 //! `1280x720@120,hidpi` instead of an id, for a display the host makes for the session. Each
-//! `--make` asks the host to make a display of that shape as the session starts.
+//! `--make` asks the host to make a display of that shape as the session starts. Each `--open`
+//! streams another display at the same time, in streams 1, 2 and 3, written to `<out>.1` and so
+//! on, and reports each stream's host capture and encode times. `--open made` streams the next
+//! display made at the start that no stream shows yet.
 //! The identity and known hosts live in `--dir`, so the probe never touches a real client's data.
 //! `record` writes the Annex B stream as received, ready for ffprobe or a decoder test, and stops
 //! after `<frames>`, or after `--seconds` when the screen is too still to send that many. With
@@ -30,10 +33,13 @@ use macstream_net::identity::Identity;
 use macstream_net::presence::PresenceWatch;
 use macstream_net::store::KnownHosts;
 use macstream_proto::audio::ClientAudio;
-use macstream_proto::control::{DisplayId, SessionRequests, Target, VideoFormat, VirtualMode};
+use macstream_proto::control::{
+    DisplayId, Fit, MAX_STREAMS, SessionRequests, Slot, StreamInfo, Target, VideoFormat,
+    VirtualMode,
+};
 use macstream_proto::share::Sharing;
 
-const USAGE: &str = "usage: probe --dir <dir> pair <address> <pin>\n       probe --dir <dir> displays <address>\n       probe --dir <dir> record <address> <frames> <out> [--format <id>] [--display <id or shape>] [--show <id or shape>] [--make <shape>]... [--sound <wav>] [--microphone] [--seconds <n>]";
+const USAGE: &str = "usage: probe --dir <dir> pair <address> <pin>\n       probe --dir <dir> displays <address>\n       probe --dir <dir> record <address> <frames> <out> [--format <id>] [--display <id or shape>] [--show <id or shape>] [--make <shape>]... [--open <id, shape or made>]... [--sound <wav>] [--microphone] [--seconds <n>]";
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -76,12 +82,20 @@ async fn run(mut args: Vec<String>) -> Result<(), String> {
     while let Some(shape) = take_option(&mut args, "--make") {
         make.push(shape.parse::<VirtualMode>()?);
     }
+    let mut also = Vec::new();
+    while let Some(display) = take_option(&mut args, "--open") {
+        also.push(match display.as_str() {
+            "made" => None,
+            _ => Some(target(display)?),
+        });
+    }
     let displays = Displays {
         first: take_option(&mut args, "--display")
             .map(target)
             .transpose()?,
         then: take_option(&mut args, "--show").map(target).transpose()?,
         make,
+        also,
     };
     let dir = take_option(&mut args, "--dir").ok_or(USAGE)?;
     let dir = PathBuf::from(dir);
@@ -157,22 +171,21 @@ async fn record(
     identity: &Identity,
     host: &macstream_net::store::KnownHost,
     until: Until,
-    out: &PathBuf,
+    out: &Path,
     formats: Vec<VideoFormat>,
     displays: Displays,
     Audio { sound, microphone }: Audio,
 ) -> Result<(), String> {
+    if displays.also.len() >= MAX_STREAMS {
+        return Err(format!("a session streams at most {MAX_STREAMS} displays"));
+    }
     let options = SessionOptions {
         formats,
-        max_width: 3840,
-        max_height: 2160,
-        max_fps: 120,
+        fit: FIT,
         audio: ClientAudio {
             sound: sound.is_some(),
             microphone,
         },
-        // Saves frames rather than decoding them.
-        max_frame_bytes: None,
         sharing: Sharing::NONE,
         clipboard: None,
         show: displays.first,
@@ -223,19 +236,37 @@ async fn record(
             .collect();
         println!("made {}", made.join(", "));
     }
+    let mut unshown = session
+        .made
+        .iter()
+        .flatten()
+        .filter(|&&made| made != first_display);
+    let mut others = Vec::new();
+    for (slot, target) in (1..).zip(&displays.also) {
+        let target = match target {
+            Some(target) => *target,
+            None => Target::Display(
+                *unshown
+                    .next()
+                    .ok_or("--open made names more displays than were made")?,
+            ),
+        };
+        let (stream, frames) = session
+            .open(slot, Some(target), FIT)
+            .await
+            .map_err(|reason| format!("could not open stream {slot}: {reason}"))?;
+        print_stream(slot, &stream.info.borrow());
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let recording = tokio::spawn(record_alongside(frames, stopped, started));
+        others.push((slot, stream, stop, recording));
+    }
     // When the switch was asked for, and when the other display's first keyframe came.
     let mut switch: Option<(Instant, Option<Duration>)> = None;
-    let mut data = Vec::new();
-    let mut sends = Vec::new();
-    let mut encode_us = Vec::new();
-    let mut queue_us = Vec::new();
-    let mut first_frame = None;
-    let mut host_dropped = 0;
-    let mut keyframes = 0;
+    let mut main = Recording::default();
     let deadline = until
         .seconds
         .map(|seconds| tokio::time::Instant::now() + seconds);
-    while sends.len() < until.frames {
+    while main.sends.len() < until.frames {
         let next = match deadline {
             Some(deadline) => match tokio::time::timeout_at(deadline, frames.recv()).await {
                 Ok(next) => next,
@@ -244,21 +275,10 @@ async fn record(
             None => frames.recv().await,
         };
         let frame = next.ok_or("the session ended before enough frames arrived")?;
-        if sends.is_empty() && !frame.keyframe {
-            return Err("the first frame is not a keyframe".to_owned());
-        }
-        first_frame.get_or_insert_with(|| started.elapsed());
-        keyframes += usize::from(frame.keyframe);
-        sends.push(frame.timing.sent_us);
-        // Negative when encoding finished before the screen showed the frame; counted as 0, as
-        // the client's capture+encode stage does.
-        encode_us.push(frame.timing.encode_us.max(0).unsigned_abs());
-        queue_us.push(frame.timing.queue_us);
-        host_dropped = frame.timing.host_dropped;
-        data.extend_from_slice(&frame.data);
+        main.add(&frame, started)?;
         if let Some(target) = displays.then {
             match &mut switch {
-                None if sends.len() >= until.frames / 2 => {
+                None if main.sends.len() >= until.frames / 2 => {
                     session.input.show(target);
                     switch = Some((Instant::now(), None));
                 }
@@ -300,6 +320,18 @@ async fn record(
         );
     }
     let elapsed = started.elapsed();
+    let mut recorded = Vec::new();
+    for (slot, stream, stop, recording) in others {
+        let _ = stop.send(true);
+        let other = recording
+            .await
+            .map_err(|_| format!("recording stream {slot} panicked"))??;
+        let closed = stream.closed.borrow().clone();
+        if let Some(reason) = closed {
+            println!("stream {slot} closed: {reason}");
+        }
+        recorded.push((slot, other));
+    }
     if let Some(speaking) = speaking {
         speaking.abort();
     }
@@ -309,30 +341,114 @@ async fn record(
         let played = played.lock().map_err(|_| "the listener panicked")?;
         report_sound(&played, path)?;
     }
-    std::fs::write(out, &data)
-        .map_err(|error| format!("cannot write {}: {error}", out.display()))?;
-    let span = sends
-        .last()
-        .zip(sends.first())
-        .map_or(0, |(last, first)| last.saturating_sub(*first));
-    let interval_ms = span as f64 / 1000.0 / (sends.len().saturating_sub(1).max(1)) as f64;
-    println!(
-        "received {} frames ({} keyframes, {} bytes) in {:.2} s; mean send interval {:.2} ms",
-        sends.len(),
-        keyframes,
-        data.len(),
-        elapsed.as_secs_f64(),
-        interval_ms
-    );
-    if let Some(first) = first_frame {
-        println!(
-            "first frame {:.0} ms after connecting; host capture+encode {}; host queue {}; host dropped {host_dropped}",
-            first.as_secs_f64() * 1000.0,
-            percentiles(encode_us),
-            percentiles(queue_us),
-        );
+    main.write(out)?;
+    main.report(0, elapsed);
+    for (slot, other) in recorded {
+        other.write(&PathBuf::from(format!("{}.{slot}", out.display())))?;
+        other.report(slot, elapsed);
     }
     Ok(())
+}
+
+/// Stream 0's window, and every other's: saving frames rather than decoding them, it has no
+/// limit on their size.
+const FIT: Fit = Fit {
+    max_width: 3840,
+    max_height: 2160,
+    max_fps: 120,
+    max_frame_bytes: None,
+};
+
+fn print_stream(slot: Slot, stream: &StreamInfo) {
+    println!(
+        "stream {slot}: {} {}x{} at {} fps of display {}, {} Mbps",
+        stream.format.name(),
+        stream.width,
+        stream.height,
+        stream.fps,
+        stream.display.0,
+        stream.bitrate / 1_000_000
+    );
+}
+
+/// Records a stream other than 0 until `stop`.
+async fn record_alongside(
+    mut frames: macstream_net::Frames,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+    started: Instant,
+) -> Result<Recording, String> {
+    let mut recording = Recording::default();
+    loop {
+        tokio::select! {
+            next = frames.recv() => match next {
+                Some(frame) => recording.add(&frame, started)?,
+                None => return Ok(recording),
+            },
+            _ = stop.wait_for(|stop| *stop) => return Ok(recording),
+        }
+    }
+}
+
+/// What one stream sent.
+#[derive(Default)]
+struct Recording {
+    data: Vec<u8>,
+    sends: Vec<u64>,
+    encode_us: Vec<u32>,
+    queue_us: Vec<u32>,
+    first_frame: Option<Duration>,
+    host_dropped: u32,
+    keyframes: usize,
+}
+
+impl Recording {
+    fn add(&mut self, frame: &macstream_net::VideoFrame, started: Instant) -> Result<(), String> {
+        if self.sends.is_empty() && !frame.keyframe {
+            return Err("the first frame is not a keyframe".to_owned());
+        }
+        self.first_frame.get_or_insert_with(|| started.elapsed());
+        self.keyframes += usize::from(frame.keyframe);
+        self.sends.push(frame.timing.sent_us);
+        // Negative when encoding finished before the screen showed the frame; counted as 0, as
+        // the client's capture+encode stage does.
+        self.encode_us
+            .push(frame.timing.encode_us.max(0).unsigned_abs());
+        self.queue_us.push(frame.timing.queue_us);
+        self.host_dropped = frame.timing.host_dropped;
+        self.data.extend_from_slice(&frame.data);
+        Ok(())
+    }
+
+    fn write(&self, out: &Path) -> Result<(), String> {
+        std::fs::write(out, &self.data)
+            .map_err(|error| format!("cannot write {}: {error}", out.display()))
+    }
+
+    fn report(self, slot: Slot, elapsed: Duration) {
+        let span = self
+            .sends
+            .last()
+            .zip(self.sends.first())
+            .map_or(0, |(last, first)| last.saturating_sub(*first));
+        let interval_ms = span as f64 / 1000.0 / (self.sends.len().saturating_sub(1).max(1)) as f64;
+        println!(
+            "stream {slot}: received {} frames ({} keyframes, {} bytes) in {:.2} s; mean send interval {:.2} ms",
+            self.sends.len(),
+            self.keyframes,
+            self.data.len(),
+            elapsed.as_secs_f64(),
+            interval_ms
+        );
+        if let Some(first) = self.first_frame {
+            println!(
+                "stream {slot}: first frame {:.0} ms after connecting; host capture+encode {}; host queue {}; host dropped {}",
+                first.as_secs_f64() * 1000.0,
+                percentiles(self.encode_us),
+                percentiles(self.queue_us),
+                self.host_dropped,
+            );
+        }
+    }
 }
 
 /// The median, 95th percentile and largest of microsecond times, in milliseconds.
@@ -356,6 +472,9 @@ struct Displays {
     then: Option<Target>,
     /// Displays for the host to make as the session starts.
     make: Vec<VirtualMode>,
+    /// Displays to stream at the same time, in streams 1 and up; None for the next made display
+    /// no stream shows.
+    also: Vec<Option<Target>>,
 }
 
 /// When `record` stops.

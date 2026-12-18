@@ -298,31 +298,53 @@ pub enum Streaming {
     Other(String),
 }
 
+/// Names one of a session's video streams, from 0 to [`MAX_STREAMS`] less one. The hello opens
+/// stream 0, which lasts as long as the session; the client opens and closes the others.
+pub type Slot = u8;
+
+/// The most video streams a session has at once.
+pub const MAX_STREAMS: usize = 4;
+
+/// The most bits per second a session's streams take together. A stream opened past it takes
+/// what the others leave.
+pub const MAX_SESSION_BITRATE: u32 = 400_000_000;
+
+/// The fewest bits per second worth opening a stream for.
+pub const MIN_STREAM_BITRATE: u32 = 8_000_000;
+
+/// What one stream may be, from the client window that shows it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Fit {
+    /// The largest picture worth sending: the window's monitor in pixels.
+    pub max_width: u32,
+    pub max_height: u32,
+    /// The monitor's refresh rate: the highest frame rate the stream asks for. A Windows host
+    /// lets pictures go up to 18% more often rather than hold back ones from a slightly faster
+    /// screen.
+    pub max_fps: u32,
+    /// The most bytes one encoded frame of a `max_width` by `max_height` stream may take for the
+    /// client's decoder to accept it, or None when it has no such limit. A smaller stream gets a
+    /// share in proportion to its pixels.
+    pub max_frame_bytes: Option<u32>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ClientHello {
     pub protocol: u32,
     /// The formats the client can decode in hardware and show, most preferred first.
     pub formats: Vec<VideoFormat>,
-    /// The largest picture worth sending: the client's monitor in pixels.
-    pub max_width: u32,
-    pub max_height: u32,
-    /// The client monitor's refresh rate: the highest frame rate the session asks for. A Windows
-    /// host lets pictures go up to 18% more often rather than hold back ones from a slightly
-    /// faster screen.
-    pub max_fps: u32,
+    /// Stream 0's.
+    pub fit: Fit,
     pub audio: ClientAudio,
-    /// The most bytes one encoded frame of a `max_width` by `max_height` stream may take for the
-    /// client's decoder to accept it, or None when it has no such limit. A smaller stream gets a
-    /// share in proportion to its pixels.
-    pub max_frame_bytes: Option<u32>,
     /// What the client lets this session share.
     pub sharing: Sharing,
-    /// What to show, or None for the first display made from `make`, else the host's main one.
+    /// What stream 0 shows, or None for the first display made from `make`, else the host's
+    /// main one.
     pub show: Option<Target>,
     /// Displays for the host to make as the session starts, at most [`MAX_MADE_DISPLAYS`]. A
     /// host that cannot make displays makes none, and the session goes on without them.
     pub make: Vec<VirtualMode>,
-    /// The most bits per second the video may take, below what the host would choose.
+    /// The most bits per second each stream may take, below what the host would choose.
     pub max_bitrate: Option<u32>,
     /// What the host does around this session at the client's request.
     pub requests: SessionRequests,
@@ -345,6 +367,8 @@ pub struct StreamInfo {
     pub fps: u32,
     /// The display the stream shows.
     pub display: DisplayId,
+    /// The average bits per second the encoder aims for.
+    pub bitrate: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -353,6 +377,7 @@ pub enum HostHello {
         protocol: u32,
         host_name: String,
         os: Os,
+        /// Stream 0.
         stream: StreamInfo,
         audio: HostAudio,
         /// What the host lets this session share; the session shares what both allow.
@@ -376,9 +401,14 @@ pub enum ClientMessage {
     /// `pointer_seq` is the last pointer move the client sent as a datagram before this event.
     /// Datagrams and the control stream are not ordered with each other, so the host drops a move
     /// that arrives after this event but was sent before it, which would otherwise drag.
-    Input { event: InputEvent, pointer_seq: u32 },
-    /// The decoder lost its place; the next frame should be a keyframe.
-    RequestKeyframe,
+    /// A positioned event lands on the display `slot` shows; other events ignore it.
+    Input {
+        slot: Slot,
+        event: InputEvent,
+        pointer_seq: u32,
+    },
+    /// The slot's decoder lost its place; its next frame should be a keyframe.
+    RequestKeyframe { slot: Slot },
     /// Asks for the host's clock, so the client can relate the times in frame headers to its
     /// own. `client_us` comes back unchanged in the `Pong`.
     Ping { client_us: u64 },
@@ -387,30 +417,68 @@ pub enum ClientMessage {
     Sound { on: bool },
     /// What the client lets the session share from now on.
     Sharing(Sharing),
-    /// Shows another of the host's displays, or one made for the session, which replaces any
-    /// made before. The host answers with `StreamChanged`, or with `ShowRefused` and the stream
-    /// as it was.
-    Show(Target),
-    /// The formats the client wants from now on, most preferred first, as in its hello. The host
-    /// restarts the stream in the first of them it can encode, at the bitrate it has, and answers
-    /// with `StreamChanged`, or with `FormatsRefused` and the stream as it was. A stream already
-    /// in that format is left alone.
-    Formats(Vec<VideoFormat>),
+    /// Moves a stream to another of the host's displays, or one made for the session. The host
+    /// answers with `StreamChanged`, or with `ShowRefused` and the stream as it was.
+    Show { slot: Slot, target: Target },
+    /// Opens another stream, showing `target` or, with None, the host's main display. The host
+    /// answers with `Opened`, or with `Closed` and why.
+    Open {
+        slot: Slot,
+        target: Option<Target>,
+        fit: Fit,
+    },
+    /// Closes a stream other than 0, which lasts as long as the session.
+    Close { slot: Slot },
+    /// The formats the client wants for a stream from now on, most preferred first, as in its
+    /// hello. The host restarts the stream in the first of them it can encode, at the bitrate it
+    /// has, and answers with `StreamChanged`, or with `FormatsRefused` and the stream as it was.
+    /// A stream already in that format is left alone.
+    Formats {
+        slot: Slot,
+        formats: Vec<VideoFormat>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum HostMessage {
-    /// The host restarted the stream in another format or size, or on another display. Video
-    /// and control travel apart, so frames of the new stream can arrive before this message;
-    /// each starts with a keyframe whose parameter sets describe it.
-    StreamChanged(StreamInfo),
+    /// The host restarted a stream in another format or size, or on another display. Video and
+    /// control travel apart, so frames of the new stream can arrive before this message; each
+    /// starts with a keyframe whose parameter sets describe it.
+    StreamChanged { slot: Slot, info: StreamInfo },
+    /// The display stream 0 showed went away, so the host moved it to its main display: as
+    /// `StreamChanged`, and saying which display went, by name.
+    StreamMoved {
+        slot: Slot,
+        info: StreamInfo,
+        gone: String,
+    },
     /// The host's displays changed: one was connected, removed or rearranged.
     Displays(Vec<Display>),
-    /// The host could not show `target`, for a lower-case reason; the stream carries on.
-    ShowRefused { target: Target, reason: String },
-    /// The host could not stream any of the formats the client asked for, for a lower-case
-    /// reason; the stream carries on.
-    FormatsRefused { reason: String },
+    /// The host could not show `target` in a stream, for a lower-case reason; the stream carries
+    /// on.
+    ShowRefused {
+        slot: Slot,
+        target: Target,
+        reason: String,
+    },
+    /// A stream the client opened started: its slot's `opening`th `Open`, counting every one
+    /// the client sent for that slot from 1, as both sides do. Its frames may arrive before this
+    /// message.
+    Opened {
+        slot: Slot,
+        opening: u32,
+        info: StreamInfo,
+    },
+    /// A stream other than 0, its slot's `opening`th, ended or could not open, for a lower-case
+    /// reason. The client's `Close` gets no answer.
+    Closed {
+        slot: Slot,
+        opening: u32,
+        reason: String,
+    },
+    /// The host could not stream any of the formats the client asked for a stream, for a
+    /// lower-case reason; the stream carries on.
+    FormatsRefused { slot: Slot, reason: String },
     /// The host's pointer changed shape, or None when it is hidden. The host leaves the pointer
     /// out of the video and the client draws it as its own, so it moves without waiting for a
     /// frame.
@@ -424,7 +492,7 @@ pub enum HostMessage {
 /// Pointer images larger than this, in either direction, are refused.
 pub const MAX_CURSOR_SIDE: u16 = 256;
 
-/// A pointer image at the stream's scale: one pixel here covers one pixel of the video.
+/// A pointer image at stream 0's scale: one pixel here covers one pixel of its video.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CursorImage {
     pub width: u16,
@@ -452,8 +520,14 @@ impl CursorImage {
 /// next one, and audio, where a lost packet is concealed rather than waited for.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Datagram {
-    /// `seq` increases with every move so the host can drop one that arrives after a newer one.
-    PointerMove { seq: u32, x: u16, y: u16 },
+    /// `seq` increases with every move so the host can drop one that arrives after a newer one,
+    /// whichever stream either was over. The position is over the display `slot` shows.
+    PointerMove {
+        seq: u32,
+        slot: Slot,
+        x: u16,
+        y: u16,
+    },
     /// The host's sound to the client, or the client's microphone to the host.
     Audio(AudioPacket),
 }
@@ -654,6 +728,7 @@ mod tests {
     #[test]
     fn frames_round_trip() {
         let message = ClientMessage::Input {
+            slot: 2,
             event: InputEvent::Button {
                 button: MouseButton::Left,
                 down: true,
@@ -688,7 +763,13 @@ mod tests {
             "the largest audio packet leaves its header {} bytes",
             encoded.len() - crate::audio::MAX_PACKET_BYTES
         );
-        for datagram in [Datagram::PointerMove { seq: 7, x: 1, y: 2 }, audio] {
+        let pointer = Datagram::PointerMove {
+            seq: 7,
+            slot: 3,
+            x: 1,
+            y: 2,
+        };
+        for datagram in [pointer, audio] {
             assert_eq!(
                 decode_datagram(&encode_datagram(&datagram)).unwrap(),
                 datagram

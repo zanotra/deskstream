@@ -3,19 +3,18 @@
 
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use macstream_proto::audio::{AudioPacket, ClientAudio, HostAudio, MAX_PACKET_BYTES};
 use macstream_proto::control::{
-    ClientHello, ClientMessage, ClientOpening, CursorImage, Datagram, Display, DisplayId,
-    HostHello, HostMessage, Machine, Os, PairRefusal, Presence, StreamInfo, Streaming, Target,
-    VideoFormat, VirtualMode,
+    ClientHello, ClientMessage, ClientOpening, CursorImage, Datagram, Display, DisplayId, Fit,
+    HostHello, HostMessage, Machine, Os, PairRefusal, Presence, Slot, StreamInfo, Streaming,
+    Target, VideoFormat, VirtualMode,
 };
 use macstream_proto::input::InputEvent;
 use macstream_proto::share::{MAX_TRANSFERS, Sharing};
-use macstream_proto::video::FrameHeader;
 use macstream_proto::{CloseCode, PROTOCOL_VERSION};
 use tokio::runtime::Handle;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
@@ -24,8 +23,7 @@ use tracing::{debug, info, warn};
 use crate::audio::{AudioSink, EncodedAudio, MicrophonePacket, send_audio};
 use crate::cursor::CursorSink;
 use crate::error::{NetError, Result};
-use crate::fit::{Adapting, adapt_stream};
-use crate::frames::{EncodedFrame, FrameSink, HOST_QUEUE};
+use crate::frames::FrameSink;
 use crate::framing;
 use crate::identity::Fingerprint;
 use crate::pairing::{self, PAIRING_WINDOW, PairedPeer, PairingGate, PairingSlot, Ticket};
@@ -34,7 +32,8 @@ use crate::share::{
     self, Announcements, Clipboard, FilesCommand, ReceivedFiles, ShareLink, ShareStatus,
 };
 use crate::store::{PairedClient, PairedClients};
-use crate::switch::{check_make, check_target, names, show_displays};
+use crate::streams::{self, Streams, micros};
+use crate::switch::{check_make, check_target, names};
 use crate::tls::peer_fingerprint;
 use crate::transport;
 
@@ -50,50 +49,77 @@ const MAX_HANDSHAKES_PER_ADDRESS: usize = 4;
 /// Unpaired peers handled at once. They can only pair, so a stranger filling these delays pairing
 /// but never a paired client, which needs no slot.
 const MAX_UNPAIRED: usize = 4;
-/// Keyframes are large; a client asking repeatedly gets at most one per interval.
-const KEYFRAME_INTERVAL: Duration = Duration::from_millis(250);
 
-/// What a client asked to see.
+/// What a client asked of its session as a whole.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StreamRequest {
+pub struct SessionRequest {
     /// The formats both sides support, in the client's order of preference: the platform sends
     /// the first one it can start, and never one outside this list.
     pub formats: Vec<VideoFormat>,
-    pub max_width: u32,
-    pub max_height: u32,
-    pub max_fps: u32,
     pub audio: ClientAudio,
-    /// What to show: a display the host lists, or one to make that passed
-    /// [`VirtualMode::check`] on a platform that [`HostPlatform::makes_displays`]. None for the
-    /// first display made from `make`, else the main display.
-    pub show: Option<Target>,
     /// Displays to make as the session starts, each checked, on a platform that
     /// [`HostPlatform::makes_displays`]; empty on any other.
     pub make: Vec<VirtualMode>,
     /// Who the session is for, so a display made for it can carry the client's name and be
     /// recognised by the OS the next time.
     pub client: SessionClient,
-    /// The most bits per second the client takes, below what the platform would choose.
+}
+
+/// What one stream shows, and what it may be.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct View {
+    /// A display the host lists, or one to make that passed [`VirtualMode::check`] on a platform
+    /// that [`HostPlatform::makes_displays`]; None for the main display.
+    pub target: Option<Target>,
+    /// The client's window for it.
+    pub fit: Fit,
+    /// The most bits per second the stream takes, below what the platform would choose.
     pub max_bitrate: Option<u32>,
 }
 
-/// One client's session on the host machine: capture and encoding running, and input applied to
-/// the display being captured. Dropping it stops the capture and releases every key and button
-/// this session still holds. The drop runs on a blocking thread, so it may wait on the OS.
+/// One client's session on the host machine: what it does with sound and input, and the
+/// streams it opens. The host stops every stream before it drops the session. Dropping it
+/// releases every key and button the session still holds, on a blocking thread, so it may wait
+/// on the OS.
 pub trait PlatformSession: Send + Sync + 'static {
-    /// The stream being sent now.
-    fn info(&self) -> StreamInfo;
-
     /// What the session does with sound. It may only claim what the request asked for; the
     /// host holds it to that either way.
     fn audio(&self) -> HostAudio;
 
-    fn input(&self, event: InputEvent);
+    /// A positioned event lands on the display stream `slot` shows; one for a stream not open
+    /// lands nowhere, though a key or button still lets go.
+    fn input(&self, slot: Slot, event: InputEvent);
 
     /// One packet of the client's microphone, in the order it arrived, which may not be the
     /// order it was sent in. Only called when [`PlatformSession::audio`] takes the microphone.
     /// Called on the network's thread, so it must not block.
     fn microphone(&self, packet: MicrophonePacket);
+
+    /// The displays made for [`SessionRequest::make`], in its order: None for each the platform
+    /// could not make.
+    fn made(&self) -> Vec<Option<DisplayId>>;
+
+    /// Starts capturing `view` and encoding it into `sink` as stream `slot`, never while the
+    /// slot's last stream is still being dropped. Called on a blocking thread, so it may wait for
+    /// the capture to start. The platform calls
+    /// [`FrameSink::begin_stream`] before the first frame. The encoder must check
+    /// [`FrameSink::take_keyframe_request`] before every frame and report a frame it failed to
+    /// produce with [`FrameSink::lost`], and a capture that stopped with
+    /// [`FrameSink::capture_stopped`]. The error is a lower-case reason shown to the client
+    /// after a colon.
+    fn open(
+        &self,
+        slot: Slot,
+        view: &View,
+        sink: FrameSink,
+    ) -> Result<Box<dyn PlatformStream>, String>;
+}
+
+/// One stream of a session: a display captured and encoded. Dropping it stops the capture, on a
+/// blocking thread.
+pub trait PlatformStream: Send + Sync + 'static {
+    /// The stream being sent now.
+    fn info(&self) -> StreamInfo;
 
     /// Starts encoding again in `format`, one of the formats requested, at the bitrate it would
     /// choose divided by `bitrate_divisor`, and returns the new stream. Every frame from before
@@ -101,16 +127,13 @@ pub trait PlatformSession: Send + Sync + 'static {
     /// after. Called on a blocking thread. On an error the stream carries on as it was.
     fn restart(&self, format: VideoFormat, bitrate_divisor: u32) -> Result<StreamInfo, String>;
 
-    /// Moves the stream to `target`, in the format and at the bitrate it has, sized to fit the
-    /// client as at the start, and returns the new stream. Input from here on lands on that
-    /// display. Displays made for the session stay until it ends, and asking for the shape of
-    /// one shows it again. The ordering of frames is as for [`PlatformSession::restart`]. Called
-    /// on a blocking thread. On an error the stream carries on as it was.
+    /// Moves the stream to `target`, in the format and at the bitrate divisor it has, sized to
+    /// fit its window as at the start, and returns the new stream. Input for its slot lands on
+    /// that display from here on. Displays made for the session stay until it ends, and asking
+    /// for the shape of one shows it again. The ordering of frames is as for
+    /// [`PlatformStream::restart`]. Called on a blocking thread. On an error the stream carries
+    /// on as it was.
     fn show(&self, target: Target) -> Result<StreamInfo, String>;
-
-    /// The displays made for [`StreamRequest::make`], in its order: None for each the platform
-    /// could not make.
-    fn made(&self) -> Vec<Option<DisplayId>>;
 }
 
 /// Capture, encoding and input injection on the host machine.
@@ -122,13 +145,9 @@ pub trait HostPlatform: Send + Sync + 'static {
     /// that cannot are never asked to.
     fn makes_displays(&self) -> bool;
 
-    /// Starts capturing and encoding into `sink`. Called on a blocking thread, so it may wait for
-    /// the capture to start, and never while another session is still running. The platform
-    /// calls [`FrameSink::begin_stream`] before the first frame. The
-    /// encoder must check [`FrameSink::take_keyframe_request`] before every frame and report a
-    /// frame it failed to produce with [`FrameSink::lost`], and a capture that stopped with
-    /// [`FrameSink::capture_stopped`]. The error is a lower-case reason shown to the client
-    /// after a colon.
+    /// Starts a session, making the displays it asks for, before any stream opens. Called on a
+    /// blocking thread, and never while another session is still running. The error is a
+    /// lower-case reason shown to the client after a colon.
     ///
     /// A platform that can leave the pointer out of the video reports its shape to `cursor`, and
     /// the client draws it locally. One that cannot draws it into the video and never reports.
@@ -137,8 +156,7 @@ pub trait HostPlatform: Send + Sync + 'static {
     /// into `sound`.
     fn start_session(
         &self,
-        request: &StreamRequest,
-        sink: FrameSink,
+        request: &SessionRequest,
         cursor: CursorSink,
         sound: AudioSink,
     ) -> Result<Box<dyn PlatformSession>, String>;
@@ -196,22 +214,25 @@ struct Active {
 }
 
 /// A session's place as the host's one active session. Dropping it tears down in order on a
-/// blocking thread: the platform session, then the active entry, then the signal a replacing
-/// session waits on. Every way out of a session, early or not, goes through here.
+/// blocking thread: its streams, the platform session, then the active entry, then the signal
+/// a replacing session waits on. Every way out of a session, early or not, goes through here.
 struct Registration {
     inner: Arc<Inner>,
     id: u64,
+    streams: Vec<Arc<dyn PlatformStream>>,
     platform: Option<Arc<dyn PlatformSession>>,
     ended: Option<watch::Sender<()>>,
 }
 
 impl Drop for Registration {
     fn drop(&mut self) {
+        let streams = std::mem::take(&mut self.streams);
         let platform = self.platform.take();
         let ended = self.ended.take();
         let inner = Arc::clone(&self.inner);
         let id = self.id;
         let teardown = move || {
+            drop(streams);
             drop(platform);
             // Once the capture has stopped and the input is released. A session another took
             // over is no longer active, and leaves the screen to it.
@@ -687,7 +708,7 @@ impl Inner {
         connection: quinn::Connection,
         fingerprint: Fingerprint,
         mut send: quinn::SendStream,
-        mut recv: quinn::RecvStream,
+        recv: quinn::RecvStream,
         hello: ClientHello,
     ) -> Result<()> {
         // Refused early so an unpaired peer never gets as far as a reply; `register` repeats
@@ -726,7 +747,9 @@ impl Inner {
         }
         if let Some(target) = &hello.show {
             let displays = self.displays.borrow().clone();
-            if let Err(reason) = check_target(target, &displays, self.platform.makes_displays()) {
+            if let Err(reason) =
+                check_target(target, &displays, &[], self.platform.makes_displays())
+            {
                 return refuse(&connection, &mut send, reason).await;
             }
             // Taking over that session would remove the display.
@@ -757,22 +780,11 @@ impl Inner {
             return Err(NetError::Closed(CloseCode::Replaced));
         }
 
-        let client_limit = hello.max_frame_bytes.map(|bytes| {
-            (
-                bytes,
-                u64::from(hello.max_width) * u64::from(hello.max_height),
-            )
-        });
-        let (sink, frames) = FrameSink::limited(HOST_QUEUE, client_limit);
         let (cursor, cursor_updates) = CursorSink::new();
         let (sound, sound_packets) = AudioSink::new();
-        let request = StreamRequest {
+        let request = SessionRequest {
             formats: formats.clone(),
-            max_width: hello.max_width,
-            max_height: hello.max_height,
-            max_fps: hello.max_fps,
             audio: hello.audio,
-            show: hello.show,
             make: if self.platform.makes_displays() {
                 hello.make.clone()
             } else {
@@ -782,14 +794,10 @@ impl Inner {
                 name: client.name.clone(),
                 fingerprint,
             },
-            max_bitrate: hello.max_bitrate,
         };
         let inner = Arc::clone(&self);
-        let starting = sink.clone();
         let started = tokio::task::spawn_blocking(move || {
-            inner
-                .platform
-                .start_session(&request, starting, cursor, sound)
+            inner.platform.start_session(&request, cursor, sound)
         })
         .await;
         let platform: Arc<dyn PlatformSession> = match started {
@@ -805,17 +813,44 @@ impl Inner {
             }
         };
         registration.platform = Some(Arc::clone(&platform));
-        let info = platform.info();
-        if !formats.contains(&info.format) {
-            let reason = format!(
-                "the host started {}, which was not asked for",
-                info.format.name()
-            );
-            // Both references, so the capture has stopped once the next session may start.
-            drop(platform);
-            drop(registration);
-            return refuse(&connection, &mut send, reason).await;
-        }
+        let made = if self.platform.makes_displays() {
+            platform.made()
+        } else {
+            vec![None; hello.make.len()]
+        };
+        let first_made = made.iter().flatten().next().copied().map(Target::Display);
+
+        // The host's clock for this session; the client relates frame times to it by pinging.
+        let epoch = std::time::Instant::now();
+        let (messages, messages_rx) = mpsc::channel(MESSAGE_QUEUE);
+        // Subscribed before reading, so a change from here on reaches the client too. Read
+        // before sending: a guard held across the send would make the future unsendable.
+        let mut display_changes = self.displays.subscribe();
+        let displays = display_changes.borrow_and_update().clone();
+        let mut streams = Streams::new(streams::Session {
+            platform: Arc::clone(&platform),
+            encodable,
+            formats,
+            connection: connection.clone(),
+            epoch,
+            displays: self.displays.subscribe(),
+            made: made.iter().flatten().copied().collect(),
+            makes_displays: self.platform.makes_displays(),
+            messages: messages.clone(),
+            max_bitrate: hello.max_bitrate,
+        });
+        let info = match streams
+            .open_first(hello.show.or(first_made), hello.fit)
+            .await
+        {
+            Ok(info) => info,
+            Err(reason) => {
+                registration.streams = streams.end().await;
+                drop(platform);
+                drop(registration);
+                return refuse(&connection, &mut send, reason).await;
+            }
+        };
         let audio = platform.audio().within(hello.audio);
         // Without sound the packets are dropped before the client hears, which closes the
         // platform's sink.
@@ -825,11 +860,7 @@ impl Inner {
         connection.set_max_concurrent_bi_streams(quinn::VarInt::from_u32(1 + MAX_TRANSFERS));
         connection.set_receive_window(quinn::VarInt::from_u32(transport::SESSION_RECEIVE_WINDOW));
         let allowed = *controls.mine.borrow();
-        // Subscribed before reading, so a change from here on reaches the client too. Read
-        // before sending: a guard held across the send would make the future unsendable.
-        let mut display_changes = self.displays.subscribe();
-        let displays = display_changes.borrow_and_update().clone();
-        framing::send(
+        let accepted = framing::send(
             &mut send,
             &HostHello::Accepted {
                 protocol: PROTOCOL_VERSION,
@@ -840,14 +871,17 @@ impl Inner {
                 sharing: allowed,
                 displays,
                 makes_displays: self.platform.makes_displays(),
-                made: if self.platform.makes_displays() {
-                    platform.made()
-                } else {
-                    vec![None; hello.make.len()]
-                },
+                made,
             },
         )
-        .await?;
+        .await;
+        if let Err(error) = accepted {
+            // Stream 0's tasks hold its capture until the streams end.
+            registration.streams = streams.end().await;
+            drop(platform);
+            drop(registration);
+            return Err(error);
+        }
         // Only now is the session the client's own, rather than the one it replaced.
         self.set_lock_when_ended(registration.id, hello.requests.lock_when_ended);
         info!(client = %client.name, format = info.format.name(), width = info.width, height = info.height, fps = info.fps, display = info.display.0, sound = audio.sound, microphone = audio.microphone, "session started");
@@ -858,10 +892,6 @@ impl Inner {
             });
         });
 
-        // The host's clock for this session; the client relates frame times to it by pinging.
-        let epoch = std::time::Instant::now();
-        let (messages, messages_rx) = mpsc::channel(MESSAGE_QUEUE);
-        let video = tokio::spawn(send_video(connection.clone(), frames, sink.clone(), epoch));
         let control_out = tokio::spawn(write_control(
             send,
             cursor_updates,
@@ -881,30 +911,6 @@ impl Inner {
             received: self.platform.received_files(),
             commands: controls.files,
         }));
-        let restarting = Arc::new(tokio::sync::Mutex::new(()));
-        let (show, shows) = watch::channel(None);
-        let switching = tokio::spawn(show_displays(
-            Arc::clone(&platform),
-            Arc::clone(&restarting),
-            shows,
-            self.displays.subscribe(),
-            self.platform.makes_displays(),
-            sink.clone(),
-            messages.clone(),
-        ));
-        let (formats_tx, formats_rx) = watch::channel(None);
-        let adapting = tokio::spawn(adapt_stream(
-            Adapting {
-                platform: Arc::clone(&platform),
-                restarting: Arc::clone(&restarting),
-                sink: sink.clone(),
-                encodable,
-                formats,
-                stream: info,
-                messages: messages.clone(),
-            },
-            formats_rx,
-        ));
         let order = Arc::new(PointerOrder::default());
         let activity = Arc::new(Activity::default());
         let datagrams = tokio::spawn(read_datagrams(
@@ -918,9 +924,10 @@ impl Inner {
         let sound = sound_packets.map(|packets| {
             tokio::spawn(send_sound(connection.clone(), packets, sound_on_rx, epoch))
         });
+        let (client_messages, mut from_client) = mpsc::channel(MESSAGE_QUEUE);
+        let reading = tokio::spawn(read_control(recv, client_messages));
         let control = Control {
             platform: &*platform,
-            sink: &sink,
             order: &order,
             activity: &activity,
             pongs: Pongs {
@@ -929,42 +936,44 @@ impl Inner {
             },
             sound_on,
             theirs,
-            show,
-            formats: formats_tx,
         };
         let idle_timeout = hello
             .requests
             .idle_timeout_secs
             .map(|secs| Duration::from_secs(secs.into()));
-        let (result, code) = tokio::select! {
-            result = read_control(&mut recv, control) => (result, CloseCode::Normal),
-            code = sink.stopped() => {
-                warn!(client = %client.name, reason = code.reason(), "the capture stopped");
-                (Err(NetError::Closed(code)), code)
-            }
-            () = idle(&activity, idle_timeout) => {
-                info!(client = %client.name, "the client sent no input for its idle timeout");
-                let code = CloseCode::Idle;
-                (Err(NetError::Closed(code)), code)
+        let (result, code) = loop {
+            tokio::select! {
+                message = from_client.recv() => match message {
+                    Some(Ok(message)) => control.act(message, &mut streams).await,
+                    Some(Err(error)) => break (Err(error), CloseCode::Normal),
+                    None => break (Ok(()), CloseCode::Normal),
+                },
+                event = streams.next() => {
+                    if let Some(code) = streams.handle(event).await {
+                        warn!(client = %client.name, reason = code.reason(), "the capture stopped");
+                        break (Err(NetError::Closed(code)), code);
+                    }
+                }
+                () = idle(&activity, idle_timeout) => {
+                    info!(client = %client.name, "the client sent no input for its idle timeout");
+                    let code = CloseCode::Idle;
+                    break (Err(NetError::Closed(code)), code);
+                }
             }
         };
 
-        video.abort();
+        reading.abort();
         control_out.abort();
         datagrams.abort();
         if let Some(sound) = sound {
             sound.abort();
         }
-        adapting.abort();
         sharing.abort();
-        switching.abort();
-        // The aborted tasks hold the platform session; once they are gone the registration holds
-        // the last reference, so the capture stops on its blocking thread. A restart or a switch
-        // cannot be aborted, so it is waited for.
+        // The aborted tasks hold the platform session and its streams; once they are gone the
+        // registration holds the last references, so the captures stop on its blocking thread.
         let _ = datagrams.await;
-        let _ = adapting.await;
-        let _ = switching.await;
-        let _ = restarting.lock().await;
+        registration.streams = streams.end().await;
+        drop(control);
         drop(platform);
         drop(registration);
         close(&connection, code);
@@ -1041,6 +1050,7 @@ impl Inner {
         let registration = Registration {
             inner: Arc::clone(self),
             id,
+            streams: Vec::new(),
             platform: None,
             ended: Some(ended),
         };
@@ -1105,38 +1115,6 @@ async fn refuse(
     Err(NetError::Closed(CloseCode::StreamFailed))
 }
 
-async fn send_video(
-    connection: quinn::Connection,
-    mut frames: mpsc::Receiver<EncodedFrame>,
-    sink: FrameSink,
-    epoch: std::time::Instant,
-) -> Result<()> {
-    let mut number = 0u64;
-    while let Some(frame) = frames.recv().await {
-        // Opened first, so waiting for stream credit counts as queueing, not network.
-        let mut stream = connection
-            .open_uni()
-            .await
-            .map_err(NetError::from_connection)?;
-        let now = std::time::Instant::now();
-        let header = FrameHeader {
-            number,
-            sent_us: micros(now - epoch),
-            encode_us: frame.encode_us,
-            queue_us: micros(now - frame.encoded_at) as u32,
-            host_dropped: sink.dropped(),
-            codec: frame.codec,
-            keyframe: frame.keyframe,
-        };
-        stream.write_all(&header.encode()).await?;
-        stream.write_chunk(frame.data).await?;
-        // Finishing only fails on a stream already reset, which ends the session anyway.
-        let _ = stream.finish();
-        number += 1;
-    }
-    Ok(())
-}
-
 /// Sends the platform's sound while the client has it on. Packets made while it is off are
 /// dropped, so turning it back on resumes with current sound.
 async fn send_sound(
@@ -1197,10 +1175,6 @@ impl PointerOrder {
         }
         apply();
     }
-}
-
-fn micros(duration: Duration) -> u64 {
-    duration.as_micros() as u64
 }
 
 /// Messages waiting to go out on the control stream, mostly answers to pings: a client sends
@@ -1265,9 +1239,11 @@ async fn read_datagrams(
 ) {
     while let Ok(bytes) = connection.read_datagram().await {
         match macstream_proto::control::decode_datagram(&bytes) {
-            Ok(Datagram::PointerMove { seq, x, y }) => {
+            Ok(Datagram::PointerMove { seq, slot, x, y }) => {
                 activity.saw_input();
-                order.apply_move(seq, || platform.input(InputEvent::PointerMove { x, y }));
+                order.apply_move(seq, || {
+                    platform.input(slot, InputEvent::PointerMove { x, y });
+                });
             }
             Ok(Datagram::Audio(packet)) if packet.data.len() <= MAX_PACKET_BYTES => {
                 if let Some(epoch) = microphone {
@@ -1282,17 +1258,53 @@ async fn read_datagrams(
 /// What the control stream from the client acts on.
 struct Control<'a> {
     platform: &'a dyn PlatformSession,
-    sink: &'a FrameSink,
     order: &'a PointerOrder,
     activity: &'a Activity,
     pongs: Pongs,
     sound_on: watch::Sender<bool>,
     /// What the client lets the session share.
     theirs: watch::Sender<Sharing>,
-    /// What the client asked to see last, which [`show_displays`] moves the stream to.
-    show: watch::Sender<Option<Target>>,
-    /// The formats the client asked for last, which [`adapt_stream`] restarts the stream in.
-    formats: watch::Sender<Option<Vec<VideoFormat>>>,
+}
+
+impl Control<'_> {
+    async fn act(&self, message: ClientMessage, streams: &mut Streams) {
+        match message {
+            ClientMessage::Input {
+                slot,
+                event,
+                pointer_seq,
+            } => {
+                // The client releases everything on its own when its window loses focus.
+                if event != InputEvent::ReleaseAll {
+                    self.activity.saw_input();
+                }
+                let platform = self.platform;
+                self.order
+                    .apply_event(&event, pointer_seq, || platform.input(slot, event));
+            }
+            ClientMessage::Ping { client_us } => {
+                let host_us = micros(self.pongs.epoch.elapsed());
+                // A pong that cannot queue is one sample fewer; the next ping replaces it.
+                let _ = self
+                    .pongs
+                    .tx
+                    .try_send(HostMessage::Pong { client_us, host_us });
+            }
+            ClientMessage::Sound { on } => {
+                // Without sound in the session nothing watches this.
+                self.sound_on.send_replace(on);
+            }
+            ClientMessage::Sharing(sharing) => {
+                self.theirs
+                    .send_if_modified(|current| std::mem::replace(current, sharing) != sharing);
+            }
+            ClientMessage::Show { slot, target } => streams.show(slot, target).await,
+            ClientMessage::Formats { slot, formats } => streams.formats(slot, formats).await,
+            ClientMessage::RequestKeyframe { slot } => streams.request_keyframe(slot),
+            ClientMessage::Open { slot, target, fit } => streams.ask_open(slot, target, fit).await,
+            ClientMessage::Close { slot } => streams.close(slot),
+        }
+    }
 }
 
 /// When the client last sent input, for its idle timeout.
@@ -1332,73 +1344,19 @@ async fn idle(activity: &Activity, timeout: Option<Duration>) {
     }
 }
 
-async fn read_control(recv: &mut quinn::RecvStream, control: Control<'_>) -> Result<()> {
-    let Control {
-        platform,
-        sink,
-        order,
-        activity,
-        pongs,
-        sound_on,
-        theirs,
-        show,
-        formats,
-    } = control;
-    let mut last_keyframe: Option<tokio::time::Instant> = None;
-    let deferred = Arc::new(AtomicBool::new(false));
-    while let Some(message) = framing::recv::<ClientMessage>(recv).await? {
-        match message {
-            ClientMessage::Input { event, pointer_seq } => {
-                // The client releases everything on its own when its window loses focus.
-                if event != InputEvent::ReleaseAll {
-                    activity.saw_input();
-                }
-                order.apply_event(&event, pointer_seq, || platform.input(event));
-            }
-            ClientMessage::Ping { client_us } => {
-                let host_us = micros(pongs.epoch.elapsed());
-                // A pong that cannot queue is one sample fewer; the next ping replaces it.
-                let _ = pongs.tx.try_send(HostMessage::Pong { client_us, host_us });
-            }
-            ClientMessage::Sound { on } => {
-                // Without sound in the session nothing watches this.
-                sound_on.send_replace(on);
-            }
-            ClientMessage::Sharing(sharing) => {
-                theirs.send_if_modified(|current| std::mem::replace(current, sharing) != sharing);
-            }
-            ClientMessage::Show(target) => {
-                show.send_replace(Some(target));
-            }
-            ClientMessage::Formats(wanted) => {
-                formats.send_replace(Some(wanted));
-            }
-            ClientMessage::RequestKeyframe => {
-                let now = tokio::time::Instant::now();
-                match last_keyframe {
-                    // Too soon for another, but never dropped: the client may still be waiting
-                    // when the one it got arrived too late to use.
-                    Some(at) if now < at + KEYFRAME_INTERVAL => {
-                        if !deferred.swap(true, Ordering::AcqRel) {
-                            let due = at + KEYFRAME_INTERVAL;
-                            last_keyframe = Some(due);
-                            let (sink, deferred) = (sink.clone(), Arc::clone(&deferred));
-                            tokio::spawn(async move {
-                                tokio::time::sleep_until(due).await;
-                                deferred.store(false, Ordering::Release);
-                                sink.request_keyframe();
-                            });
-                        }
-                    }
-                    _ => {
-                        last_keyframe = Some(now);
-                        sink.request_keyframe();
-                    }
-                }
-            }
+/// Hands on each message the client sends, and the error that ends the stream if one does.
+async fn read_control(mut recv: quinn::RecvStream, out: mpsc::Sender<Result<ClientMessage>>) {
+    loop {
+        let message = match framing::recv::<ClientMessage>(&mut recv).await {
+            Ok(Some(message)) => Ok(message),
+            Ok(None) => return,
+            Err(error) => Err(error),
+        };
+        let failed = message.is_err();
+        if out.send(message).await.is_err() || failed {
+            return;
         }
     }
-    Ok(())
 }
 
 #[cfg(test)]

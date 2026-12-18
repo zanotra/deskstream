@@ -114,6 +114,7 @@ pub fn connect(
             new_display: false,
         },
         refused: opened.session.refused.clone(),
+        moved: opened.session.moved.clone(),
     };
     let outcome = window::run(
         mtm,

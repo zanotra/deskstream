@@ -2,9 +2,9 @@
 //! as an Annex B byte stream (start codes, with parameter sets ahead of every keyframe) until the
 //! stream ends.
 
-use crate::control::Codec;
+use crate::control::{Codec, Slot};
 
-pub const HEADER_LEN: usize = 32;
+pub const HEADER_LEN: usize = 33;
 const MAGIC: [u8; 2] = *b"MV";
 const FLAG_KEYFRAME: u8 = 1;
 
@@ -13,8 +13,11 @@ pub const MAX_FRAME_BYTES: usize = 32 << 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FrameHeader {
-    /// Counts every frame the host sends in a session, from 0, so the client can put frames
-    /// that finish out of order back in sequence and notice one that never arrives.
+    /// The stream the frame belongs to.
+    pub slot: Slot,
+    /// Counts every frame the host sends in the slot's stream, from [`first_frame`], so the
+    /// client can put frames that finish out of order back in sequence and notice one that never
+    /// arrives.
     pub number: u64,
     /// When the host started sending the frame, in microseconds on the host's session clock,
     /// which the client relates to its own with `Ping` and `Pong`.
@@ -24,11 +27,19 @@ pub struct FrameHeader {
     pub encode_us: i32,
     /// From the encoder handing the frame over to the host starting to send it.
     pub queue_us: u32,
-    /// Frames the host has dropped so far in this session because the network fell behind or
-    /// the encoder failed one.
+    /// Frames of this stream the host has dropped so far because the network fell behind or the
+    /// encoder failed one.
     pub host_dropped: u32,
     pub codec: Codec,
     pub keyframe: bool,
+}
+
+/// The number of the first frame of a slot's `opening`th stream: the hello opens stream 0 as
+/// opening 0, and each `Open` for a slot opens the next, refused or not. Each opening numbers
+/// from a range of its own, so frames of a stream closed before, still on their way, fall behind
+/// those of the stream that took its slot.
+pub fn first_frame(opening: u32) -> u64 {
+    u64::from(opening) << 40
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -55,6 +66,7 @@ impl FrameHeader {
         out[16..24].copy_from_slice(&self.sent_us.to_le_bytes());
         out[24..28].copy_from_slice(&self.queue_us.to_le_bytes());
         out[28..32].copy_from_slice(&self.host_dropped.to_le_bytes());
+        out[32] = self.slot;
         out
     }
 
@@ -81,6 +93,7 @@ impl FrameHeader {
             u64::from_le_bytes(word)
         };
         Ok(Self {
+            slot: bytes[32],
             number: u64_at(8),
             sent_us: u64_at(16),
             encode_us: u32_at(4) as i32,
@@ -99,6 +112,7 @@ mod tests {
     #[test]
     fn header_round_trips() {
         let header = FrameHeader {
+            slot: 3,
             number: 42,
             sent_us: 123_456_789,
             encode_us: -1_500,

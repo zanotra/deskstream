@@ -13,6 +13,7 @@ mod names;
 mod pairing;
 mod pin;
 mod share;
+mod streams;
 mod switch;
 mod tls;
 

@@ -1,7 +1,7 @@
 //! A stand-in host for testing the client without a Mac: streams the pictures of an Annex B file
 //! at a fixed rate, in a loop, with a 440 Hz tone as its sound, and prints the input it receives.
 //! It lists two displays, both showing the file, and makes a third on asking, so switching
-//! between them can be tried.
+//! between them, and streaming several at once, can be tried.
 //! It plays the client's microphone to a stand-in device read every 10 ms, and says when the
 //! session ends how late the microphone played and what pitch it heard.
 //!
@@ -23,7 +23,9 @@ use macstream_audio::{
 };
 use macstream_client::annexb;
 use macstream_client::cli::codec_from_extension;
-use macstream_net::host::{Host, HostPlatform, PlatformSession, StreamRequest};
+use macstream_net::host::{
+    Host, HostPlatform, PlatformSession, PlatformStream, SessionRequest, View,
+};
 use macstream_net::identity::Identity;
 use macstream_net::store::PairedClients;
 use macstream_net::{
@@ -31,11 +33,12 @@ use macstream_net::{
 };
 use macstream_proto::audio::HostAudio;
 use macstream_proto::control::{
-    Codec, Display, DisplayBounds, DisplayId, Machine, Os, StreamInfo, Target, VideoFormat,
+    Codec, Display, DisplayBounds, DisplayId, Machine, Os, Slot, StreamInfo, Target, VideoFormat,
 };
 use macstream_proto::input::InputEvent;
 
 const FPS: u32 = 60;
+const BITRATE: u32 = 20_000_000;
 /// The display a session asks to be made shows the file too, under this id it never lists.
 const MADE: DisplayId = DisplayId(100);
 
@@ -46,8 +49,9 @@ struct FilePlatform {
 }
 
 struct FileSession {
-    info: Mutex<StreamInfo>,
-    sink: FrameSink,
+    units: Arc<Vec<(Bytes, bool)>>,
+    format: VideoFormat,
+    size: (u32, u32),
     audio: HostAudio,
     stop: Arc<AtomicBool>,
     microphone: Option<Arc<Speaker>>,
@@ -55,16 +59,12 @@ struct FileSession {
 }
 
 impl PlatformSession for FileSession {
-    fn info(&self) -> StreamInfo {
-        *self.info()
-    }
-
     fn audio(&self) -> HostAudio {
         self.audio
     }
 
-    fn input(&self, event: InputEvent) {
-        println!("input: {event:?}");
+    fn input(&self, slot: Slot, event: InputEvent) {
+        println!("input to stream {slot}: {event:?}");
     }
 
     fn microphone(&self, packet: MicrophonePacket) {
@@ -73,36 +73,138 @@ impl PlatformSession for FileSession {
         }
     }
 
+    fn made(&self) -> Vec<Option<DisplayId>> {
+        self.made.clone()
+    }
+
+    fn open(
+        &self,
+        slot: Slot,
+        view: &View,
+        sink: FrameSink,
+    ) -> Result<Box<dyn PlatformStream>, String> {
+        println!(
+            "stream {slot} to a window of up to {}x{} at {} fps",
+            view.fit.max_width, view.fit.max_height, view.fit.max_fps
+        );
+        let display = match view.target {
+            Some(target) => shown(target),
+            // The main display, or the first made, as the host would.
+            None if self.made.is_empty() => DisplayId(1),
+            None => MADE,
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        stream_file(
+            Arc::clone(&self.units),
+            self.format.codec(),
+            self.size,
+            sink.clone(),
+            Arc::clone(&stop),
+        );
+        Ok(Box::new(FileStream {
+            slot,
+            info: Mutex::new(StreamInfo {
+                format: self.format,
+                width: self.size.0,
+                height: self.size.1,
+                fps: FPS,
+                display,
+                // As an encoder of the file's size would aim for, within the stream's limit.
+                bitrate: view.max_bitrate.map_or(BITRATE, |most| most.min(BITRATE)),
+            }),
+            sink,
+            stop,
+        }))
+    }
+}
+
+/// The display a target shows: one made stands for MADE, which the file shows whatever is asked.
+fn shown(target: Target) -> DisplayId {
+    match target {
+        Target::Display(display) => display,
+        Target::Virtual(mode) => {
+            println!("making a display {mode}");
+            MADE
+        }
+    }
+}
+
+struct FileStream {
+    slot: Slot,
+    info: Mutex<StreamInfo>,
+    sink: FrameSink,
+    stop: Arc<AtomicBool>,
+}
+
+impl PlatformStream for FileStream {
+    fn info(&self) -> StreamInfo {
+        *self.info()
+    }
+
     fn restart(&self, _: VideoFormat, _: u32) -> Result<StreamInfo, String> {
         Err("a file cannot be encoded again".to_owned())
     }
 
     fn show(&self, target: Target) -> Result<StreamInfo, String> {
-        let display = match target {
-            Target::Display(display) => display,
-            Target::Virtual(mode) => {
-                println!("making a display {mode}");
-                MADE
-            }
-        };
-        println!("showing display {}", display.0);
+        let display = shown(target);
+        println!("stream {} shows display {}", self.slot, display.0);
         let mut info = self.info();
         info.display = display;
         self.sink.request_keyframe();
         Ok(*info)
     }
-
-    fn made(&self) -> Vec<Option<DisplayId>> {
-        self.made.clone()
-    }
 }
 
-impl FileSession {
+impl FileStream {
     fn info(&self) -> MutexGuard<'_, StreamInfo> {
         self.info
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
+}
+
+impl Drop for FileStream {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+    }
+}
+
+/// Sends the file's pictures into `sink` at FPS, in a loop, until `stop`.
+fn stream_file(
+    units: Arc<Vec<(Bytes, bool)>>,
+    codec: Codec,
+    size: (u32, u32),
+    sink: FrameSink,
+    stop: Arc<AtomicBool>,
+) {
+    sink.begin_stream(size.0, size.1);
+    std::thread::spawn(move || {
+        let started = Instant::now();
+        let mut index = 0usize;
+        let mut sent = 0u64;
+        while !stop.load(Ordering::Acquire) && !sink.is_closed() {
+            // A file cannot make a keyframe on request, so skip ahead to its next one.
+            if sink.take_keyframe_request() {
+                while !units[index].1 {
+                    index = (index + 1) % units.len();
+                }
+            }
+            let (data, keyframe) = &units[index];
+            sink.push(EncodedFrame {
+                codec,
+                data: data.clone(),
+                keyframe: *keyframe,
+                // A file takes no time to capture or encode.
+                encode_us: 0,
+                encoded_at: Instant::now(),
+            });
+            index = (index + 1) % units.len();
+            sent += 1;
+            let due = started + Duration::from_secs_f64(sent as f64 / f64::from(FPS));
+            std::thread::sleep(due.saturating_duration_since(Instant::now()));
+        }
+        println!("stream stopped after {sent} frames");
+    });
 }
 
 /// Two displays side by side, the file's size each.
@@ -243,18 +345,11 @@ impl HostPlatform for FilePlatform {
 
     fn start_session(
         &self,
-        request: &StreamRequest,
-        sink: FrameSink,
+        request: &SessionRequest,
         // The file's video has no pointer; the client shows none.
         _cursor: CursorSink,
         sound: AudioSink,
     ) -> Result<Box<dyn PlatformSession>, String> {
-        println!(
-            "streaming to a client that shows up to {}x{} at {} fps",
-            request.max_width, request.max_height, request.max_fps
-        );
-        sink.begin_stream(self.size.0, self.size.1);
-        let codec = self.format.codec();
         let stop = Arc::new(AtomicBool::new(false));
         if request.audio.sound {
             play_tone(sound, Arc::clone(&stop))?;
@@ -264,62 +359,20 @@ impl HostPlatform for FilePlatform {
             .microphone
             .then(|| Speaker::start(Arc::clone(&stop)))
             .transpose()?;
-        let stopped = Arc::clone(&stop);
-        let units = Arc::clone(&self.units);
-        let streaming = sink.clone();
-        std::thread::spawn(move || {
-            let started = Instant::now();
-            let mut index = 0usize;
-            let mut sent = 0u64;
-            while !stopped.load(Ordering::Acquire) && !sink.is_closed() {
-                // A file cannot make a keyframe on request, so skip ahead to its next one.
-                if sink.take_keyframe_request() {
-                    while !units[index].1 {
-                        index = (index + 1) % units.len();
-                    }
-                }
-                let (data, keyframe) = &units[index];
-                sink.push(EncodedFrame {
-                    codec,
-                    data: data.clone(),
-                    keyframe: *keyframe,
-                    // A file takes no time to capture or encode.
-                    encode_us: 0,
-                    encoded_at: Instant::now(),
-                });
-                index = (index + 1) % units.len();
-                sent += 1;
-                let due = started + Duration::from_secs_f64(sent as f64 / f64::from(FPS));
-                std::thread::sleep(due.saturating_duration_since(Instant::now()));
-            }
-            println!("stream stopped after {sent} frames");
-        });
         for mode in &request.make {
             println!("making a display {mode}");
         }
-        // Each made display stands for MADE, which the file shows whatever is asked.
-        let made = vec![Some(MADE); request.make.len()];
         Ok(Box::new(FileSession {
-            info: Mutex::new(StreamInfo {
-                format: self.format,
-                width: self.size.0,
-                height: self.size.1,
-                fps: FPS,
-                display: match request.show {
-                    Some(Target::Display(display)) => display,
-                    Some(Target::Virtual(_)) => MADE,
-                    None if made.is_empty() => DisplayId(1),
-                    None => MADE,
-                },
-            }),
-            sink: streaming,
+            units: Arc::clone(&self.units),
+            format: self.format,
+            size: self.size,
             audio: HostAudio {
                 sound: request.audio.sound,
                 microphone: microphone.is_some(),
             },
             stop,
             microphone,
-            made,
+            made: vec![Some(MADE); request.make.len()],
         }))
     }
 }

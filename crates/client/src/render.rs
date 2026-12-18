@@ -236,6 +236,8 @@ pub struct Feed {
     pub offers: menu::Offers,
     /// Why the host last could not switch the display or the video.
     pub refused: watch::Receiver<Option<String>>,
+    /// The display that went away when the host last moved the stream to its main display.
+    pub moved: watch::Receiver<Option<String>>,
 }
 
 /// Starts the render thread, which makes its pipeline with `make` and ends with the session's
@@ -324,8 +326,10 @@ fn render<P: Pipeline>(
         notice: opening,
         offers,
         refused,
+        moved,
     } = feed;
     let mut refused = Some(refused);
+    let mut moved = Some(moved);
     let mut painter = Painter::new();
     let mut content = overlay::Content::default();
     // The overlay drawn from `content`, and the window size and scale it was drawn for; None
@@ -365,6 +369,11 @@ fn render<P: Pipeline>(
                 }
                 reason = next_notice(&mut refused) => reason.map_or(Wake::Poke, |reason| {
                     Wake::Notice(format!("{host_name} could not switch: {reason}"))
+                }),
+                gone = next_notice(&mut moved) => gone.map_or(Wake::Poke, |gone| {
+                    let shown = crate::displays::label(&displays.borrow(), stream.borrow().display)
+                        .unwrap_or_else(|| "its main display".to_owned());
+                    Wake::Notice(format!("{gone} went away; {host_name} now shows {shown}"))
                 }),
                 // Keeps the overlay's numbers current while the picture stands still, and looks
                 // for trouble then too, since a still desktop sends no frames to look on.

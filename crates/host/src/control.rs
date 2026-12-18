@@ -239,10 +239,10 @@ fn exchange(
 mod testing {
     use std::sync::Arc;
 
-    use macstream_net::host::{HostPlatform, PlatformSession, StreamRequest};
+    use macstream_net::host::{HostPlatform, PlatformSession, SessionRequest};
     use macstream_net::identity::Fingerprint;
     use macstream_net::store::PairedClients;
-    use macstream_net::{AudioSink, CursorSink, FrameSink};
+    use macstream_net::{AudioSink, CursorSink};
     use macstream_proto::control::VideoFormat;
 
     use super::*;
@@ -260,8 +260,7 @@ mod testing {
 
         fn start_session(
             &self,
-            _: &StreamRequest,
-            _: FrameSink,
+            _: &SessionRequest,
             _: CursorSink,
             _: AudioSink,
         ) -> Result<Box<dyn PlatformSession>, String> {

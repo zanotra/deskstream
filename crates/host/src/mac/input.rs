@@ -3,6 +3,7 @@
 use std::sync::Mutex;
 use std::time::Instant;
 
+use macstream_proto::control::{MAX_STREAMS, Slot};
 use macstream_proto::input::{InputEvent, MouseButton, POINTER_MAX};
 use objc2_core_foundation::{CFRetained, CGPoint};
 use objc2_core_graphics::{
@@ -15,11 +16,13 @@ use crate::input_state::{Action, Flags, InputState, MouseKind};
 
 struct State {
     input: InputState,
-    display: CGDirectDisplayID,
+    /// The display each stream shows, which its pointer coordinates map onto.
+    displays: [Option<CGDirectDisplayID>; MAX_STREAMS],
     source: Option<CFRetained<CGEventSource>>,
 }
 
-/// One session's keyboard and mouse, with the keys and buttons it holds down.
+/// One session's keyboard and mouse, with the keys and buttons it holds down, whichever of its
+/// streams they came through.
 pub struct Injector {
     state: Mutex<State>,
 }
@@ -28,22 +31,26 @@ pub struct Injector {
 unsafe impl Send for Injector {}
 unsafe impl Sync for Injector {}
 
-impl Injector {
-    /// Pointer coordinates map onto `display`.
-    pub fn new(display: CGDirectDisplayID) -> Self {
+impl Default for Injector {
+    fn default() -> Self {
         let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState);
         Self {
             state: Mutex::new(State {
                 input: InputState::default(),
-                display,
+                displays: [None; MAX_STREAMS],
                 source,
             }),
         }
     }
+}
 
-    /// Pointer coordinates map onto `display` from now on.
-    pub fn set_display(&self, display: CGDirectDisplayID) {
-        self.lock().display = display;
+impl Injector {
+    /// Pointer coordinates from stream `slot` map onto `display` from now on; with None, they
+    /// land nowhere.
+    pub fn set_display(&self, slot: Slot, display: Option<CGDirectDisplayID>) {
+        if let Some(shown) = self.lock().displays.get_mut(usize::from(slot)) {
+            *shown = display;
+        }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
@@ -52,11 +59,23 @@ impl Injector {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    pub fn handle(&self, event: InputEvent) {
+    /// Posts `event` from stream `slot`.
+    pub fn handle(&self, slot: Slot, event: InputEvent) {
         let mut state = self.lock();
+        let display = state.displays.get(usize::from(slot)).copied().flatten();
+        // A stream closed meanwhile has nowhere to point or press, and recording either would
+        // turn the open streams' next moves into drags. Releases and keys still go through.
+        if display.is_none()
+            && matches!(
+                event,
+                InputEvent::PointerMove { .. } | InputEvent::Button { down: true, .. }
+            )
+        {
+            return;
+        }
         let actions = state.input.apply(event, Instant::now());
         for action in actions {
-            if post(&state, action).is_none() {
+            if post(&state, display, action).is_none() {
                 // The kind only: keys and positions are what the person typed and pointed at.
                 warn!(kind = action.kind(), "could not create an input event");
             }
@@ -105,7 +124,9 @@ fn button_number(button: MouseButton) -> i64 {
     }
 }
 
-fn post(state: &State, action: Action) -> Option<()> {
+/// Posts `action`, its pointer position on `display`. With no display a button still lets go,
+/// where the pointer is, and the pointer goes nowhere.
+fn post(state: &State, display: Option<CGDirectDisplayID>, action: Action) -> Option<()> {
     let source = state.source.as_deref();
     let (event, flags) = match action {
         Action::Key {
@@ -126,13 +147,13 @@ fn post(state: &State, action: Action) -> Option<()> {
             clicks,
             flags,
         } => {
+            let at = match (display, kind) {
+                (Some(display), _) => point(display, x, y),
+                (None, MouseKind::Up) => CGEvent::location(CGEvent::new(source).as_deref()),
+                (None, _) => return Some(()),
+            };
             let (event_type, cg_button) = mouse_type(kind, button);
-            let event = CGEvent::new_mouse_event(
-                source,
-                event_type,
-                point(state.display, x, y),
-                cg_button,
-            )?;
+            let event = CGEvent::new_mouse_event(source, event_type, at, cg_button)?;
             CGEvent::set_integer_value_field(
                 Some(&event),
                 CGEventField::MouseEventButtonNumber,

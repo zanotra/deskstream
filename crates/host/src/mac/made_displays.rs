@@ -8,7 +8,7 @@ use std::sync::{Arc, Barrier, Mutex, MutexGuard, Weak};
 
 use macstream_net::FrameSink;
 use macstream_net::host::{Host, SessionClient};
-use macstream_proto::control::{DisplayId, MAX_MADE_DISPLAYS, Target, VirtualMode};
+use macstream_proto::control::{DisplayId, MAX_MADE_DISPLAYS, Slot, Target, VirtualMode};
 use objc2_core_graphics::CGDirectDisplayID;
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
@@ -35,8 +35,9 @@ struct Shared {
 struct State {
     keep: bool,
     displays: Vec<Entry>,
-    /// What the running session shows and how to stop it, for a display that goes unasked.
-    session: Option<Watcher>,
+    /// What each stream of the running session shows and how to stop it, for a display that
+    /// goes unasked.
+    streams: Vec<Watcher>,
     /// Saved displays not made again yet.
     saved: Vec<SavedDisplay>,
 }
@@ -57,8 +58,21 @@ impl Entry {
 }
 
 struct Watcher {
+    slot: Slot,
     shown: Arc<AtomicU32>,
     sink: FrameSink,
+}
+
+impl Watcher {
+    fn shows(&self, id: CGDirectDisplayID) -> bool {
+        self.shown.load(Ordering::Acquire) == id
+    }
+}
+
+impl State {
+    fn shown(&self, id: CGDirectDisplayID) -> impl Iterator<Item = &Watcher> {
+        self.streams.iter().filter(move |stream| stream.shows(id))
+    }
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -96,7 +110,7 @@ impl MadeDisplays {
                 state: Mutex::new(State {
                     keep: saved.keep,
                     displays: Vec::new(),
-                    session: None,
+                    streams: Vec::new(),
                     saved: if saved.keep {
                         saved.displays
                     } else {
@@ -152,15 +166,11 @@ impl MadeDisplays {
             .collect()
     }
 
-    /// Removes the made displays `ids`. One the running session shows goes once the stream has
-    /// moved to the main display; when it is the main display, it goes now, as a lost one does.
+    /// Removes the made displays `ids`. One a stream of the running session shows goes once
+    /// every stream showing it has moved to the main display; when it is the main display, it
+    /// goes now, as a lost one does.
     pub fn remove(&self, ids: &[CGDirectDisplayID]) {
         let mut state = self.shared.lock();
-        let shown = state
-            .session
-            .as_ref()
-            .map(|session| session.shown.load(Ordering::Acquire));
-        let mut moves = false;
         let mut taken = Vec::new();
         for id in ids {
             let Some(at) = state
@@ -170,35 +180,29 @@ impl MadeDisplays {
             else {
                 continue;
             };
-            if shown == Some(*id) && display::is_main(*id) {
-                if let Some(session) = &state.session {
-                    session.sink.display_gone();
+            let main = display::is_main(*id);
+            let mut shown = false;
+            for stream in state.shown(*id) {
+                if main {
+                    stream.sink.display_gone(DisplayId(*id));
+                } else {
+                    stream.sink.show_main();
                 }
-                taken.push(state.displays.remove(at).display);
-            } else if shown == Some(*id) {
+                shown = true;
+            }
+            if shown && !main {
                 state.displays[at].removing = true;
-                moves = true;
             } else {
                 taken.push(state.displays.remove(at).display);
             }
         }
         self.shared.save(&state);
-        if moves && let Some(session) = &state.session {
-            session.sink.show_main();
-        }
         drop(state);
         drop_later(taken);
     }
 
-    /// Starts holding displays for a session that sends its frames to `sink` and shows the
-    /// display in `shown`.
-    pub fn begin(
-        &self,
-        client: SessionClient,
-        shown: Arc<AtomicU32>,
-        sink: FrameSink,
-    ) -> SessionDisplays {
-        self.shared.lock().session = Some(Watcher { shown, sink });
+    /// Starts holding displays for a session.
+    pub fn begin(&self, client: SessionClient) -> SessionDisplays {
         SessionDisplays {
             shared: Arc::clone(&self.shared),
             client,
@@ -230,14 +234,15 @@ impl KeepMadeDisplays for MadeDisplays {
         let mut taken = Vec::new();
         if !keep {
             state.saved.clear();
-            // The display shown may be a kept main display the session found without asking.
-            let shown = state
-                .session
-                .as_ref()
-                .map(|session| session.shown.load(Ordering::Acquire));
+            // A display shown may be a kept main display a stream found without asking.
+            let shown: Vec<CGDirectDisplayID> = state
+                .streams
+                .iter()
+                .map(|stream| stream.shown.load(Ordering::Acquire))
+                .collect();
             let (used, unused): (Vec<Entry>, Vec<Entry>) = std::mem::take(&mut state.displays)
                 .into_iter()
-                .partition(|entry| entry.used || shown == Some(entry.display.id));
+                .partition(|entry| entry.used || shown.contains(&entry.display.id));
             state.displays = used;
             taken = unused.into_iter().map(|entry| entry.display).collect();
         }
@@ -371,8 +376,8 @@ impl Shared {
         })
     }
 
-    /// What to do when a made display goes without the host asking: end the running session if
-    /// it shows that display, and forget it.
+    /// What to do when a made display goes without the host asking: stop each stream that shows
+    /// it, and forget it.
     fn when_lost(self: &Arc<Self>) -> impl FnOnce(CGDirectDisplayID) + Send + 'static {
         let shared = Arc::downgrade(self);
         move |id| {
@@ -380,11 +385,9 @@ impl Shared {
                 return;
             };
             let mut state = shared.lock();
-            if let Some(session) = &state.session
-                && session.shown.load(Ordering::Acquire) == id
-            {
-                session.sink.display_gone();
-            }
+            state
+                .shown(id)
+                .for_each(|stream| stream.sink.display_gone(DisplayId(id)));
             state.displays.retain(|entry| entry.display.id != id);
             shared.save(&state);
         }
@@ -399,6 +402,24 @@ pub struct SessionDisplays {
 }
 
 impl SessionDisplays {
+    /// Watches stream `slot`, which sends its frames to `sink` and shows the display in `shown`,
+    /// until [`SessionDisplays::unwatch`].
+    pub fn watch(&self, slot: Slot, shown: Arc<AtomicU32>, sink: FrameSink) {
+        let mut state = self.shared.lock();
+        state.streams.retain(|stream| stream.slot != slot);
+        state.streams.push(Watcher { slot, shown, sink });
+    }
+
+    /// Stream `slot` has stopped, showing display `id`: one removed while shown goes now, unless
+    /// another stream shows it.
+    pub fn unwatch(&self, slot: Slot, id: CGDirectDisplayID) {
+        self.shared
+            .lock()
+            .streams
+            .retain(|stream| stream.slot != slot);
+        self.left(id);
+    }
+
     /// The displays for a request's `make`, in its order: kept ones of the same shape first,
     /// then made ones, one at a time, each placed right of every display there already.
     pub fn start(&self, make: &[VirtualMode]) -> Vec<Option<DisplayId>> {
@@ -464,9 +485,13 @@ impl SessionDisplays {
         Some(entry.display.display())
     }
 
-    /// The stream has moved off display `id`: one removed while shown goes now.
+    /// A stream has moved off display `id`: one removed while shown goes now, unless another
+    /// stream shows it.
     pub fn left(&self, id: CGDirectDisplayID) {
         let mut state = self.shared.lock();
+        if state.shown(id).next().is_some() {
+            return;
+        }
         let Some(at) = state
             .displays
             .iter()
@@ -483,7 +508,7 @@ impl SessionDisplays {
 impl Drop for SessionDisplays {
     fn drop(&mut self) {
         let mut state = self.shared.lock();
-        state.session = None;
+        state.streams.clear();
         let keep = state.keep;
         let (stay, go): (Vec<Entry>, Vec<Entry>) = std::mem::take(&mut state.displays)
             .into_iter()

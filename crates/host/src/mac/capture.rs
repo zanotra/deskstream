@@ -91,7 +91,9 @@ define_class!(
             if super::display::is_online(ivars.display) {
                 ivars.sink.capture_stopped();
             } else {
-                ivars.sink.display_gone();
+                ivars
+                    .sink
+                    .display_gone(macstream_proto::control::DisplayId(ivars.display));
             }
         }
     }

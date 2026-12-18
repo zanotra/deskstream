@@ -1,13 +1,13 @@
-//! What a session streams, decided the same way on every OS: the picture's size and frame rate,
+//! What a stream sends, decided the same way on every OS: the picture's size and frame rate,
 //! each encoder's bitrate, and which of the client's formats the session starts in.
 
-use macstream_net::host::StreamRequest;
+use macstream_net::host::View;
 use macstream_proto::control::{DisplayId, StreamInfo, VideoFormat};
 use tracing::info;
 
 use crate::sizing;
 
-/// The picture a session's encoders make of one display, whichever format and bitrate each one
+/// The picture a stream's encoders make of one display, whichever format and bitrate each one
 /// has.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Settings {
@@ -22,16 +22,17 @@ pub struct Settings {
 }
 
 impl Settings {
-    /// Fits `display`, of `pixels` refreshing at `refresh_hz`, to what the client asked for.
+    /// Fits `display`, of `pixels` refreshing at `refresh_hz`, to the client's window for it.
     pub fn new(
         display: DisplayId,
         pixels: (u32, u32),
         refresh_hz: f64,
-        request: &StreamRequest,
+        view: &View,
         bitrate: Option<u32>,
     ) -> Self {
-        let (width, height) = sizing::capture_size(pixels, (request.max_width, request.max_height));
-        let fps = sizing::frame_rate(refresh_hz, request.max_fps);
+        let fit = view.fit;
+        let (width, height) = sizing::capture_size(pixels, (fit.max_width, fit.max_height));
+        let fps = sizing::frame_rate(refresh_hz, fit.max_fps);
         let id = display.0;
         info!(
             display = id,
@@ -40,7 +41,7 @@ impl Settings {
             width,
             height,
             fps,
-            cap = request.max_bitrate,
+            cap = view.max_bitrate,
             "starting a stream"
         );
         Self {
@@ -49,11 +50,11 @@ impl Settings {
             height,
             fps,
             bitrate,
-            cap: request.max_bitrate,
+            cap: view.max_bitrate,
         }
     }
 
-    /// The bitrate of an encoder for `format`, divided by the session's restarts, in bits per
+    /// The bitrate of an encoder for `format`, divided by the stream's restarts, in bits per
     /// second.
     pub fn bitrate(&self, format: VideoFormat, divisor: u32) -> u32 {
         let bitrate = self
@@ -63,13 +64,14 @@ impl Settings {
         bitrate / divisor.max(1)
     }
 
-    pub fn info(&self, format: VideoFormat) -> StreamInfo {
+    pub fn info(&self, format: VideoFormat, divisor: u32) -> StreamInfo {
         StreamInfo {
             format,
             width: self.width,
             height: self.height,
             fps: self.fps,
             display: self.display,
+            bitrate: self.bitrate(format, divisor),
         }
     }
 }
@@ -92,24 +94,18 @@ pub fn first_encoder<E>(
 
 #[cfg(test)]
 mod tests {
-    use macstream_net::host::SessionClient;
-    use macstream_net::identity::Fingerprint;
-    use macstream_proto::audio::ClientAudio;
+    use macstream_proto::control::Fit;
 
     use super::*;
 
-    fn request(max: (u32, u32), fps: u32) -> StreamRequest {
-        StreamRequest {
-            formats: Vec::new(),
-            max_width: max.0,
-            max_height: max.1,
-            max_fps: fps,
-            audio: ClientAudio::default(),
-            show: None,
-            make: Vec::new(),
-            client: SessionClient {
-                name: "PC".into(),
-                fingerprint: Fingerprint([7; 32]),
+    fn request(max: (u32, u32), fps: u32) -> View {
+        View {
+            target: None,
+            fit: Fit {
+                max_width: max.0,
+                max_height: max.1,
+                max_fps: fps,
+                max_frame_bytes: None,
             },
             max_bitrate: None,
         }
@@ -156,7 +152,7 @@ mod tests {
 
     #[test]
     fn the_clients_cap_bounds_the_chosen_bitrate_and_an_override() {
-        let capped = StreamRequest {
+        let capped = View {
             max_bitrate: Some(20_000_000),
             ..request((2560, 1440), 60)
         };

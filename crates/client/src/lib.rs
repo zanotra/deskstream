@@ -458,6 +458,7 @@ mod tests {
                 height: 1080,
                 fps: 60,
                 display: DisplayId(1),
+                bitrate: 20_000_000,
             },
         }
     }

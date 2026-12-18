@@ -1,48 +1,31 @@
-//! Changes to a running stream, one at a time: moving it to another display, and the restarts
-//! that make frames fit the client.
+//! Moving a stream to another display, and what a session may show.
 
 use std::sync::Arc;
+use std::time::Duration;
 
-use macstream_proto::control::{Display, HostMessage, MAX_MADE_DISPLAYS, Target, VirtualMode};
-use tokio::sync::{Mutex, mpsc, watch};
+use macstream_proto::control::{
+    Display, DisplayId, HostMessage, MAX_MADE_DISPLAYS, Target, VirtualMode,
+};
+use tokio::sync::watch;
 use tracing::{info, warn};
 
-use crate::FrameSink;
-use crate::host::PlatformSession;
+use crate::streams::Changing;
 
-/// Runs `work` on a blocking thread while holding `changing`, so changes to the stream never
-/// overlap, and a session that ends meanwhile waits for it. None when `work` panicked.
-pub(crate) async fn exclusive<T: Send + 'static>(
-    platform: &Arc<dyn PlatformSession>,
-    changing: &Arc<Mutex<()>>,
-    work: impl FnOnce(&dyn PlatformSession) -> T + Send + 'static,
-) -> Option<T> {
-    let busy = Arc::clone(changing).lock_owned().await;
-    let platform = Arc::clone(platform);
-    tokio::task::spawn_blocking(move || {
-        let done = work(&*platform);
-        // The platform first: once `busy` goes, the session may drop the last reference, which
-        // must stop the capture on its own blocking thread.
-        drop(platform);
-        drop(busy);
-        done
-    })
-    .await
-    .ok()
-}
+/// How long a display's going may take to reach the host's list of displays once its capture
+/// has noticed: longer than the Windows host's 2 s between listings.
+const LIST_CATCHES_UP: Duration = Duration::from_secs(3);
 
-/// Moves the stream to each display the client asks for, and to the main display when the
-/// platform asks through `sink`. Asks that come while a switch runs leave only the latest, which
-/// runs once it is done.
+/// Moves a stream to each display the client asks for, and to the main display when the
+/// platform asks through its sink. Asks that come while a switch runs leave only the latest,
+/// which runs once it is done.
 pub(crate) async fn show_displays(
-    platform: Arc<dyn PlatformSession>,
-    changing: Arc<Mutex<()>>,
+    changing: Changing,
     mut shows: watch::Receiver<Option<Target>>,
     displays: watch::Receiver<Vec<Display>>,
+    made: Arc<[DisplayId]>,
     makes_displays: bool,
-    sink: FrameSink,
-    messages: mpsc::Sender<HostMessage>,
 ) {
+    let slot = changing.slot;
     loop {
         let wanted = tokio::select! {
             changed = shows.changed() => {
@@ -51,7 +34,7 @@ pub(crate) async fn show_displays(
                 }
                 *shows.borrow_and_update()
             }
-            () = sink.main_wanted() => displays
+            () = changing.sink.main_wanted() => displays
                 .borrow()
                 .iter()
                 .find(|display| display.main)
@@ -60,37 +43,119 @@ pub(crate) async fn show_displays(
         let Some(wanted) = wanted else {
             continue;
         };
-        let checked = check_target(&wanted, &displays.borrow(), makes_displays);
+        let checked = check_target(&wanted, &displays.borrow(), &made, makes_displays);
         let shown = match checked {
-            Ok(()) => exclusive(&platform, &changing, move |platform| match wanted {
-                Target::Display(id) if platform.info().display == id => Ok(None),
-                _ => platform.show(wanted).map(Some),
-            })
-            .await
-            .unwrap_or_else(|| Err("the switch panicked".to_owned())),
+            Ok(()) => changing
+                .exclusive(move |stream| match wanted {
+                    Target::Display(id) if stream.info().display == id => Ok(None),
+                    _ => stream.show(wanted).map(Some),
+                })
+                .await
+                .unwrap_or_else(|| Err("the switch panicked".to_owned())),
             Err(reason) => Err(reason),
         };
-        let message = match shown {
+        let told = match shown {
             Ok(None) => continue,
             Ok(Some(info)) => {
                 info!(
+                    slot,
                     display = info.display.0,
                     width = info.width,
                     height = info.height,
                     "the stream moved to another display"
                 );
-                HostMessage::StreamChanged(info)
+                changing.changed(info).await
             }
             Err(reason) => {
-                warn!(target = ?wanted, %reason, "could not show the display");
-                HostMessage::ShowRefused {
-                    target: wanted,
-                    reason,
-                }
+                warn!(slot, target = ?wanted, %reason, "could not show the display");
+                changing
+                    .tell(HostMessage::ShowRefused {
+                        slot,
+                        target: wanted,
+                        reason,
+                    })
+                    .await
             }
         };
-        if messages.send(message).await.is_err() {
+        if !told {
             return;
+        }
+    }
+}
+
+/// Whether the stream still shows display `gone`, once any switch under way has finished.
+pub(crate) async fn still_shows(changing: &Changing, gone: DisplayId) -> bool {
+    changing
+        .exclusive(move |stream| stream.info().display == gone)
+        .await
+        .unwrap_or(true)
+}
+
+/// Moves a stream off display `gone`, which went away, to the host's main display, and tells the
+/// client why the picture changed. True too when the client moved it elsewhere meanwhile; false
+/// when no other display is the main one, or the move failed.
+pub(crate) async fn move_off(
+    changing: &Changing,
+    mut displays: watch::Receiver<Vec<Display>>,
+    gone: DisplayId,
+) -> bool {
+    let slot = changing.slot;
+    let name = displays
+        .borrow()
+        .iter()
+        .find(|display| display.id == gone)
+        .map_or_else(
+            || format!("display {}", gone.0),
+            |display| display.name.clone(),
+        );
+    // The capture notices first; the list follows once the OS has rearranged its displays.
+    let caught_up = displays.wait_for(|listed| listed.iter().all(|display| display.id != gone));
+    let _ = tokio::time::timeout(LIST_CATCHES_UP, caught_up).await;
+    let main = displays
+        .borrow()
+        .iter()
+        .find(|display| display.main && display.id != gone)
+        .map(|display| display.id);
+    let Some(main) = main else {
+        warn!(
+            slot,
+            display = gone.0,
+            "a display went away and no other is the main one"
+        );
+        return false;
+    };
+    let moved = changing
+        .exclusive(move |stream| {
+            if stream.info().display != gone {
+                return Ok(None);
+            }
+            stream.show(Target::Display(main)).map(Some)
+        })
+        .await
+        .unwrap_or_else(|| Err("the switch panicked".to_owned()));
+    match moved {
+        Ok(None) => true,
+        Ok(Some(info)) => {
+            info!(
+                slot,
+                gone = gone.0,
+                display = info.display.0,
+                "the stream's display went away; it moved to the main display"
+            );
+            changing.info.send_replace(info);
+            // A client gone meanwhile ends the session on its own.
+            let _ = changing
+                .tell(HostMessage::StreamMoved {
+                    slot,
+                    info,
+                    gone: name,
+                })
+                .await;
+            true
+        }
+        Err(reason) => {
+            warn!(slot, display = gone.0, %reason, "could not move the stream off a display that went away");
+            false
         }
     }
 }
@@ -111,14 +176,17 @@ pub(crate) fn check_make(make: &[VirtualMode], show: Option<&Target>) -> Result<
     make.iter().try_for_each(VirtualMode::check)
 }
 
-/// Whether a session may show `target`, or why not, in lower case.
+/// Whether a session may show `target`, among the host's `displays` and those `made` for it at
+/// the start, which the host may not list yet, or why not, in lower case.
 pub(crate) fn check_target(
     target: &Target,
     displays: &[Display],
+    made: &[DisplayId],
     makes_displays: bool,
 ) -> Result<(), String> {
     match target {
         Target::Display(id) if displays.iter().any(|listed| listed.id == *id) => Ok(()),
+        Target::Display(id) if made.contains(id) => Ok(()),
         Target::Display(id) => Err(format!(
             "the host has no display {}; it has {}",
             id.0,

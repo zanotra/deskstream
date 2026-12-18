@@ -12,7 +12,7 @@ use macstream_net::Clipboard;
 use macstream_net::client::{ClientSession, Incoming, SessionOptions};
 use macstream_net::store::KnownHost;
 use macstream_proto::audio::ClientAudio;
-use macstream_proto::control::{VideoFormat, VirtualMode};
+use macstream_proto::control::{Fit, VideoFormat, VirtualMode};
 use macstream_proto::share::Sharing;
 
 use crate::data::Data;
@@ -179,10 +179,12 @@ pub fn open<G: Gpu>(
         };
         let options = SessionOptions {
             formats,
-            max_frame_bytes: view.max_frame_bytes.or(limit),
-            max_width: screen.width,
-            max_height: screen.height,
-            max_fps: view.settings.max_fps(screen.refresh),
+            fit: Fit {
+                max_width: screen.width,
+                max_height: screen.height,
+                max_fps: view.settings.max_fps(screen.refresh),
+                max_frame_bytes: view.max_frame_bytes.or(limit),
+            },
             max_bitrate: view.settings.max_bitrate(),
             audio: offered,
             sharing: if clipboard.is_some() {

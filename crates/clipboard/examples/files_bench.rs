@@ -20,7 +20,9 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use macstream_net::client::{self, SessionOptions};
-use macstream_net::host::{Host, HostPlatform, PlatformSession, StreamRequest};
+use macstream_net::host::{
+    Host, HostPlatform, PlatformSession, PlatformStream, SessionRequest, View,
+};
 use macstream_net::identity::Identity;
 use macstream_net::store::PairedClients;
 use macstream_net::{
@@ -29,7 +31,7 @@ use macstream_net::{
 };
 use macstream_proto::audio::{ClientAudio, HostAudio};
 use macstream_proto::control::{
-    Display, DisplayBounds, DisplayId, Machine, Os, SessionRequests, StreamInfo, Target,
+    Display, DisplayBounds, DisplayId, Fit, Machine, Os, SessionRequests, Slot, StreamInfo, Target,
     VideoFormat,
 };
 use macstream_proto::input::InputEvent;
@@ -254,14 +256,16 @@ async fn measure(
 fn options() -> SessionOptions {
     SessionOptions {
         formats: VideoFormat::ALL.to_vec(),
-        max_width: SIZE.0,
-        max_height: SIZE.1,
-        max_fps: FPS,
+        fit: Fit {
+            max_width: SIZE.0,
+            max_height: SIZE.1,
+            max_fps: FPS,
+            max_frame_bytes: None,
+        },
         audio: ClientAudio {
             sound: false,
             microphone: false,
         },
-        max_frame_bytes: None,
         sharing: Sharing { clipboard: true },
         clipboard: Some(Arc::new(Marking)),
         show: None,
@@ -315,12 +319,50 @@ impl HostPlatform for Bench {
 
     fn start_session(
         &self,
-        request: &StreamRequest,
-        sink: FrameSink,
+        request: &SessionRequest,
         _cursor: CursorSink,
         _sound: AudioSink,
     ) -> Result<Box<dyn PlatformSession>, String> {
-        let format = request.formats[0];
+        Ok(Box::new(Session {
+            format: request.formats[0],
+        }))
+    }
+
+    fn clipboard(&self) -> Option<Arc<dyn Clipboard>> {
+        Some(Arc::new(Marking))
+    }
+
+    fn lock_screen(&self) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn received_files(&self) -> Option<ReceivedFiles> {
+        Some(ReceivedFiles {
+            folder: self.folder.clone(),
+            largest: 1 << 40,
+        })
+    }
+}
+
+struct Session {
+    format: VideoFormat,
+}
+
+impl PlatformSession for Session {
+    fn audio(&self) -> HostAudio {
+        HostAudio::default()
+    }
+
+    fn input(&self, _: Slot, _: InputEvent) {}
+
+    fn microphone(&self, _: MicrophonePacket) {}
+
+    fn made(&self) -> Vec<Option<DisplayId>> {
+        Vec::new()
+    }
+
+    fn open(&self, _: Slot, _: &View, sink: FrameSink) -> Result<Box<dyn PlatformStream>, String> {
+        let format = self.format;
         sink.begin_stream(SIZE.0, SIZE.1);
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = Arc::clone(&stop);
@@ -353,23 +395,9 @@ impl HostPlatform for Bench {
                 height: SIZE.1,
                 fps: FPS,
                 display: DisplayId(1),
+                bitrate: FRAME_BYTES as u32 * 8 * FPS,
             },
         }))
-    }
-
-    fn clipboard(&self) -> Option<Arc<dyn Clipboard>> {
-        Some(Arc::new(Marking))
-    }
-
-    fn lock_screen(&self) -> Result<(), String> {
-        Ok(())
-    }
-
-    fn received_files(&self) -> Option<ReceivedFiles> {
-        Some(ReceivedFiles {
-            folder: self.folder.clone(),
-            largest: 1 << 40,
-        })
     }
 }
 
@@ -384,18 +412,10 @@ impl Drop for Streaming {
     }
 }
 
-impl PlatformSession for Streaming {
+impl PlatformStream for Streaming {
     fn info(&self) -> StreamInfo {
         self.info
     }
-
-    fn audio(&self) -> HostAudio {
-        HostAudio::default()
-    }
-
-    fn input(&self, _: InputEvent) {}
-
-    fn microphone(&self, _: MicrophonePacket) {}
 
     fn restart(&self, _: VideoFormat, _: u32) -> Result<StreamInfo, String> {
         Ok(self.info)
@@ -403,10 +423,6 @@ impl PlatformSession for Streaming {
 
     fn show(&self, _: Target) -> Result<StreamInfo, String> {
         Ok(self.info)
-    }
-
-    fn made(&self) -> Vec<Option<DisplayId>> {
-        Vec::new()
     }
 }
 

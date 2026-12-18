@@ -16,7 +16,7 @@ pub const ALPN: &[u8] = b"macstream/1";
 
 /// Bumped whenever a message or header changes shape. Hello carries it so a mismatch is reported
 /// by version instead of as a decode error.
-pub const PROTOCOL_VERSION: u32 = 16;
+pub const PROTOCOL_VERSION: u32 = 17;
 
 /// The UDP port a host listens on unless configured otherwise.
 pub const DEFAULT_PORT: u16 = 7420;

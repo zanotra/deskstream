@@ -4,13 +4,13 @@
 //! and [`Sequencer`] at the client when frames finish out of order or the decoder falls behind.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use bytes::Bytes;
 use macstream_proto::CloseCode;
-use macstream_proto::control::Codec;
+use macstream_proto::control::{Codec, DisplayId};
 use tokio::sync::{Notify, mpsc};
 
 /// One encoded picture from the host's encoder, in Annex B form with parameter sets ahead of
@@ -37,10 +37,13 @@ struct SinkState {
     broken: AtomicBool,
     keyframe_wanted: AtomicBool,
     dropped: AtomicU32,
-    /// The capture stopped for good; holds its signal until the session waits for it.
+    /// Wakes the session for either of the two below.
     stopped: Notify,
-    /// It stopped because its display went away.
-    display_gone: AtomicBool,
+    /// The capture stopped for good. Kept apart from `display_gone`, which may be a late report
+    /// about a display the stream has left, so that one cannot hide it.
+    capture_ended: AtomicBool,
+    /// The display the capture showed went away.
+    display_gone: Mutex<Option<DisplayId>>,
     /// The platform wants the stream on the main display.
     main_wanted: Notify,
     /// The client's decoder limit as bytes for a picture of so many pixels, and what that
@@ -50,6 +53,22 @@ struct SinkState {
     /// The size of the last frame too large for the client, 0 once the session has seen it.
     oversized: AtomicUsize,
     oversized_signal: Notify,
+}
+
+/// Why a stream's capture stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Stop {
+    Capture,
+    DisplayGone(DisplayId),
+}
+
+impl Stop {
+    pub fn code(self) -> CloseCode {
+        match self {
+            Self::Capture => CloseCode::CaptureStopped,
+            Self::DisplayGone(_) => CloseCode::DisplayGone,
+        }
+    }
 }
 
 /// Where the host's encoder delivers frames. Cheap to clone and safe to call from the encoder's
@@ -80,7 +99,8 @@ impl FrameSink {
             keyframe_wanted: AtomicBool::new(true),
             dropped: AtomicU32::new(0),
             stopped: Notify::new(),
-            display_gone: AtomicBool::new(false),
+            capture_ended: AtomicBool::new(false),
+            display_gone: Mutex::new(None),
             main_wanted: Notify::new(),
             client_limit: client_limit.map(|(bytes, pixels)| (u64::from(bytes), pixels.max(1))),
             frame_limit: AtomicUsize::new(usize::MAX),
@@ -154,15 +174,26 @@ impl FrameSink {
         self.state.keyframe_wanted.store(true, Ordering::Release);
     }
 
-    /// Reports that the capture stopped and will send nothing more, which ends the session.
+    /// Reports that the capture stopped and will send nothing more, which ends the stream, and
+    /// the session with stream 0.
     pub fn capture_stopped(&self) {
+        self.state.capture_ended.store(true, Ordering::Release);
         self.state.stopped.notify_one();
     }
 
-    /// Reports that the display the capture showed went away, which ends the session.
-    pub fn display_gone(&self) {
-        self.state.display_gone.store(true, Ordering::Release);
+    /// Reports that display `id`, which the capture showed, went away. Stream 0 moves to the
+    /// host's main display, and the session ends only when it cannot; another stream closes.
+    pub fn display_gone(&self, id: DisplayId) {
+        *self.gone() = Some(id);
         self.state.stopped.notify_one();
+    }
+
+    fn gone(&self) -> std::sync::MutexGuard<'_, Option<DisplayId>> {
+        // Plain data, still usable after a panic elsewhere.
+        self.state
+            .display_gone
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Asks for the stream to move to the host's main display, as a client's `Show` would, and
@@ -176,13 +207,17 @@ impl FrameSink {
         self.state.main_wanted.notified().await;
     }
 
-    /// Waits for the capture to stop and says why.
-    pub(crate) async fn stopped(&self) -> CloseCode {
-        self.state.stopped.notified().await;
-        if self.state.display_gone.load(Ordering::Acquire) {
-            CloseCode::DisplayGone
-        } else {
-            CloseCode::CaptureStopped
+    /// Waits for the capture to stop or its display to go, and says which.
+    pub(crate) async fn stopped(&self) -> Stop {
+        loop {
+            self.state.stopped.notified().await;
+            if self.state.capture_ended.load(Ordering::Acquire) {
+                return Stop::Capture;
+            }
+            // Empty when an earlier wake already took the report this one signals.
+            if let Some(id) = self.gone().take() {
+                return Stop::DisplayGone(id);
+            }
         }
     }
 
@@ -360,9 +395,10 @@ pub(crate) enum Delivery {
 }
 
 impl Sequencer {
-    pub fn new() -> Self {
+    /// Waits for frame `first`, and takes none before it.
+    pub fn new(first: u64) -> Self {
         Self {
-            next: 0,
+            next: first,
             pending: BTreeMap::new(),
             pending_bytes: 0,
             skipping: None,
@@ -420,6 +456,14 @@ impl Sequencer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_late_display_report_does_not_hide_the_capture_stopping() {
+        let (sink, _frames) = FrameSink::new(HOST_QUEUE);
+        sink.display_gone(DisplayId(7));
+        sink.capture_stopped();
+        assert_eq!(sink.stopped().await, Stop::Capture);
+    }
 
     fn encoded(keyframe: bool) -> EncodedFrame {
         EncodedFrame {
@@ -500,7 +544,7 @@ mod tests {
     #[test]
     fn sequencer_reorders_frames() {
         let (tx, mut rx) = decode_queue();
-        let mut sequencer = Sequencer::new();
+        let mut sequencer = Sequencer::new(0);
         sequencer.accept(frame(1, false), &tx);
         assert!(numbers(&mut rx).is_empty());
         sequencer.accept(frame(0, true), &tx);
@@ -511,7 +555,7 @@ mod tests {
     #[test]
     fn keyframe_skips_frames_still_in_flight() {
         let (tx, mut rx) = decode_queue();
-        let mut sequencer = Sequencer::new();
+        let mut sequencer = Sequencer::new(0);
         sequencer.accept(frame(0, true), &tx);
         sequencer.accept(frame(2, false), &tx);
         sequencer.accept(frame(3, true), &tx);
@@ -524,7 +568,7 @@ mod tests {
     fn overflowing_decoder_skips_to_the_next_keyframe() {
         let (tx, mut rx) = decode_queue();
         rx.shared.caught_up.store(true, Ordering::Release);
-        let mut sequencer = Sequencer::new();
+        let mut sequencer = Sequencer::new(0);
         for number in 0..DECODE_QUEUE as u64 {
             sequencer.accept(frame(number, number == 0), &tx);
         }
@@ -544,7 +588,7 @@ mod tests {
     #[tokio::test]
     async fn frames_wait_for_a_decoder_that_is_still_starting() {
         let (tx, mut rx) = decode_queue();
-        let mut sequencer = Sequencer::new();
+        let mut sequencer = Sequencer::new(0);
         let backlog = DECODE_QUEUE as u64 * 4;
         for number in 0..backlog {
             assert_eq!(
@@ -570,7 +614,7 @@ mod tests {
     #[test]
     fn a_decoder_that_never_starts_still_bounds_the_queue() {
         let (tx, mut rx) = decode_queue();
-        let mut sequencer = Sequencer::new();
+        let mut sequencer = Sequencer::new(0);
         let mut asked = false;
         for number in 0..=STARTUP_QUEUE as u64 {
             asked |= sequencer.accept(frame(number, number == 0), &tx) == Delivery::NeedKeyframe;
@@ -582,7 +626,7 @@ mod tests {
     #[tokio::test]
     async fn large_frames_are_bounded_by_bytes_while_the_decoder_starts() {
         let (tx, mut rx) = decode_queue();
-        let mut sequencer = Sequencer::new();
+        let mut sequencer = Sequencer::new(0);
         let quarter = Bytes::from(vec![0; QUEUE_BYTES / 4]);
         let sized = |number: u64| VideoFrame {
             data: quarter.clone(),
@@ -600,7 +644,7 @@ mod tests {
     #[test]
     fn a_frame_that_never_comes_skips_to_the_next_keyframe() {
         let (tx, mut rx) = decode_queue();
-        let mut sequencer = Sequencer::new();
+        let mut sequencer = Sequencer::new(0);
         sequencer.accept(frame(0, true), &tx);
         // Frame 1 is lost: everything after it waits, up to the limit.
         let mut asked = false;
@@ -618,7 +662,7 @@ mod tests {
     #[test]
     fn a_failed_stream_skips_to_the_next_keyframe() {
         let (tx, mut rx) = decode_queue();
-        let mut sequencer = Sequencer::new();
+        let mut sequencer = Sequencer::new(0);
         sequencer.accept(frame(0, true), &tx);
         assert_eq!(sequencer.lost(), Delivery::NeedKeyframe);
         sequencer.accept(frame(2, false), &tx);
