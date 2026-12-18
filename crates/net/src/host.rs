@@ -990,6 +990,7 @@ impl Inner {
         // The aborted tasks hold the platform session and its streams; once they are gone the
         // registration holds the last references, so the captures stop on its blocking thread.
         let _ = datagrams.await;
+        let _ = control_out.await;
         registration.streams = streams.end().await;
         drop(control);
         drop(platform);
