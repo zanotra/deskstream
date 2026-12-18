@@ -761,14 +761,20 @@ pub fn run(
     }
 
     let placed = points(screen.screen.visibleFrame()).centered(1280, 720);
+    // Relative to the display's origin, as the initializer takes it with a display. Given only
+    // global coordinates, AppKit moves a new window onto the main display, and full screen then
+    // takes that one.
+    let origin = screen.screen.frame().origin;
     let frame = NSRect::new(
-        NSPoint::new(placed.left.into(), placed.top.into()),
+        NSPoint::new(
+            f64::from(placed.left) - origin.x,
+            f64::from(placed.top) - origin.y,
+        ),
         NSSize::new(placed.width.into(), placed.height.into()),
     );
-    // SAFETY: a standard titled window, kept by this function rather than released on close. Its
-    // frame, in screen coordinates, puts it on the session's display.
+    // SAFETY: a standard titled window, kept by this function rather than released on close.
     let window = unsafe {
-        NSWindow::initWithContentRect_styleMask_backing_defer(
+        NSWindow::initWithContentRect_styleMask_backing_defer_screen(
             NSWindow::alloc(mtm),
             frame,
             NSWindowStyleMask::Titled
@@ -777,6 +783,7 @@ pub fn run(
                 | NSWindowStyleMask::Resizable,
             NSBackingStoreType::Buffered,
             false,
+            Some(&screen.screen),
         )
     };
     // SAFETY: the window stays retained here, so closing must not release it again.
