@@ -1,4 +1,5 @@
-//! The local control channel: lets `macstream-host pair`, `status`, `unpair` and `clipboard`, run
+//! The local control channel: lets `macstream-host pair`, `status`, `unpair`, `clipboard` and
+//! `keep-displays`, run
 //! in a terminal or over SSH, talk to the host already running in the login session. One JSON request
 //! line, one JSON reply line. Only the user running the host can reach it: on macOS it is a Unix
 //! socket of mode 0600 inside a 0700 directory, on Windows a named pipe whose only access entry
@@ -6,6 +7,7 @@
 
 use std::fmt::Display;
 use std::io::{self, BufRead, BufReader, Read, Write};
+use std::sync::Arc;
 
 use macstream_net::Pin;
 use macstream_net::host::Host;
@@ -40,6 +42,8 @@ pub enum Request {
         client: String,
         share: Option<bool>,
     },
+    /// Whether displays made for sessions stay when they end: reports it, or sets it first.
+    KeepDisplays(Option<bool>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,6 +56,7 @@ pub enum Reply {
     Unpaired(PairedClient),
     /// The client as it is now, with its clipboard setting.
     Clipboard(PairedClient),
+    KeepDisplays(bool),
     Error(String),
 }
 
@@ -65,12 +70,20 @@ pub struct StatusReport {
     pub paired: Vec<PairedClient>,
 }
 
-/// What the host reports about itself beyond its live status.
-#[derive(Clone, Debug)]
+/// What the host reports about itself beyond its live status, and what it lets a person set.
+#[derive(Clone)]
 pub struct HostInfo {
     pub host_name: String,
     pub fingerprint: String,
     pub port: u16,
+    /// None on a host that cannot make displays.
+    pub keep_made: Option<Arc<dyn KeepMadeDisplays>>,
+}
+
+/// Whether displays a host made for sessions stay when they end.
+pub trait KeepMadeDisplays: Send + Sync {
+    fn keeps(&self) -> bool;
+    fn set_keep(&self, host: &Host, keep: bool) -> Result<(), String>;
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -127,6 +140,7 @@ async fn answer(
             Err(message) => Reply::Error(message),
         },
         Ok(Request::Clipboard { client, share }) => clipboard(host, &client, share),
+        Ok(Request::KeepDisplays(keep)) => keep_displays(host, info, keep),
         Err(error) => Reply::Error(format!("unknown request: {error}")),
     };
     let mut json = serde_json::to_vec(&reply).map_err(io::Error::other)?;
@@ -151,6 +165,18 @@ fn clipboard(host: &Host, query: &str, share: Option<bool>) -> Reply {
         }
     }
     Reply::Clipboard(client)
+}
+
+fn keep_displays(host: &Host, info: &HostInfo, keep: Option<bool>) -> Reply {
+    let Some(made) = &info.keep_made else {
+        return Reply::Error("this host cannot make displays".to_owned());
+    };
+    if let Some(keep) = keep
+        && let Err(error) = made.set_keep(host, keep)
+    {
+        return Reply::Error(format!("could not change keeping displays: {error}"));
+    }
+    Reply::KeepDisplays(made.keeps())
 }
 
 /// Finds the one client a person means, by the start of a fingerprint as `status` prints it or
@@ -257,6 +283,20 @@ mod testing {
 
     const CLIENT: Fingerprint = Fingerprint([7; 32]);
 
+    #[derive(Default)]
+    struct Keeping(std::sync::atomic::AtomicBool);
+
+    impl KeepMadeDisplays for Keeping {
+        fn keeps(&self) -> bool {
+            self.0.load(std::sync::atomic::Ordering::Acquire)
+        }
+
+        fn set_keep(&self, _: &Host, keep: bool) -> Result<(), String> {
+            self.0.store(keep, std::sync::atomic::Ordering::Release);
+            Ok(())
+        }
+    }
+
     /// A host with one paired client, "PC", made on the current runtime.
     pub fn host(dir: &std::path::Path) -> (Host, HostInfo) {
         let mut clients = PairedClients::load(dir.join("clients.json")).unwrap();
@@ -273,12 +313,14 @@ mod testing {
             host_name: "Test host".into(),
             fingerprint: "ab:cd".into(),
             port: 7420,
+            keep_made: Some(Arc::new(Keeping::default())),
         };
         (host, info)
     }
 
-    /// Pairs, asks for the status, turns clipboard sharing off and on and unpairs through `send`, which carries one request to the
-    /// host serving `host` and returns its reply.
+    /// Pairs, asks for the status, turns clipboard sharing off and on, turns keeping made
+    /// displays on and unpairs through `send`, which carries one request to the host serving
+    /// `host` and returns its reply.
     pub async fn round_trip<F>(host: &Host, send: F)
     where
         F: Fn(Request) -> Reply + Clone + Send + 'static,
@@ -321,6 +363,14 @@ mod testing {
         assert!(!shared(ask(clipboard(Some(false))).await.unwrap()));
         assert!(!host.paired_clients()[0].share_clipboard);
         assert!(shared(ask(clipboard(Some(true))).await.unwrap()));
+
+        let keeps = |reply: Reply| match reply {
+            Reply::KeepDisplays(keep) => keep,
+            other => panic!("{other:?}"),
+        };
+        assert!(!keeps(ask(Request::KeepDisplays(None)).await.unwrap()));
+        assert!(keeps(ask(Request::KeepDisplays(Some(true))).await.unwrap()));
+        assert!(keeps(ask(Request::KeepDisplays(None)).await.unwrap()));
 
         let reply = ask(Request::Unpair("PC".into())).await.unwrap();
         assert!(matches!(reply, Reply::Unpaired(client) if client.fingerprint == CLIENT));

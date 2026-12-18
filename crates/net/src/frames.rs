@@ -41,6 +41,8 @@ struct SinkState {
     stopped: Notify,
     /// It stopped because its display went away.
     display_gone: AtomicBool,
+    /// The platform wants the stream on the main display.
+    main_wanted: Notify,
     /// The client's decoder limit as bytes for a picture of so many pixels, and what that
     /// leaves one frame of the picture size the encoder last reported, `usize::MAX` for none.
     client_limit: Option<(u64, u64)>,
@@ -79,6 +81,7 @@ impl FrameSink {
             dropped: AtomicU32::new(0),
             stopped: Notify::new(),
             display_gone: AtomicBool::new(false),
+            main_wanted: Notify::new(),
             client_limit: client_limit.map(|(bytes, pixels)| (u64::from(bytes), pixels.max(1))),
             frame_limit: AtomicUsize::new(usize::MAX),
             oversized: AtomicUsize::new(0),
@@ -160,6 +163,17 @@ impl FrameSink {
     pub fn display_gone(&self) {
         self.state.display_gone.store(true, Ordering::Release);
         self.state.stopped.notify_one();
+    }
+
+    /// Asks for the stream to move to the host's main display, as a client's `Show` would, and
+    /// tells the client.
+    pub fn show_main(&self) {
+        self.state.main_wanted.notify_one();
+    }
+
+    /// Waits for [`FrameSink::show_main`].
+    pub(crate) async fn main_wanted(&self) {
+        self.state.main_wanted.notified().await;
     }
 
     /// Waits for the capture to stop and says why.

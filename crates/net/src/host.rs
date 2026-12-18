@@ -889,6 +889,7 @@ impl Inner {
             shows,
             self.displays.subscribe(),
             self.platform.makes_displays(),
+            sink.clone(),
             messages.clone(),
         ));
         let (formats_tx, formats_rx) = watch::channel(None);

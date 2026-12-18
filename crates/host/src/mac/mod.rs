@@ -11,6 +11,7 @@ mod encoder;
 mod input;
 mod machine;
 mod made;
+mod made_displays;
 mod microphone;
 pub mod permissions;
 mod platform;
@@ -18,6 +19,7 @@ mod sound;
 
 pub use machine::machine;
 pub use made::serve as serve_made_display;
+pub use made_displays::MadeDisplays;
 pub use platform::MacPlatform;
 
 use std::ffi::c_void;

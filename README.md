@@ -123,6 +123,12 @@ starts: one for each of this PC's monitors, at its size and refresh rate, or a s
 to 8 of one size; the session opens on the one for the monitor its window opens on. A Windows host
 cannot make displays; the session then shows its own and says so once.
 
+With Keep Displays Made for Sessions on in the Mac's menu bar item (or
+`macstream-host keep-displays on`), made displays stay when a session ends, until removed under
+Displays Made for Sessions in the same menu or macstream Host quits, and the host makes them again
+when it next starts. A session that asks for displays as it starts takes kept ones of the same
+shape first. Removing the display a session shows moves the session to the Mac's main display.
+
 ## Settings
 
 The gear in the launcher's title bar opens Settings, in sections:

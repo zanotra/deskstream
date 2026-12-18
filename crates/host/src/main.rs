@@ -34,6 +34,14 @@ enum Command {
         #[arg(value_parser = ["on", "off"])]
         state: Option<String>,
     },
+    /// Say whether displays made for sessions stay when they end, or turn that on or off. Kept
+    /// displays stay until removed from the menu or the host quits, and are made again when it
+    /// starts.
+    #[cfg(target_os = "macos")]
+    KeepDisplays {
+        #[arg(value_parser = ["on", "off"])]
+        state: Option<String>,
+    },
     /// Make a display of this shape and keep it until stdin closes. The host runs this itself
     /// for each display it makes for a session.
     #[cfg(target_os = "macos")]
@@ -117,6 +125,11 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         }
         #[cfg(target_os = "macos")]
         Some(Command::MakeDisplay { .. }) => unreachable!("handled before the paths"),
+        #[cfg(target_os = "macos")]
+        Some(Command::KeepDisplays { state }) => {
+            let keep = state.map(|state| state == "on");
+            control::request(&paths.control, Request::KeepDisplays(keep))?
+        }
         #[cfg(windows)]
         Some(Command::EncodeTest {
             format,
@@ -199,6 +212,10 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                 }
             );
         }
+        Reply::KeepDisplays(true) => println!(
+            "Displays made for sessions stay when they end, until removed from the menu or the host quits."
+        ),
+        Reply::KeepDisplays(false) => println!("Displays made for sessions go when they end."),
         Reply::Error(message) => anyhow::bail!("the host refused the request: {message}"),
     }
     Ok(())
@@ -261,6 +278,7 @@ fn start(
     os: macstream_proto::control::Os,
     machine: Option<macstream_proto::control::Machine>,
     platform: std::sync::Arc<dyn macstream_net::host::HostPlatform>,
+    keep_made: Option<std::sync::Arc<dyn macstream_host::control::KeepMadeDisplays>>,
 ) -> anyhow::Result<(
     tokio::runtime::Runtime,
     macstream_net::host::Host,
@@ -295,6 +313,7 @@ fn start(
         host_name: name.clone(),
         fingerprint: identity.fingerprint().to_string(),
         port,
+        keep_made,
     };
     let (listener, endpoint) = {
         let _runtime = runtime.enter();
@@ -343,8 +362,24 @@ mod host {
         let mtm = MainThreadMarker::new().context("the host must start on the main thread")?;
         init_logging(&paths.log)?;
         let name = name.unwrap_or_else(mac::computer_name);
-        let platform = Arc::new(MacPlatform::new(bitrate_mbps.map(|mbps| mbps * 1_000_000)));
-        let (runtime, host, serve) = start(paths, port, name, Os::MacOs, mac::machine(), platform)?;
+        let platform = Arc::new(MacPlatform::new(
+            bitrate_mbps.map(|mbps| mbps * 1_000_000),
+            &paths.data,
+        ));
+        let made = platform.made_displays();
+        let keep_made = made.available().then(|| Arc::new(made.clone()) as _);
+        let (runtime, host, serve) = start(
+            paths,
+            port,
+            name,
+            Os::MacOs,
+            mac::machine(),
+            platform,
+            keep_made,
+        )?;
+        // Only once this copy is the host, as another stops at the control channel, and before
+        // serving, so a session that starts at once finds the kept displays.
+        made.restore();
         runtime.spawn(serve);
 
         // Ask once at launch so the system prompts appear while someone is at the Mac.
@@ -353,7 +388,7 @@ mod host {
         }
         permissions::accessibility_allowed(true);
 
-        mac::app::run(mtm, host);
+        mac::app::run(mtm, host, made);
         Ok(())
     }
 }
@@ -391,8 +426,15 @@ mod host {
         init_logging(&paths.log)?;
         let name = name.unwrap_or_else(win::computer_name);
         let platform = Arc::new(WinPlatform::new(bitrate_mbps.map(|mbps| mbps * 1_000_000)));
-        let (runtime, host, serve) =
-            start(paths, port, name, Os::Windows, win::machine(), platform)?;
+        let (runtime, host, serve) = start(
+            paths,
+            port,
+            name,
+            Os::Windows,
+            win::machine(),
+            platform,
+            None,
+        )?;
         win::publish_displays(host);
         runtime.block_on(serve);
         Ok(())

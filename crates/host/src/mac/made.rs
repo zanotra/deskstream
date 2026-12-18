@@ -1,4 +1,4 @@
-//! Displays the host makes for a session, through CoreGraphics' private CGVirtualDisplay classes
+//! Displays the host makes for sessions, through CoreGraphics' private CGVirtualDisplay classes
 //! (the ones BetterDisplay uses).
 //!
 //! Each display lives in a child process, `macstream-host make-display`: macOS shows a new
@@ -20,7 +20,6 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use dispatch2::{DispatchQueue, DispatchQueueAttr};
-use macstream_net::host::SessionClient;
 use macstream_proto::control::VirtualMode;
 use objc2::rc::{Allocated, Retained};
 use objc2::runtime::{AnyClass, AnyObject, Bool, Sel};
@@ -89,17 +88,19 @@ fn class(name: &CStr) -> Result<&'static AnyClass, String> {
     AnyClass::get(name).ok_or_else(|| "this macOS cannot make displays".to_owned())
 }
 
-/// Whether the host made display `id` for a session.
+/// Whether the host made display `id`.
 pub fn is_made(id: CGDirectDisplayID) -> bool {
     CGDisplayVendorNumber(id) == VENDOR && CGDisplayModelNumber(id) == PRODUCT
 }
 
-/// A display made for one session, in its own child process. Dropping it removes the display.
+/// A display the host made, in its own child process. Dropping it removes the display.
 pub struct MadeDisplay {
     pub id: CGDirectDisplayID,
     pub mode: VirtualMode,
-    /// Its place among the session's made displays, from 0, which names it and sets its serial.
-    pub slot: u32,
+    /// With the vendor and product, what macOS knows the display by and keeps its settings
+    /// under.
+    pub serial: u32,
+    pub name: String,
     _holder: Holder,
     /// Set once the child has gone.
     gone: Arc<AtomicBool>,
@@ -116,28 +117,14 @@ struct Holder {
 }
 
 impl MadeDisplay {
-    /// Makes a display of `mode` for `client` and waits until macOS shows it. Its serial number
-    /// comes from the client's fingerprint and `slot`, so macOS keeps that client's settings for
-    /// each, and the session's displays differ, as macOS needs of displays that exist together.
-    /// When the child goes without being asked, `lost` is called with the display's id.
+    /// Makes a display of `mode` called `name` and waits until macOS shows it. When the child
+    /// goes without being asked, `lost` is called with the display's id.
     pub fn new(
         mode: VirtualMode,
-        client: &SessionClient,
-        slot: u32,
+        serial: u32,
+        name: String,
         lost: impl FnOnce(CGDirectDisplayID) + Send + 'static,
     ) -> Result<Self, String> {
-        let fingerprint = client.fingerprint.0;
-        let serial = u32::from_le_bytes([
-            fingerprint[0],
-            fingerprint[1],
-            fingerprint[2],
-            fingerprint[3],
-        ])
-        .wrapping_add(slot);
-        let name = match slot {
-            0 => format!("macstream for {}", client.name),
-            _ => format!("macstream {} for {}", slot + 1, client.name),
-        };
         let program = std::env::current_exe()
             .map_err(|error| format!("cannot find the host's own program: {error}"))?;
         let mut child = Command::new(program)
@@ -146,7 +133,7 @@ impl MadeDisplay {
             .arg("--serial")
             .arg(serial.to_string())
             .arg("--name")
-            .arg(name)
+            .arg(&name)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -174,11 +161,12 @@ impl MadeDisplay {
         };
         match report.recv_timeout(REPORTED_WITHIN) {
             Ok(id) => {
-                info!(display = id, %mode, "made a display for the session");
+                info!(display = id, %mode, name, "made a display");
                 Ok(Self {
                     id,
                     mode,
-                    slot,
+                    serial,
+                    name,
                     _holder: holder,
                     gone,
                 })
@@ -242,10 +230,7 @@ fn watch(
     lines.for_each(drop);
     gone.store(true, Ordering::Release);
     if !released.load(Ordering::Acquire) {
-        warn!(
-            display = id,
-            "the process holding the display made for the session exited"
-        );
+        warn!(display = id, "the process holding a made display exited");
         lost(id);
     }
 }
@@ -253,7 +238,7 @@ fn watch(
 impl Drop for MadeDisplay {
     fn drop(&mut self) {
         if !self.is_gone() {
-            info!(display = self.id, mode = %self.mode, "removing the display made for the session");
+            info!(display = self.id, mode = %self.mode, "removing a made display");
         }
     }
 }

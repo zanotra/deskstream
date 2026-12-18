@@ -179,10 +179,10 @@ The host serves one person, so it bounds what strangers on the network can make 
   most 512 KiB on the way unread across the connection. Once a paired client's session starts,
   it may open four more bidirectional streams, for [transfers](#clipboard), and have 20 MiB on
   the way, each transfer's credit and the control stream's window.
-- A paired client's session holds at most 8 made displays (`MAX_MADE_DISPLAYS`), each of 640x480
-  to 7680x4320 pixels at 24 to 240 Hz (`VirtualMode::check`); a hello asking for more, counting
-  a shown shape it does not list in `make`, or other shapes, is refused before the host makes
-  anything.
+- A host holds at most 8 made displays at once (`MAX_MADE_DISPLAYS`), kept ones included, each
+  of 640x480 to 7680x4320 pixels at 24 to 240 Hz (`VirtualMode::check`); a hello asking for
+  more, counting a shown shape it does not list in `make`, or other shapes, is refused before the
+  host makes anything, and a shape asked of a Mac that already holds 8 is not made.
 
 ## Session
 
@@ -534,13 +534,13 @@ from 1 in that order, which `macstream displays`, `--display` and Ctrl+Alt+Shift
   host does when this macOS has CoreGraphics' private `CGVirtualDisplay` classes (looked up at
   start, each method checked, as BetterDisplay uses them), the Windows host never, and the host
   refuses the ask with a reason before any platform code runs. A session's made displays stay
-  until it ends: asking for a shape it has made shows that one again, and showing another
-  display leaves it in place. The host lists them like any display, so D and 1 to 9 reach them,
+  until it ends, or longer when kept (below): asking for a shape made already
+  shows that one again, and showing another display leaves it in place. The host lists them like any display, so D and 1 to 9 reach them,
   each named "macstream for" and the client's name, with its number from the second on, and
   carrying macstream's vendor and product numbers and a serial number from the client's
-  fingerprint plus its place among the session's made displays, since macOS needs displays that
-  exist together to differ. The list marks them `for_session`: a hello naming one is refused
-  before it replaces the session, since that would remove the display. They live beside
+  fingerprint plus the first number no other made display holds, since macOS needs displays that
+  exist together to differ. While keeping is off the list marks them `for_session`: a hello
+  naming one is refused before it replaces the session, since that would remove the display. They live beside
   BetterDisplay's screens, which keep a Mac with its lid closed awake between sessions.
 - Displays made at the start: `ClientHello.make` lists shapes for the host to make before the
   stream starts, at most 8. The Windows client asks for them as [Settings](#settings) say: one
@@ -551,15 +551,27 @@ from 1 in that order, which `macstream displays`, `--display` and Ctrl+Alt+Shift
   hello names another display the session opens on the first one made, else the main display.
   A host that cannot make displays makes none and starts the session as if none were asked for;
   the client then says so over the picture once, as it does when fewer were made.
+- Kept made displays: Keep Displays Made for Sessions in the Mac's menu bar item, or
+  `macstream-host keep-displays on|off`, off at first. With it on, a session's made displays stay
+  when it ends, still children of the host, so they go when it quits. The host saves each one's shape, serial number and name in `made-displays.json` in its
+  data directory and makes them again when it next starts, once its control channel is bound so
+  a second copy makes none; the same serial keeps macOS's settings for each. A session asking
+  for shapes at the start takes kept ones of each shape first and makes only the rest; kept ones
+  it did not ask for stay listed and reachable. The menu lists each made display with Remove,
+  then Remove All. One the session shows goes once the stream has moved to the main display:
+  the platform asks through `FrameSink::show_main`, which switches as a client's `Show` would
+  and tells the client. Turning keeping off removes the made displays the running session
+  neither made nor showed; the rest go when it ends.
 - Each made display lives in a child process, the host's own program run as
   `macstream-host make-display`. macOS puts a new display wherever it likes, moving the user's
   displays aside, so the child moves it right of every other display, which puts theirs back;
   but once a process has moved a display, it stays until that process exits, even when
   released. So the child makes the display, places it for itself only, writes its id on stdout
-  and waits for stdin to close. The host closes it when the session ends, and the child exits, which removes the display and undoes the placement; if the host
-  dies, the pipe closes and the child exits the same way. A child that exits on its own takes its
-  display with it: the session ends with `CloseCode::DisplayGone` when that display is shown,
-  and the host makes a new one the next time that shape is asked for. The host takes a made
+  and waits for stdin to close. The host closes it when the display goes, and the child exits,
+  which removes the display and undoes the placement; if the host dies, the pipe closes and the
+  child exits the same way. A child that exits on its own takes its display with it: the session
+  ends with `CloseCode::DisplayGone` when that display is shown, the host forgets it, kept or
+  not, and makes a new one the next time that shape is asked for. The host takes a made
   display's pixels and refresh rate from the shape it asked for rather than reading them back,
   which macOS may not report yet just after the display appears.
 

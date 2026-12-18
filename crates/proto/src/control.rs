@@ -179,7 +179,8 @@ pub struct VirtualMode {
     pub hidpi: bool,
 }
 
-/// The most displays a host makes for one session.
+/// The most made displays a host holds at once, kept ones included, and so the most one session
+/// asks for.
 pub const MAX_MADE_DISPLAYS: usize = 8;
 
 /// The fewest and most pixels a made display may have in each direction, and its refresh rates.

@@ -5,6 +5,7 @@ use std::cell::RefCell;
 
 use macstream_net::host::Host;
 use macstream_net::identity::Fingerprint;
+use macstream_proto::control::VirtualMode;
 use macstream_proto::share::Sharing;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject, Sel};
@@ -16,14 +17,20 @@ use objc2_app_kit::{
     NSControlStateValueOn, NSImage, NSMenu, NSMenuDelegate, NSMenuItem, NSStatusBar, NSStatusItem,
     NSVariableStatusItemLength, NSWorkspace,
 };
+use objc2_core_graphics::CGDirectDisplayID;
 use objc2_foundation::{NSData, NSObject, NSObjectProtocol, NSSize, NSString, NSURL, ns_string};
 
+use super::made_displays::MadeDisplays;
 use super::{display, permissions};
+use crate::control::KeepMadeDisplays;
 
 pub struct MenuIvars {
     host: Host,
+    made: MadeDisplays,
     /// The paired clients in the menu's order, so an item's tag names one.
     clients: RefCell<Vec<(Fingerprint, bool)>>,
+    /// The made displays in the menu's order, likewise.
+    displays: RefCell<Vec<CGDirectDisplayID>>,
 }
 
 define_class!(
@@ -79,6 +86,29 @@ define_class!(
             self.ivars().host.cancel_files();
         }
 
+        #[unsafe(method(toggleKeepDisplays:))]
+        fn toggle_keep_displays(&self, _sender: Option<&AnyObject>) {
+            let made = &self.ivars().made;
+            if let Err(error) = made.set_keep(&self.ivars().host, !made.keeps()) {
+                alert(self.mtm(), "Could Not Change Keeping Displays", &error);
+            }
+        }
+
+        #[unsafe(method(removeMadeDisplay:))]
+        fn remove_made_display(&self, sender: Option<&NSMenuItem>) {
+            let Some(index) = sender.and_then(|item| usize::try_from(item.tag()).ok()) else {
+                return;
+            };
+            if let Some(&id) = self.ivars().displays.borrow().get(index) {
+                self.ivars().made.remove(&[id]);
+            }
+        }
+
+        #[unsafe(method(removeAllMadeDisplays:))]
+        fn remove_all_made_displays(&self, _sender: Option<&AnyObject>) {
+            self.ivars().made.remove(&self.ivars().displays.borrow());
+        }
+
         #[unsafe(method(openScreenRecording:))]
         fn open_screen_recording(&self, _sender: Option<&AnyObject>) {
             permissions::request_screen_recording();
@@ -99,10 +129,12 @@ define_class!(
 );
 
 impl MenuController {
-    fn new(mtm: MainThreadMarker, host: Host) -> Retained<Self> {
+    fn new(mtm: MainThreadMarker, host: Host, made: MadeDisplays) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(MenuIvars {
             host,
+            made,
             clients: RefCell::default(),
+            displays: RefCell::default(),
         });
         // SAFETY: plain NSObject initialisation.
         unsafe { msg_send![super(this), init] }
@@ -156,6 +188,10 @@ impl MenuController {
             menu.addItem(&self.item("Allow Accessibility…", Some(sel!(openAccessibility:))));
         }
         menu.addItem(&self.item("Pair a Device…", Some(sel!(pairDevice:))));
+        if self.ivars().made.available() {
+            menu.addItem(&NSMenuItem::separatorItem(mtm));
+            self.add_made_displays(menu);
+        }
         let paired = self.ivars().host.paired_clients();
         if !paired.is_empty() {
             menu.addItem(&NSMenuItem::separatorItem(mtm));
@@ -178,6 +214,50 @@ impl MenuController {
         menu.addItem(&NSMenuItem::separatorItem(mtm));
         menu.addItem(&self.item("Quit macstream Host", Some(sel!(quit:))));
     }
+
+    /// The keep setting, and a submenu removing each made display there is.
+    fn add_made_displays(&self, menu: &NSMenu) {
+        let mtm = self.mtm();
+        let made = &self.ivars().made;
+        let keep = self.item(
+            "Keep Displays Made for Sessions",
+            Some(sel!(toggleKeepDisplays:)),
+        );
+        keep.setState(if made.keeps() {
+            NSControlStateValueOn
+        } else {
+            NSControlStateValueOff
+        });
+        menu.addItem(&keep);
+        let listed = made.list();
+        *self.ivars().displays.borrow_mut() = listed.iter().map(|listed| listed.id).collect();
+        if listed.is_empty() {
+            return;
+        }
+        let submenu = NSMenu::new(mtm);
+        submenu.setAutoenablesItems(false);
+        for (index, listed) in listed.iter().enumerate() {
+            let title = format!("Remove {}, {}", listed.name, describe(listed.mode));
+            let item = self.item(&title, Some(sel!(removeMadeDisplay:)));
+            item.setTag(index as isize);
+            submenu.addItem(&item);
+        }
+        submenu.addItem(&NSMenuItem::separatorItem(mtm));
+        submenu.addItem(&self.item("Remove All", Some(sel!(removeAllMadeDisplays:))));
+        let holder = self.item("Displays Made for Sessions", None);
+        holder.setEnabled(true);
+        holder.setSubmenu(Some(&submenu));
+        menu.addItem(&holder);
+    }
+}
+
+/// A made display's shape as people read it, such as "2560x1440 at 240 Hz, HiDPI".
+fn describe(mode: VirtualMode) -> String {
+    let hidpi = if mode.hidpi { ", HiDPI" } else { "" };
+    format!(
+        "{}x{} at {} Hz{hidpi}",
+        mode.width, mode.height, mode.refresh_hz
+    )
 }
 
 fn alert(mtm: MainThreadMarker, message: &str, detail: &str) {
@@ -199,12 +279,12 @@ fn open_url(url: &str) {
 }
 
 /// Runs the menu bar app on the main thread until the user quits.
-pub fn run(mtm: MainThreadMarker, host: Host) {
+pub fn run(mtm: MainThreadMarker, host: Host, made: MadeDisplays) {
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
-    display::publish(mtm, host.clone());
+    display::publish(mtm, host.clone(), made.clone());
 
-    let controller = MenuController::new(mtm, host);
+    let controller = MenuController::new(mtm, host, made);
     let menu = NSMenu::new(mtm);
     menu.setAutoenablesItems(false);
     menu.setDelegate(Some(ProtocolObject::from_ref(&*controller)));

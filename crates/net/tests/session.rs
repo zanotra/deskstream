@@ -2269,6 +2269,22 @@ async fn a_session_shows_the_display_asked_for_and_switches_between_them() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn the_platform_can_move_a_session_to_the_main_display() {
+    let fixture = start_host(FakePlatform::default());
+    let (client, known) = paired(&fixture).await;
+    let options = SessionOptions {
+        show: Some(Target::Display(LEFT)),
+        ..options()
+    };
+    let (session, incoming) = open_session(&client, &known, options).await.unwrap();
+    next_frame(&mut { incoming.frames }).await;
+    assert_eq!(session.stream.borrow().display, LEFT);
+    fixture.platform.sinks.lock().unwrap()[0].show_main();
+    shows(&session, MAIN).await;
+    assert!(session.refused.borrow().is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_display_the_host_does_not_list_is_refused() {
     let fixture = start_host(FakePlatform {
         unshowable: Some(LEFT),

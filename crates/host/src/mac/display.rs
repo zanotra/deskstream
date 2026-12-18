@@ -18,6 +18,8 @@ use objc2_core_graphics::{
 use objc2_foundation::{NSNumber, ns_string};
 use tracing::warn;
 
+use super::made_displays::MadeDisplays;
+
 /// More than the protocol lists, so mirrors left out still leave room.
 const MAX_ONLINE: usize = 32;
 
@@ -72,6 +74,10 @@ pub fn is_online(id: CGDirectDisplayID) -> bool {
     shown().contains(&id)
 }
 
+pub fn is_main(id: CGDirectDisplayID) -> bool {
+    CGDisplayIsMain(id)
+}
+
 /// The display a session shows: `wanted` while it is still shown, else the main display.
 pub fn find(wanted: Option<DisplayId>) -> Result<Display, String> {
     let shown = shown();
@@ -89,7 +95,7 @@ pub fn find(wanted: Option<DisplayId>) -> Result<Display, String> {
 }
 
 /// Every display a session can show, as clients see them. AppKit alone knows their names.
-fn list(mtm: MainThreadMarker) -> Vec<control::Display> {
+fn list(mtm: MainThreadMarker, made: &MadeDisplays) -> Vec<control::Display> {
     let names = names(mtm);
     shown()
         .into_iter()
@@ -111,7 +117,7 @@ fn list(mtm: MainThreadMarker) -> Vec<control::Display> {
                 pixels: display.pixels,
                 refresh_hz: display.refresh_hz.round() as u32,
                 main: CGDisplayIsMain(id),
-                for_session: super::made::is_made(id),
+                for_session: made.goes_with_session(id),
             }
         })
         .collect()
@@ -134,16 +140,19 @@ fn names(mtm: MainThreadMarker) -> HashMap<CGDirectDisplayID, String> {
         .collect()
 }
 
+/// What the display list is made from.
+type Published = (Host, MadeDisplays);
+
 /// Tells `host` the displays now and after every change, for as long as the app runs.
-pub fn publish(mtm: MainThreadMarker, host: Host) {
-    host.set_displays(list(mtm));
+pub fn publish(mtm: MainThreadMarker, host: Host, made: MadeDisplays) {
+    host.set_displays(list(mtm, &made));
     // Lives as long as the process: the callback is never removed.
-    let host: &'static Host = Box::leak(Box::new(host));
-    // SAFETY: the callback only reads `user_info`, a 'static Host.
+    let published: &'static Published = Box::leak(Box::new((host, made)));
+    // SAFETY: the callback only reads `user_info`, a 'static Published.
     let error = unsafe {
         CGDisplayRegisterReconfigurationCallback(
             Some(reconfigured),
-            std::ptr::from_ref(host).cast_mut().cast(),
+            std::ptr::from_ref(published).cast_mut().cast(),
         )
     };
     if error != CGError::Success {
@@ -161,11 +170,16 @@ unsafe extern "C-unwind" fn reconfigured(
     if flags.contains(CGDisplayChangeSummaryFlags::BeginConfigurationFlag) {
         return;
     }
-    // SAFETY: `publish` passed a leaked, never freed Host.
-    let host: &'static Host = unsafe { &*user_info.cast::<Host>() };
+    // SAFETY: `publish` passed a leaked, never freed Published.
+    let (host, made): &'static Published = unsafe { &*user_info.cast::<Published>() };
+    republish(host.clone(), made.clone());
+}
+
+/// Tells `host` the displays again, from the main thread.
+pub(super) fn republish(host: Host, made: MadeDisplays) {
     DispatchQueue::main().exec_async(move || {
         if let Some(mtm) = MainThreadMarker::new() {
-            host.set_displays(list(mtm));
+            host.set_displays(list(mtm, &made));
         }
     });
 }

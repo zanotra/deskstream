@@ -7,6 +7,7 @@ use macstream_proto::control::{Display, HostMessage, MAX_MADE_DISPLAYS, Target, 
 use tokio::sync::{Mutex, mpsc, watch};
 use tracing::{info, warn};
 
+use crate::FrameSink;
 use crate::host::PlatformSession;
 
 /// Runs `work` on a blocking thread while holding `changing`, so changes to the stream never
@@ -30,18 +31,33 @@ pub(crate) async fn exclusive<T: Send + 'static>(
     .ok()
 }
 
-/// Moves the stream to each display the client asks for. Asks that come while a switch runs
-/// leave only the latest, which runs once it is done.
+/// Moves the stream to each display the client asks for, and to the main display when the
+/// platform asks through `sink`. Asks that come while a switch runs leave only the latest, which
+/// runs once it is done.
 pub(crate) async fn show_displays(
     platform: Arc<dyn PlatformSession>,
     changing: Arc<Mutex<()>>,
     mut shows: watch::Receiver<Option<Target>>,
     displays: watch::Receiver<Vec<Display>>,
     makes_displays: bool,
+    sink: FrameSink,
     messages: mpsc::Sender<HostMessage>,
 ) {
-    while shows.changed().await.is_ok() {
-        let Some(wanted) = *shows.borrow_and_update() else {
+    loop {
+        let wanted = tokio::select! {
+            changed = shows.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+                *shows.borrow_and_update()
+            }
+            () = sink.main_wanted() => displays
+                .borrow()
+                .iter()
+                .find(|display| display.main)
+                .map(|display| Target::Display(display.id)),
+        };
+        let Some(wanted) = wanted else {
             continue;
         };
         let checked = check_target(&wanted, &displays.borrow(), makes_displays);
