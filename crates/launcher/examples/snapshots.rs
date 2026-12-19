@@ -16,7 +16,7 @@ use deskstream_launcher::pages::{self, Change, Section, System, Target};
 use deskstream_launcher::rows::{HostEntry, Observation};
 use deskstream_launcher::state::{Format, Notes};
 use deskstream_launcher::ui::{
-    Chrome, HostRow, Launcher, Page, PairedClientRow, SettingRow, Theme,
+    Chrome, HostRow, Launcher, Page, PairedClientRow, SettingRow, SetupStep, Theme,
 };
 use deskstream_launcher::update;
 use deskstream_net::NetError;
@@ -546,6 +546,28 @@ fn host_pages(camera: &Camera, settings: &Settings, system: &System, theme: &str
     apply_state(&idle, None);
     ui.set_page(Page::Hosts);
     camera.settled(&format!("{theme}-home-hosting"))?;
+
+    // Guided Mac start flow: role choice, partial permissions, all permissions granted, ready.
+    ui.set_is_macos(true);
+    ui.set_setup_device_noun("Mac".into());
+    ui.set_setup_first_run(true);
+    ui.set_page(Page::Setup);
+    ui.set_setup_step(SetupStep::Role);
+    camera.settled(&format!("{theme}-setup-role"))?;
+
+    ui.set_setup_step(SetupStep::Permissions);
+    ui.set_perm_screen_recording(true);
+    ui.set_perm_accessibility(false);
+    ui.set_perm_blackhole(false);
+    camera.settled(&format!("{theme}-setup-perms-partial"))?;
+
+    ui.set_perm_accessibility(true);
+    camera.settled(&format!("{theme}-setup-perms-ready"))?;
+
+    apply_state(&listening, None);
+    ui.set_page(Page::Setup);
+    ui.set_setup_step(SetupStep::Ready);
+    camera.settled(&format!("{theme}-setup-ready"))?;
 
     // Reset badge so subsequent snapshots match the original client-only header.
     apply_state(&HostViewState::default(), None);

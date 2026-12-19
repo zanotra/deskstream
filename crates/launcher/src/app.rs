@@ -13,9 +13,10 @@ use deskstream_client::data::{self, Data};
 use deskstream_client::settings::{Close, OnOpen, Settings, Theme};
 use deskstream_launcher::pages::{self, Change, Outcome, Section, Target};
 use deskstream_launcher::rows::{self, Action, HostEntry};
+use deskstream_launcher::setup::{self, AfterPermissions, AfterRole, SetupPurpose, StartupRoute};
 use deskstream_launcher::state::{Format, Remembered, Store};
 use deskstream_launcher::ui::{
-    self, HostRow, Launcher, Motion, Page, PairedClientRow, SettingRow, Tray, TrayHost,
+    self, HostRow, Launcher, Motion, Page, PairedClientRow, SettingRow, SetupStep, Tray, TrayHost,
 };
 use deskstream_launcher::update;
 use deskstream_launcher::watch::watch;
@@ -32,6 +33,8 @@ use crate::system::{self, Instance};
 
 /// How often "Last seen" and "Last used" catch up while nothing else changes.
 const RETELL: Duration = Duration::from_secs(30);
+/// How often macOS permission status polls while the Permissions checklist is open.
+const PERMS_POLL: Duration = Duration::from_millis(750);
 
 thread_local! {
     // Lives on the event loop's thread; work from other threads reaches it through `post`.
@@ -98,6 +101,7 @@ pub fn run(mut options: Options) -> Result<()> {
         .context("could not start the window system")?;
 
     let app = App::new(data, options.data_dir, settings)?;
+    let force_open = app.force_open_on_start;
     let window = app.window.clone_strong();
     let tray = app.tray.clone_strong();
     APP.with(|cell| *cell.borrow_mut() = Some(app));
@@ -108,17 +112,19 @@ pub fn run(mut options: Options) -> Result<()> {
     instance.listen(|| {
         post(|app| {
             app.open();
-            if app.reload() {
+            if app.window.get_page() == Page::Hosts && app.reload() {
                 app.connect_on_open();
             }
         });
     })?;
     let retell = slint::Timer::default();
     retell.start(slint::TimerMode::Repeated, RETELL, || with_app(App::retell));
-    if !options.background {
+    if !options.background || force_open {
         with_app(|app| {
             app.open();
-            app.connect_on_open();
+            if app.window.get_page() == Page::Hosts {
+                app.connect_on_open();
+            }
         });
     }
     slint::run_event_loop_until_quit().context("the window system stopped")?;
@@ -152,6 +158,9 @@ fn wire(window: &Launcher, tray: &Tray) {
     window.on_open_section(|index| with_app(move |app| app.open_section(index)));
     window.on_open_device_settings(|index| with_app(move |app| app.open_device(index)));
     window.on_open_host(|| with_app(|app| app.open_host(None)));
+    window.on_open_permissions(|| {
+        with_app(|app| app.open_setup_permissions(SetupPurpose::HostPermissions));
+    });
     window.on_host_toggled(|on| with_app(move |app| app.toggle_host(on)));
     window.on_host_pair(|| with_app(App::host_pair));
     window.on_host_cancel_pair(|| with_app(App::host_cancel_pair));
@@ -162,6 +171,13 @@ fn wire(window: &Launcher, tray: &Tray) {
     });
     window.on_host_client_unpair(|index| with_app(move |app| app.host_client_unpair(index)));
     window.on_host_name_entered(|name| with_app(move |app| app.host_rename(&name)));
+    window.on_setup_choose_role(|share| with_app(move |app| app.setup_choose_role(share)));
+    window.on_setup_open_screen_recording(|| with_app(App::setup_open_screen_recording));
+    window.on_setup_open_accessibility(|| with_app(App::setup_open_accessibility));
+    window.on_setup_permissions_continue(|| with_app(App::setup_permissions_continue));
+    window.on_setup_permissions_back(|| with_app(App::setup_permissions_back));
+    window.on_setup_skip_hosting(|| with_app(App::setup_skip_hosting));
+    window.on_setup_done(|| with_app(App::setup_done));
     window.on_setting_toggled(|id, on| {
         with_app(move |app| app.change(&id, Change::Toggled(on)));
     });
@@ -222,6 +238,7 @@ fn wire(window: &Launcher, tray: &Tray) {
                 // Only fails when the loop has already stopped.
                 let _ = slint::quit_event_loop();
             } else {
+                app.perms_timer.stop();
                 frame::hide_app();
             }
         });
@@ -310,6 +327,12 @@ struct App {
     host_rows: Rc<VecModel<SettingRow>>,
     /// Ticks once a second only while a pairing PIN is open so its countdown stays current.
     pin_timer: slint::Timer,
+    /// Polls macOS permissions every 750 ms only while the Permissions checklist is open.
+    perms_timer: slint::Timer,
+    setup_purpose: SetupPurpose,
+    /// True when macOS restarted deskstream to resume the Permissions step, opening the window
+    /// even if `--background` was passed.
+    force_open_on_start: bool,
 }
 
 /// A paired device and the task watching it, which stops when this is dropped.
@@ -342,11 +365,14 @@ impl App {
             );
             Settings::default()
         });
-        if settings.adopt_existing_host(deskstream_host::engine::has_existing_pairings(
-            data_dir.as_deref(),
-        )) && let Err(error) = data.set_settings(&settings)
-        {
-            tracing::warn!("could not save adopted host settings: {error:#}");
+        let (startup_route, migrated) = setup::startup_route(
+            &mut settings,
+            cfg!(target_os = "macos"),
+            !known.list().is_empty(),
+            deskstream_host::engine::has_existing_pairings(data_dir.as_deref()),
+        );
+        if migrated && let Err(error) = data.set_settings(&settings) {
+            tracing::warn!("could not save migrated setup settings: {error:#}");
         }
         let loaded = store.load();
         let remembered_read = loaded.is_ok();
@@ -401,6 +427,8 @@ impl App {
         tray.set_hosts(ModelRc::from(Rc::clone(&tray_hosts)));
         let host = HostController::default();
         window.set_host_default_name(host.default_name().into());
+        window.set_is_macos(cfg!(target_os = "macos"));
+        window.set_setup_device_noun(setup::device_noun(cfg!(target_os = "macos")).into());
         let mut app = Self {
             window,
             tray,
@@ -432,6 +460,9 @@ impl App {
             paired_clients,
             host_rows,
             pin_timer: slint::Timer::default(),
+            perms_timer: slint::Timer::default(),
+            setup_purpose: SetupPurpose::FirstRun,
+            force_open_on_start: false,
         };
         if app.system.start_at_sign_in {
             // Keeps the entry pointing here after the launcher moves or updates.
@@ -442,6 +473,24 @@ impl App {
         }
         app.sync_host();
         app.refresh_host();
+        match startup_route {
+            StartupRoute::Normal => {}
+            StartupRoute::FirstRunRole => {
+                app.setup_purpose = SetupPurpose::FirstRun;
+                app.window.set_setup_first_run(true);
+                app.window.set_setup_step(SetupStep::Role);
+                app.window.set_page(Page::Setup);
+            }
+            StartupRoute::ResumeMacPermissions => {
+                let purpose = if app.settings.general.setup_completed {
+                    SetupPurpose::HostPermissions
+                } else {
+                    SetupPurpose::FirstRun
+                };
+                app.force_open_on_start = true;
+                app.open_setup_permissions(purpose);
+            }
+        }
         app.apply_theme();
         Ok(app)
     }
@@ -536,6 +585,7 @@ impl App {
             window.focus_window();
         });
         self.refresh_host();
+        self.update_perms_timer();
         self.apply_theme();
     }
 
@@ -612,6 +662,15 @@ impl App {
     }
 
     fn open_host(&mut self, return_to: Option<Page>) {
+        // Clicking the amber Permissions pill on Home jumps straight to the guided checklist.
+        if return_to.is_none()
+            && self.settings.host.enabled
+            && deskstream_host::engine::permissions_missing()
+        {
+            self.window.set_host_return_page(Page::Hosts);
+            self.open_setup_permissions(SetupPurpose::HostPermissions);
+            return;
+        }
         if let Some(page) = return_to {
             self.window.set_host_return_page(page);
         }
@@ -625,6 +684,10 @@ impl App {
     }
 
     fn toggle_host(&mut self, on: bool) {
+        if on && deskstream_host::engine::permissions_missing() {
+            self.open_setup_permissions(SetupPurpose::HostPermissions);
+            return;
+        }
         if !self.reload() {
             self.refresh_host();
             return;
@@ -632,7 +695,152 @@ impl App {
         let mut settings = self.settings.clone();
         settings.host.enabled = on;
         settings.general.setup_completed = true;
+        settings.general.resume_mac_permissions = false;
         self.save_settings(settings);
+    }
+
+    fn open_setup_permissions(&mut self, purpose: SetupPurpose) {
+        self.setup_purpose = purpose;
+        self.window
+            .set_setup_first_run(purpose == SetupPurpose::FirstRun);
+        self.window.set_setup_step(SetupStep::Permissions);
+        self.window.set_page(Page::Setup);
+        self.refresh_permissions();
+        self.update_perms_timer();
+    }
+
+    fn refresh_permissions(&mut self) {
+        let perms = deskstream_host::engine::mac_permissions();
+        self.window
+            .set_perm_screen_recording(perms.screen_recording);
+        self.window.set_perm_accessibility(perms.accessibility);
+        self.window.set_perm_blackhole(perms.blackhole);
+    }
+
+    fn update_perms_timer(&mut self) {
+        let polling = self.window.get_page() == Page::Setup
+            && self.window.get_setup_step() == SetupStep::Permissions;
+        if polling {
+            if !self.perms_timer.running() {
+                self.perms_timer
+                    .start(slint::TimerMode::Repeated, PERMS_POLL, || {
+                        with_app(|app| {
+                            app.refresh_permissions();
+                            app.refresh_host();
+                        });
+                    });
+            }
+        } else if self.perms_timer.running() {
+            self.perms_timer.stop();
+        }
+    }
+
+    fn setup_choose_role(&mut self, share: bool) {
+        let perms = deskstream_host::engine::mac_permissions();
+        match setup::choose_role(share, cfg!(target_os = "macos"), perms) {
+            AfterRole::DoneClientOnly => {
+                let mut settings = self.settings.clone();
+                settings.host.enabled = false;
+                settings.general.setup_completed = true;
+                settings.general.resume_mac_permissions = false;
+                self.save_settings(settings);
+                self.window.set_page(Page::Hosts);
+                self.update_perms_timer();
+            }
+            AfterRole::AskPermissions => {
+                self.open_setup_permissions(SetupPurpose::FirstRun);
+            }
+            AfterRole::EnableAndShowReady => {
+                self.enter_setup_ready();
+            }
+        }
+    }
+
+    fn setup_open_screen_recording(&mut self) {
+        // Persist resume flag before opening System Settings so macOS's Quit & Reopen lands
+        // right back on this permissions step.
+        let mut settings = self.settings.clone();
+        settings.general.resume_mac_permissions = true;
+        self.save_settings(settings);
+        deskstream_host::engine::open_screen_recording_settings();
+        self.refresh_permissions();
+    }
+
+    fn setup_open_accessibility(&mut self) {
+        deskstream_host::engine::open_accessibility_settings();
+        self.refresh_permissions();
+    }
+
+    fn setup_permissions_continue(&mut self) {
+        self.refresh_permissions();
+        if deskstream_host::engine::permissions_missing() {
+            return;
+        }
+        match setup::continue_after_permissions(self.setup_purpose) {
+            AfterPermissions::EnableAndShowReady => self.enter_setup_ready(),
+            AfterPermissions::EnableAndReturnHost => {
+                let mut settings = self.settings.clone();
+                settings.host.enabled = true;
+                settings.general.setup_completed = true;
+                settings.general.resume_mac_permissions = false;
+                self.save_settings(settings);
+                self.window.set_page(Page::Host);
+                self.update_perms_timer();
+            }
+        }
+    }
+
+    fn setup_permissions_back(&mut self) {
+        match self.setup_purpose {
+            SetupPurpose::FirstRun => {
+                self.window.set_setup_step(SetupStep::Role);
+            }
+            SetupPurpose::HostPermissions => {
+                if self.settings.general.resume_mac_permissions {
+                    let mut settings = self.settings.clone();
+                    settings.general.resume_mac_permissions = false;
+                    self.save_settings(settings);
+                }
+                self.window.set_page(Page::Host);
+            }
+        }
+        self.update_perms_timer();
+    }
+
+    fn setup_skip_hosting(&mut self) {
+        let mut settings = self.settings.clone();
+        settings.general.resume_mac_permissions = false;
+        if self.setup_purpose == SetupPurpose::FirstRun {
+            settings.host.enabled = false;
+            settings.general.setup_completed = true;
+            self.save_settings(settings);
+            self.window.set_page(Page::Hosts);
+        } else {
+            self.save_settings(settings);
+            self.window.set_page(Page::Host);
+        }
+        self.update_perms_timer();
+    }
+
+    fn enter_setup_ready(&mut self) {
+        let mut settings = self.settings.clone();
+        settings.host.enabled = true;
+        settings.general.resume_mac_permissions = false;
+        self.save_settings(settings);
+        let _ = self.host.open_pairing();
+        self.refresh_host();
+        self.window.set_setup_step(SetupStep::Ready);
+        self.window.set_page(Page::Setup);
+        self.update_perms_timer();
+    }
+
+    fn setup_done(&mut self) {
+        let mut settings = self.settings.clone();
+        settings.general.setup_completed = true;
+        settings.general.resume_mac_permissions = false;
+        self.save_settings(settings);
+        self.window.set_page(Page::Hosts);
+        self.update_perms_timer();
     }
 
     fn host_pair(&mut self) {
@@ -712,6 +920,7 @@ impl App {
     }
 
     fn refresh_host(&mut self) {
+        self.refresh_permissions();
         let (state, paired) = self.host.snapshot(self.data_dir.as_deref(), &self.settings);
         let (badge, badge_tone) = state.header_badge();
         let (status, status_tone, detail) = state.status_card();
@@ -925,7 +1134,7 @@ impl App {
                 self.window.set_page_notice(text.into());
             }
             Page::Host => self.window.set_host_notice(text.into()),
-            Page::Hosts | Page::Pair => self.say(text),
+            Page::Hosts | Page::Pair | Page::Setup => self.say(text),
         }
     }
 

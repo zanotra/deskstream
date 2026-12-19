@@ -6,6 +6,7 @@ pub mod chrome;
 pub mod host_ui;
 pub mod pages;
 pub mod rows;
+pub mod setup;
 pub mod state;
 pub mod watch;
 

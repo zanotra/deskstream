@@ -73,17 +73,78 @@ pub fn display_address(ip: Option<&str>, port: u16) -> String {
     }
 }
 
-/// Whether macOS permissions required for hosting (Screen Recording and Accessibility) are
-/// missing. Always false on other platforms.
-pub fn permissions_missing() -> bool {
+/// Live macOS privacy and optional audio status for the guided permissions checklist.
+/// Never prompts the OS when queried.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MacPermissions {
+    /// Screen & System Audio Recording (`CGPreflightScreenCaptureAccess`).
+    pub screen_recording: bool,
+    /// Accessibility (`AXIsProcessTrustedWithOptions(false)`).
+    pub accessibility: bool,
+    /// Optional BlackHole audio device for PC-to-Mac microphone passthrough.
+    pub blackhole: bool,
+}
+
+impl MacPermissions {
+    /// Whether every permission required for hosting on macOS is granted.
+    pub fn all_required(self) -> bool {
+        self.screen_recording && self.accessibility
+    }
+}
+
+/// Queries live macOS hosting permissions without triggering any system prompt.
+/// Returns all granted on non-macOS platforms.
+pub fn mac_permissions() -> MacPermissions {
     #[cfg(target_os = "macos")]
     {
-        !crate::mac::permissions::screen_recording_allowed()
-            || !crate::mac::permissions::accessibility_allowed(false)
+        MacPermissions {
+            screen_recording: crate::mac::permissions::screen_recording_allowed(),
+            accessibility: crate::mac::permissions::accessibility_allowed(false),
+            blackhole: crate::mac::blackhole_available(),
+        }
     }
     #[cfg(not(target_os = "macos"))]
     {
-        false
+        MacPermissions {
+            screen_recording: true,
+            accessibility: true,
+            blackhole: true,
+        }
+    }
+}
+
+/// Whether macOS permissions required for hosting (Screen Recording and Accessibility) are
+/// missing. Always false on other platforms.
+pub fn permissions_missing() -> bool {
+    !mac_permissions().all_required()
+}
+
+/// Requests Screen Recording access (so macOS adds deskstream to the System Settings list) and
+/// opens Privacy & Security -> Screen & System Audio Recording.
+pub fn open_screen_recording_settings() {
+    #[cfg(target_os = "macos")]
+    {
+        crate::mac::permissions::request_screen_recording();
+        open_macos_url(crate::mac::permissions::SCREEN_RECORDING_SETTINGS);
+    }
+}
+
+/// Prompts Accessibility registration and opens Privacy & Security -> Accessibility.
+pub fn open_accessibility_settings() {
+    #[cfg(target_os = "macos")]
+    {
+        crate::mac::permissions::accessibility_allowed(true);
+        open_macos_url(crate::mac::permissions::ACCESSIBILITY_SETTINGS);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn open_macos_url(url: &str) {
+    use objc2_app_kit::NSWorkspace;
+    use objc2_foundation::{NSString, NSURL};
+
+    if let Some(url) = NSURL::URLWithString(&NSString::from_str(url)) {
+        NSWorkspace::sharedWorkspace().openURL(&url);
     }
 }
 
@@ -360,6 +421,35 @@ mod tests {
     use deskstream_proto::share::Sharing;
 
     use super::*;
+
+    #[test]
+    fn mac_permissions_require_screen_recording_and_accessibility_only() {
+        assert!(!MacPermissions::default().all_required());
+        assert!(
+            !MacPermissions {
+                screen_recording: true,
+                accessibility: false,
+                blackhole: true,
+            }
+            .all_required()
+        );
+        assert!(
+            !MacPermissions {
+                screen_recording: false,
+                accessibility: true,
+                blackhole: true,
+            }
+            .all_required()
+        );
+        assert!(
+            MacPermissions {
+                screen_recording: true,
+                accessibility: true,
+                blackhole: false,
+            }
+            .all_required()
+        );
+    }
 
     #[test]
     fn display_address_omits_default_port_and_keeps_custom_port() {

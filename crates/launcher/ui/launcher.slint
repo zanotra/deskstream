@@ -8,12 +8,13 @@ import { Glyph, Icon } from "icons.slint";
 import { TitleBar, Chrome } from "titlebar.slint";
 import { Button, IconButton, Notice, Field, Rule } from "controls.slint";
 import { Control, SettingRow, SectionLink, Setting, SectionLine, Toggle } from "settings.slint";
+import { SetupStep, StepDots, RoleCard, PermissionCard } from "setup.slint";
 
-export { Glyph, Motion, Theme, Control, SettingRow, SectionLink, Chrome }
+export { Glyph, Motion, Theme, Control, SettingRow, SectionLink, Chrome, SetupStep }
 
 export enum Tone { neutral, ok, warn, error }
 
-export enum Page { hosts, pair, settings, section, device, host }
+export enum Page { hosts, pair, settings, section, device, host, setup }
 
 export struct PairedClientRow {
     name: string,
@@ -635,6 +636,15 @@ export component Launcher inherits Window {
     in property <[SettingRow]> host-rows;
     in-out property <Page> host-return-page: Page.hosts;
 
+    // Guided start flow and macOS permissions checklist.
+    in property <bool> is-macos;
+    in-out property <SetupStep> setup-step: SetupStep.role;
+    in property <bool> setup-first-run: true;
+    in property <string> setup-device-noun: "Mac";
+    in property <bool> perm-screen-recording;
+    in property <bool> perm-accessibility;
+    in property <bool> perm-blackhole;
+
     callback act(int);
     callback forget(int);
     callback pair(string, string);
@@ -642,6 +652,7 @@ export component Launcher inherits Window {
     callback open-section(int);
     callback open-device-settings(int);
     callback open-host();
+    callback open-permissions();
     callback host-toggled(bool);
     callback host-pair();
     callback host-cancel-pair();
@@ -650,6 +661,13 @@ export component Launcher inherits Window {
     callback host-client-clipboard(int, bool);
     callback host-client-unpair(int);
     callback host-name-entered(string);
+    callback setup-choose-role(bool);
+    callback setup-open-screen-recording();
+    callback setup-open-accessibility();
+    callback setup-permissions-continue();
+    callback setup-permissions-back();
+    callback setup-skip-hosting();
+    callback setup-done();
     callback setting-toggled(string, bool);
     callback setting-chosen(string, int);
     callback setting-entered(string, string);
@@ -733,6 +751,8 @@ export component Launcher inherits Window {
             root.host-notice = "";
             root.page = root.host-return-page;
             root.left-page();
+        } else if (root.page == Page.setup && root.setup-step == SetupStep.permissions) {
+            root.setup-permissions-back();
         }
     }
 
@@ -748,8 +768,9 @@ export component Launcher inherits Window {
                 : root.page == Page.settings ? "Settings"
                 : root.page == Page.section ? root.section-title
                 : root.page == Page.host ? "Host"
+                : root.page == Page.setup ? (root.setup-step == SetupStep.permissions ? "Permissions" : "")
                 : root.device-title;
-            back: root.page != Page.hosts;
+            back: root.page != Page.hosts && !(root.page == Page.setup && root.setup-step != SetupStep.permissions);
             go-back => { root.go-back(); }
             minimize => { root.minimize(); }
             close => { root.close-window(); }
@@ -1302,6 +1323,325 @@ export component Launcher inherits Window {
                                             typed(text) => { root.setting-typed(row.id, text); }
                                             open-changed(open) => { root.open-select = open ? row.id : ""; }
                                         }
+                                    }
+                                    if root.is-macos: VerticalLayout {
+                                        spacing: 16px;
+                                        Rule { }
+                                        HorizontalLayout {
+                                            spacing: 12px;
+                                            VerticalLayout {
+                                                horizontal-stretch: 1;
+                                                spacing: 3px;
+                                                HorizontalLayout {
+                                                    spacing: 8px;
+                                                    alignment: start;
+                                                    Text {
+                                                        text: "macOS permissions";
+                                                        font-weight: 600;
+                                                        color: Theme.fg;
+                                                        vertical-alignment: center;
+                                                    }
+                                                    Chip {
+                                                        y: (parent.height - self.height) / 2;
+                                                        text: root.perm-screen-recording && root.perm-accessibility ? "ALL GRANTED" : "ACTION NEEDED";
+                                                        tone: root.perm-screen-recording && root.perm-accessibility ? Tone.ok : Tone.warn;
+                                                        glyph: root.perm-screen-recording && root.perm-accessibility ? Glyph.check : Glyph.alert;
+                                                    }
+                                                }
+                                                Text {
+                                                    text: "Screen Recording and Accessibility for sharing this Mac.";
+                                                    font-size: 12px;
+                                                    color: Theme.muted-fg;
+                                                    wrap: word-wrap;
+                                                }
+                                            }
+                                            Button {
+                                                y: (parent.height - self.height) / 2;
+                                                text: "Review";
+                                                clicked => { root.open-permissions(); }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if root.page == Page.setup: PageFrame {
+                    back: root.went-back;
+                    VerticalLayout {
+                        if root.setup-step == SetupStep.role: VerticalLayout {
+                            padding: 20px;
+                            spacing: 16px;
+                            alignment: center;
+                            vertical-stretch: 1;
+
+                            StepDots {
+                                step: 0;
+                                total: root.is-macos ? 3 : 2;
+                            }
+
+                            VerticalLayout {
+                                spacing: 6px;
+                                Text {
+                                    text: "How will you use this " + root.setup-device-noun + "?";
+                                    font-size: 18px;
+                                    font-weight: 600;
+                                    color: Theme.fg;
+                                    horizontal-alignment: center;
+                                }
+                                Text {
+                                    text: "You can change this anytime in Settings.";
+                                    font-size: 13px;
+                                    color: Theme.muted-fg;
+                                    horizontal-alignment: center;
+                                    wrap: word-wrap;
+                                }
+                            }
+
+                            VerticalLayout {
+                                spacing: 10px;
+                                RoleCard {
+                                    title: "Connect to other devices";
+                                    description: "View and control another Mac or PC from here. Hosting stays off.";
+                                    icon: Glyph.monitor;
+                                    clicked => { root.setup-choose-role(false); }
+                                }
+                                RoleCard {
+                                    title: "Share this " + root.setup-device-noun + " too";
+                                    description: "Accept connections here as well as connecting to other devices.";
+                                    icon: Glyph.cast;
+                                    clicked => { root.setup-choose-role(true); }
+                                }
+                            }
+                        }
+
+                        if root.setup-step == SetupStep.permissions: VerticalLayout {
+                            vertical-stretch: 1;
+                            Scroll {
+                                VerticalLayout {
+                                    padding: 16px;
+                                    padding-top: 4px;
+                                    spacing: 12px;
+
+                                    if root.setup-first-run: StepDots {
+                                        step: 1;
+                                        total: 3;
+                                    }
+
+                                    VerticalLayout {
+                                        spacing: 4px;
+                                        Text {
+                                            text: "Allow macOS permissions";
+                                            font-size: 16px;
+                                            font-weight: 600;
+                                            color: Theme.fg;
+                                        }
+                                        Text {
+                                            text: "deskstream needs these to share this Mac's screen, sound and input.";
+                                            font-size: 13px;
+                                            color: Theme.muted-fg;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+
+                                    PermissionCard {
+                                        title: "Screen & System Audio Recording";
+                                        description: "Captures the screen and Mac audio. macOS asks to quit and reopen deskstream after switching this on; setup picks up right here.";
+                                        granted: root.perm-screen-recording;
+                                        required: true;
+                                        action-label: "Open System Settings";
+                                        open-settings => { root.setup-open-screen-recording(); }
+                                    }
+
+                                    PermissionCard {
+                                        title: "Accessibility";
+                                        description: "Lets paired devices move the pointer and type on this Mac. Updates here automatically once switched on.";
+                                        granted: root.perm-accessibility;
+                                        required: true;
+                                        action-label: "Open System Settings";
+                                        open-settings => { root.setup-open-accessibility(); }
+                                    }
+
+                                    PermissionCard {
+                                        title: "PC microphone to Mac (BlackHole)";
+                                        description: "Only needed to send a PC's microphone to this Mac. Mac audio to PC already works.";
+                                        granted: root.perm-blackhole;
+                                        required: false;
+                                        action-label: "";
+                                    }
+                                }
+                            }
+
+                            VerticalLayout {
+                                Rule { }
+                                HorizontalLayout {
+                                    padding: 12px;
+                                    padding-left: 16px;
+                                    padding-right: 16px;
+                                    spacing: 8px;
+                                    Button {
+                                        text: root.setup-first-run ? "Skip hosting" : "Cancel";
+                                        clicked => { root.setup-skip-hosting(); }
+                                    }
+                                    Rectangle { horizontal-stretch: 1; }
+                                    Button {
+                                        text: "Continue";
+                                        primary: true;
+                                        enabled: root.perm-screen-recording && root.perm-accessibility;
+                                        clicked => { root.setup-permissions-continue(); }
+                                    }
+                                }
+                            }
+                        }
+
+                        if root.setup-step == SetupStep.ready: VerticalLayout {
+                            vertical-stretch: 1;
+                            Scroll {
+                                VerticalLayout {
+                                    padding: 16px;
+                                    padding-top: 8px;
+                                    spacing: 14px;
+
+                                    StepDots {
+                                        step: root.is-macos ? 2 : 1;
+                                        total: root.is-macos ? 3 : 2;
+                                    }
+
+                                    VerticalLayout {
+                                        spacing: 4px;
+                                        Text {
+                                            text: "This " + root.setup-device-noun + " is ready to share";
+                                            font-size: 18px;
+                                            font-weight: 600;
+                                            color: Theme.fg;
+                                            horizontal-alignment: center;
+                                        }
+                                        Text {
+                                            text: root.is-macos
+                                                ? "Enter this address and PIN in deskstream on your other device."
+                                                : "Enter this address and PIN on your other device. Allow deskstream if Windows Firewall asks.";
+                                            font-size: 13px;
+                                            color: Theme.muted-fg;
+                                            horizontal-alignment: center;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+
+                                    Rectangle {
+                                        border-radius: 14px;
+                                        border-width: 1px;
+                                        border-color: Theme.border;
+                                        background: Theme.card;
+
+                                        VerticalLayout {
+                                            padding: 14px;
+                                            spacing: 12px;
+
+                                            HorizontalLayout {
+                                                spacing: 8px;
+                                                alignment: start;
+                                                Chip {
+                                                    text: root.host-status;
+                                                    tone: root.host-status-tone;
+                                                    glyph: root.host-status-tone == Tone.ok ? Glyph.wifi
+                                                        : root.host-status-tone == Tone.error ? Glyph.alert
+                                                        : Glyph.cast;
+                                                }
+                                            }
+
+                                            if !root.host-running && root.host-detail != "": Text {
+                                                text: root.host-detail;
+                                                font-size: 13px;
+                                                color: Theme.error;
+                                                wrap: word-wrap;
+                                            }
+
+                                            if root.host-running && root.host-address != "": HorizontalLayout {
+                                                spacing: 8px;
+                                                VerticalLayout {
+                                                    horizontal-stretch: 1;
+                                                    spacing: 2px;
+                                                    Text {
+                                                        text: "Address";
+                                                        font-size: 12px;
+                                                        color: Theme.muted-fg;
+                                                    }
+                                                    Text {
+                                                        text: root.host-address;
+                                                        font-family: Theme.mono;
+                                                        font-size: 15px;
+                                                        font-weight: 600;
+                                                        color: Theme.fg;
+                                                    }
+                                                }
+                                                Button {
+                                                    y: (parent.height - self.height) / 2;
+                                                    text: root.host-copied ? "Copied" : "Copy";
+                                                    icon: root.host-copied ? Glyph.check : Glyph.copy;
+                                                    clicked => { root.host-copy-address(); }
+                                                }
+                                            }
+
+                                            if root.host-pin != "": Rectangle {
+                                                border-radius: 10px;
+                                                border-width: 1px;
+                                                border-color: Theme.selected-border;
+                                                background: Theme.bg;
+
+                                                HorizontalLayout {
+                                                    padding: 12px;
+                                                    spacing: 12px;
+                                                    VerticalLayout {
+                                                        horizontal-stretch: 1;
+                                                        spacing: 2px;
+                                                        Text {
+                                                            text: "Pairing PIN";
+                                                            font-size: 12px;
+                                                            color: Theme.muted-fg;
+                                                        }
+                                                        Text {
+                                                            text: root.host-pin;
+                                                            font-family: Theme.mono;
+                                                            font-size: 24px;
+                                                            font-weight: 600;
+                                                            letter-spacing: 2px;
+                                                            color: Theme.fg;
+                                                        }
+                                                        if root.host-pin-countdown != "": Text {
+                                                            text: root.host-pin-countdown;
+                                                            font-size: 12px;
+                                                            color: Theme.muted-fg;
+                                                        }
+                                                    }
+                                                }
+                                            }
+
+                                            if root.host-running && root.host-pin == "": HorizontalLayout {
+                                                alignment: start;
+                                                Button {
+                                                    text: "New PIN";
+                                                    icon: Glyph.link;
+                                                    clicked => { root.host-pair(); }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            VerticalLayout {
+                                Rule { }
+                                HorizontalLayout {
+                                    padding: 12px;
+                                    padding-left: 16px;
+                                    padding-right: 16px;
+                                    alignment: end;
+                                    Button {
+                                        text: "Done";
+                                        primary: true;
+                                        clicked => { root.setup-done(); }
                                     }
                                 }
                             }
