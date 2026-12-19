@@ -20,15 +20,15 @@ identity_name="deskstream local signing"
 # The system LibreSSL writes PKCS#12 files the security tool imports; OpenSSL 3's defaults it cannot.
 openssl=/usr/bin/openssl
 
-tool=mac-bundle
-repo=
-version=
-keychain=
-target_dir=
-stage=
-app=
-search_list=
-requirement=
+tool=${tool:-mac-bundle}
+repo=${repo:-}
+version=${version:-}
+keychain=${keychain:-}
+target_dir=${target_dir:-}
+stage=${stage:-}
+app=${app:-}
+search_list=${search_list:-}
+requirement=${requirement:-}
 
 fail() {
 	echo "$tool: $*" >&2
@@ -53,6 +53,7 @@ mac_bundle_init() {
 	repo=$2
 	stage_prefix=$3
 
+	[ -n "$repo" ] || fail "missing repository path"
 	[ "$(uname -s)" = Darwin ] || fail "run this on the Mac"
 	version=$(read_workspace_version)
 	[ -n "$version" ] || fail "cannot read the version from $repo/Cargo.toml"
