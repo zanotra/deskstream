@@ -183,6 +183,20 @@ pub fn host_data_dir(data_dir_override: Option<&Path>) -> Result<PathBuf> {
     Ok(deskstream_net::store::host_data_dir(data_dir_override)?)
 }
 
+/// Returns a clear conflict message if the `DeskstreamHost` Windows Service is already active
+/// and owns hosting on this computer. Always `None` on non-Windows platforms.
+pub fn service_conflict_message() -> Option<String> {
+    #[cfg(windows)]
+    {
+        crate::win::service::query_state()
+            .and_then(crate::windows_service::ServiceState::conflict_message)
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 /// Whether the host already has at least one paired client saved on disk.
 pub fn has_existing_pairings(data_dir_override: Option<&Path>) -> bool {
     load_paired_clients(data_dir_override).is_ok_and(|clients| !clients.is_empty())
@@ -286,6 +300,9 @@ mod running {
 
     impl RunningHost {
         pub fn start(data_dir_override: Option<&Path>, config: HostConfig) -> Result<Self> {
+            if let Some(conflict) = super::service_conflict_message() {
+                anyhow::bail!("{conflict}");
+            }
             let data = host_data_dir(data_dir_override)?;
             let identity_dir = deskstream_net::store::identity_dir(data_dir_override)?;
             let name = config

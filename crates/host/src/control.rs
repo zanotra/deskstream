@@ -21,7 +21,9 @@ mod pipe;
 mod unix;
 
 #[cfg(windows)]
-pub use pipe::{bind, pipe_name, request, serve};
+pub use pipe::{
+    bind, bind_for_user, current_user_sid, pipe_name, pipe_name_for_owner, request, serve,
+};
 #[cfg(unix)]
 pub use unix::{bind, request, serve};
 

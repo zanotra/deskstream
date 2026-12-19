@@ -1,5 +1,6 @@
-//! The control channel on Windows: a named pipe, named after the user running the host, owned
-//! by that user, whose only access entry is that user's and which refuses connections from other
+//! The control channel on Windows: a named pipe, named after the owning user, owned either by
+//! that user or by `NT AUTHORITY\SYSTEM` (when running as the Windows Service), whose DACL allows
+//! only that user (and `SYSTEM` in service mode) and which refuses connections from other
 //! machines. Any account can make a pipe of any free name, so both ends check the owner before
 //! trusting one, and requests let the pipe's server learn who asks but not act as them.
 
@@ -27,16 +28,31 @@ use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows_core::{HSTRING, PWSTR};
 
 use super::{ControlError, HostInfo, Reply, Request, answer, exchange, io_error};
+use crate::windows_service::{is_trusted_pipe_owner, pipe_name_for_sid, pipe_sddl, validate_sid};
 
 /// How long a request waits while the host is busy answering another.
 const BUSY_WAIT: Duration = Duration::from_secs(2);
 
+/// The string SID of the account running this process.
+pub fn current_user_sid() -> Result<String, ControlError> {
+    user_sid().map_err(io_error("the user's SID"))
+}
+
 /// The pipe of the user running this process: `\\.\pipe\deskstream-host-<SID>`.
 pub fn pipe_name() -> Result<String, ControlError> {
-    Ok(format!(
-        r"\\.\pipe\deskstream-host-{}",
-        user_sid().map_err(io_error("the user's SID"))?
-    ))
+    Ok(pipe_name_for_sid(&current_user_sid()?))
+}
+
+/// The pipe for `owner_sid` when set (used by the SYSTEM service worker), or for the current
+/// user otherwise.
+pub fn pipe_name_for_owner(owner_sid: Option<&str>) -> Result<String, ControlError> {
+    match owner_sid {
+        Some(sid) => {
+            validate_sid(sid).map_err(|reason| io_error(sid)(io::Error::other(reason)))?;
+            Ok(pipe_name_for_sid(sid))
+        }
+        None => pipe_name(),
+    }
 }
 
 fn user_sid() -> io::Result<String> {
@@ -116,12 +132,13 @@ unsafe impl Send for Descriptor {}
 unsafe impl Sync for Descriptor {}
 
 impl Descriptor {
-    /// This user as the owner, which an administrator's token would otherwise make the
-    /// Administrators group, and a protected DACL with one entry: everything for this user,
-    /// nothing for anyone else.
-    fn only_user() -> io::Result<Self> {
+    /// This account as the owner, which an administrator's token would otherwise make the
+    /// Administrators group, and a protected DACL granting full access only to this account and
+    /// (when the SYSTEM service serves a user) `allowed_user_sid`.
+    fn for_user(allowed_user_sid: Option<&str>) -> io::Result<Self> {
         let sid = user_sid()?;
-        Self::new(&format!("O:{sid}D:P(A;;GA;;;{sid})"))
+        let sddl = pipe_sddl(&sid, allowed_user_sid).map_err(io::Error::other)?;
+        Self::new(&sddl)
     }
 
     fn new(sddl: &str) -> io::Result<Self> {
@@ -168,15 +185,22 @@ pub struct Listener {
     first: NamedPipeServer,
 }
 
-/// Creates the host's pipe, refusing when this user's host already has it or another account
-/// took its name. Must run inside a tokio runtime.
+/// Creates the host's pipe for the current user, refusing when a host already has it or another
+/// account took its name. Must run inside a tokio runtime.
 pub fn bind(name: &str) -> Result<Listener, ControlError> {
-    let security = Descriptor::only_user().map_err(io_error(name))?;
+    bind_for_user(name, None)
+}
+
+/// Creates the host's pipe, granting access to the current account and, when set,
+/// `allowed_user_sid` (used when the Windows Service running as SYSTEM binds the owning user's
+/// control pipe). Must run inside a tokio runtime.
+pub fn bind_for_user(name: &str, allowed_user_sid: Option<&str>) -> Result<Listener, ControlError> {
+    let security = Descriptor::for_user(allowed_user_sid).map_err(io_error(name))?;
     let first = match security.create(name, true) {
         Ok(first) => first,
-        // The name is taken: by this user's host, which answers as this user, or by someone else.
+        // The name is taken: by a trusted host (this user or SYSTEM), or by another account.
         Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-            return Err(match connect(name) {
+            return Err(match connect_trusted(name, allowed_user_sid) {
                 Ok(_) => ControlError::AlreadyRunning,
                 Err(ControlError::NotRunning) => io_error(name)(error),
                 Err(other) => other,
@@ -226,12 +250,13 @@ pub async fn serve(listener: Listener, host: Host, info: HostInfo) {
 
 /// Sends one request to the running host and waits for its reply.
 pub fn request(name: &str, request: Request) -> Result<Reply, ControlError> {
-    let pipe = connect(name)?;
+    let pipe = connect_trusted(name, None)?;
     exchange(pipe, &request, name)
 }
 
-/// Opens this user's host's pipe, waiting while the host answers someone else.
-fn connect(name: &str) -> Result<File, ControlError> {
+/// Opens the host's pipe, waiting while the host answers someone else, and verifies its owner is
+/// either the owning user or `NT AUTHORITY\SYSTEM`.
+fn connect_trusted(name: &str, expected_user_sid: Option<&str>) -> Result<File, ControlError> {
     let started = Instant::now();
     let pipe = loop {
         match std::fs::OpenOptions::new()
@@ -259,10 +284,13 @@ fn connect(name: &str) -> Result<File, ControlError> {
             Err(error) => return Err(io_error(name)(error)),
         }
     };
-    let user = user_sid().map_err(io_error("the user's SID"))?;
-    match owner(&pipe).map_err(io_error(name))? {
-        owner if owner == user => Ok(pipe),
-        _ => Err(ControlError::Impostor(name.to_owned())),
+    let current = user_sid().map_err(io_error("the user's SID"))?;
+    let expected = expected_user_sid.unwrap_or(&current);
+    let actual_owner = owner(&pipe).map_err(io_error(name))?;
+    if is_trusted_pipe_owner(&actual_owner, expected, &current) {
+        Ok(pipe)
+    } else {
+        Err(ControlError::Impostor(name.to_owned()))
     }
 }
 

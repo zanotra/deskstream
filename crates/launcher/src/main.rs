@@ -66,8 +66,10 @@ fn main() -> ExitCode {
         }
         Some(Command::Host(host_cli)) => {
             #[cfg(windows)]
-            let _ = system::attach_parent_console();
-            match deskstream_host::cli::run(host_cli) {
+            if !host_cli.is_background_service_process() {
+                let _ = system::attach_parent_console();
+            }
+            match deskstream_host::cli::run(host_cli, cli.data_dir) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(error) => {
                     eprintln!("deskstream: {error:#}");
@@ -188,8 +190,18 @@ mod tests {
                 if address == "10.0.0.5" && pin == ["123", "456"]
         ));
 
-        let cli = Cli::try_parse_from(["deskstream", "host", "--port", "9000", "--name", "Studio"])
-            .unwrap();
+        let cli = Cli::try_parse_from([
+            "deskstream",
+            "--data-dir",
+            "/tmp/ds",
+            "host",
+            "--port",
+            "9000",
+            "--name",
+            "Studio",
+        ])
+        .unwrap();
+        assert_eq!(cli.data_dir, Some(PathBuf::from("/tmp/ds")));
         assert!(matches!(
             cli.command,
             Some(Command::Host(deskstream_host::cli::Cli {
@@ -197,6 +209,7 @@ mod tests {
                 port: 9000,
                 name: Some(name),
                 bitrate_mbps: None,
+                ..
             })) if name == "Studio"
         ));
 
@@ -229,5 +242,70 @@ mod tests {
                 ..
             })) if client == "PC" && state == "off"
         ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_service_subcommands_and_worker_flags_parse() {
+        let cli = Cli::try_parse_from([
+            "deskstream",
+            "--data-dir",
+            r"C:\Users\Alice\AppData\Roaming\zanotra\deskstream\data",
+            "host",
+            "service",
+            "run",
+            "--port",
+            "7420",
+            "--owner-sid",
+            "S-1-5-21-1-2-3-1001",
+            "--name",
+            "Studio PC",
+            "--bitrate-mbps",
+            "150",
+        ])
+        .unwrap();
+        let Some(Command::Host(host_cli)) = &cli.command else {
+            panic!("expected host command");
+        };
+        assert!(host_cli.is_background_service_process());
+        assert!(matches!(
+            host_cli.command,
+            Some(deskstream_host::cli::Command::Service(
+                deskstream_host::windows_service::ServiceArgs {
+                    command: deskstream_host::windows_service::ServiceCommand::Run {
+                        port: Some(7420),
+                        name: Some(ref name),
+                        bitrate_mbps: Some(150),
+                        owner_sid: Some(ref sid),
+                    }
+                }
+            )) if name == "Studio PC" && sid == "S-1-5-21-1-2-3-1001"
+        ));
+
+        let cli = Cli::try_parse_from([
+            "deskstream",
+            "--data-dir",
+            r"C:\data",
+            "host",
+            "--service-worker",
+            "--stop-event",
+            r"Global\deskstream-worker-stop-1-1",
+            "--owner-sid",
+            "S-1-5-21-1-2-3-1001",
+            "--port",
+            "9000",
+        ])
+        .unwrap();
+        let Some(Command::Host(host_cli)) = &cli.command else {
+            panic!("expected host command");
+        };
+        assert!(host_cli.is_background_service_process());
+        assert!(host_cli.service_worker);
+        assert_eq!(host_cli.port, 9000);
+        assert_eq!(host_cli.owner_sid.as_deref(), Some("S-1-5-21-1-2-3-1001"));
+        assert_eq!(
+            host_cli.stop_event.as_deref(),
+            Some(r"Global\deskstream-worker-stop-1-1")
+        );
     }
 }

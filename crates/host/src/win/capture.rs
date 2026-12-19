@@ -3,8 +3,8 @@
 //! a picture only when the screen changed, at most as often as it refreshes, so the thread keeps
 //! the newest one until the stream's frame interval allows sending it.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -12,7 +12,7 @@ use bytes::Bytes;
 use deskstream_net::host::View;
 use deskstream_net::{CursorSink, EncodedFrame, FrameSink};
 use deskstream_proto::control::CursorImage;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Dxgi::{
@@ -25,6 +25,7 @@ use windows::Win32::System::Power::{
 };
 use windows_core::Interface;
 
+use super::desktop::{DesktopSwitch, ThreadDesktop};
 use super::display::Device;
 use super::encoder::{Encoder, InputFrame, Packet};
 use super::scale::Scaler;
@@ -51,6 +52,8 @@ pub struct Source {
     pub scale: f64,
     pub sink: FrameSink,
     pub cursor: CursorSink,
+    /// Bumped whenever capture switches to a new Windows input desktop so input follows at once.
+    pub desktop_epoch: Arc<AtomicU64>,
 }
 
 // SAFETY: the output is only used to start duplications, which DXGI allows from any thread.
@@ -63,20 +66,45 @@ pub struct Capture {
 }
 
 impl Capture {
-    /// Starts duplicating into `encoder`. Fails when Windows will not duplicate the display, as
-    /// in a session with no desktop.
+    /// Starts duplicating into `encoder` on the capture thread, first aligning that thread with
+    /// Windows' active input desktop so sessions can begin even on the lock or sign-in screen.
+    /// Fails when Windows will not duplicate the display, as in a session with no desktop.
     pub fn start(source: Arc<Source>, encoder: Encoder) -> Result<Self, String> {
-        let duplication = Duplication(duplicate(&source)?);
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = Arc::clone(&stop);
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
         let thread = std::thread::Builder::new()
             .name("deskstream-capture".into())
-            .spawn(move || run(&source, duplication, encoder, &stopping))
+            .spawn(move || {
+                let mut desktop = ThreadDesktop::current();
+                sync_capture_desktop(&mut desktop, &source.desktop_epoch);
+                let duplication = match duplicate(&source) {
+                    Ok(duplication) => {
+                        let _ = ready_tx.send(Ok(()));
+                        duplication
+                    }
+                    Err(error) => {
+                        let _ = ready_tx.send(Err(error));
+                        return;
+                    }
+                };
+                run(&source, duplication, encoder, &stopping, &mut desktop);
+            })
             .map_err(|error| format!("could not start the capture thread: {error}"))?;
-        Ok(Self {
-            stop,
-            thread: Some(thread),
-        })
+        match ready_rx.recv() {
+            Ok(Ok(())) => Ok(Self {
+                stop,
+                thread: Some(thread),
+            }),
+            Ok(Err(error)) => {
+                let _ = thread.join();
+                Err(error)
+            }
+            Err(_) => {
+                let _ = thread.join();
+                Err("the capture thread ended before starting".to_owned())
+            }
+        }
     }
 }
 
@@ -92,10 +120,16 @@ impl Drop for Capture {
     }
 }
 
-struct Duplication(IDXGIOutputDuplication);
-
-// SAFETY: made on the starting thread and used only by the capture thread after.
-unsafe impl Send for Duplication {}
+fn sync_capture_desktop(desktop: &mut ThreadDesktop, desktop_epoch: &AtomicU64) {
+    match desktop.sync_to_input() {
+        Ok(DesktopSwitch::Unchanged) => {}
+        Ok(DesktopSwitch::Switched { from, to }) => {
+            info!(?from, ?to, "capture attached to active input desktop");
+            desktop_epoch.fetch_add(1, Ordering::Release);
+        }
+        Err(error) => debug!("{error}"),
+    }
+}
 
 fn duplicate(source: &Source) -> Result<IDXGIOutputDuplication, String> {
     // SAFETY: plain DXGI call with a live device and output.
@@ -121,7 +155,13 @@ fn now_ticks() -> i64 {
     ticks
 }
 
-fn run(source: &Source, duplication: Duplication, mut encoder: Encoder, stop: &AtomicBool) {
+fn run(
+    source: &Source,
+    duplication: IDXGIOutputDuplication,
+    mut encoder: Encoder,
+    stop: &AtomicBool,
+    desktop: &mut ThreadDesktop,
+) {
     super::raise_thread_priority();
     // The displays stay on and the PC awake for as long as this thread captures.
     // SAFETY: plain call; the state lasts until this thread ends.
@@ -131,7 +171,7 @@ fn run(source: &Source, duplication: Duplication, mut encoder: Encoder, stop: &A
     let _ = unsafe { QueryPerformanceFrequency(&mut frequency) };
     let mut pacer = Pacer::new(source.settings.fps);
     let mut scaler = Scaler::new(source.settings.width, source.settings.height);
-    let mut duplication = Some(duplication.0);
+    let mut duplication = Some(duplication);
     let mut pointer = Pointer::default();
     let mut pending: Option<Picture> = None;
     let mut last: Option<InputFrame> = None;
@@ -151,6 +191,7 @@ fn run(source: &Source, duplication: Duplication, mut encoder: Encoder, stop: &A
     while !stop.load(Ordering::Acquire) && !source.sink.is_closed() {
         let Some(current) = &duplication else {
             std::thread::sleep(RETRY);
+            sync_capture_desktop(desktop, &source.desktop_epoch);
             match duplicate(source) {
                 Ok(again) => {
                     info!("sharing the display again");
@@ -163,7 +204,7 @@ fn run(source: &Source, duplication: Duplication, mut encoder: Encoder, stop: &A
                     source.sink.display_gone(source.settings.display);
                     break;
                 }
-                Err(error) => tracing::debug!("{error}"),
+                Err(error) => debug!("{error}"),
             }
             continue;
         };
@@ -224,9 +265,16 @@ fn run(source: &Source, duplication: Duplication, mut encoder: Encoder, stop: &A
             }
             Err(error) if error.code() == DXGI_ERROR_ACCESS_LOST => {
                 // A mode change, a full-screen app, or the secure desktop of a UAC prompt or the
-                // lock screen. Try again until it comes back.
+                // lock screen. Follow the active input desktop and try re-acquiring immediately so
+                // UAC and lock-screen transitions recover without a 250 ms stall.
                 info!("Windows stopped sharing the display for now: {error}");
                 duplication = None;
+                sync_capture_desktop(desktop, &source.desktop_epoch);
+                if let Ok(again) = duplicate(source) {
+                    info!("sharing the display again");
+                    duplication = Some(again);
+                    source.sink.request_keyframe();
+                }
                 continue;
             }
             Err(error) => {

@@ -315,8 +315,9 @@ Allow the port through any firewall between the two machines.
 ## Host on Windows and connect from a Mac
 
 Hosting works on Windows PCs with an NVIDIA GPU (driver 570 or later): turn **Allow connections to
-this device** on in Settings > Host inside `deskstream.exe`, or run the headless host from a
-terminal:
+this device** on in Settings > Host inside `deskstream.exe`, run the headless host from a terminal,
+or install the Windows Service so hosting works across UAC prompts, lock screens, sign-in screens,
+and elevated apps:
 
 ```powershell
 deskstream.exe host                       # runs until stopped, listening on UDP 7420
@@ -324,6 +325,24 @@ deskstream.exe host pair                  # in another terminal: shows a PIN for
 deskstream.exe host status                # paired clients and the current session
 deskstream.exe host clipboard <client> off   # stop sharing the clipboard with a client
 ```
+
+To host across UAC prompts, lock screens, sign-in screens, and Administrator windows, install and
+start the `DeskstreamHost` Windows Service from an elevated PowerShell or Command Prompt (Run as
+administrator):
+
+```powershell
+deskstream.exe host service install       # registers DeskstreamHost (starts automatically at boot)
+deskstream.exe host service start         # starts the service right away
+deskstream.exe host service status        # shows service state and PID (no elevation needed)
+deskstream.exe host service stop          # stops the service
+deskstream.exe host service uninstall     # stops and removes the service
+```
+
+`install` accepts `--port`, `--name`, `--bitrate-mbps`, and global `--data-dir`, and records the
+installing user's data folder so the service shares the same identity and paired clients as
+`deskstream.exe`. While the service is running, `deskstream.exe host status`, `pair`, `unpair`, and
+`clipboard` talk directly to it; turn off in-app hosting in `deskstream.exe` if you switch to the
+service so they do not compete for the same UDP port.
 
 Allow inbound UDP 7420 in Windows Firewall for the network the PC is on. If no rule names
 `deskstream.exe`, Windows asks the first time hosting starts whether it may use the network: allow

@@ -17,6 +17,7 @@ pub mod sizing;
 pub mod stream;
 pub mod windows_audio;
 pub mod windows_input;
+pub mod windows_service;
 
 #[cfg(target_os = "macos")]
 pub mod mac;

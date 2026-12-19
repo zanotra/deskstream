@@ -1,5 +1,7 @@
-//! The host's command line (`deskstream host`), running the host or sending a control command
-//! to the one already running.
+//! The host's command line (`deskstream host`), running the host, managing the Windows Service,
+//! or sending a control command to the host already running.
+
+use std::path::PathBuf;
 
 use clap::{Args, Subcommand};
 
@@ -17,6 +19,39 @@ pub struct Cli {
     /// Video bitrate in megabits per second. Defaults to one chosen from size and frame rate.
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..=1000))]
     pub bitrate_mbps: Option<u32>,
+    /// Internal: run as the active-session SYSTEM worker spawned by the DeskstreamHost service.
+    #[cfg(windows)]
+    #[arg(long, hide = true)]
+    pub service_worker: bool,
+    /// Internal: owning user SID for the control pipe when running as the Windows service worker.
+    #[cfg(windows)]
+    #[arg(long, hide = true, value_name = "SID")]
+    pub owner_sid: Option<String>,
+    /// Internal: global Win32 event name signaled by the Session 0 supervisor to stop this worker.
+    #[cfg(windows)]
+    #[arg(long, hide = true, value_name = "NAME")]
+    pub stop_event: Option<String>,
+}
+
+impl Cli {
+    /// Whether this invocation is a background Windows Service or service worker process that
+    /// should not try to attach to a parent console window.
+    pub fn is_background_service_process(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.service_worker
+                || matches!(
+                    self.command,
+                    Some(Command::Service(crate::windows_service::ServiceArgs {
+                        command: crate::windows_service::ServiceCommand::Run { .. }
+                    }))
+                )
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -53,6 +88,9 @@ pub enum Command {
         #[arg(long)]
         name: String,
     },
+    /// Install, start, stop, or inspect the DeskstreamHost Windows Service.
+    #[cfg(windows)]
+    Service(crate::windows_service::ServiceArgs),
     /// Encode a moving test picture without a display or a client, and write the stream and the
     /// pictures it was made from, to check the encoder.
     #[cfg(windows)]
@@ -61,10 +99,10 @@ pub enum Command {
         /// hevc-444-10, hevc-444, hevc or h264.
         format: deskstream_proto::control::VideoFormat,
         /// The stream, Annex B.
-        out: std::path::PathBuf,
+        out: PathBuf,
         /// The source pictures, raw RGBA one after another, for `deskstream decode-test --reference`.
         #[arg(long)]
-        reference: Option<std::path::PathBuf>,
+        reference: Option<PathBuf>,
         #[arg(long, default_value_t = 1920)]
         width: u32,
         #[arg(long, default_value_t = 1080)]
@@ -90,12 +128,12 @@ fn parse_size(text: &str) -> Result<(u32, u32), String> {
 }
 
 #[cfg(not(any(target_os = "macos", windows)))]
-pub fn run(_cli: Cli) -> anyhow::Result<()> {
+pub fn run(_cli: Cli, _data_dir: Option<PathBuf>) -> anyhow::Result<()> {
     anyhow::bail!("hosting runs on macOS and Windows only")
 }
 
 #[cfg(any(target_os = "macos", windows))]
-pub fn run(cli: Cli) -> anyhow::Result<()> {
+pub fn run(cli: Cli, data_dir: Option<PathBuf>) -> anyhow::Result<()> {
     use crate::control::{self, Reply, Request};
 
     #[cfg(target_os = "macos")]
@@ -103,11 +141,61 @@ pub fn run(cli: Cli) -> anyhow::Result<()> {
         let Err(error) = crate::mac::serve_made_display(*mode, *serial, name);
         anyhow::bail!(error);
     }
-    let paths = host::paths()?;
+
+    #[cfg(windows)]
+    if let Some(Command::Service(service_args)) = cli.command {
+        return host::run_service(
+            service_args.command,
+            data_dir,
+            cli.port,
+            cli.name,
+            cli.bitrate_mbps,
+        );
+    }
+
+    #[cfg(windows)]
+    let paths = host::paths(data_dir.as_deref(), cli.owner_sid.as_deref())?;
+    #[cfg(target_os = "macos")]
+    let paths = host::paths(data_dir.as_deref())?;
+
     let reply = match cli.command {
-        None => return host::run(&paths, cli.port, cli.name, cli.bitrate_mbps),
+        None => {
+            #[cfg(windows)]
+            {
+                return host::run(
+                    &paths,
+                    cli.port,
+                    cli.name,
+                    cli.bitrate_mbps,
+                    cli.service_worker,
+                    cli.owner_sid.as_deref(),
+                    cli.stop_event,
+                );
+            }
+            #[cfg(target_os = "macos")]
+            {
+                return host::run(&paths, cli.port, cli.name, cli.bitrate_mbps);
+            }
+        }
         Some(Command::Pair) => control::request(&paths.control, Request::Pair)?,
-        Some(Command::Status) => control::request(&paths.control, Request::Status)?,
+        Some(Command::Status) => match control::request(&paths.control, Request::Status) {
+            Ok(reply) => reply,
+            #[cfg(windows)]
+            Err(control::ControlError::NotRunning) => {
+                if let Some(state) = crate::win::service::query_state()
+                    && state.is_active()
+                {
+                    println!(
+                        "Service: {} ({}, waiting for an active desktop session)",
+                        crate::windows_service::SERVICE_NAME,
+                        state.label()
+                    );
+                    return Ok(());
+                }
+                return Err(control::ControlError::NotRunning.into());
+            }
+            Err(error) => return Err(error.into()),
+        },
         Some(Command::Unpair { client }) => {
             control::request(&paths.control, Request::Unpair(client))?
         }
@@ -118,6 +206,8 @@ pub fn run(cli: Cli) -> anyhow::Result<()> {
             let keep = state.map(|state| state == "on");
             control::request(&paths.control, Request::KeepDisplays(keep))?
         }
+        #[cfg(windows)]
+        Some(Command::Service(_)) => unreachable!("handled before the paths"),
         #[cfg(windows)]
         Some(Command::EncodeTest {
             format,
@@ -157,6 +247,16 @@ pub fn run(cli: Cli) -> anyhow::Result<()> {
         }
         Reply::Status(report) => {
             println!("Host: {} (port {})", report.host_name, report.port);
+            #[cfg(windows)]
+            if let Some(state) = crate::win::service::query_state()
+                && state.is_active()
+            {
+                println!(
+                    "Service: {} ({})",
+                    crate::windows_service::SERVICE_NAME,
+                    state.label()
+                );
+            }
             println!("Fingerprint: {}", report.fingerprint);
             match report.session {
                 Some(client) => println!("Session: {client}"),
@@ -240,26 +340,33 @@ fn init_logging(path: &std::path::Path) -> anyhow::Result<()> {
             .with_writer(std::io::stderr)
             .with_filter(filter())
     });
-    tracing_subscriber::registry()
+    let _ = tracing_subscriber::registry()
         .with(to_file)
         .with(to_terminal)
-        .init();
+        .try_init();
     Ok(())
+}
+
+/// Initializes file logging for the Session 0 Windows Service supervisor.
+#[cfg(windows)]
+pub(crate) fn init_service_logging(path: &std::path::Path) -> anyhow::Result<()> {
+    init_logging(path)
 }
 
 /// Where the host keeps its shared device identity and pairings, takes control requests and logs.
 #[cfg(any(target_os = "macos", windows))]
 struct Paths {
-    identity: std::path::PathBuf,
-    data: std::path::PathBuf,
+    identity: PathBuf,
+    data: PathBuf,
     control: crate::control::Address,
-    log: std::path::PathBuf,
+    log: PathBuf,
 }
 
 /// Starts the host named `name`: its control channel answering and its QUIC endpoint bound.
-/// Returns the runtime both run on, and the future that serves clients until the endpoint
-/// closes, for the caller to run beside whatever else it does.
+/// Returns the runtime both run on, the host handle, the QUIC endpoint (for clean shutdown), and
+/// the future that serves clients until the endpoint closes.
 #[cfg(any(target_os = "macos", windows))]
+#[allow(clippy::too_many_arguments)]
 fn start(
     paths: &Paths,
     port: u16,
@@ -268,9 +375,11 @@ fn start(
     machine: Option<deskstream_proto::control::Machine>,
     platform: std::sync::Arc<dyn deskstream_net::host::HostPlatform>,
     keep_made: Option<std::sync::Arc<dyn crate::control::KeepMadeDisplays>>,
+    #[cfg(windows)] allowed_user_sid: Option<&str>,
 ) -> anyhow::Result<(
     tokio::runtime::Runtime,
     deskstream_net::host::Host,
+    quinn::Endpoint,
     impl std::future::Future<Output = ()> + Send + 'static,
 )> {
     use std::net::{Ipv6Addr, SocketAddr};
@@ -304,6 +413,9 @@ fn start(
     let (listener, endpoint) = {
         let _runtime = runtime.enter();
         // The control channel first: a second copy of the host stops here with a clear message.
+        #[cfg(windows)]
+        let listener = control::bind_for_user(&paths.control, allowed_user_sid)?;
+        #[cfg(not(windows))]
         let listener = control::bind(&paths.control)?;
         let listen = SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), port);
         let endpoint = transport::host_endpoint(&identity, listen)
@@ -313,11 +425,15 @@ fn start(
     runtime.spawn(control::serve(listener, host.clone(), info));
     info!(%name, port, fingerprint = %identity.fingerprint().short(), "host listening");
     let serving = host.clone();
-    Ok((runtime, host, async move { serving.serve(endpoint).await }))
+    let serve_endpoint = endpoint.clone();
+    Ok((runtime, host, endpoint, async move {
+        serving.serve(serve_endpoint).await
+    }))
 }
 
 #[cfg(target_os = "macos")]
 mod host {
+    use std::path::Path;
     use std::sync::Arc;
 
     use anyhow::Context;
@@ -327,14 +443,19 @@ mod host {
     use super::{Paths, init_logging, start};
     use crate::mac::{self, MacPlatform, permissions};
 
-    pub fn paths() -> anyhow::Result<Paths> {
-        let identity = deskstream_net::store::identity_dir(None)?;
-        let data = deskstream_net::store::host_data_dir(None)?;
-        let base = directories::BaseDirs::new().context("cannot find the home directory")?;
+    pub fn paths(data_dir_override: Option<&Path>) -> anyhow::Result<Paths> {
+        let identity = deskstream_net::store::identity_dir(data_dir_override)?;
+        let data = crate::engine::host_data_dir(data_dir_override)?;
+        let log = if data_dir_override.is_some() {
+            data.join("host.log")
+        } else {
+            let base = directories::BaseDirs::new().context("cannot find the home directory")?;
+            base.home_dir().join("Library/Logs/deskstream/host.log")
+        };
         Ok(Paths {
-            control: data.join("control.sock"),
-            log: base.home_dir().join("Library/Logs/deskstream/host.log"),
             identity,
+            control: data.join("control.sock"),
+            log,
             data,
         })
     }
@@ -354,7 +475,7 @@ mod host {
         ));
         let made = platform.made_displays();
         let keep_made = made.available().then(|| Arc::new(made.clone()) as _);
-        let (runtime, host, serve) = start(
+        let (runtime, host, _endpoint, serve) = start(
             paths,
             port,
             name,
@@ -381,22 +502,166 @@ mod host {
 
 #[cfg(windows)]
 mod host {
+    use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
+    use anyhow::{Context, anyhow, bail};
+    use deskstream_proto::CloseCode;
     use deskstream_proto::control::Os;
 
     use super::{Paths, init_logging, start};
     use crate::control;
+    use crate::win::service::{self, InstallOutcome};
     use crate::win::{self, WinPlatform};
+    use crate::windows_service::{SERVICE_NAME, ServiceCommand, ServiceConfig, validate_sid};
 
-    pub fn paths() -> anyhow::Result<Paths> {
-        let dirs = deskstream_net::store::app_dirs()?;
+    pub fn paths(
+        data_dir_override: Option<&Path>,
+        owner_sid: Option<&str>,
+    ) -> anyhow::Result<Paths> {
+        let identity = deskstream_net::store::identity_dir(data_dir_override)?;
+        let data = crate::engine::host_data_dir(data_dir_override)?;
+        let log = if data_dir_override.is_some() {
+            data.join("host.log")
+        } else {
+            let dirs = deskstream_net::store::app_dirs()?;
+            dirs.data_local_dir().join("host").join("host.log")
+        };
         Ok(Paths {
-            identity: deskstream_net::store::identity_dir(None)?,
-            data: deskstream_net::store::host_data_dir(None)?,
-            control: control::pipe_name()?,
-            log: dirs.data_local_dir().join("host").join("host.log"),
+            identity,
+            control: control::pipe_name_for_owner(owner_sid)?,
+            log,
+            data,
         })
+    }
+
+    fn resolve_service_data_root(data_dir_override: Option<PathBuf>) -> anyhow::Result<PathBuf> {
+        match data_dir_override {
+            Some(dir) => std::path::absolute(dir).context("could not resolve --data-dir"),
+            None => Ok(deskstream_net::store::app_dirs()?.data_dir().to_owned()),
+        }
+    }
+
+    pub fn run_service(
+        command: ServiceCommand,
+        data_dir_override: Option<PathBuf>,
+        default_port: u16,
+        default_name: Option<String>,
+        default_bitrate_mbps: Option<u32>,
+    ) -> anyhow::Result<()> {
+        match command {
+            ServiceCommand::Install {
+                port,
+                name,
+                bitrate_mbps,
+                owner_sid,
+            } => {
+                let exe = std::env::current_exe()
+                    .context("could not locate the deskstream.exe executable")?;
+                let data_root = resolve_service_data_root(data_dir_override)?;
+                let host_dir = crate::engine::host_data_dir(Some(&data_root))?;
+                // Create the host data folder as the installing user so it inherits their
+                // per-user + SYSTEM ACLs and shares identity and pairings with the desktop app.
+                std::fs::create_dir_all(&host_dir)
+                    .with_context(|| format!("could not create {}", host_dir.display()))?;
+
+                let owner_sid = match owner_sid {
+                    Some(sid) => {
+                        validate_sid(&sid).map_err(|reason| anyhow!(reason))?;
+                        Some(sid)
+                    }
+                    None => Some(control::current_user_sid()?),
+                };
+                let config = ServiceConfig {
+                    exe,
+                    data_dir: data_root,
+                    owner_sid,
+                    port: port.unwrap_or(default_port),
+                    name: name.or(default_name),
+                    bitrate_mbps: bitrate_mbps.or(default_bitrate_mbps),
+                };
+                match service::install(&config)? {
+                    InstallOutcome::Installed => {
+                        println!("Installed Windows Service {SERVICE_NAME}.");
+                        println!("Data directory: {}", host_dir.display());
+                        println!("Port: {}", config.port);
+                        println!(
+                            "Start it now with `deskstream host service start` (it starts automatically at boot)."
+                        );
+                    }
+                    InstallOutcome::Updated { running } => {
+                        println!("Updated Windows Service {SERVICE_NAME}.");
+                        println!("Data directory: {}", host_dir.display());
+                        println!("Port: {}", config.port);
+                        if running {
+                            println!(
+                                "The service is currently running; restart it (`deskstream host service stop` then `start`) to apply the updated configuration."
+                            );
+                        }
+                    }
+                }
+                Ok(())
+            }
+            ServiceCommand::Uninstall => {
+                if service::uninstall()? {
+                    println!("Removed Windows Service {SERVICE_NAME}.");
+                } else {
+                    println!("Windows Service {SERVICE_NAME} is not installed.");
+                }
+                Ok(())
+            }
+            ServiceCommand::Start => {
+                if service::start()? {
+                    println!("Started Windows Service {SERVICE_NAME}.");
+                } else {
+                    println!("Windows Service {SERVICE_NAME} is already running.");
+                }
+                Ok(())
+            }
+            ServiceCommand::Stop => {
+                if service::stop()? {
+                    println!("Stopped Windows Service {SERVICE_NAME}.");
+                } else {
+                    println!("Windows Service {SERVICE_NAME} is already stopped.");
+                }
+                Ok(())
+            }
+            ServiceCommand::Status => {
+                let info = service::query_status()?;
+                println!("Service: {SERVICE_NAME}");
+                println!("State: {}", info.state.label());
+                if let Some(pid) = info.pid {
+                    println!("PID: {pid}");
+                }
+                if let Some(binary) = info.binary_path {
+                    println!("Command: {binary}");
+                }
+                Ok(())
+            }
+            ServiceCommand::Run {
+                port,
+                name,
+                bitrate_mbps,
+                owner_sid,
+            } => {
+                let exe = std::env::current_exe()
+                    .context("could not locate the deskstream.exe executable")?;
+                let data_root = resolve_service_data_root(data_dir_override)?;
+                if let Some(sid) = &owner_sid {
+                    validate_sid(sid).map_err(|reason| anyhow!(reason))?;
+                }
+                let log_path = crate::engine::host_data_dir(Some(&data_root))?.join("service.log");
+                let config = ServiceConfig {
+                    exe,
+                    data_dir: data_root,
+                    owner_sid,
+                    port: port.unwrap_or(default_port),
+                    name: name.or(default_name),
+                    bitrate_mbps: bitrate_mbps.or(default_bitrate_mbps),
+                };
+                service::run(config, log_path)
+            }
+        }
     }
 
     pub fn run(
@@ -404,12 +669,18 @@ mod host {
         port: u16,
         name: Option<String>,
         bitrate_mbps: Option<u32>,
+        service_worker: bool,
+        owner_sid: Option<&str>,
+        stop_event: Option<String>,
     ) -> anyhow::Result<()> {
+        if !service_worker && let Some(conflict) = crate::engine::service_conflict_message() {
+            bail!("{conflict}");
+        }
         win::enable_dpi_awareness();
         init_logging(&paths.log)?;
         let name = name.unwrap_or_else(win::computer_name);
         let platform = Arc::new(WinPlatform::new(bitrate_mbps.map(|mbps| mbps * 1_000_000)));
-        let (runtime, host, serve) = start(
+        let (runtime, host, endpoint, serve) = start(
             paths,
             port,
             name,
@@ -417,8 +688,18 @@ mod host {
             win::machine(),
             platform,
             None,
+            owner_sid,
         )?;
-        let _displays = win::publish_displays(host);
+        let _displays = win::publish_displays(host.clone());
+        if let Some(event_name) = stop_event {
+            let stop_host = host.clone();
+            let stop_endpoint = endpoint.clone();
+            service::watch_stop_event(event_name, move || {
+                stop_host.close_pairing();
+                stop_host.disconnect();
+                stop_endpoint.close((CloseCode::Normal as u32).into(), b"service stopping");
+            })?;
+        }
         runtime.block_on(serve);
         Ok(())
     }

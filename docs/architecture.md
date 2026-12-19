@@ -45,13 +45,14 @@ platform notes); the RTX 4090 decodes all of them through D3D11 (DXVA HEVC Main 
    which points at Windows composition) and other congestion controllers or initial windows (on
    the LAN the window is tens of megabytes and nothing is lost). Next: a 120 Hz virtual display
    on the Mac (step 2 of displays below), and the 3.5 ms a frame takes to transfer.
-8. The other direction: a Windows host (DXGI Desktop Duplication, NVENC, SendInput, with a small
-   service for the login and UAC screens) and a Mac client (VideoToolbox decoding, Metal). The
-   protocol and `deskstream-net` already run anywhere, so this is platform code only. Linux is
-   left to the browser client. Done so far: the Windows host streams the PC's screen in all four
-   formats and takes keyboard and mouse (see [the Windows host](#the-windows-host)), and the Mac
-   client shows it and sends the Mac's keyboard and mouse (see [the Mac client](#the-mac-client)).
-   Next: sound and microphone, the launcher, and the service.
+8. The other direction: a Windows host (DXGI Desktop Duplication, NVENC, SendInput, WASAPI
+   loopback sound, and a Windows Service for the login and UAC screens) and a Mac client
+   (VideoToolbox decoding, Metal). The protocol and `deskstream-net` already run anywhere, so this
+   is platform code only. Linux is left to the browser client. Done: the Windows host streams the
+   PC's screen in all four formats, captures system sound via WASAPI loopback, takes keyboard and
+   mouse, runs inside the unified launcher or as the `DeskstreamHost` Windows Service across UAC
+   and lock screens (see [the Windows host](#the-windows-host)), and the Mac client shows it and
+   sends the Mac's keyboard and mouse (see [the Mac client](#the-mac-client)).
 9. Audio both ways: the Mac's sound on the PC (a Core Audio process tap, Opus, WASAPI), and the
    PC's microphone as a microphone on the Mac, which needs a virtual audio device installed once
    with an administrator's password ([Audio](#audio)).
@@ -964,16 +965,41 @@ points. The Windows host maps them to the display's rectangle on the virtual des
   saying Windows lists no primary display. A switch to a display on another GPU opens a D3D11
   device on that GPU.
 - `deskstream host` on Windows (and in-app hosting inside `deskstream.exe`) takes control commands
-  through the named pipe `\\.\pipe\deskstream-host-<user SID>`, which that user owns, only that
-  user can open, and which refuses remote clients. Any account may make a pipe of a free name, so
-  the commands, and a host finding its name taken, use a pipe only when that user owns it, and
-  open it at identification level so its server cannot act as them. Its paired-client store
-  lives in the user's `%APPDATA%\zanotra\deskstream\data\host`, sharing the single device
-  identity in `%APPDATA%\zanotra\deskstream\data\`.
+  through the named pipe `\\.\pipe\deskstream-host-<user SID>`, which that user owns (or
+  `NT AUTHORITY\SYSTEM` owns when running as the Windows Service), whose protected DACL grants
+  access only to that user (and `SYSTEM` in service mode), and which refuses remote clients. Any
+  account may make a pipe of a free name, so the commands, and a host finding its name taken, use a
+  pipe only when that user or `SYSTEM` owns it, and open it at identification level so its server
+  cannot act as them. Its paired-client store lives in the user's
+  `%APPDATA%\zanotra\deskstream\data\host`, sharing the single device identity in
+  `%APPDATA%\zanotra\deskstream\data\`.
 - Input from the network cannot reach the secure desktop (UAC prompts, the lock and sign-in
-  screens) or windows of elevated programs (UIPI): Windows drops those events, and the host logs
-  the ones `SendInput` refuses at debug level. The service will run the host as SYSTEM on the
-  input desktop to lift both.
+  screens) or windows of elevated programs (UIPI) while the host runs as a normal user: Windows
+  drops those events, and the host logs the ones `SendInput` refuses at debug level. Installing the
+  `DeskstreamHost` Windows Service (`deskstream host service install`, run as Administrator) lifts
+  both:
+  - Because Windows isolates services in Session 0 where DXGI Desktop Duplication cannot capture an
+    interactive display, `DeskstreamHost` runs as a lightweight `NT AUTHORITY\SYSTEM` supervisor in
+    Session 0 (`deskstream host service run`). It watches the active physical console session via
+    `WTSGetActiveConsoleSessionId` and `SERVICE_CONTROL_SESSIONCHANGE`, duplicates its `SYSTEM`
+    primary token with `SetTokenInformation(TokenSessionId)` for that console session, and spawns
+    `deskstream host --service-worker` on `winsta0\default` via `CreateProcessAsUserW`.
+  - The worker is bound to a `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` job object before resuming so it
+    cannot outlive the supervisor, and shuts down cleanly when the supervisor signals a SYSTEM-only
+    `Global\` event (on `SERVICE_CONTROL_STOP`, `SERVICE_CONTROL_SHUTDOWN`, or a console session
+    change such as Fast User Switching).
+  - Inside the active session, the capture thread and the dedicated input thread each hold a
+    `ThreadDesktop` wrapper around `OpenInputDesktop` + `SetThreadDesktop`. On startup, on
+    `DXGI_ERROR_ACCESS_LOST`, on `SendInput` refusal, and on desktop-change notifications shared
+    from capture to input, both threads switch seamlessly between `Default` and `Winlogon` and
+    restore/close their desktop handles cleanly on exit.
+  - At install time, `deskstream host service install` records `--data-dir` pointing to the
+    installing user's data folder and `--owner-sid` pointing to that user's SID in the SCM command
+    line, so the `SYSTEM` service shares the same `identity.pem` and `paired-clients.json` as the
+    desktop app and lets that user control it through `deskstream host status`, `pair`, `unpair`,
+    and `clipboard`. When `DeskstreamHost` is active, in-app hosting and foreground
+    `deskstream host` detect the running service through SCM before binding and report a clear
+    conflict message instead of failing on the UDP port or pipe.
 
 ## The Mac client
 

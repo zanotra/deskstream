@@ -1,11 +1,19 @@
-//! The client's keyboard and mouse, injected with `SendInput` into the signed-in user's desktop.
-//! Windows refuses it for windows of elevated apps and on the secure desktop (UAC prompts, the
-//! lock screen) while the host runs as the user.
+//! The client's keyboard and mouse, injected with `SendInput` from a dedicated input thread that
+//! follows Windows' active input desktop (`Default` and `Winlogon`).
+//!
+//! When running as `NT AUTHORITY\SYSTEM` inside the Windows Service worker, switching the input
+//! thread's desktop via `OpenInputDesktop` + `SetThreadDesktop` lets input reach UAC prompts,
+//! lock screens, sign-in screens, and elevated windows (lifting UIPI). When running as a normal
+//! user, `OpenInputDesktop` on `Winlogon` fails with access denied and Windows continues to refuse
+//! secure-desktop and elevated input, logged at debug level.
 
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread::JoinHandle;
+use std::time::Instant;
 
 use deskstream_proto::input::{InputEvent, MouseButton};
-use tracing::debug;
+use tracing::{debug, info, warn};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT,
     KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOUSE_EVENT_FLAGS,
@@ -15,52 +23,165 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     MOUSEEVENTF_XUP, MOUSEINPUT, SendInput, VIRTUAL_KEY,
 };
 
+use super::desktop::{DesktopSwitch, ThreadDesktop};
 use crate::windows_input::{Action, Rect, Translator};
+use crate::windows_service::should_check_input_desktop;
 
 /// `XBUTTON1` and `XBUTTON2`, the back and forward buttons.
 const XBUTTON1: i32 = 1;
 const XBUTTON2: i32 = 2;
 
+enum InputCommand {
+    SetMonitor { monitor: Rect, desktop: Rect },
+    Event(InputEvent),
+}
+
 pub struct Injector {
-    translator: Mutex<Translator>,
+    commands: Mutex<Option<mpsc::Sender<InputCommand>>>,
+    thread: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl Injector {
-    pub fn new(monitor: Rect, desktop: Rect) -> Self {
-        Self {
-            translator: Mutex::new(Translator::new(monitor, desktop)),
-        }
+    pub fn new(
+        monitor: Rect,
+        desktop: Rect,
+        desktop_epoch: Arc<AtomicU64>,
+    ) -> Result<Self, String> {
+        let (tx, rx) = mpsc::channel();
+        let thread = std::thread::Builder::new()
+            .name("deskstream-input".into())
+            .spawn(move || run(monitor, desktop, desktop_epoch, rx))
+            .map_err(|error| format!("could not start the input thread: {error}"))?;
+        Ok(Self {
+            commands: Mutex::new(Some(tx)),
+            thread: Mutex::new(Some(thread)),
+        })
     }
 
     /// Positions land on `monitor` from now on, on a desktop now spanning `desktop`.
     pub fn set_monitor(&self, monitor: Rect, desktop: Rect) {
-        self.translator().set_monitor(monitor, desktop);
-    }
-
-    fn translator(&self) -> std::sync::MutexGuard<'_, Translator> {
-        self.translator
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        self.send(InputCommand::SetMonitor { monitor, desktop });
     }
 
     pub fn handle(&self, event: InputEvent) {
-        let actions = self.translator().translate(event);
-        if actions.is_empty() {
-            return;
-        }
-        let inputs: Vec<INPUT> = actions.into_iter().map(input).collect();
-        // SAFETY: the inputs are fully initialized and their size is the INPUT structure's.
-        let sent = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
-        if sent as usize != inputs.len() {
-            // UIPI or the secure desktop: Windows says nothing more than that it refused.
-            debug!(
-                sent,
-                total = inputs.len(),
-                "Windows refused input: {}",
-                windows_core::Error::from_thread()
-            );
+        self.send(InputCommand::Event(event));
+    }
+
+    fn send(&self, command: InputCommand) {
+        let guard = self
+            .commands
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(tx) = guard.as_ref() {
+            let _ = tx.send(command);
         }
     }
+}
+
+impl Drop for Injector {
+    fn drop(&mut self) {
+        // Closing the channel lets the input thread finish any queued ReleaseAll before exiting.
+        self.commands
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(thread) = self
+            .thread
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+            && thread.join().is_err()
+        {
+            warn!("the input thread panicked");
+        }
+    }
+}
+
+fn run(
+    monitor: Rect,
+    desktop_rect: Rect,
+    desktop_epoch: Arc<AtomicU64>,
+    rx: mpsc::Receiver<InputCommand>,
+) {
+    let mut translator = Translator::new(monitor, desktop_rect);
+    let mut desktop = ThreadDesktop::current();
+    let mut seen_epoch = desktop_epoch.load(Ordering::Acquire);
+    let mut last_sync = Instant::now();
+    // Attach immediately if the session began on the lock or sign-in screen.
+    sync_input_desktop(&mut desktop);
+
+    while let Ok(command) = rx.recv() {
+        match command {
+            InputCommand::SetMonitor { monitor, desktop } => {
+                translator.set_monitor(monitor, desktop);
+            }
+            InputCommand::Event(event) => {
+                let actions = translator.translate(event);
+                if actions.is_empty() {
+                    continue;
+                }
+                let current_epoch = desktop_epoch.load(Ordering::Acquire);
+                let now = Instant::now();
+                if should_check_input_desktop(
+                    seen_epoch,
+                    current_epoch,
+                    now.saturating_duration_since(last_sync),
+                ) {
+                    seen_epoch = current_epoch;
+                    last_sync = now;
+                    sync_input_desktop(&mut desktop);
+                }
+
+                let inputs: Vec<INPUT> = actions.into_iter().map(input).collect();
+                let sent = send_inputs(&inputs);
+                if sent as usize != inputs.len() {
+                    // A desktop transition (UAC prompt, lock screen, or sign-in screen) may have
+                    // occurred since our last check. Follow the active input desktop and retry once.
+                    last_sync = Instant::now();
+                    seen_epoch = desktop_epoch.load(Ordering::Acquire);
+                    if sync_input_desktop(&mut desktop) {
+                        let retry = send_inputs(&inputs);
+                        if retry as usize != inputs.len() {
+                            debug!(
+                                sent = retry,
+                                total = inputs.len(),
+                                "Windows refused input after desktop switch: {}",
+                                windows_core::Error::from_thread()
+                            );
+                        }
+                    } else {
+                        // UIPI or the secure desktop when running without SYSTEM privileges.
+                        debug!(
+                            sent,
+                            total = inputs.len(),
+                            "Windows refused input: {}",
+                            windows_core::Error::from_thread()
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Returns `true` when the input thread switched to a different desktop.
+fn sync_input_desktop(desktop: &mut ThreadDesktop) -> bool {
+    match desktop.sync_to_input() {
+        Ok(DesktopSwitch::Unchanged) => false,
+        Ok(DesktopSwitch::Switched { from, to }) => {
+            info!(?from, ?to, "input attached to active input desktop");
+            true
+        }
+        Err(error) => {
+            debug!("{error}");
+            false
+        }
+    }
+}
+
+fn send_inputs(inputs: &[INPUT]) -> u32 {
+    // SAFETY: the inputs are fully initialized and their size is the INPUT structure's.
+    unsafe { SendInput(inputs, size_of::<INPUT>() as i32) }
 }
 
 fn keyboard(vk: u16, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {

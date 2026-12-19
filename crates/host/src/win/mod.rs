@@ -2,12 +2,14 @@
 //! system sound loopback through WASAPI, and input injection.
 
 mod capture;
+pub mod desktop;
 mod display;
 mod encode_test;
 mod encoder;
 mod input;
 mod platform;
 mod scale;
+pub mod service;
 mod sound;
 
 pub use display::{DisplayPublisher, publish as publish_displays};

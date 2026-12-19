@@ -1,3 +1,4 @@
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use deskstream_net::host::{HostPlatform, PlatformSession, PlatformStream, SessionRequest, View};
@@ -93,6 +94,9 @@ struct WinSession {
     audio: HostAudio,
     cursor: CursorSink,
     injector: Arc<Injector>,
+    /// Shared desktop-switch counter between capture and input so input follows UAC/Winlogon
+    /// transitions immediately.
+    desktop_epoch: Arc<AtomicU64>,
     /// Windows system sound lives beside the video stream, so restarting it leaves sound playing.
     _sound: Option<SoundCapture>,
     /// Keeps Windows at 1 ms timer resolution for capture pacing and QUIC timers during a session.
@@ -181,6 +185,7 @@ fn source(
     bitrate: Option<u32>,
     sink: FrameSink,
     cursor: CursorSink,
+    desktop_epoch: Arc<AtomicU64>,
 ) -> Result<Source, String> {
     let pixels = (screen.rect.width as u32, screen.rect.height as u32);
     let settings = Settings::new(screen.id, pixels, screen.refresh_hz, view, bitrate);
@@ -194,6 +199,7 @@ fn source(
         scale: f64::from(settings.width) / f64::from(pixels.0.max(1)),
         sink,
         cursor,
+        desktop_epoch,
     })
 }
 
@@ -250,6 +256,7 @@ impl PlatformSession for WinSession {
             self.bitrate,
             sink,
             self.cursor.clone(),
+            Arc::clone(&self.desktop_epoch),
         )?);
         let settings = &source.settings;
         source.sink.begin_stream(settings.width, settings.height);
@@ -317,6 +324,7 @@ impl PlatformStream for WinStream {
             self.bitrate,
             old.sink.clone(),
             old.cursor.clone(),
+            Arc::clone(&old.desktop_epoch),
         )?);
         let next = encoder(&source, format, divisor)?;
         Self::replace(&mut running, Arc::clone(&source), format, divisor, next)?;
@@ -393,13 +401,16 @@ impl HostPlatform for WinPlatform {
             sound: sound.is_some(),
             microphone: false,
         };
+        let desktop_epoch = Arc::new(AtomicU64::new(0));
+        // The whole desktop until the stream opens on its monitor.
+        let injector = Arc::new(Injector::new(desktop, desktop, Arc::clone(&desktop_epoch))?);
         Ok(Box::new(WinSession {
             formats: request.formats.clone(),
             bitrate: self.bitrate,
             audio,
             cursor,
-            // The whole desktop until the stream opens on its monitor.
-            injector: Arc::new(Injector::new(desktop, desktop)),
+            injector,
+            desktop_epoch,
             _sound: sound,
             _timer: super::TimerResolution::new(),
         }))
