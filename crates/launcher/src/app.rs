@@ -421,9 +421,10 @@ impl App {
             slint::winit_030::EventResult::Propagate
         });
         // The backend sizes a new window to its content, which is short while the list is empty.
-        window
-            .window()
-            .set_size(slint::LogicalSize::new(540.0, 600.0));
+        window.window().set_size(slint::LogicalSize::new(
+            deskstream_launcher::DEFAULT_WIDTH,
+            deskstream_launcher::DEFAULT_HEIGHT,
+        ));
         tray.set_hosts(ModelRc::from(Rc::clone(&tray_hosts)));
         let host = HostController::default();
         window.set_host_default_name(host.default_name().into());

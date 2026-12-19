@@ -18,7 +18,7 @@ use deskstream_launcher::state::{Format, Notes};
 use deskstream_launcher::ui::{
     Chrome, HostRow, Launcher, Page, PairedClientRow, SettingRow, SetupStep, Theme,
 };
-use deskstream_launcher::update;
+use deskstream_launcher::{DEFAULT_HEIGHT, DEFAULT_WIDTH, update};
 use deskstream_net::NetError;
 use deskstream_net::identity::Fingerprint;
 use deskstream_net::store::{KnownHost, PairedClient};
@@ -82,7 +82,9 @@ fn main() -> Result<()> {
             .context("usage: snapshots <dir> [scale] [width]")?,
     );
     let scale: f32 = args.next().map_or(Ok(1.0), |scale| scale.parse())?;
-    let width: f32 = args.next().map_or(Ok(540.0), |width| width.parse())?;
+    let width: f32 = args
+        .next()
+        .map_or(Ok(DEFAULT_WIDTH), |width| width.parse())?;
     std::fs::create_dir_all(&dir)?;
 
     let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
@@ -95,7 +97,7 @@ fn main() -> Result<()> {
     window.dispatch_event(WindowEvent::ScaleFactorChanged {
         scale_factor: scale,
     });
-    window.set_size(slint::LogicalSize::new(width, 600.0));
+    window.set_size(slint::LogicalSize::new(width, DEFAULT_HEIGHT));
     let ui = Launcher::new()?;
     ui.show()?;
     ui.set_version("0.1.0".into());
@@ -275,7 +277,7 @@ fn title_bar(camera: &Camera, hosts: Rc<VecModel<HostRow>>) -> Result<()> {
         chrome.set_active(false);
         camera.settled(&format!("{theme}-bar-inactive"))?;
         chrome.set_active(true);
-        let close = slint::LogicalPosition::new(540.0 - 23.0, 20.0);
+        let close = slint::LogicalPosition::new(DEFAULT_WIDTH - 23.0, 20.0);
         ui.window()
             .dispatch_event(WindowEvent::PointerMoved { position: close });
         camera.settled(&format!("{theme}-bar-close-hover"))?;
@@ -284,9 +286,11 @@ fn title_bar(camera: &Camera, hosts: Rc<VecModel<HostRow>>) -> Result<()> {
     }
     ui.global::<Theme>().set_light(false);
     // Widened, the pages keep to a centred column.
-    ui.window().set_size(slint::LogicalSize::new(1000.0, 600.0));
+    ui.window()
+        .set_size(slint::LogicalSize::new(1000.0, DEFAULT_HEIGHT));
     camera.settled("dark-wide")?;
-    ui.window().set_size(slint::LogicalSize::new(540.0, 600.0));
+    ui.window()
+        .set_size(slint::LogicalSize::new(DEFAULT_WIDTH, DEFAULT_HEIGHT));
     Ok(())
 }
 
@@ -328,7 +332,7 @@ fn settings_pages(camera: &Camera, list: &[HostEntry], now: SystemTime) -> Resul
     for light in [false, true] {
         let theme = if light { "light" } else { "dark" };
         ui.global::<Theme>().set_light(light);
-        window.set_size(slint::LogicalSize::new(camera.width, 600.0));
+        window.set_size(slint::LogicalSize::new(camera.width, DEFAULT_HEIGHT));
         ui.set_page(Page::Settings);
         camera.settled(&format!("{theme}-settings"))?;
         if !light {
@@ -431,11 +435,11 @@ fn settings_pages(camera: &Camera, list: &[HostEntry], now: SystemTime) -> Resul
         widest[1].action_glyph = deskstream_launcher::ui::Glyph::Link;
         widest[1].overrides = pages::overrides(&settings, studio).into();
         ui.set_hosts(ModelRc::from(Rc::new(VecModel::from(widest))));
-        for width in [360.0, 420.0, 480.0, 540.0] {
-            window.set_size(slint::LogicalSize::new(width, 600.0));
+        for width in [360.0, 420.0, 480.0, DEFAULT_WIDTH] {
+            window.set_size(slint::LogicalSize::new(width, DEFAULT_HEIGHT));
             camera.settled(&format!("{theme}-card-{width}"))?;
         }
-        window.set_size(slint::LogicalSize::new(camera.width, 600.0));
+        window.set_size(slint::LogicalSize::new(camera.width, DEFAULT_HEIGHT));
 
         ui.set_page(Page::Device);
         ui.set_device_title("Studio".into());
@@ -484,36 +488,46 @@ fn host_pages(camera: &Camera, settings: &Settings, system: &System, theme: &str
         },
     ];
 
-    let apply_state = |state: &HostViewState, active: Option<Fingerprint>| {
-        let (badge, badge_tone) = state.header_badge();
-        let (status, status_tone, detail) = state.status_card();
-        ui.set_host_badge(badge.into());
-        ui.set_host_badge_tone(badge_tone);
-        ui.set_host_enabled(state.enabled);
-        ui.set_host_running(state.running);
-        ui.set_host_status(status.into());
-        ui.set_host_status_tone(status_tone);
-        ui.set_host_detail(detail.into());
-        ui.set_host_address(state.address.clone().into());
-        ui.set_host_session_client(state.session_client.as_deref().unwrap_or_default().into());
-        ui.set_host_pin(state.pairing_pin.as_deref().unwrap_or_default().into());
-        ui.set_host_pin_countdown(state.countdown_text().into());
-        update(
-            &paired_clients,
-            host_ui::paired_client_rows(&clients, active),
-        );
-        update(
-            &host_rows,
-            pages::host_rows(settings, system.mac_keep_displays),
-        );
-    };
+    let apply_state =
+        |state: &HostViewState, shown: &[PairedClient], active: Option<Fingerprint>| {
+            let (badge, badge_tone) = state.header_badge();
+            let (status, status_tone, detail) = state.status_card();
+            ui.set_host_badge(badge.into());
+            ui.set_host_badge_tone(badge_tone);
+            ui.set_host_enabled(state.enabled);
+            ui.set_host_running(state.running);
+            ui.set_host_status(status.into());
+            ui.set_host_status_tone(status_tone);
+            ui.set_host_detail(detail.into());
+            ui.set_host_address(state.address.clone().into());
+            ui.set_host_session_client(state.session_client.as_deref().unwrap_or_default().into());
+            ui.set_host_pin(state.pairing_pin.as_deref().unwrap_or_default().into());
+            ui.set_host_pin_countdown(state.countdown_text().into());
+            update(&paired_clients, host_ui::paired_client_rows(shown, active));
+            update(
+                &host_rows,
+                pages::host_rows(settings, system.mac_keep_displays),
+            );
+        };
 
     // Host off.
-    apply_state(&HostViewState::default(), None);
+    ui.set_is_macos(true);
+    ui.set_perm_screen_recording(true);
+    ui.set_perm_accessibility(true);
+    apply_state(&HostViewState::default(), &clients, None);
     ui.set_page(Page::Host);
     camera.settled(&format!("{theme}-host-off"))?;
 
-    // Host listening with paired clients and open pairing PIN.
+    // Host listening on macOS with one paired device (no PIN, and with PIN open).
+    let idle = HostViewState {
+        enabled: true,
+        running: true,
+        address: "192.0.2.21".into(),
+        ..HostViewState::default()
+    };
+    apply_state(&idle, &clients[..1], None);
+    camera.settled(&format!("{theme}-host-mac"))?;
+
     let listening = HostViewState {
         enabled: true,
         running: true,
@@ -522,7 +536,11 @@ fn host_pages(camera: &Camera, settings: &Settings, system: &System, theme: &str
         pairing_remaining_secs: Some(107),
         ..HostViewState::default()
     };
-    apply_state(&listening, None);
+    apply_state(&listening, &clients[..1], None);
+    camera.settled(&format!("{theme}-host-mac-pin"))?;
+
+    // Host listening with two paired clients and open pairing PIN.
+    apply_state(&listening, &clients, None);
     camera.settled(&format!("{theme}-host-pairing"))?;
 
     // Host streaming to a connected client.
@@ -533,17 +551,11 @@ fn host_pages(camera: &Camera, settings: &Settings, system: &System, theme: &str
         session_client: Some("Office PC".into()),
         ..HostViewState::default()
     };
-    apply_state(&streaming, Some(fp1));
+    apply_state(&streaming, &clients, Some(fp1));
     camera.settled(&format!("{theme}-host-streaming"))?;
 
     // Home page with the quiet Hosting pill in the header.
-    let idle = HostViewState {
-        enabled: true,
-        running: true,
-        address: "192.0.2.21".into(),
-        ..HostViewState::default()
-    };
-    apply_state(&idle, None);
+    apply_state(&idle, &clients, None);
     ui.set_page(Page::Hosts);
     camera.settled(&format!("{theme}-home-hosting"))?;
 
@@ -564,13 +576,14 @@ fn host_pages(camera: &Camera, settings: &Settings, system: &System, theme: &str
     ui.set_perm_accessibility(true);
     camera.settled(&format!("{theme}-setup-perms-ready"))?;
 
-    apply_state(&listening, None);
+    apply_state(&listening, &clients, None);
     ui.set_page(Page::Setup);
     ui.set_setup_step(SetupStep::Ready);
     camera.settled(&format!("{theme}-setup-ready"))?;
 
     // Reset badge so subsequent snapshots match the original client-only header.
-    apply_state(&HostViewState::default(), None);
+    ui.set_is_macos(false);
+    apply_state(&HostViewState::default(), &clients, None);
     Ok(())
 }
 

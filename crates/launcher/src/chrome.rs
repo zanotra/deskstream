@@ -76,7 +76,7 @@ mod tests {
         drag_from: 44.0,
         drag_to: 400.0,
     };
-    const SIZE: (f32, f32) = (540.0, 600.0);
+    const SIZE: (f32, f32) = (crate::DEFAULT_WIDTH, crate::DEFAULT_HEIGHT);
 
     #[test]
     fn the_bar_moves_the_window_between_its_buttons() {
@@ -95,7 +95,7 @@ mod tests {
             Region::Edge(Edge::TopLeft)
         );
         assert_eq!(
-            region(BAR, (538.0, 300.0), SIZE, 1.0, 8.0),
+            region(BAR, (SIZE.0 - 2.0, 300.0), SIZE, 1.0, 8.0),
             Region::Edge(Edge::Right)
         );
         assert_eq!(
@@ -103,18 +103,18 @@ mod tests {
             Region::Edge(Edge::Top)
         );
         assert_eq!(
-            region(BAR, (539.0, 599.0), SIZE, 1.0, 8.0),
+            region(BAR, (SIZE.0 - 1.0, SIZE.1 - 1.0), SIZE, 1.0, 8.0),
             Region::Edge(Edge::BottomRight)
         );
     }
 
     #[test]
     fn regions_scale_with_the_display() {
-        let size = (1080.0, 1200.0);
+        let size = (SIZE.0 * 2.0, SIZE.1 * 2.0);
         assert_eq!(region(BAR, (400.0, 40.0), size, 2.0, 16.0), Region::Caption);
         assert_eq!(region(BAR, (400.0, 90.0), size, 2.0, 16.0), Region::Client);
         assert_eq!(
-            region(BAR, (10.0, 600.0), size, 2.0, 16.0),
+            region(BAR, (10.0, SIZE.1), size, 2.0, 16.0),
             Region::Edge(Edge::Left)
         );
     }

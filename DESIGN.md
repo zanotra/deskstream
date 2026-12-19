@@ -185,7 +185,7 @@ This system describes the deskstream desktop app as built on Windows and macOS: 
 
 **Creative North Star: "The Pocket Instrument Panel"**
 
-A paired device is a live instrument, not a contact. Each card leads with the device's current round trip as a reading in large mono figures beside an eight-sample sparkline, so the list answers "which one is up, and how fast" before anything is clicked. The world is graphite and chalk: a near-black ground, graphite cards drawn with one-pixel hairlines, chalk text in two strengths, and three signal colors that each mean one thing. It is the same instrument-panel language as the developer's Plant Notice client, scaled down to a 540 by 600 tray window, in dark by default and in a light inversion when Windows or the person asks for it.
+A paired device is a live instrument, not a contact. Each card leads with the device's current round trip as a reading in large mono figures beside an eight-sample sparkline, so the list answers "which one is up, and how fast" before anything is clicked. The world is graphite and chalk: a near-black ground, graphite cards drawn with one-pixel hairlines, chalk text in two strengths, and three signal colors that each mean one thing. It is the same instrument-panel language as the developer's Plant Notice client, scaled down to a 540 by 860 tray window, in dark by default and in a light inversion when Windows or the person asks for it.
 
 The launcher is small and quiet. One window with its own title bar, one list, one footer; settings and pairing are pages that replace the list behind a back arrow rather than dialogs or tabs. Motion is short and explains a change: a page slides in from the side it lies on, the reading rolls to each new value, the selected card opens downward, a choice's pill slides to the option chosen, hover and selection fade their colors, and the toggle knob slides. Only the loader turns continuously, and only while something is in progress. Surfaces are flat; depth is a step in gray, never a shadow.
 
@@ -267,7 +267,7 @@ The light theme inverts the ramp rather than adding hues: a paper ground (`bg` #
 
 ## Layout
 
-A single column in a resizable native window: preferred 540 by 600, wide enough that a selected card's buttons sit beside its footnote and stream line, minimum 360 by 440. Widened, the pages keep to a centred column at most 640px wide, so cards never stretch across the screen. The window title, for the taskbar and Alt+Tab, is "deskstream".
+A single column in a resizable native window: preferred 540 by 860, wide enough that a selected card's buttons sit beside its footnote and stream line and tall enough that the settings and macOS host pages fit without scrollbars, minimum 360 by 440. Widened, the pages keep to a centred column at most 640px wide, so cards never stretch across the screen. The window title, for the taskbar and Alt+Tab, is "deskstream".
 
 - **Title bar** (40px, on `bg`, in place of Windows' own): the page's way back and title at left, the page's actions as 32px icon buttons at right, then minimise and close, each 46px wide and the bar's full height. The list page leads its title with the 20px app mark at 12px from the edge; other pages lead with the back chevron at 4px. Pages start 6px below the bar.
 - **Host list**: a scrolling column with 12px side and bottom gutters and 8px between cards. When the list is taller than the window, a 3px thumb in `border-strong` appears 6px from the right edge; there is no track and no native scrollbar.
