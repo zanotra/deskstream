@@ -7,12 +7,14 @@ use deskstream_net::{
 use deskstream_proto::audio::HostAudio;
 use deskstream_proto::control::{DisplayId, Fit, Slot, StreamInfo, Target, VideoFormat};
 use deskstream_proto::input::InputEvent;
-use tracing::info;
+use tracing::{info, warn};
+use windows::Win32::System::Shutdown::LockWorkStation;
 
 use super::capture::{Capture, Source};
 use super::display::{self, Device, Display};
 use super::encoder::{Config, Encoder};
 use super::input::Injector;
+use super::sound::SoundCapture;
 use crate::stream::{self, Settings};
 
 /// The size each format is tried at when the host starts, to learn which NVENC makes.
@@ -88,8 +90,11 @@ struct WinSession {
     formats: Vec<VideoFormat>,
     /// Overrides the bitrate [`crate::sizing::bitrate`] would pick, in bits per second.
     bitrate: Option<u32>,
+    audio: HostAudio,
     cursor: CursorSink,
     injector: Arc<Injector>,
+    /// Windows system sound lives beside the video stream, so restarting it leaves sound playing.
+    _sound: Option<SoundCapture>,
 }
 
 /// The session's one stream.
@@ -210,10 +215,7 @@ fn refit(old: &Source, fit: Fit, bitrate: Option<u32>) -> Source {
 
 impl PlatformSession for WinSession {
     fn audio(&self) -> HostAudio {
-        HostAudio {
-            sound: false,
-            microphone: false,
-        }
+        self.audio
     }
 
     fn input(&self, slot: Slot, event: InputEvent) {
@@ -353,7 +355,11 @@ impl HostPlatform for WinPlatform {
     }
 
     fn lock_screen(&self) -> Result<(), String> {
-        Err("the Windows host cannot lock the screen yet".to_owned())
+        // SAFETY: plain Win32 call with no pointer arguments.
+        unsafe { LockWorkStation() }.map_err(|error| {
+            warn!(%error, "LockWorkStation failed");
+            format!("LockWorkStation failed: {error}")
+        })
     }
 
     fn makes_displays(&self) -> bool {
@@ -368,15 +374,31 @@ impl HostPlatform for WinPlatform {
         &self,
         request: &SessionRequest,
         cursor: CursorSink,
-        _sound: AudioSink,
+        sound: AudioSink,
     ) -> Result<Box<dyn PlatformSession>, String> {
         let desktop = display::virtual_screen();
+        // Sound that cannot start leaves the screen and input working.
+        let sound = request
+            .audio
+            .sound
+            .then(|| SoundCapture::start(sound))
+            .transpose()
+            .unwrap_or_else(|error| {
+                warn!(%error, "streaming without sound");
+                None
+            });
+        let audio = HostAudio {
+            sound: sound.is_some(),
+            microphone: false,
+        };
         Ok(Box::new(WinSession {
             formats: request.formats.clone(),
             bitrate: self.bitrate,
+            audio,
             cursor,
             // The whole desktop until the stream opens on its monitor.
             injector: Arc::new(Injector::new(desktop, desktop)),
+            _sound: sound,
         }))
     }
 }

@@ -1,5 +1,5 @@
-//! Everything that needs Windows: Desktop Duplication of the screen, NVENC encoding through FFmpeg
-//! and input injection.
+//! Everything that needs Windows: Desktop Duplication of the screen, NVENC encoding through FFmpeg,
+//! system sound loopback through WASAPI, and input injection.
 
 mod capture;
 mod display;
@@ -8,6 +8,7 @@ mod encoder;
 mod input;
 mod platform;
 mod scale;
+mod sound;
 
 pub use display::{DisplayPublisher, publish as publish_displays};
 pub use encode_test::{Pattern, encode_test};

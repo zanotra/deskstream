@@ -15,6 +15,7 @@ pub mod pacing;
 pub mod pointer_shape;
 pub mod sizing;
 pub mod stream;
+pub mod windows_audio;
 pub mod windows_input;
 
 #[cfg(target_os = "macos")]
