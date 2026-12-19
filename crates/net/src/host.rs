@@ -914,6 +914,8 @@ impl Inner {
         // before this a connection may open the control stream alone.
         connection.set_max_concurrent_bi_streams(quinn::VarInt::from_u32(1 + MAX_TRANSFERS));
         connection.set_receive_window(quinn::VarInt::from_u32(transport::SESSION_RECEIVE_WINDOW));
+        // Control replies (pongs, cursor updates, stream changes) preempt queued video frames.
+        let _ = send.set_priority(transport::CONTROL_PRIORITY);
         let allowed = *controls.mine.borrow();
         let accepted = framing::send(
             &mut send,

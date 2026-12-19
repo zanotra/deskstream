@@ -393,6 +393,8 @@ impl Connected {
             .open_bi()
             .await
             .map_err(NetError::from_connection)?;
+        // Input events, keyframe requests and clock pings preempt any background transfers.
+        let _ = send.set_priority(transport::CONTROL_PRIORITY);
         let hello = ClientHello {
             protocol: PROTOCOL_VERSION,
             formats: options.formats,

@@ -20,13 +20,11 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{info, warn};
 
 use crate::framing;
+use crate::transport::TRANSFER_PRIORITY;
 
 pub use deliver::{FilesOutcome, Progress, ReceivedFiles};
 pub use files::RemoteFiles;
 
-/// Transfer streams go out after everything at the default priority, which video frames and the
-/// control stream keep.
-const TRANSFER_PRIORITY: i32 = -1;
 /// How long a copy that arrives as sharing starts waits for this side's clipboard to open. The
 /// other side starts sending once it hears sharing is on, which can be before this side opened.
 const OPEN_WAIT: Duration = Duration::from_secs(5);

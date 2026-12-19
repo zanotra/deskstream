@@ -95,6 +95,8 @@ struct WinSession {
     injector: Arc<Injector>,
     /// Windows system sound lives beside the video stream, so restarting it leaves sound playing.
     _sound: Option<SoundCapture>,
+    /// Keeps Windows at 1 ms timer resolution for capture pacing and QUIC timers during a session.
+    _timer: super::TimerResolution,
 }
 
 /// The session's one stream.
@@ -399,6 +401,7 @@ impl HostPlatform for WinPlatform {
             // The whole desktop until the stream opens on its monitor.
             injector: Arc::new(Injector::new(desktop, desktop)),
             _sound: sound,
+            _timer: super::TimerResolution::new(),
         }))
     }
 }

@@ -25,6 +25,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromWindow, ScreenToClient,
 };
+use windows::Win32::Media::{TIMERR_NOERROR, timeBeginPeriod, timeEndPeriod};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
@@ -249,8 +250,37 @@ pub struct Start {
     pub free_monitors: Vec<Monitor>,
 }
 
+/// Keeps Windows at 1 ms timer resolution while a session runs so QUIC timers and render
+/// wakeups do not quantize to the default 15.625 ms system tick.
+struct TimerResolution {
+    active: bool,
+}
+
+impl TimerResolution {
+    fn new() -> Self {
+        // SAFETY: plain WinMM call; matched by timeEndPeriod(1) in Drop when TIMERR_NOERROR.
+        let active = unsafe { timeBeginPeriod(1) } == TIMERR_NOERROR;
+        if !active {
+            debug!("could not request 1 ms Windows timer resolution");
+        }
+        Self { active }
+    }
+}
+
+impl Drop for TimerResolution {
+    fn drop(&mut self) {
+        if self.active {
+            // SAFETY: matches the successful timeBeginPeriod(1) in new().
+            unsafe {
+                timeEndPeriod(1);
+            }
+        }
+    }
+}
+
 /// Shows the session until the user closes its window or the session ends.
 pub fn run(runtime: &tokio::runtime::Runtime, start: Start, data: &Data) -> Result<Ended> {
+    let _timer = TimerResolution::new();
     let Start {
         session,
         device,

@@ -86,7 +86,7 @@ impl HostController {
             bitrate_mbps: settings.host.bitrate_mbps,
             keep_made_displays: Some(settings.host.keep_made_displays),
         };
-        match RunningHost::start(data_dir, config, runtime.clone()) {
+        match RunningHost::start(data_dir, config) {
             Ok(running) => {
                 let mut status_rx = running.host().status();
                 let task = runtime.spawn(async move {

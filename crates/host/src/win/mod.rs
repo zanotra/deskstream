@@ -15,13 +15,56 @@ pub use encode_test::{Pattern, encode_test};
 pub use platform::WinPlatform;
 
 use deskstream_proto::control::Machine;
+use windows::Win32::Media::{TIMERR_NOERROR, timeBeginPeriod, timeEndPeriod};
 use windows::Win32::System::SystemInformation::{
     ComputerNamePhysicalDnsHostname, GetComputerNameExW, GetSystemFirmwareTable, RSMB,
+};
+use windows::Win32::System::Threading::{
+    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
 };
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
 use windows_core::PWSTR;
+
+/// Raises the calling thread above normal priority so background workloads do not preempt
+/// video capture, encoding or QUIC packet I/O.
+pub fn raise_thread_priority() {
+    // SAFETY: GetCurrentThread returns a pseudo-handle valid for the calling thread.
+    if let Err(error) =
+        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) }
+    {
+        tracing::debug!(%error, "could not raise host thread priority");
+    }
+}
+
+/// Holds Windows at 1 ms timer resolution while a session runs so Desktop Duplication pacing
+/// waits and QUIC pacing timers do not quantize to the default 15.625 ms tick.
+pub(super) struct TimerResolution {
+    active: bool,
+}
+
+impl TimerResolution {
+    pub(super) fn new() -> Self {
+        // SAFETY: plain WinMM call; matched by timeEndPeriod(1) in Drop when TIMERR_NOERROR.
+        let active = unsafe { timeBeginPeriod(1) } == TIMERR_NOERROR;
+        if !active {
+            tracing::debug!("could not request 1 ms Windows timer resolution");
+        }
+        Self { active }
+    }
+}
+
+impl Drop for TimerResolution {
+    fn drop(&mut self) {
+        if self.active {
+            // SAFETY: matches the successful timeBeginPeriod(1) in new().
+            unsafe {
+                timeEndPeriod(1);
+            }
+        }
+    }
+}
 
 /// The PC's name as Windows shows it in Settings, which clients show when pairing.
 pub fn computer_name() -> String {

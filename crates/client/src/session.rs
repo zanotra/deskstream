@@ -98,7 +98,7 @@ struct SessionVideos {
 }
 
 impl Videos {
-    fn new(decoding: Decoding, view: &View, screen: Screen) -> Self {
+    pub(crate) fn new(decoding: Decoding, view: &View, screen: Screen) -> Self {
         Self {
             session: Arc::new(SessionVideos {
                 decoding,

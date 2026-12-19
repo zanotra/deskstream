@@ -22,8 +22,14 @@ pub struct SessionClock {
     samples: Mutex<VecDeque<Sample>>,
 }
 
+impl Default for SessionClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl SessionClock {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             epoch: Instant::now(),
             samples: Mutex::new(VecDeque::with_capacity(KEPT)),

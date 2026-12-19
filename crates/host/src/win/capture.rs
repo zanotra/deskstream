@@ -28,12 +28,10 @@ use windows_core::Interface;
 use super::display::Device;
 use super::encoder::{Encoder, InputFrame, Packet};
 use super::scale::Scaler;
-use crate::pacing::Pacer;
+use crate::pacing::{self, Pacer};
 use crate::pointer_shape::{self, Kind, Shape};
 use crate::stream::Settings;
 
-/// How long one wait for a new picture lasts, so a stop is noticed.
-const POLL: Duration = Duration::from_millis(100);
 /// How long a lost duplication, as while a UAC prompt or the lock screen shows, is retried
 /// between attempts.
 const RETRY: Duration = Duration::from_millis(250);
@@ -124,6 +122,7 @@ fn now_ticks() -> i64 {
 }
 
 fn run(source: &Source, duplication: Duplication, mut encoder: Encoder, stop: &AtomicBool) {
+    super::raise_thread_priority();
     // The displays stay on and the PC awake for as long as this thread captures.
     // SAFETY: plain call; the state lasts until this thread ends.
     unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED) };
@@ -168,19 +167,16 @@ fn run(source: &Source, duplication: Duplication, mut encoder: Encoder, stop: &A
             }
             continue;
         };
+        // Poll keyframe requests before waiting so a still desktop answers immediately instead of
+        // blocking in AcquireNextFrame first.
+        keyframe |= source.sink.take_keyframe_request();
         let due = pacer.wait(Instant::now());
-        // Only a picture to send makes waiting less than a poll worthwhile; a keyframe with no
-        // picture yet waits for the first.
-        let wait = if pending.is_some() || (keyframe && last.is_some()) {
-            due
-        } else {
-            POLL
-        };
+        let wait = pacing::capture_wait(due, pending.is_some(), keyframe && last.is_some());
+        let wait_ms = wait.as_millis() as u32;
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut resource: Option<IDXGIResource> = None;
         // SAFETY: plain DXGI call; a frame acquired is released below before the next.
-        let acquired =
-            unsafe { current.AcquireNextFrame(wait.as_millis() as u32, &mut info, &mut resource) };
+        let acquired = unsafe { current.AcquireNextFrame(wait_ms, &mut info, &mut resource) };
         match acquired {
             Ok(()) => {
                 if info.LastMouseUpdateTime != 0 {
@@ -219,7 +215,13 @@ fn run(source: &Source, duplication: Duplication, mut encoder: Encoder, stop: &A
                     tracing::debug!("could not release a duplicated frame: {error}");
                 }
             }
-            Err(error) if error.code() == DXGI_ERROR_WAIT_TIMEOUT => {}
+            Err(error) if error.code() == DXGI_ERROR_WAIT_TIMEOUT => {
+                // Sub-millisecond pacing wait truncated to 0 ms: yield so we do not spin against
+                // the encoder or QUIC threads while waiting out the fraction of a millisecond.
+                if wait_ms == 0 && !wait.is_zero() {
+                    std::thread::yield_now();
+                }
+            }
             Err(error) if error.code() == DXGI_ERROR_ACCESS_LOST => {
                 // A mode change, a full-screen app, or the secure desktop of a UAC prompt or the
                 // lock screen. Try again until it comes back.

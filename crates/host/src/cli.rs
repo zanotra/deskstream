@@ -286,13 +286,7 @@ fn start(
 
     let identity = Identity::load_or_create(&paths.identity)?;
     let clients = PairedClients::load(paths.data.join(deskstream_net::store::PAIRED_CLIENTS_FILE))?;
-    let mut builder = tokio::runtime::Builder::new_multi_thread();
-    builder.enable_all().thread_name("deskstream-net");
-    #[cfg(target_os = "macos")]
-    builder.on_thread_start(crate::mac::raise_thread_qos);
-    let runtime = builder
-        .build()
-        .context("cannot start the network runtime")?;
+    let runtime = crate::engine::build_runtime()?;
     let host = Host::new(
         name.clone(),
         os,

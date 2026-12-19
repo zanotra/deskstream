@@ -24,6 +24,14 @@ const SOCKET_BUFFER: usize = 4 << 20;
 /// credit, and the control stream's window beside them.
 pub(crate) const SESSION_RECEIVE_WINDOW: u32 = (1 + MAX_TRANSFERS) * FILE_CREDIT;
 
+/// QUIC stream priority for the control stream (input, keyframe requests, pings/pongs, cursor
+/// updates), above video frames (QUIC's default priority of 0).
+pub(crate) const CONTROL_PRIORITY: i32 = 1;
+
+/// QUIC stream priority for background clipboard and file transfers, below both control messages
+/// and video frames.
+pub(crate) const TRANSFER_PRIORITY: i32 = -1;
+
 fn common_config() -> quinn::TransportConfig {
     let mut config = quinn::TransportConfig::default();
     // Keep-alives let a client notice a vanished host within the idle timeout, and keep NAT and
@@ -52,6 +60,11 @@ fn host_transport() -> quinn::TransportConfig {
     config.datagram_receive_buffer_size(Some(64 << 10));
     // Room for several keyframes in flight to the client.
     config.send_window(64 << 20);
+    // Drain same-priority streams in write order instead of round-robin interleaving: the
+    // client's sequencer cannot decode frame N+1 until frame N finishes, so completing N first
+    // avoids head-of-line delay while control (priority 1) still preempts video (0) and
+    // background transfers (-1) yield to both.
+    config.send_fairness(false);
     config
 }
 
@@ -250,5 +263,85 @@ mod tests {
             "{error}"
         );
         accepting.await.unwrap();
+    }
+
+    #[test]
+    fn stream_priorities_order_control_above_video_above_transfers() {
+        const {
+            assert!(CONTROL_PRIORITY > 0);
+            assert!(TRANSFER_PRIORITY < 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn host_drains_same_priority_frames_in_write_order_and_preempts_for_control() {
+        let host_id = Identity::generate().unwrap();
+        let client_id = Identity::generate().unwrap();
+        let endpoint = host_endpoint(&host_id, SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        let addr = endpoint.local_addr().unwrap().to_string();
+
+        let server = tokio::spawn(async move {
+            let conn = endpoint.accept().await.unwrap().await.unwrap();
+            // Queue a large frame stream first, then a small frame stream at the same default
+            // video priority, then a control-priority stream. With send_fairness(false), the
+            // large earlier frame must complete before the small later frame, while the higher-
+            // priority control stream preempts both.
+            let mut first = conn.open_uni().await.unwrap();
+            let mut second = conn.open_uni().await.unwrap();
+            let mut control = conn.open_uni().await.unwrap();
+            control.set_priority(CONTROL_PRIORITY).unwrap();
+
+            let mut big = vec![1u8; 256 << 10];
+            big[0] = 1;
+            let mut small = vec![2u8; 16 << 10];
+            small[0] = 2;
+            let ctrl = vec![3u8; 64];
+
+            first.write_all(&big).await.unwrap();
+            first.finish().unwrap();
+            second.write_all(&small).await.unwrap();
+            second.finish().unwrap();
+            control.write_all(&ctrl).await.unwrap();
+            control.finish().unwrap();
+
+            // Keep the connection alive until the client finishes reading.
+            conn.closed().await;
+        });
+
+        let conn = connect(&client_id, &addr, Some(host_id.fingerprint()))
+            .await
+            .unwrap();
+        let (done_tx, mut done_rx) = tokio::sync::mpsc::channel::<u8>(3);
+        for _ in 0..3 {
+            let mut stream = conn.accept_uni().await.unwrap();
+            let done_tx = done_tx.clone();
+            tokio::spawn(async move {
+                let data = stream.read_to_end(1 << 20).await.unwrap();
+                let _ = done_tx.send(data[0]).await;
+            });
+        }
+        let mut order = Vec::with_capacity(3);
+        for _ in 0..3 {
+            order.push(
+                tokio::time::timeout(Duration::from_secs(5), done_rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            );
+        }
+        conn.close(quinn::VarInt::from_u32(CloseCode::Normal as u32), b"");
+        server.await.unwrap();
+
+        let first_pos = order.iter().position(|&id| id == 1).unwrap();
+        let second_pos = order.iter().position(|&id| id == 2).unwrap();
+        let control_pos = order.iter().position(|&id| id == 3).unwrap();
+        assert!(
+            first_pos < second_pos,
+            "earlier larger video frame must finish before later smaller frame (order: {order:?})"
+        );
+        assert!(
+            control_pos < second_pos,
+            "higher-priority control stream must preempt later video frame (order: {order:?})"
+        );
     }
 }

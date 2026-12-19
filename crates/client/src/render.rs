@@ -276,6 +276,7 @@ pub fn spawn<P: Pipeline>(
     std::thread::Builder::new()
         .name("deskstream-render".into())
         .spawn(move || {
+            crate::raise_thread_priority();
             let clock = Arc::clone(&feed.clock);
             let video_bytes = Arc::clone(&feed.video_bytes);
             let mut stats = Stats::new(feed.startup);
@@ -325,23 +326,87 @@ async fn next_notice(receiver: &mut Option<watch::Receiver<Option<String>>>) -> 
     receiver.as_ref()?.borrow().clone()
 }
 
+/// Source of decoded-ready frames for the render loop, abstracted so unit tests can drive
+/// [`render_with`] deterministically without a QUIC connection.
+trait FrameStream {
+    async fn recv(&mut self) -> Option<VideoFrame>;
+    fn newer_waiting(&self) -> bool;
+}
+
+impl FrameStream for Frames {
+    async fn recv(&mut self) -> Option<VideoFrame> {
+        Frames::recv(self).await
+    }
+
+    fn newer_waiting(&self) -> bool {
+        Frames::newer_waiting(self)
+    }
+}
+
 fn render<P: Pipeline>(
-    mut pipeline: P,
+    pipeline: P,
     runtime: &tokio::runtime::Handle,
     feed: Feed,
     shared: &Shared,
     resized: &dyn Fn(),
     stats: &mut Stats,
 ) -> Result<()> {
-    let Feed {
+    let frames = feed.frames;
+    let input = feed.input;
+    let feed = RenderFeed {
+        host_name: feed.host_name,
+        request_keyframe: Box::new(move || input.request_keyframe()),
+        clock: feed.clock,
+        video_bytes: feed.video_bytes,
+        stream: feed.stream,
+        displays: feed.displays,
+        audio: feed.audio,
+        sharing: feed.sharing,
+        tells_sharing: feed.tells_sharing,
+        overlay: feed.overlay,
+        notice: feed.notice,
+        offers: feed.offers,
+        refused: feed.refused,
+        moved: feed.moved,
+        windows: feed.windows,
+    };
+    render_with(pipeline, runtime, frames, feed, shared, resized, stats)
+}
+
+struct RenderFeed {
+    host_name: String,
+    request_keyframe: Box<dyn Fn()>,
+    clock: Arc<SessionClock>,
+    video_bytes: Arc<AtomicU64>,
+    stream: watch::Receiver<StreamInfo>,
+    displays: watch::Receiver<Vec<Display>>,
+    audio: Box<dyn Audio>,
+    sharing: Option<watch::Receiver<ShareStatus>>,
+    tells_sharing: bool,
+    overlay: settings::Overlay,
+    notice: Option<String>,
+    offers: menu::Offers,
+    refused: watch::Receiver<Option<String>>,
+    moved: watch::Receiver<Option<String>>,
+    windows: Arc<Windows>,
+}
+
+fn render_with<P: Pipeline, F: FrameStream>(
+    mut pipeline: P,
+    runtime: &tokio::runtime::Handle,
+    mut frames: F,
+    feed: RenderFeed,
+    shared: &Shared,
+    resized: &dyn Fn(),
+    stats: &mut Stats,
+) -> Result<()> {
+    let RenderFeed {
         host_name,
-        mut frames,
-        input,
+        request_keyframe,
         clock,
         video_bytes,
         stream,
         displays,
-        startup: _,
         audio,
         mut sharing,
         tells_sharing,
@@ -381,8 +446,15 @@ fn render<P: Pipeline>(
     let mut notice: Option<(String, u64)> =
         opening.map(|text| (text, clock.now_us() + NOTICE_TIME.as_micros() as u64));
     loop {
+        if shared.sizes().quit {
+            break;
+        }
         let wake = runtime.block_on(async {
+            // Prioritize ready video frames ahead of menu fades and overlay refreshes so a new
+            // frame never waits behind a stale redraw; quit and overlay state are still checked
+            // on every iteration.
             tokio::select! {
+                biased;
                 frame = frames.recv() => Wake::Frame(frame),
                 () = shared.wake.notified() => Wake::Poke,
                 changed = changed(&mut sharing) => {
@@ -448,7 +520,7 @@ fn render<P: Pipeline>(
                     Err(error) => {
                         warn!("{error:#}; waiting for a keyframe");
                         pipeline.flush();
-                        input.request_keyframe();
+                        request_keyframe();
                         waiting_for_keyframe = true;
                         stats.not_shown();
                         continue;
@@ -484,7 +556,6 @@ fn render<P: Pipeline>(
                 });
             }
         }
-        pipeline.collect(&clock, stats);
         let now = clock.now_us();
         if let (Some(sharing), Some(before)) = (&mut sharing, &mut share_status) {
             let status = *sharing.borrow_and_update();
@@ -511,7 +582,12 @@ fn render<P: Pipeline>(
         }
         let stale = overlay_written
             .is_none_or(|written: u64| now >= written + OVERLAY_REFRESH.as_micros() as u64);
+        let mut collected = false;
         if stale && (was_visible || shown.warnings) {
+            // Refresh display and GPU timings only before an overlay or warning update needs them;
+            // on all other frames, poll after present so stats queries stay off the critical path.
+            pipeline.collect(&clock, stats);
+            collected = true;
             let info = *stream.borrow();
             let round_trip_us = clock.round_trip_us();
             let trouble = shown
@@ -576,6 +652,9 @@ fn render<P: Pipeline>(
         }
         let menu_changed = menu_painted.as_ref().map(MenuPainted::shown) != menu_before;
         if refresh && !visible && !overlay_drawn && !menu_changed {
+            if !collected {
+                pipeline.collect(&clock, stats);
+            }
             // Nothing to draw over a picture that has not changed.
             continue;
         }
@@ -608,6 +687,9 @@ fn render<P: Pipeline>(
         } else if timed.is_some() {
             debug!("not shown: the window has no area");
             stats.hidden();
+        }
+        if !collected {
+            pipeline.collect(&clock, stats);
         }
     }
     stats.display_hz = pipeline.refresh_hz();
@@ -805,7 +887,160 @@ fn overlay_stats(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
+    use bytes::Bytes;
+    use deskstream_net::FrameTiming;
+    use deskstream_proto::control::{DisplayId, VideoFormat};
+    use tokio::sync::mpsc;
+
     use super::*;
+    use crate::decoding::Decoding;
+    use crate::session::Screen;
+
+    struct TestFrames(mpsc::Receiver<VideoFrame>);
+
+    impl FrameStream for TestFrames {
+        async fn recv(&mut self) -> Option<VideoFrame> {
+            self.0.recv().await
+        }
+
+        fn newer_waiting(&self) -> bool {
+            !self.0.is_empty()
+        }
+    }
+
+    struct RecordingPipeline {
+        codec: Codec,
+        events: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl Pipeline for RecordingPipeline {
+        type Picture = u64;
+
+        fn codec(&self) -> Codec {
+            self.codec
+        }
+
+        fn restart(&mut self, codec: Codec) -> Result<()> {
+            self.codec = codec;
+            Ok(())
+        }
+
+        fn decode(&mut self, data: &[u8], _keyframe: bool) -> Result<Option<Self::Picture>> {
+            self.events.lock().unwrap().push("decode");
+            Ok(Some(u64::from(data.first().copied().unwrap_or(0))))
+        }
+
+        fn flush(&mut self) {}
+
+        fn size(_picture: &Self::Picture) -> (u32, u32) {
+            (1920, 1080)
+        }
+
+        fn present(
+            &mut self,
+            _window: (u32, u32),
+            picture: Option<&Self::Picture>,
+            _overlays: &[&overlay::Image],
+        ) -> Result<bool> {
+            let Some(_) = picture else {
+                return Ok(false);
+            };
+            self.events.lock().unwrap().push("present");
+            Ok(true)
+        }
+
+        fn presented(&mut self, _shown: Shown) {
+            self.events.lock().unwrap().push("presented");
+        }
+
+        fn collect(&mut self, _clock: &SessionClock, _stats: &mut Stats) {
+            self.events.lock().unwrap().push("collect");
+        }
+
+        fn refresh_hz(&self) -> Option<f64> {
+            Some(120.0)
+        }
+    }
+
+    fn test_setup(warnings: bool) -> (Arc<Shared>, RenderFeed) {
+        let decoding = Decoding {
+            gpu: "test".into(),
+            screen: (1920, 1080),
+            formats: vec![(VideoFormat::HevcMain, None)],
+        };
+        let view = crate::View {
+            settings: crate::settings::Settings::default()
+                .for_device(deskstream_net::identity::Fingerprint([1; 32])),
+            close_after: None,
+            end_with_stdin: false,
+            max_frame_bytes: None,
+            show: None,
+        };
+        let videos = Videos::new(
+            decoding,
+            &view,
+            Screen {
+                width: 1920,
+                height: 1080,
+                refresh: 120,
+            },
+        );
+        let shared = Arc::new(Shared::new(
+            (1920, 1080),
+            Menu::new(
+                view.settings.window.menu_button_at,
+                view.settings.window.menu_button,
+                true,
+            ),
+            videos,
+        ));
+        shared.set_window((1920, 1080), 1.0);
+        let info = StreamInfo {
+            format: VideoFormat::HevcMain,
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            display: DisplayId(1),
+            bitrate: 20_000_000,
+        };
+        let (_, stream) = watch::channel(info);
+        let (_, displays) = watch::channel(Vec::new());
+        let (_, refused) = watch::channel(None);
+        let (_, moved) = watch::channel(None);
+        let mut overlay = view.settings.overlay;
+        overlay.warnings = warnings;
+        let feed = RenderFeed {
+            host_name: "Mac".into(),
+            request_keyframe: Box::new(|| {}),
+            clock: Arc::new(SessionClock::new()),
+            video_bytes: Arc::new(AtomicU64::new(0)),
+            stream: stream.clone(),
+            displays,
+            audio: Box::new(Silent),
+            sharing: None,
+            tells_sharing: false,
+            overlay,
+            notice: None,
+            offers: menu::Offers::default(),
+            refused,
+            moved,
+            windows: Arc::new(Windows::new(stream.clone())),
+        };
+        (shared, feed)
+    }
+
+    fn video_frame(number: u64, keyframe: bool) -> VideoFrame {
+        VideoFrame {
+            number,
+            codec: Codec::Hevc,
+            keyframe,
+            data: Bytes::from_static(&[1, 2, 3, 4]),
+            timing: FrameTiming::default(),
+            dropped_behind: 0,
+        }
+    }
 
     #[tokio::test]
     async fn a_refusal_reaches_the_notice() {
@@ -816,5 +1051,150 @@ mod tests {
             .await
             .expect("the loop wakes for it");
         assert_eq!(reason.as_deref(), Some("the display went away"));
+    }
+
+    #[test]
+    fn normal_frame_presents_before_collecting_stats_and_wins_over_pending_poke() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (shared, feed) = test_setup(true);
+        let (tx, rx) = mpsc::channel(4);
+        // Frame 0 runs the initial overlay/warnings check (`stale == true`), then Frame 1 runs
+        // inside the 500 ms refresh window (`stale == false`), where `collect` must be deferred
+        // until after `present`.
+        tx.try_send(video_frame(0, true)).unwrap();
+        // Also queue a wake before the loop starts: with `biased;`, the video frames always win
+        // without triggering a separate stale re-present first.
+        shared.wake.notify_one();
+
+        // Use a pipeline that sends Frame 1 right after Frame 0 is presented, together with a
+        // wake notification, to test steady-state frame priority over a pending poke.
+        struct TwoFramePipeline {
+            codec: Codec,
+            events: Arc<Mutex<Vec<&'static str>>>,
+            second: Option<(mpsc::Sender<VideoFrame>, Arc<Shared>)>,
+        }
+
+        impl Pipeline for TwoFramePipeline {
+            type Picture = u64;
+
+            fn codec(&self) -> Codec {
+                self.codec
+            }
+
+            fn restart(&mut self, codec: Codec) -> Result<()> {
+                self.codec = codec;
+                Ok(())
+            }
+
+            fn decode(&mut self, data: &[u8], _keyframe: bool) -> Result<Option<Self::Picture>> {
+                self.events.lock().unwrap().push("decode");
+                Ok(Some(u64::from(data.first().copied().unwrap_or(0))))
+            }
+
+            fn flush(&mut self) {}
+
+            fn size(_picture: &Self::Picture) -> (u32, u32) {
+                (1920, 1080)
+            }
+
+            fn present(
+                &mut self,
+                _window: (u32, u32),
+                picture: Option<&Self::Picture>,
+                _overlays: &[&overlay::Image],
+            ) -> Result<bool> {
+                let Some(_) = picture else {
+                    return Ok(false);
+                };
+                self.events.lock().unwrap().push("present");
+                Ok(true)
+            }
+
+            fn presented(&mut self, _shown: Shown) {
+                self.events.lock().unwrap().push("presented");
+                if let Some((tx, shared)) = self.second.take() {
+                    tx.try_send(video_frame(1, false)).unwrap();
+                    drop(tx);
+                    shared.wake.notify_one();
+                }
+            }
+
+            fn collect(&mut self, _clock: &SessionClock, _stats: &mut Stats) {
+                self.events.lock().unwrap().push("collect");
+            }
+
+            fn refresh_hz(&self) -> Option<f64> {
+                Some(120.0)
+            }
+        }
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let pipeline = TwoFramePipeline {
+            codec: Codec::Hevc,
+            events: Arc::clone(&events),
+            second: Some((tx, Arc::clone(&shared))),
+        };
+        let mut stats = Stats::new(Startup::new(Instant::now()));
+        render_with(
+            pipeline,
+            runtime.handle(),
+            TestFrames(rx),
+            feed,
+            &shared,
+            &|| {},
+            &mut stats,
+        )
+        .unwrap();
+
+        assert_eq!(
+            *events.lock().unwrap(),
+            [
+                // Frame 0: initial warnings check refreshes stats before present (no duplicate after).
+                "decode",
+                "collect",
+                "present",
+                "presented",
+                // Frame 1: steady state beats the concurrent wake and defers collect after present.
+                "decode",
+                "present",
+                "presented",
+                "collect",
+            ]
+        );
+    }
+
+    #[test]
+    fn quit_exits_promptly_even_when_frames_are_queued() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (shared, feed) = test_setup(false);
+        let (tx, rx) = mpsc::channel(4);
+        tx.try_send(video_frame(0, true)).unwrap();
+        tx.try_send(video_frame(1, false)).unwrap();
+        shared.quit();
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let pipeline = RecordingPipeline {
+            codec: Codec::Hevc,
+            events: Arc::clone(&events),
+        };
+        let mut stats = Stats::new(Startup::new(Instant::now()));
+        render_with(
+            pipeline,
+            runtime.handle(),
+            TestFrames(rx),
+            feed,
+            &shared,
+            &|| {},
+            &mut stats,
+        )
+        .unwrap();
+
+        assert!(events.lock().unwrap().is_empty());
     }
 }

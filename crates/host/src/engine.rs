@@ -5,8 +5,38 @@
 use std::net::{IpAddr, UdpSocket};
 use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use deskstream_net::store::{PairedClient, PairedClients};
+
+/// Worker count for the host's dedicated Tokio runtime: at least 2 so QUIC I/O, video sends,
+/// control/input and background transfers never serialize on one thread, capped at 4 so high-core
+/// machines do not spawn excess idle threads inside the desktop app.
+pub fn host_worker_threads(parallelism: usize) -> usize {
+    parallelism.clamp(2, 4)
+}
+
+/// Builds the dedicated multi-threaded Tokio runtime used by both in-app and CLI hosting, with
+/// elevated OS scheduling priority on macOS (`QOS_CLASS_USER_INTERACTIVE`) and Windows
+/// (`THREAD_PRIORITY_ABOVE_NORMAL`).
+pub fn build_runtime() -> Result<tokio::runtime::Runtime> {
+    let workers = host_worker_threads(
+        std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(2),
+    );
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    builder
+        .worker_threads(workers)
+        .thread_name("deskstream-host")
+        .enable_all();
+    #[cfg(target_os = "macos")]
+    builder.on_thread_start(crate::mac::raise_thread_qos);
+    #[cfg(windows)]
+    builder.on_thread_start(crate::win::raise_thread_priority);
+    builder
+        .build()
+        .context("cannot start the host network runtime")
+}
 
 /// Configuration for an in-process host instance.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -215,6 +245,7 @@ mod running {
     use std::net::{Ipv6Addr, SocketAddr};
     use std::path::Path;
     use std::sync::Arc;
+    use std::time::Duration;
 
     use anyhow::{Context, Result};
     use deskstream_net::host::Host;
@@ -223,17 +254,17 @@ mod running {
     use deskstream_net::transport;
     use deskstream_proto::CloseCode;
     use deskstream_proto::control::Os;
-    use tokio::runtime::Handle;
     use tokio::task::JoinHandle;
     use tracing::info;
 
-    use super::{HostConfig, default_host_name, host_data_dir};
+    use super::{HostConfig, build_runtime, default_host_name, host_data_dir};
     #[cfg(target_os = "macos")]
     use crate::control::KeepMadeDisplays;
     use crate::control::{self, HostInfo};
 
     /// A live in-process host. Dropping it ends any active session, closes the UDP endpoint,
-    /// stops the control server and display watcher, and releases any virtual displays.
+    /// stops the control server and display watcher, releases any virtual displays and shuts down
+    /// its dedicated network runtime.
     pub struct RunningHost {
         host: Host,
         endpoint: quinn::Endpoint,
@@ -250,14 +281,11 @@ mod running {
         _displays: crate::mac::DisplayPublisher,
         #[cfg(windows)]
         _displays: crate::win::DisplayPublisher,
+        runtime: Option<tokio::runtime::Runtime>,
     }
 
     impl RunningHost {
-        pub fn start(
-            data_dir_override: Option<&Path>,
-            config: HostConfig,
-            runtime: Handle,
-        ) -> Result<Self> {
+        pub fn start(data_dir_override: Option<&Path>, config: HostConfig) -> Result<Self> {
             let data = host_data_dir(data_dir_override)?;
             let identity_dir = deskstream_net::store::identity_dir(data_dir_override)?;
             let name = config
@@ -268,6 +296,8 @@ mod running {
             let fingerprint = identity.fingerprint();
             let clients =
                 PairedClients::load(data.join(deskstream_net::store::PAIRED_CLIENTS_FILE))?;
+            let runtime = build_runtime()?;
+            let handle = runtime.handle().clone();
 
             #[cfg(target_os = "macos")]
             let (os, machine, platform, made, keep_made, control_addr, control_sock) = {
@@ -307,14 +337,7 @@ mod running {
                 )
             };
 
-            let host = Host::new(
-                name.clone(),
-                os,
-                machine,
-                clients,
-                platform,
-                runtime.clone(),
-            );
+            let host = Host::new(name.clone(), os, machine, clients, platform, handle.clone());
             let info = HostInfo {
                 host_name: name.clone(),
                 fingerprint: fingerprint.to_string(),
@@ -348,10 +371,10 @@ mod running {
             #[cfg(windows)]
             let _displays = crate::win::publish_displays(host.clone());
 
-            let control_task = runtime.spawn(control::serve(listener, host.clone(), info));
+            let control_task = handle.spawn(control::serve(listener, host.clone(), info));
             let serving = host.clone();
             let serve_endpoint = endpoint.clone();
-            let serve_task = runtime.spawn(async move { serving.serve(serve_endpoint).await });
+            let serve_task = handle.spawn(async move { serving.serve(serve_endpoint).await });
             info!(
                 %name,
                 port = config.port,
@@ -372,6 +395,7 @@ mod running {
                 #[cfg(target_os = "macos")]
                 made,
                 _displays,
+                runtime: Some(runtime),
             })
         }
 
@@ -410,6 +434,13 @@ mod running {
             {
                 self.made.shutdown();
                 let _ = std::fs::remove_file(&self.control_sock);
+            }
+            if let Some(runtime) = self.runtime.take() {
+                if tokio::runtime::Handle::try_current().is_ok() {
+                    runtime.shutdown_background();
+                } else {
+                    runtime.shutdown_timeout(Duration::from_secs(2));
+                }
             }
         }
     }
@@ -488,5 +519,23 @@ mod tests {
 
         assert!(unpair_offline(Some(dir.path()), fp).unwrap());
         assert!(!has_existing_pairings(Some(dir.path())));
+    }
+
+    #[test]
+    fn host_runtime_uses_between_two_and_four_workers() {
+        assert_eq!(host_worker_threads(1), 2);
+        assert_eq!(host_worker_threads(2), 2);
+        assert_eq!(host_worker_threads(3), 3);
+        assert_eq!(host_worker_threads(4), 4);
+        assert_eq!(host_worker_threads(16), 4);
+
+        let runtime = build_runtime().unwrap();
+        let name = runtime.block_on(async {
+            tokio::spawn(async { std::thread::current().name().unwrap_or("").to_owned() })
+                .await
+                .unwrap()
+        });
+        assert_eq!(name, "deskstream-host");
+        runtime.shutdown_timeout(std::time::Duration::from_secs(1));
     }
 }

@@ -372,10 +372,45 @@ fn write_json(path: &Path, report: &BenchReport) -> Result<()> {
     std::fs::write(path, text + "\n").with_context(|| format!("could not write {}", path.display()))
 }
 
+/// Raises the calling thread's scheduling priority for interactive streaming work:
+/// `QOS_CLASS_USER_INTERACTIVE` on macOS so Apple Silicon keeps packet and render threads on
+/// performance cores, and `THREAD_PRIORITY_ABOVE_NORMAL` on Windows so background workloads do
+/// not preempt video frames.
+pub(crate) fn raise_thread_priority() {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn pthread_set_qos_class_self_np(
+                qos_class: u32,
+                relative_priority: std::ffi::c_int,
+            ) -> std::ffi::c_int;
+        }
+        // SAFETY: QOS_CLASS_USER_INTERACTIVE with relative priority 0 is valid on macOS.
+        let status =
+            unsafe { pthread_set_qos_class_self_np(dispatch2::DispatchQoS::UserInteractive.0, 0) };
+        if status != 0 {
+            tracing::debug!(status, "could not raise client thread QoS class");
+        }
+    }
+    #[cfg(windows)]
+    {
+        use ::windows::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+        };
+        // SAFETY: GetCurrentThread returns a pseudo-handle valid for the calling thread.
+        if let Err(error) =
+            unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) }
+        {
+            tracing::debug!(%error, "could not raise client thread priority");
+        }
+    }
+}
+
 fn runtime() -> Result<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .thread_name("deskstream-net")
+        .on_thread_start(raise_thread_priority)
         .enable_all()
         .build()
         .context("could not start the network runtime")
