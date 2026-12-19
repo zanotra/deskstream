@@ -96,11 +96,11 @@ platform notes); the RTX 4090 decodes all of them through D3D11 (DXVA HEVC Main 
 | `deskstream-net` | anywhere | QUIC endpoints, identities, pairing, the paired-peer stores, and both sides of a session. Platform work plugs in through `HostPlatform`, its per-client `PlatformSession` and each stream's `PlatformStream` on the host, and the frame channel and `InputSender` on the client. |
 | `deskstream-clipboard` | macOS, Windows | The machine's clipboard as sessions share it: the Mac's pasteboard and the Windows clipboard, watched for copies and written with the other machine's, for hosts and clients alike. |
 | `deskstream-audio` | anywhere | Opus encoding from a device at any rate, the playout that turns packets back into sound for a device on its own clock, and keeping a device's stream open as devices come and go. |
-| `deskstream-host` | macOS 14.2 or later, Windows 10 or later | The host app. On the Mac: ScreenCaptureKit capture of the screen, a Core Audio process tap for the sound, VideoToolbox encoding, CGEvent input, the menu bar item and the local control socket. On Windows: Desktop Duplication capture, NVENC encoding through FFmpeg, SendInput, and the local control pipe. |
+| `deskstream-host` | macOS 14.2 or later, Windows 10 or later | Host library and embeddable engine (`RunningHost`) plus `deskstream host` CLI. On the Mac: ScreenCaptureKit capture of the screen, a Core Audio process tap for the sound, VideoToolbox encoding, CGEvent input, macOS permission checks and the local control socket. On Windows: Desktop Duplication capture, NVENC encoding through FFmpeg, SendInput, and the local control pipe. |
 | `deskstream-ffmpeg` | Windows | Loading FFmpeg's DLLs at run time, and bindings to the parts of avcodec and avutil the client decodes and the host encodes with. |
-| `deskstream-client` | Windows, macOS | The client app. Shared: connecting, the render loop over each platform's decoder and presenter, stats, shortcuts and key mapping. On Windows: FFmpeg decoding on D3D11VA, presentation through DXGI, sound through WASAPI, keyboard and mouse capture. On a Mac: VideoToolbox decoding, Metal presentation, the AppKit window and its keyboard and mouse; no sound, shared clipboard or display switching yet. |
+| `deskstream-client` | Windows, macOS | Client library. Shared: connecting, the render loop over each platform's decoder and presenter, stats, shortcuts, settings and key mapping. On Windows: FFmpeg decoding on D3D11VA, presentation through DXGI, sound through WASAPI, keyboard and mouse capture. On a Mac: VideoToolbox decoding, Metal presentation, the AppKit window and its keyboard and mouse; no sound, shared clipboard or display switching yet. |
 | `deskstream-app-icon` | build hosts | Renders the Shared pixel artwork into the Windows icon resource, the Mac `.icns` and the menu bar template. |
-| `deskstream-launcher` | Windows | The launcher: a tray icon and Slint window listing paired Macs with their presence and round trip, pairing and settings. Sessions run one at a time, each as its own `deskstream.exe` beside it. |
+| `deskstream-launcher` | Windows, macOS | The unified `deskstream` binary: a tray or menu bar icon and Slint window listing paired devices, optional in-app hosting (`RunningHost`), guided first-run and macOS permissions setup, and CLI subcommands (`connect`, `pair`, `bench`, `host`). Outgoing sessions run one at a time, each as a child `deskstream connect` process of the same executable. |
 
 `deskstream-net` is where protocol behaviour lives and is tested, on loopback with a fake platform
 (`crates/net/tests/session.rs`). The apps hold only what needs the OS.
@@ -129,8 +129,8 @@ two machines.
 
 ## Pairing
 
-The host opens a two-minute window and shows a six-digit PIN (menu bar, or `deskstream-host pair`
-over SSH). The client runs SPAKE2 with the PIN, then each side sends an HMAC of the SPAKE2 key over
+The host opens a two-minute window and shows a six-digit PIN (Settings > Host, tray/menu bar, or
+`deskstream host pair` over SSH). The client runs SPAKE2 with the PIN, then each side sends an HMAC of the SPAKE2 key over
 the TLS session's exported keying material: client first, so a client guessing PINs learns nothing
 from the host. The export binds the proof to this TLS session and so to both certificates.
 
@@ -345,7 +345,7 @@ Either side can say it has no audio at all.
   network; past that it drops the newest and the PC makes them up.
 - Permission: a tap needs System Audio Recording, which macOS asks for once, and only for an app
   whose Info.plist says why (`NSAudioCaptureUsageDescription`, written by
-  `tools/install-host.sh`). Refused, the tap delivers silence rather than an error, so the host
+  `tools/install-mac.sh`). Refused, the tap delivers silence rather than an error, so the host
   logs a warning when a session's sound was silent throughout.
 - Mute: `ClientMessage::Sound` turns the Mac's sending off and on within a session. The PC
   stops what it has queued at once.
@@ -501,7 +501,7 @@ clipboard and allows no sharing, so its sessions share nothing.
   again mid-session (`ClientMessage::Sharing`, `HostMessage::Sharing`). Sharing is on until
   turned off, files included: on the PC for every device in [Settings](#settings) or with
   `deskstream clipboard`, and for the open session with Ctrl+Alt+Shift+C; on the Mac per PC in the
-  menu bar item or with `deskstream-host clipboard`. A change on the Mac applies to a session
+  Host page or with `deskstream host clipboard`. A change on the Mac applies to a session
   already running. Pairing the same PC again, at any address, keeps the Mac's setting for it.
 - When: the clipboard is opened, and watched, only while a session shares it. When sharing
   starts the client sends what its clipboard holds, so what was copied on the PC before
@@ -617,8 +617,8 @@ from 1 in that order, which `deskstream displays`, `--display` and Ctrl+Alt+Shif
   hello names another display the session opens on the first one made, else the main display.
   A host that cannot make displays makes none and starts the session as if none were asked for;
   the client then says so over the picture once, as it does when fewer were made.
-- Kept made displays: Keep Displays Made for Sessions in the Mac's menu bar item, or
-  `deskstream-host keep-displays on|off`, off at first. With it on, a session's made displays stay
+- Kept made displays: Keep made displays in Settings > Host on a Mac, or
+  `deskstream host keep-displays on|off`, off at first. With it on, a session's made displays stay
   when it ends, still children of the host, so they go when it quits. The host saves each one's shape, serial number and name in `made-displays.json` in its
   data directory and makes them again when it next starts, once its control channel is bound so
   a second copy makes none; the same serial keeps macOS's settings for each. A session asking
@@ -636,8 +636,8 @@ from 1 in that order, which `deskstream displays`, `--display` and Ctrl+Alt+Shif
   removes one as the menu does. The host refuses any other display, before any platform code
   runs, with `RemoveRefused` and a lower-case reason; a host that makes no displays has none of
   the client's.
-- Each made display lives in a child process, the host's own program run as
-  `deskstream-host make-display`. macOS puts a new display wherever it likes, moving the user's
+- Each made display lives in a child process, the unified binary run as
+  `deskstream host make-display`. macOS puts a new display wherever it likes, moving the user's
   displays aside, so the child moves it right of every other display, which puts theirs back;
   but once a process has moved a display, it stays until that process exits, even when
   released. So the child makes the display, places it for itself only, writes its id on stdout
@@ -951,7 +951,7 @@ points. The Windows host maps them to the display's rectangle on the virtual des
   SSH (session 0) the host pairs and answers presence, lists no displays, then refuses sessions,
   saying Windows lists no primary display. A switch to a display on another GPU opens a D3D11
   device on that GPU.
-- `deskstream-host` on Windows is a console program; the control commands reach the running host
+- `deskstream host` on Windows (and in-app hosting inside `deskstream.exe`) takes control commands
   through the named pipe `\\.\pipe\deskstream-host-<user SID>`, which that user owns, only that
   user can open, and which refuses remote clients. Any account may make a pipe of a free name, so
   the commands, and a host finding its name taken, use a pipe only when that user owns it, and
@@ -986,8 +986,8 @@ points. The Windows host maps them to the display's rectangle on the virtual des
   letterboxed in it, as a resize would.
 - Scrolling: a trackpad's or Magic Mouse's precise points become wheel notches at
   `POINTS_PER_NOTCH` points each, with the remainder carried; a wheel's lines are a notch each.
-- `tools/install-client.sh` builds `deskstream.app`, signed like the host so that macOS keeps its
-  Local Network and Accessibility permissions across rebuilds. Its Info.plist already says why it
-  would use the microphone (`NSMicrophoneUsageDescription`), which sending the Mac's microphone
-  will need, so the app installed now serves that too. Its data lives in
-  `~/Library/Application Support/com.zanotra.deskstream/client`, apart from the host's.
+- `tools/install-mac.sh` builds the unified `deskstream.app` (`com.zanotra.deskstream`), signed
+  with a persistent self-signed certificate so that macOS keeps its Screen Recording, Local
+  Network, Accessibility and Microphone permissions across rebuilds. Its client data lives in
+  `~/Library/Application Support/com.zanotra.deskstream/client`, apart from the host's identity
+  and pairings in `~/Library/Application Support/com.zanotra.deskstream/`.

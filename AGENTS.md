@@ -13,11 +13,11 @@ changing the protocol, pairing, or how frames and input flow.
 - The Mac apps and the Windows apps: `tools/cross.sh macos …` and `tools/cross.sh windows …`
   lint and build them from Linux with the pinned toolchain (`tools/toolchain.env`). CI runs the same
   commands; [`.github/ci-local.toml`](.github/ci-local.toml) lists each check's local command.
-- Capture, encoding, decoding and input need the real machines. The Mac apps build natively on the
-  Mac (`tools/install-host.sh`, `tools/install-client.sh`, or `cargo` for headless checks); the
-  Windows apps cross-build here and run on the PC. Use a task-specific temp directory on each
-  machine and delete it when done. The install scripts stop a host running from the copy they
-  replace and use the login keychain search list while signing, so point them only at a temp
+- Capture, encoding, decoding and input need the real machines. The unified Mac app builds natively
+  on the Mac (`tools/install-mac.sh`, or `cargo` for headless checks); the unified Windows app
+  cross-builds here and runs on the PC. Use a task-specific temp directory on each machine and
+  delete it when done. `tools/install-mac.sh` stops a deskstream instance running from the copy it
+  replaces and uses the login keychain search list while signing, so point it only at a temp
   directory, never at a running install, and only with the owner's go-ahead.
 - Never launch the client's window on someone's desktop without asking: it captures the keyboard.
 

@@ -179,7 +179,7 @@ components:
 
 # Design System: deskstream
 
-This system describes the Windows launcher as built: the window in `crates/launcher/ui/launcher.slint` with its plain controls in `controls.slint`, the settings rows in `settings.slint` and the title bar in `titlebar.slint`, the tray icon and menu in `crates/launcher/ui/windows.slint`, the card copy and states produced by `crates/launcher/src/rows.rs`, and the settings pages' rows and copy produced by `crates/launcher/src/pages.rs`. It is a native Windows app written in Slint and drawn by Slint's software renderer, not a web page. Color tokens live in the Slint `Theme` global; values listed here that are not in `Theme` are written inline in their component and are recorded because they render.
+This system describes the deskstream desktop app as built on Windows and macOS: the window in `crates/launcher/ui/launcher.slint` with its plain controls in `controls.slint`, the settings rows in `settings.slint`, the start flow and permissions cards in `setup.slint`, the custom title bar in `titlebar.slint`, the tray/menu bar icon and menu in `crates/launcher/ui/app.slint`, the card copy and states produced by `crates/launcher/src/rows.rs`, the host view model in `crates/launcher/src/host_ui.rs`, and the settings pages' rows and copy produced by `crates/launcher/src/pages.rs`. It is a native desktop app written in Slint and drawn by Slint's software renderer, not a web page. Color tokens live in the Slint `Theme` global; values listed here that are not in `Theme` are written inline in their component and are recorded because they render.
 
 ## Overview
 

@@ -4,7 +4,7 @@
 
 ## Platform
 
-desktop (the Windows launcher is a native Slint app; the Mac host's own UI is AppKit)
+desktop (one unified native Slint app and binary, `deskstream`, on both macOS and Windows)
 
 ## Users
 
@@ -20,10 +20,10 @@ A Rust host and a native Windows client speaking their own QUIC protocol, with n
 
 ## Operating Context
 
-- The launcher lives in the Windows system tray, with a small window opened from it. It stays out of the way: during a session the stream window is the product.
-- The user keeps a list of devices (Macs today, and Windows PCs as deskstream-host grows), picks one and connects. The list shows which hosts are online, checked by pinging them, so a dead host is visible before clicking.
-- Pairing a new device: the device shows a six-digit PIN under "Pair a Device" in its menu bar app; the user types its address and the PIN on the PC.
-- The session window is fullscreen raw Win32 and Direct3D, with Direct2D overlays (the stats overlay, Ctrl+Alt+Shift+S). The launcher never draws inside it.
+- The unified app lives in the Windows system tray or macOS menu bar, with a small window opened from it. It stays out of the way: during a session the stream window is the product.
+- The user keeps a list of devices (Macs and Windows PCs), picks one and connects. The list shows which hosts are online, checked by pinging them, so a dead host is visible before clicking.
+- Any install can also host this computer via Settings > Host (or choose to share during the guided first-run start flow, which walks through macOS Screen Recording and Accessibility permissions). Pairing shows a six-digit PIN and LAN address directly in the Host page.
+- Outgoing sessions run in a child process of the same `deskstream` binary (raw Win32/D3D11 on Windows, raw AppKit/Metal on macOS). The Slint UI never draws inside the stream window.
 
 ## Capabilities and Constraints
 

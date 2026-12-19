@@ -1,72 +1,77 @@
 # deskstream
 
-Low-latency remote desktop from a Windows PC to a Mac, over a LAN or a VPN, written in Rust,
-with the other direction under way.
-The Mac runs a menu bar host; the PC runs a native client. They talk QUIC directly, with no
-browser, account or relay, and trust each other only after pairing with a PIN.
+Low-latency remote desktop between Macs and Windows PCs, over a LAN or a VPN, written in Rust.
+One app does both roles: connect to your other devices, and optionally host this computer from the
+same window and tray or menu bar icon. They talk QUIC directly, with no browser, account or
+relay, and trust each other only after pairing with a PIN.
 
 How it works, and where it is going: [architecture](docs/architecture.md).
 
-## Install the host on the Mac
+## Install on a Mac
 
 Needs macOS 14.2 or later, Rust (`rustup`), the Xcode command line tools and CMake
 (`brew install cmake`), which builds the Opus codec. In Terminal, from a checkout:
 
 ```sh
-tools/install-host.sh
-open ~/Applications/"deskstream Host.app"
+tools/install-mac.sh
+open ~/Applications/deskstream.app
 ```
 
-The script builds the app, signs it with a certificate kept in a keychain of its own and installs
-it in `~/Applications`. It asks for that keychain's password on every install and never stores
-it. Signing with the same certificate each time keeps macOS's permissions across rebuilds.
-An install from before deskstream was renamed from macstream keeps its pairings: each app's first
-start moves the old data folder to the new name's.
+The script builds `deskstream.app`, signs it with a certificate kept in a keychain of its own and
+installs it in `~/Applications` (removing any legacy `deskstream Host.app` in the same folder). It
+asks for that keychain's password on every install and never stores it. Signing with the same
+certificate each time keeps macOS's permissions across rebuilds.
+An install from before deskstream was renamed from macstream keeps its pairings: the first start
+moves the old data folder to the new name's, and existing paired hosts keep hosting enabled.
 
-Then in System Settings > Privacy & Security, switch on "deskstream Host" under Screen & System
-Audio Recording and under Accessibility, and reopen the app. If an entry from an earlier install
-is already there, remove it with the minus button and add the app again.
+On first launch, deskstream asks whether to connect only or share this Mac too. Choosing to share
+walks through Screen & System Audio Recording and Accessibility with live status checks and
+direct System Settings links, resuming automatically if macOS restarts the app for Screen
+Recording.
 
-## Get the client on the PC
+## Get the app on Windows
 
 Download the `deskstream-windows` artifact from the latest CI run, or cross-build on Linux:
 
 ```sh
-tools/cross.sh windows build --release -p deskstream-client -p deskstream-launcher
+tools/cross.sh windows build --release -p deskstream-launcher -p deskstream-ffmpeg
 ```
 
 Keep its files together in one folder; there is no installer:
 
-- `deskstream-launcher.exe`, the app: a tray icon and a small window listing your devices.
-- `deskstream.exe`, which runs each session the launcher starts, and the same sessions from a
-  terminal, for scripts and benchmarks.
-- `avcodec-63.dll` and `avutil-61.dll`, FFmpeg's video decoders, which `deskstream.exe` loads from
-  its own folder, and `FFmpeg-COPYING.LGPLv2.1.txt`, their license.
+- `deskstream.exe`, the app: a tray icon and small window listing your devices, optional in-app
+  hosting, and all CLI subcommands (`connect`, `pair`, `bench`, `host`).
+- `avcodec-63.dll` and `avutil-61.dll`, FFmpeg's video codecs, which `deskstream.exe` loads from
+  its own folder, plus `FFmpeg-COPYING.LGPLv2.1.txt` and `nv-codec-headers-LICENSE.txt`.
 
 The cross build puts them all in `target/x86_64-pc-windows-msvc/release/`. It builds FFmpeg from
 source the first time, which takes a few minutes.
 
 ## Pair and connect
 
-With the launcher:
+With the desktop app:
 
-1. On the Mac, choose Pair a Device… in the menu bar item. It shows a six-digit PIN for two
-   minutes.
-2. On the PC, open `deskstream-launcher.exe`, choose Pair a device, and enter the device's address
-   and the PIN.
+1. On the device you want to connect to, open **Host** (from the start flow, the header status
+   pill, Settings > Host, or the tray/menu bar) and turn **Allow connections to this device** on.
+   Choose **Pair a device** to show a six-digit PIN for two minutes beside the device's LAN
+   address.
+2. On the connecting device, open `deskstream`, choose **Pair a device**, and enter that address
+   and PIN.
 3. The device appears in the list, with its round trip once it answers. Select it and choose
-   Connect; that works while the launcher is still checking it too.
+   **Connect**; that works while deskstream is still checking it too.
 
-Closing the window keeps the launcher in the tray, where a click opens it again and the menu
-connects to any device that answers. Settings can make closing quit instead.
+Closing the window keeps deskstream in the tray or menu bar, where a click opens it again and the
+menu connects to any device that answers or opens pairing. Settings can make closing quit instead
+when hosting is off.
 
 From a terminal:
 
-1. On the Mac, choose Pair a Device…, or run
-   `~/Applications/"deskstream Host.app"/Contents/MacOS/deskstream-host pair`.
-2. On the PC, within two minutes: `deskstream pair <mac address> <PIN>`, for example
+1. On the host, open pairing in the app or run
+   `~/Applications/deskstream.app/Contents/MacOS/deskstream host pair` (or
+   `deskstream.exe host pair` on Windows).
+2. On the client, within two minutes: `deskstream pair <address> <PIN>`, for example
    `deskstream pair 192.168.1.20 740 938`.
-3. Then `deskstream connect <mac address>`, or the Mac's name.
+3. Then `deskstream connect <address>`, or the host's name.
 
 Pairing pins each side's certificate, so a later connection to anything else fails. Three wrong
 PINs close the pairing window.
@@ -128,11 +133,11 @@ starts: one for each of this PC's monitors, at its size and refresh rate, or a s
 to 8 of one size; the session opens on the one for the monitor its window opens on. A Windows host
 cannot make displays; the session then shows its own and says so once.
 
-With Keep Displays Made for Sessions on in the Mac's menu bar item (or
-`deskstream-host keep-displays on`), made displays stay when a session ends, until removed under
-Displays Made for Sessions in the same menu or deskstream Host quits, and the host makes them again
-when it next starts. A session that asks for displays as it starts takes kept ones of the same
-shape first. Removing the display a session shows moves the session to the Mac's main display.
+With **Keep made displays** on under Settings > Host on the Mac (or
+`deskstream host keep-displays on`), made displays stay when a session ends, until removed or
+deskstream quits, and the host makes them again when it next starts. A session that asks for
+displays as it starts takes kept ones of the same shape first. Removing the display a session shows
+moves the session to the Mac's main display.
 
 Up to 4 of the Mac's displays show at once, each in its own window on the PC. They share what
 the Mac can capture: when together they would pass one 4K display at 60 fps, each runs at the
@@ -150,10 +155,13 @@ closes.
 
 The gear in the launcher's title bar opens Settings, in sections:
 
-- General: start at sign-in, what closing the window does, light or dark or as Windows is, and
-  whether starting the launcher connects to the device used last once it answers (starting it
+- General: start at sign-in, what closing the window does, light or dark or following the OS, and
+  whether starting the app connects to the device used last once it answers (starting it
   again while it waits in the tray counts; starting at sign-in and opening it from the tray do
   not).
+- Host: turn hosting on or off on this computer, copy this computer's LAN address, generate a
+  6-digit pairing PIN, manage paired devices (clipboard sharing and unpair), set the advertised
+  device name, UDP port and maximum bitrate, and on macOS keep made displays and review permissions.
 - Video: Highest quality, the sharpest format up to 3840×2160 at 60 fps, or Lowest latency, HEVC
   4:2:0 up to 2304×1296 at the display's rate; a format of its own instead of the mode's; a
   maximum bitrate; a frame rate limit; and whether to wait for the display's refresh, which stops
@@ -196,7 +204,7 @@ opens. `deskstream settings` prints where it is and every value, defaults includ
 
 Sessions play the device's sound on the output chosen in Settings, or by default on the PC's
 default output device, following Windows when it switches devices. The Mac's own sound keeps playing too; turn the Mac's volume down if it is in
-the same room. The first session with sound asks to let deskstream Host record the system's audio;
+the same room. The first session with sound asks to let deskstream record the system's audio;
 allow it once. Refused, sessions get silence, and the host's log says so when the session ends.
 To change it later, see "System Audio Recording Only" under Screen & System Audio Recording.
 
@@ -240,10 +248,10 @@ Sharing, files included, is on until you turn it off, on either side:
 - On the PC, for every device in the launcher's Settings, under Clipboard and files (from the next
   session), or with `deskstream clipboard off`; `deskstream clipboard` says which it is.
   Ctrl+Alt+Shift+C turns it off or on for the open session.
-- On the Mac, with Share Clipboard with <PC> in the menu bar item, or
-  `deskstream-host clipboard <PC> off`. This applies to a session already running.
+- On the host, in Settings > Host beside each paired device, or with
+  `deskstream host clipboard <client> off`. This applies to a session already running.
 
-macOS 26 lets deskstream Host read copies without asking. If a macOS version asks whether it may
+macOS 26 lets deskstream read copies without asking. If a macOS version asks whether it may
 paste from other apps, allow it, or copies made on the Mac stay there.
 
 ## Measure latency
@@ -271,44 +279,38 @@ else HEVC or H.264 at 4:2:0, unless Settings choose one. `--format hevc-444-10`,
 
 ## Manage pairings
 
-On the Mac, `deskstream-host status` lists paired PCs and the current session, and
-`deskstream-host unpair <name or fingerprint start>` forgets a PC and ends its session. The command
-is inside the app, at `~/Applications/deskstream Host.app/Contents/MacOS/deskstream-host`. On the PC,
-the launcher lists paired devices and forgets one from its card, and `deskstream hosts` lists them
-too.
+Paired clients allowed to connect to this computer appear in Settings > Host, where you can toggle
+clipboard sharing or unpair them. From a terminal, `deskstream host status` lists paired clients
+and the current session, and `deskstream host unpair <name or fingerprint start>` forgets a client
+and ends its session (on a Mac the binary lives at
+`~/Applications/deskstream.app/Contents/MacOS/deskstream`). On the connecting side, the home screen
+lists paired devices and forgets one from its card, and `deskstream hosts` lists them too.
 
-The host listens on UDP 7420. To use another port, start it with
-`open ~/Applications/"deskstream Host.app" --args --port <port>` and pair with `<mac address>:<port>`.
+The host listens on UDP 7420 by default. You can change the port in Settings > Host (or pass
+`deskstream host --port <port>` for a headless host) and pair with `<address>:<port>`.
 Allow the port through any firewall between the two machines.
 
-## Run the host on a PC
+## Host on Windows and connect from a Mac
 
-The other direction is under way: `deskstream-host.exe` streams a Windows PC's screen and takes
-keyboard and mouse, and `deskstream.app` shows it on a Mac, without sound so far. The host needs
-an NVIDIA GPU with driver 570 or later, and runs in your session with FFmpeg's DLLs beside it (the
-CI artifact holds them all):
+Hosting works on Windows PCs with an NVIDIA GPU (driver 570 or later): turn **Allow connections to
+this device** on in Settings > Host inside `deskstream.exe`, or run the headless host from a
+terminal with FFmpeg's DLLs beside it:
 
 ```powershell
-deskstream-host.exe            # runs until stopped, listening on UDP 7420
-deskstream-host.exe pair       # in another terminal: shows a PIN for two minutes
-deskstream-host.exe status     # paired clients and the current session
-deskstream-host.exe clipboard <client> off   # stop sharing the clipboard with a client
+deskstream.exe host                       # runs until stopped, listening on UDP 7420
+deskstream.exe host pair                  # in another terminal: shows a PIN for two minutes
+deskstream.exe host status                # paired clients and the current session
+deskstream.exe host clipboard <client> off   # stop sharing the clipboard with a client
 ```
 
-Allow inbound UDP 7420 in Windows Firewall for the network the PC is on. If no rule names the
-host's program, Windows asks the first time it starts whether it may use the network: allow it
-as an administrator, or the rules Windows adds for it block the host even where the port is
-open. An allow rule for `deskstream-host.exe` itself avoids the prompt. Its log is in
-`%LOCALAPPDATA%\zanotra\deskstream\data\host\host.log`.
+Allow inbound UDP 7420 in Windows Firewall for the network the PC is on. If no rule names
+`deskstream.exe`, Windows asks the first time hosting starts whether it may use the network: allow
+it as an administrator, or the rules Windows adds for it block the host even where the port is
+open. An allow rule for `deskstream.exe` itself avoids the prompt.
 
-On the Mac, install the client from a checkout, with the same tools as the host and the same
-signing keychain's password:
-
-```sh
-tools/install-client.sh
-~/Applications/deskstream.app/Contents/MacOS/deskstream pair <pc address> <PIN>
-open -a ~/Applications/deskstream.app --args connect <pc address>
-```
+On a Mac, the same `deskstream.app` installed by `tools/install-mac.sh` connects to Windows PCs or
+other Macs from its window (or from a terminal with `deskstream pair <address> <PIN>` and
+`open -a ~/Applications/deskstream.app --args connect <address>`).
 
 The first session asks whether deskstream may find devices on the local network; allow it. With
 deskstream switched on under Accessibility in System Settings > Privacy & Security, the window
