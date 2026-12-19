@@ -1,6 +1,6 @@
 [package]
 name = "deskstream-ffmpeg"
-description = "FFmpeg for deskstream on Windows, loaded from the DLLs beside the executable: the client's decoders and the host's encoders"
+description = "FFmpeg for deskstream on Windows, bundled in the executable or overridden by adjacent DLLs: the client's decoders and the host's encoders"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,8 +8,16 @@ publish.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 anyhow.workspace = true
+directories.workspace = true
 libloading = "0.8.9"
 tracing.workspace = true
+
+[dev-dependencies]
+anyhow.workspace = true
+directories.workspace = true
+
+[build-dependencies]
+sha2.workspace = true
 
 [lints]
 workspace = true

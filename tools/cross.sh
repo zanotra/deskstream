@@ -120,18 +120,13 @@ windows)
 	sed -i -e '/^export RUSTFLAGS="";$/d' "$env_file"
 	# shellcheck source=/dev/null
 	. "$env_file"
-	# The client and the host load FFmpeg's DLLs from their own folder, so they go where cargo
-	# puts them, with the licenses that have to travel with them.
+	# crates/ffmpeg embeds FFmpeg's DLLs and license texts from DESKSTREAM_FFMPEG_DIR into
+	# deskstream.exe (while still preferring adjacent DLLs at run time for LGPL replacement).
 	ffmpeg="$repo/target/$target/ffmpeg"
 	PATH="$(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin:$PATH" \
 		bash "$here/build-ffmpeg.sh" "$toolchain/ffmpeg-$FFMPEG_VERSION" \
 		"$toolchain/nv-codec-headers-$NV_CODEC_HEADERS_VERSION" "$ffmpeg"
-	for profile in debug release; do
-		mkdir -p "$repo/target/$target/$profile"
-		cp "$ffmpeg"/bin/*.dll "$repo/target/$target/$profile/"
-		cp "$ffmpeg/COPYING.LGPLv2.1" "$repo/target/$target/$profile/FFmpeg-COPYING.LGPLv2.1.txt"
-		cp "$ffmpeg/nv-codec-headers-LICENSE" "$repo/target/$target/$profile/nv-codec-headers-LICENSE.txt"
-	done
+	export DESKSTREAM_FFMPEG_DIR="$ffmpeg"
 	exec cargo "$command" --target "$target" "$@"
 	;;
 *)

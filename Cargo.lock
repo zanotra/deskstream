@@ -1453,7 +1453,9 @@ name = "deskstream-ffmpeg"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "directories",
  "libloading",
+ "sha2 0.11.3",
  "tracing",
 ]
 

@@ -9,8 +9,13 @@ How it works, and where it is going: [architecture](docs/architecture.md).
 
 ## Install on a Mac
 
-Needs macOS 14.2 or later, Rust (`rustup`), the Xcode command line tools and CMake
-(`brew install cmake`), which builds the Opus codec. In Terminal, from a checkout:
+Needs macOS 14.2 or later.
+
+From a `.dmg` package: open `deskstream-<version>-macos-arm64.dmg` and drag `deskstream.app` to
+`Applications`.
+
+To build from a checkout, install Rust (`rustup`), the Xcode command line tools and CMake
+(`brew install cmake`), which builds the Opus codec. In Terminal:
 
 ```sh
 tools/install-mac.sh
@@ -21,6 +26,15 @@ The script builds `deskstream.app`, signs it with a certificate kept in a keycha
 installs it in `~/Applications` (removing any legacy `deskstream Host.app` in the same folder). It
 asks for that keychain's password on every install and never stores it. Signing with the same
 certificate each time keeps macOS's permissions across rebuilds.
+
+To build a signed drag-to-Applications `.dmg` instead (without touching an existing install):
+
+```sh
+tools/package-mac.sh
+```
+
+That writes `dist/deskstream-<version>-macos-arm64.dmg` using the same signing keychain.
+
 An install from before deskstream was renamed from macstream keeps its pairings: the first start
 moves the old data folder to the new name's, and existing paired hosts keep hosting enabled.
 
@@ -31,21 +45,26 @@ Recording.
 
 ## Get the app on Windows
 
-Download the `deskstream-windows` artifact from the latest CI run, or cross-build on Linux:
+Windows ships as a single standalone portable `deskstream.exe` with no installer: drop
+`deskstream.exe` anywhere and run it. It includes the tray icon, the device window, optional
+in-app hosting, and all CLI subcommands (`connect`, `pair`, `bench`, `host`).
+
+Download `deskstream.exe` from the `deskstream-windows` artifact of the latest CI run, or
+cross-build it on Linux:
 
 ```sh
 tools/cross.sh windows build --release -p deskstream-launcher -p deskstream-ffmpeg
 ```
 
-Keep its files together in one folder; there is no installer:
+The cross build writes the standalone `deskstream.exe` to
+`target/x86_64-pc-windows-msvc/release/deskstream.exe`. It builds FFmpeg from source the first
+time, which takes a few minutes.
 
-- `deskstream.exe`, the app: a tray icon and small window listing your devices, optional in-app
-  hosting, and all CLI subcommands (`connect`, `pair`, `bench`, `host`).
-- `avcodec-63.dll` and `avutil-61.dll`, FFmpeg's video codecs, which `deskstream.exe` loads from
-  its own folder, plus `FFmpeg-COPYING.LGPLv2.1.txt` and `nv-codec-headers-LICENSE.txt`.
-
-The cross build puts them all in `target/x86_64-pc-windows-msvc/release/`. It builds FFmpeg from
-source the first time, which takes a few minutes.
+`deskstream.exe` bundles FFmpeg's video codecs (`avcodec-63.dll` and `avutil-61.dll`) and their
+license texts (`FFmpeg-COPYING.LGPLv2.1.txt` and `nv-codec-headers-LICENSE.txt`), extracting them
+once into `%LOCALAPPDATA%\zanotra\deskstream\cache\ffmpeg\` on first use. To use your own FFmpeg
+build instead, place `avcodec-63.dll` and `avutil-61.dll` beside `deskstream.exe`; adjacent DLLs
+always take precedence over the bundled ones.
 
 ## Pair and connect
 
@@ -294,7 +313,7 @@ Allow the port through any firewall between the two machines.
 
 Hosting works on Windows PCs with an NVIDIA GPU (driver 570 or later): turn **Allow connections to
 this device** on in Settings > Host inside `deskstream.exe`, or run the headless host from a
-terminal with FFmpeg's DLLs beside it:
+terminal:
 
 ```powershell
 deskstream.exe host                       # runs until stopped, listening on UDP 7420
@@ -324,15 +343,17 @@ Control+Option+Shift with the keys in the table above, whichever way the keys go
 ## Licenses
 
 The Windows client decodes video with [FFmpeg](https://ffmpeg.org) 9.1, licensed under the GNU
-Lesser General Public License, version 2.1 or later, whose text ships beside the client as
-`FFmpeg-COPYING.LGPLv2.1.txt`. It is built from the unmodified 9.1 release (see
-`tools/toolchain.env` for its address and checksum) with one patch, `tools/ffmpeg/*.patch`, which
-adds HEVC 4:4:4 hardware decoding, by `tools/build-ffmpeg.sh`; that script and the patch are the
-complete corresponding source beside FFmpeg's own. The Windows host encodes with the same
-DLLs, which compile in NVIDIA's NVENC headers ([nv-codec-headers](https://github.com/FFmpeg/nv-codec-headers)
-13.0, MIT), whose notices ship beside them as `nv-codec-headers-LICENSE.txt`. The apps load FFmpeg's DLLs at run time,
-so you can rebuild them, or build them with other options, and replace them, as long as they
-keep the same major versions.
+Lesser General Public License, version 2.1 or later, whose text ships in the `deskstream-windows`
+artifact and alongside the extracted DLLs as `FFmpeg-COPYING.LGPLv2.1.txt`. It is built from the
+unmodified 9.1 release (see `tools/toolchain.env` for its address and checksum) with one patch,
+`tools/ffmpeg/*.patch`, which adds HEVC 4:4:4 hardware decoding, by `tools/build-ffmpeg.sh`; that
+script and the patch are the complete corresponding source beside FFmpeg's own. The Windows host
+encodes with the same DLLs, which compile in NVIDIA's NVENC headers
+([nv-codec-headers](https://github.com/FFmpeg/nv-codec-headers) 13.0, MIT), whose notices ship
+beside them as `nv-codec-headers-LICENSE.txt`. The app loads FFmpeg's DLLs dynamically at run time
+and always prefers `avcodec-63.dll` and `avutil-61.dll` placed beside `deskstream.exe` over the
+bundled copies, so you can rebuild them, or build them with other options, and drop them next to
+`deskstream.exe`, as long as they keep the same major versions.
 
 The launcher's window is built with [Slint](https://slint.dev) under its royalty-free license,
 which asks for this badge where the app is downloaded. It embeds the Inter and JetBrains Mono

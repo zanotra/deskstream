@@ -65,14 +65,9 @@ jobs:
           - platform: macos
             target: aarch64-apple-darwin
             packages: -p deskstream-launcher -p deskstream-client -p deskstream-host
-            files: deskstream
           - platform: windows
             target: x86_64-pc-windows-msvc
             packages: -p deskstream-launcher -p deskstream-client -p deskstream-host -p deskstream-ffmpeg
-            # FFmpeg's DLLs and licenses go beside deskstream.exe, which loads them from its folder.
-            files: >-
-              deskstream.exe avcodec-63.dll avutil-61.dll
-              FFmpeg-COPYING.LGPLv2.1.txt nv-codec-headers-LICENSE.txt
     env:
       CARGO_TERM_COLOR: always
     steps:
@@ -98,13 +93,22 @@ jobs:
           ${{ matrix.packages }} -p deskstream-clipboard -p deskstream-net -p deskstream-proto --all-targets -- -D warnings
       - name: Build the release binaries
         run: $CI_SLOT_VIEW bash tools/cross.sh ${{ matrix.platform }} build --locked --release ${{ matrix.packages }}
-      # Gathered first: an artifact keeps paths relative to the files' common folder.
-      - name: Gather the binaries
+      # deskstream.exe embeds FFmpeg's DLLs and extracts them to %LOCALAPPDATA% on first use; the
+      # license texts are also included beside it in the artifact for visibility.
+      - name: Gather the Windows build
+        if: matrix.platform == 'windows'
         run: |
           mkdir -p dist
-          for file in ${{ matrix.files }}; do
-            cp "target/${{ matrix.target }}/release/$file" dist/
-          done
+          cp "target/${{ matrix.target }}/release/deskstream.exe" dist/
+          cp "target/${{ matrix.target }}/ffmpeg/COPYING.LGPLv2.1" dist/FFmpeg-COPYING.LGPLv2.1.txt
+          cp "target/${{ matrix.target }}/ffmpeg/nv-codec-headers-LICENSE" dist/nv-codec-headers-LICENSE.txt
+      # Linux cannot run codesign or hdiutil, so the macOS cross job keeps the raw binary; build
+      # the signed .dmg on a Mac with tools/package-mac.sh.
+      - name: Gather the macOS binary
+        if: matrix.platform == 'macos'
+        run: |
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/deskstream" dist/
       - name: Keep the binaries
         uses: actions/upload-artifact@v7
         with:
