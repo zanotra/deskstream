@@ -16,8 +16,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::{
-    App, CASCADE, HostPointer, Own, State, WM_EVENTS, WM_POINTER_CHANGED, create, handle,
-    new_shared, post, scale, title, toggle_fullscreen, with_app, with_state,
+    App, CASCADE, HostPointer, Own, State, WM_EVENTS, WM_POINTER_CHANGED, create, enter_fullscreen,
+    handle, new_shared, post, scale, title, with_app, with_state,
 };
 use crate::data::Data;
 use crate::displays;
@@ -277,6 +277,10 @@ fn add_window(
         videos,
     ));
     let hwnd = create(&title(&common.session.host_name), placed)?;
+    let windowed = matches!(place, Place::Fill { .. })
+        .then(|| enter_fullscreen(hwnd))
+        .flatten();
+    shared.set_fullscreen(windowed.is_some());
     let (renderer, closed) = match start_window(hwnd, &stream, frames, &shared, device, &common) {
         Ok(started) => started,
         Err(error) => {
@@ -293,7 +297,7 @@ fn add_window(
         shared,
         held: Held::default(),
         last_pointer: None,
-        windowed: None,
+        windowed,
         host_pointer: common.session.cursor.clone(),
         shown_pointer: HostPointer::Hidden,
         pointer_scale: 0.0,
@@ -318,9 +322,6 @@ fn add_window(
         app.windows.push(state);
         app.menus_changed();
     });
-    if matches!(place, Place::Fill { .. }) {
-        toggle_fullscreen(hwnd);
-    }
     // SAFETY: plain call on our own window.
     let _ = unsafe { ShowWindow(hwnd, SW_SHOW) };
     Ok(())

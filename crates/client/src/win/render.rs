@@ -156,7 +156,9 @@ impl Screen {
                     Quality: 0,
                 },
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: 2,
+                // Three buffers with frame latency 1 lets tearing and Independent Flip stay free
+                // of backbuffer stalls without queueing frames.
+                BufferCount: 3,
                 Scaling: DXGI_SCALING_NONE,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 AlphaMode: DXGI_ALPHA_MODE_UNSPECIFIED,
@@ -260,6 +262,9 @@ struct DisplayTimes {
     ticks_per_second: i64,
     /// The first vblank reported and the latest, as (refresh count, ticks).
     vblanks: Option<((u32, i64), (u32, i64))>,
+    /// Whether `GetFrameStatistics` reported scan-out times on the last check, to log transitions
+    /// between Independent Flip and DWM composition once.
+    direct_flip: Option<bool>,
 }
 
 impl DisplayTimes {
@@ -274,6 +279,7 @@ impl DisplayTimes {
             on_the_way: VecDeque::with_capacity(Self::KEPT),
             ticks_per_second: ticks_per_second.max(1),
             vblanks: None,
+            direct_flip: None,
         })
     }
 
@@ -301,13 +307,27 @@ impl DisplayTimes {
             Err(error) if error.code() == DXGI_ERROR_FRAME_STATISTICS_DISJOINT => {
                 self.vblanks = None;
                 self.on_the_way.clear();
+                self.direct_flip = None;
                 return;
             }
-            Err(_) => return,
+            Err(error) => {
+                if self.direct_flip != Some(false) {
+                    self.direct_flip = Some(false);
+                    tracing::debug!(
+                        code = ?error.code(),
+                        "DXGI frame statistics unavailable (window composed by DWM)"
+                    );
+                }
+                return;
+            }
         }
         // Zero until the first present reaches the screen.
         if frame.PresentCount == 0 || frame.SyncQPCTime == 0 {
             return;
+        }
+        if self.direct_flip != Some(true) {
+            self.direct_flip = Some(true);
+            tracing::debug!("DXGI frame statistics available (Independent Flip active)");
         }
         let mut now_ticks = 0;
         // SAFETY: writes one integer.

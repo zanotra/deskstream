@@ -39,14 +39,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongW, GetWindowPlacement, HC_ACTION,
     HCURSOR, HTCLIENT, HWND_TOP, IDC_ARROW, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_UP, LoadCursorW,
     LoadIconW, MSG, PostMessageW, PostQuitMessage, RegisterClassExW, SPI_GETCLIENTAREAANIMATION,
-    SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
-    SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetCursor, SetWindowLongW,
-    SetWindowPlacement, SetWindowPos, SetWindowsHookExW, ShowWindow, SystemParametersInfoW,
-    TranslateMessage, UnhookWindowsHookEx, WA_INACTIVE, WH_KEYBOARD_LL, WINDOWPLACEMENT,
-    WM_ACTIVATE, WM_APP, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_XBUTTONDOWN,
-    WM_XBUTTONUP, WNDCLASSEXW, WS_EX_ACCEPTFILES, WS_OVERLAPPEDWINDOW, XBUTTON1,
+    SW_HIDE, SW_SHOW, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetCursor,
+    SetForegroundWindow, SetWindowLongW, SetWindowPlacement, SetWindowPos, SetWindowsHookExW,
+    ShowWindow, SystemParametersInfoW, TranslateMessage, UnhookWindowsHookEx, WA_INACTIVE,
+    WH_KEYBOARD_LL, WINDOWPLACEMENT, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_DESTROY, WM_DPICHANGED,
+    WM_DROPFILES, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
+    WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
+    WM_SIZE, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WS_EX_ACCEPTFILES, WS_OVERLAPPEDWINDOW,
+    WS_POPUP, XBUTTON1,
 };
 use windows_core::{HSTRING, PCWSTR, w};
 
@@ -271,6 +272,10 @@ pub fn run(runtime: &tokio::runtime::Runtime, start: Start, data: &Data) -> Resu
         videos.clone(),
     ));
     let hwnd = create(&title(&session.host_name), work_area.centered(1280, 720))?;
+    // Enter borderless fullscreen before creating the swap chain so DXGI allocates at the full
+    // monitor size on a WS_POPUP window without an initial ResizeBuffers.
+    let windowed = enter_fullscreen(hwnd);
+    shared.set_fullscreen(windowed.is_some());
     let mut client = RECT::default();
     // SAFETY: valid window and out pointer.
     unsafe { GetClientRect(hwnd, &mut client) }.context("could not size the window")?;
@@ -294,7 +299,7 @@ pub fn run(runtime: &tokio::runtime::Runtime, start: Start, data: &Data) -> Resu
                 shared: Arc::clone(&shared),
                 held: Held::default(),
                 last_pointer: None,
-                windowed: None,
+                windowed,
                 host_pointer: session.cursor.clone(),
                 shown_pointer: HostPointer::Hidden,
                 pointer_scale: 0.0,
@@ -396,9 +401,9 @@ pub fn run(runtime: &tokio::runtime::Runtime, start: Start, data: &Data) -> Resu
                 end(error.to_string());
             }
         });
-        toggle_fullscreen(hwnd);
-        // SAFETY: plain call on our own window.
+        // SAFETY: plain calls on our own window.
         let _ = unsafe { ShowWindow(hwnd, SW_SHOW) };
+        let _ = unsafe { SetForegroundWindow(hwnd) };
         // The session's window shows the first; each other made display opens in its own.
         if view.settings.made_windows == crate::settings::MadeWindows::Each {
             let made = displays::placed(&session.made, stream.display, &free_monitors);
@@ -536,15 +541,60 @@ fn dropped(drop: HDROP) -> Vec<std::path::PathBuf> {
     }
 }
 
+/// Switches `hwnd` into borderless fullscreen on its monitor and returns its saved windowed
+/// placement so exiting fullscreen restores it.
+fn enter_fullscreen(hwnd: HWND) -> Option<WINDOWPLACEMENT> {
+    // SAFETY: Win32 calls on our own window with valid structures.
+    unsafe {
+        let mut placement = WINDOWPLACEMENT {
+            length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        let mut monitor = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetWindowPlacement(hwnd, &mut placement).is_err()
+            || !GetMonitorInfoW(
+                MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY),
+                &mut monitor,
+            )
+            .as_bool()
+        {
+            return None;
+        }
+        // A window entering fullscreen before its first ShowWindow reports SW_HIDE; restoring
+        // that later would hide the window instead of returning to windowed mode.
+        if placement.showCmd == SW_HIDE.0 as u32 {
+            placement.showCmd = SW_SHOWNORMAL.0 as u32;
+        }
+        let style = GetWindowLongW(hwnd, GWL_STYLE);
+        let borderless = (style & !(WS_OVERLAPPEDWINDOW.0 as i32)) | (WS_POPUP.0 as i32);
+        SetWindowLongW(hwnd, GWL_STYLE, borderless);
+        let area = monitor.rcMonitor;
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOP),
+            area.left,
+            area.top,
+            area.right - area.left,
+            area.bottom - area.top,
+            SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
+        );
+        Some(placement)
+    }
+}
+
 /// Switches between a normal window and borderless fullscreen on its monitor.
 fn toggle_fullscreen(hwnd: HWND) {
     let saved = with_state(hwnd, |state| state.windowed.take()).flatten();
-    // SAFETY: Win32 calls on our own window with valid structures.
-    unsafe {
-        let style = GetWindowLongW(hwnd, GWL_STYLE);
-        match saved {
-            Some(placement) => {
-                SetWindowLongW(hwnd, GWL_STYLE, style | WS_OVERLAPPEDWINDOW.0 as i32);
+    match saved {
+        Some(placement) => {
+            // SAFETY: Win32 calls on our own window with valid structures.
+            unsafe {
+                let style = GetWindowLongW(hwnd, GWL_STYLE);
+                let overlapped = (style & !(WS_POPUP.0 as i32)) | (WS_OVERLAPPEDWINDOW.0 as i32);
+                SetWindowLongW(hwnd, GWL_STYLE, overlapped);
                 let _ = SetWindowPlacement(hwnd, &placement);
                 let _ = SetWindowPos(
                     hwnd,
@@ -556,35 +606,9 @@ fn toggle_fullscreen(hwnd: HWND) {
                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
                 );
             }
-            None => {
-                let mut placement = WINDOWPLACEMENT {
-                    length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
-                    ..Default::default()
-                };
-                let mut monitor = MONITORINFO {
-                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-                    ..Default::default()
-                };
-                if GetWindowPlacement(hwnd, &mut placement).is_err()
-                    || !GetMonitorInfoW(
-                        MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY),
-                        &mut monitor,
-                    )
-                    .as_bool()
-                {
-                    return;
-                }
-                SetWindowLongW(hwnd, GWL_STYLE, style & !(WS_OVERLAPPEDWINDOW.0 as i32));
-                let area = monitor.rcMonitor;
-                let _ = SetWindowPos(
-                    hwnd,
-                    Some(HWND_TOP),
-                    area.left,
-                    area.top,
-                    area.right - area.left,
-                    area.bottom - area.top,
-                    SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
-                );
+        }
+        None => {
+            if let Some(placement) = enter_fullscreen(hwnd) {
                 with_state(hwnd, |state| state.windowed = Some(placement));
             }
         }
