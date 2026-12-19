@@ -5,6 +5,7 @@ mod convert;
 mod cursor;
 mod d3d;
 mod decoder;
+mod gpu_time;
 mod microphone;
 mod monitor;
 mod overlay;

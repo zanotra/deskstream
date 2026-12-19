@@ -175,8 +175,12 @@ const LONGEST_US: u64 = 60_000_000;
 /// video that arrived while the GPU was starting counts too.
 pub struct Stats {
     histograms: Vec<Histogram<u64>>,
+    /// GPU execution time for decode and draw, in microseconds, when the platform measures it.
+    gpu_us: Histogram<u64>,
     /// Shown frames in the last second, with their stages.
     recent: VecDeque<(u64, Stages)>,
+    /// GPU execution times completed in the last second, as `(at_us, duration_us)`.
+    recent_gpu: VecDeque<(u64, u64)>,
     /// When frames reached the decoder in the last second, with the totals by then, and the
     /// last arrival before that second as the baseline its counts start from.
     recent_arrivals: VecDeque<(u64, Totals)>,
@@ -252,7 +256,9 @@ impl Stats {
         };
         Self {
             histograms: Stage::ALL.iter().map(|_| histogram()).collect(),
+            gpu_us: histogram(),
             recent: VecDeque::new(),
+            recent_gpu: VecDeque::new(),
             recent_arrivals: VecDeque::new(),
             shown: 0,
             keyframes: 0,
@@ -367,6 +373,29 @@ impl Stats {
         }
     }
 
+    /// Records one completed GPU decode+draw duration, in microseconds, observed at `at_us`.
+    pub fn gpu_time(&mut self, at_us: u64, duration_us: u64) {
+        self.gpu_us
+            .saturating_record(duration_us.clamp(1, LONGEST_US));
+        self.recent_gpu.push_back((at_us, duration_us));
+        forget_before(&mut self.recent_gpu, at_us);
+    }
+
+    /// Converts raw GPU timestamp ticks into microseconds and records the sample when valid.
+    /// Drops disjoint intervals, zero frequencies, and backwards timestamps.
+    pub fn record_gpu_ticks(
+        &mut self,
+        at_us: u64,
+        start: u64,
+        end: u64,
+        frequency: u64,
+        disjoint: bool,
+    ) -> Option<u64> {
+        let duration_us = gpu_elapsed_us(start, end, frequency, disjoint)?;
+        self.gpu_time(at_us, duration_us);
+        Some(duration_us)
+    }
+
     fn forget_screen_times(&mut self) {
         for stage in Stage::ALL.into_iter().filter(|stage| stage.on_screen()) {
             self.histograms[stage as usize].reset();
@@ -425,6 +454,8 @@ impl Stats {
                 .enumerate()
                 .map(|(index, stage)| (*stage, median(&recent, index).map(ms)))
                 .collect(),
+            gpu_ms: (!self.gpu_us.is_empty())
+                .then(|| recent_median(&self.recent_gpu, now_us).map(ms)),
             estimated: self.estimated(),
             dropped: (u64::from(self.host_dropped), self.dropped_by_client()),
         }
@@ -500,6 +531,7 @@ impl Stats {
                     ..StageSummary::new(stage.name(), histogram)
                 })
                 .collect(),
+            gpu: (!self.gpu_us.is_empty()).then(|| StageSummary::new("gpu", &self.gpu_us)),
             sound: None,
         }
     }
@@ -510,8 +542,29 @@ impl Stats {
     }
 }
 
+/// Converts a GPU timestamp interval into microseconds. Returns None when the interval was
+/// disjoint, the clock frequency is zero, or `end` precedes `start`.
+pub fn gpu_elapsed_us(start: u64, end: u64, frequency: u64, disjoint: bool) -> Option<u64> {
+    if disjoint || frequency == 0 {
+        return None;
+    }
+    let ticks = end.checked_sub(start)?;
+    let us = (u128::from(ticks) * 1_000_000) / u128::from(frequency);
+    u64::try_from(us).ok()
+}
+
 fn median(stages: &[&Stages], index: usize) -> Option<u64> {
     let mut values: Vec<u64> = stages.iter().filter_map(|stages| stages[index]).collect();
+    values.sort_unstable();
+    values.get(values.len() / 2).copied()
+}
+
+fn recent_median(entries: &VecDeque<(u64, u64)>, now_us: u64) -> Option<u64> {
+    let mut values: Vec<u64> = entries
+        .iter()
+        .filter(|(at_us, _)| at_us + RECENT_US >= now_us)
+        .map(|(_, value)| *value)
+        .collect();
     values.sort_unstable();
     values.get(values.len() / 2).copied()
 }
@@ -523,6 +576,10 @@ pub struct Reading {
     pub megabits: f64,
     /// Each stage's median, in milliseconds, in `Stage::ALL`'s order.
     pub stages: Vec<(Stage, Option<f64>)>,
+    /// Median GPU decode and draw time in the last second, in milliseconds, once measured.
+    /// `None` when the platform has not reported GPU timestamps; `Some(None)` during an idle
+    /// second after samples were recorded.
+    pub gpu_ms: Option<Option<f64>>,
     /// The screen's stages are estimated from its refreshes.
     pub estimated: bool,
     /// Frames dropped on the host and here.
@@ -620,6 +677,9 @@ pub struct Summary {
     pub startup: Startup,
     pub display_hz: Option<f64>,
     pub stages: Vec<StageSummary>,
+    /// GPU execution time for decode and draw; omitted when no GPU timestamps were recorded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gpu: Option<StageSummary>,
     /// None when the session had no sound.
     pub sound: Option<SoundSummary>,
 }
@@ -743,6 +803,9 @@ impl fmt::Display for Summary {
         )?;
         for stage in &self.stages {
             stage.row(f)?;
+        }
+        if let Some(gpu) = &self.gpu {
+            gpu.row(f)?;
         }
         if self.stages.iter().any(|stage| stage.estimated) {
             writeln!(f, "{ESTIMATED_NOTE}")?;
@@ -1124,5 +1187,74 @@ mod tests {
         assert!(warning.showing());
         assert_eq!(warning.update(6_000_000, None), None);
         assert!(!warning.showing());
+    }
+
+    #[test]
+    fn gpu_elapsed_us_rejects_disjoint_zero_and_backwards_intervals() {
+        assert_eq!(gpu_elapsed_us(1_000, 2_500, 1_000_000, false), Some(1_500));
+        assert_eq!(gpu_elapsed_us(1_000, 1_000, 1_000_000, false), Some(0));
+        assert_eq!(gpu_elapsed_us(1_000, 2_500, 1_000_000, true), None);
+        assert_eq!(gpu_elapsed_us(1_000, 2_500, 0, false), None);
+        assert_eq!(gpu_elapsed_us(2_500, 1_000, 1_000_000, false), None);
+        // Large 64-bit hardware counter deltas do not overflow the microsecond scaling.
+        let freq = 1_000_000_000u64;
+        let start = u64::MAX - 5_000_000;
+        let end = start + 2_250_000;
+        assert_eq!(gpu_elapsed_us(start, end, freq, false), Some(2_250));
+    }
+
+    #[test]
+    fn gpu_timing_omitted_when_empty_and_summarized_when_recorded() {
+        let mut stats = Stats::new(Startup::new(Instant::now()));
+        let empty = stats.summary(1_000_000, 0, None);
+        assert!(empty.gpu.is_none());
+        assert!(!empty.to_string().contains("\ngpu "));
+        let empty_json = serde_json::to_string(&empty).unwrap();
+        assert!(!empty_json.contains(r#""gpu""#), "{empty_json}");
+        assert_eq!(stats.reading(1_000_000).gpu_ms, None);
+
+        // Disjoint and zero-frequency samples are ignored and leave GPU stats empty.
+        assert_eq!(
+            stats.record_gpu_ticks(1_000_000, 0, 5_000, 1_000_000, true),
+            None
+        );
+        assert_eq!(stats.record_gpu_ticks(1_000_000, 0, 5_000, 0, false), None);
+        assert!(stats.summary(1_000_000, 0, None).gpu.is_none());
+
+        // Record 100 samples from 1.01 ms to 2.00 ms (at 1 GHz GPU clock).
+        let freq = 1_000_000_000u64;
+        for i in 1..=100u64 {
+            let at_us = 1_000_000 + i * 10_000;
+            let ticks = (1_000 + i * 10) * 1_000;
+            assert_eq!(
+                stats.record_gpu_ticks(at_us, 10_000, 10_000 + ticks, freq, false),
+                Some(1_000 + i * 10)
+            );
+        }
+
+        let summary = stats.summary(2_000_000, 0, None);
+        let gpu = summary.gpu.as_ref().expect("gpu summary should exist");
+        assert_eq!((gpu.stage, gpu.samples), ("gpu", 100));
+        assert!((gpu.p50_ms - 1.50).abs() < 0.02, "{gpu:?}");
+        assert!((gpu.p95_ms - 1.95).abs() < 0.02, "{gpu:?}");
+        assert!((gpu.p99_ms - 1.99).abs() < 0.02, "{gpu:?}");
+        assert!((gpu.max_ms - 2.00).abs() < 0.02, "{gpu:?}");
+
+        let text = summary.to_string();
+        assert!(text.contains("\ngpu "), "{text}");
+        let json = serde_json::to_string(&summary).unwrap();
+        assert!(
+            json.contains(r#""gpu":{"stage":"gpu","samples":100"#),
+            "{json}"
+        );
+
+        // Live overlay reading reports the last second's median, and keeps the row as None
+        // (rendered as "-") once the stream goes idle.
+        let active = stats.reading(2_000_000).gpu_ms;
+        assert!(
+            matches!(active, Some(Some(ms)) if (ms - 1.51).abs() < 0.05),
+            "{active:?}"
+        );
+        assert_eq!(stats.reading(4_000_000).gpu_ms, Some(None));
     }
 }

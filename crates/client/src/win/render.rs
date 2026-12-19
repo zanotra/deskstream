@@ -12,11 +12,12 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_UNSPECIFIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    DXGI_ERROR_FRAME_STATISTICS_DISJOINT, DXGI_FEATURE_PRESENT_ALLOW_TEARING,
-    DXGI_FRAME_STATISTICS, DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT, DXGI_PRESENT_ALLOW_TEARING,
-    DXGI_SCALING_NONE, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING,
-    DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice, IDXGIDevice1,
-    IDXGIFactory2, IDXGIFactory5, IDXGISwapChain1,
+    DXGI_ERROR_FRAME_STATISTICS_DISJOINT, DXGI_ERROR_NOT_CURRENTLY_AVAILABLE,
+    DXGI_FEATURE_PRESENT_ALLOW_TEARING, DXGI_FRAME_STATISTICS, DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT,
+    DXGI_PRESENT_ALLOW_TEARING, DXGI_SCALING_NONE, DXGI_SWAP_CHAIN_DESC1,
+    DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING, DXGI_SWAP_EFFECT_FLIP_DISCARD,
+    DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice, IDXGIDevice1, IDXGIFactory2, IDXGIFactory5,
+    IDXGISwapChain1,
 };
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows_core::{BOOL, Interface};
@@ -24,6 +25,7 @@ use windows_core::{BOOL, Interface};
 use super::convert::{Converter, texture_size};
 use super::d3d::Device;
 use super::decoder::{Decoder, Picture};
+use super::gpu_time::GpuTimer;
 use super::overlay::Overlay;
 use crate::geometry::letterbox;
 use crate::overlay::Image;
@@ -42,6 +44,7 @@ pub struct WinPipeline {
     /// Made when first shown, so it never delays the first picture.
     overlay: Option<Overlay>,
     display_times: DisplayTimes,
+    gpu_timer: GpuTimer,
 }
 
 impl WinPipeline {
@@ -50,12 +53,14 @@ impl WinPipeline {
         let screen = Screen::new(&device, window, vsync)?;
         let decoder = Decoder::new(&device.device, codec)?;
         let converter = Converter::new(&device.device, &device.context)?;
+        let gpu_timer = GpuTimer::new(&device.device, &device.context);
         Ok(Self {
             screen,
             decoder,
             converter,
             overlay: None,
             display_times: DisplayTimes::new()?,
+            gpu_timer,
             device,
         })
     }
@@ -69,18 +74,29 @@ impl Pipeline for WinPipeline {
     }
 
     fn restart(&mut self, codec: Codec) -> Result<()> {
+        self.gpu_timer.cancel();
         self.decoder = Decoder::new(&self.device.device, codec)?;
         Ok(())
     }
 
     fn decode(&mut self, data: &[u8], keyframe: bool) -> Result<Option<Picture>> {
+        self.gpu_timer.begin();
         let mut newest = None;
-        self.decoder
-            .decode(data, keyframe, &mut |picture| newest = Some(picture))?;
+        if let Err(error) = self
+            .decoder
+            .decode(data, keyframe, &mut |picture| newest = Some(picture))
+        {
+            self.gpu_timer.cancel();
+            return Err(error);
+        }
+        if newest.is_none() {
+            self.gpu_timer.cancel();
+        }
         Ok(newest)
     }
 
     fn flush(&mut self) {
+        self.gpu_timer.cancel();
         self.decoder.flush();
     }
 
@@ -99,15 +115,30 @@ impl Pipeline for WinPipeline {
         overlays: &[&Image],
     ) -> Result<bool> {
         if !overlays.is_empty() && self.overlay.is_none() {
-            self.overlay = Some(Overlay::new(&self.device)?);
+            match Overlay::new(&self.device) {
+                Ok(overlay) => self.overlay = Some(overlay),
+                Err(error) => {
+                    self.gpu_timer.cancel();
+                    return Err(error);
+                }
+            }
         }
         let overlay = self
             .overlay
             .as_mut()
             .filter(|_| !overlays.is_empty())
             .map(|overlay| (overlay, overlays));
-        self.screen
-            .present(window, picture, &mut self.converter, overlay)
+        let result = self.screen.present(
+            window,
+            picture,
+            &mut self.converter,
+            overlay,
+            &mut self.gpu_timer,
+        );
+        if result.is_err() {
+            self.gpu_timer.cancel();
+        }
+        result
     }
 
     fn presented(&mut self, shown: Shown) {
@@ -117,6 +148,7 @@ impl Pipeline for WinPipeline {
     fn collect(&mut self, clock: &SessionClock, stats: &mut Stats) {
         self.display_times
             .collect(&self.screen.swap_chain, clock, stats);
+        self.gpu_timer.collect(clock.now_us(), stats);
     }
 
     fn refresh_hz(&self) -> Option<f64> {
@@ -193,8 +225,10 @@ impl Screen {
         picture: Option<&Picture>,
         converter: &mut Converter,
         overlay: Option<(&mut Overlay, &[&Image])>,
+        gpu_timer: &mut GpuTimer,
     ) -> Result<bool> {
         if window.0 == 0 || window.1 == 0 {
+            gpu_timer.cancel();
             return Ok(false);
         }
         // SAFETY: COM calls on the live swap chain; no view on its buffers outlives this call,
@@ -218,6 +252,7 @@ impl Screen {
                 self.size = window;
             }
             let Some(picture) = picture else {
+                gpu_timer.cancel();
                 return Ok(false);
             };
             let back: ID3D11Texture2D = self.swap_chain.GetBuffer(0)?;
@@ -234,6 +269,9 @@ impl Screen {
             if let Some((overlay, images)) = overlay {
                 overlay.draw(&back, images)?;
             }
+            // Close the GPU timestamp query before Present flushes the command buffer; ending
+            // after Present would defer the end timestamp until the next frame's flush.
+            gpu_timer.end();
             // On the refresh, the present waits for it and cannot tear; at once, it shows as
             // soon as it can, tearing where the display allows.
             let (interval, flags) = if self.vsync {
@@ -252,6 +290,13 @@ impl Screen {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FlipState {
+    IndependentFlip,
+    Composed,
+    Error(i32),
+}
+
 /// When presented frames reach the screen, from DXGI's frame statistics, and the display's
 /// refresh rate. DXGI reports only the latest present it showed, so presents replaced on screen
 /// before a report get no time.
@@ -262,9 +307,12 @@ struct DisplayTimes {
     ticks_per_second: i64,
     /// The first vblank reported and the latest, as (refresh count, ticks).
     vblanks: Option<((u32, i64), (u32, i64))>,
-    /// Whether `GetFrameStatistics` reported scan-out times on the last check, to log transitions
-    /// between Independent Flip and DWM composition once.
-    direct_flip: Option<bool>,
+    /// Whether `GetFrameStatistics` reported scan-out times (Independent Flip) or failed
+    /// (DWM composition), to log state transitions once.
+    flip_state: Option<FlipState>,
+    /// Whether at least one frame has been presented, so pre-present polls do not log a false
+    /// DWM transition.
+    has_presented: bool,
 }
 
 impl DisplayTimes {
@@ -279,12 +327,14 @@ impl DisplayTimes {
             on_the_way: VecDeque::with_capacity(Self::KEPT),
             ticks_per_second: ticks_per_second.max(1),
             vblanks: None,
-            direct_flip: None,
+            flip_state: None,
+            has_presented: false,
         })
     }
 
     /// Notes the frame `swap_chain` just presented.
     fn presented(&mut self, swap_chain: &IDXGISwapChain1, shown: Shown) {
+        self.has_presented = true;
         // SAFETY: COM call on a live swap chain.
         let Ok(count) = (unsafe { swap_chain.GetLastPresentCount() }) else {
             return;
@@ -298,6 +348,9 @@ impl DisplayTimes {
     /// Gives `stats` the screen time of the latest present shown, when it is one still waiting.
     /// DXGI may never have statistics for a window it composes; then nothing is recorded.
     fn collect(&mut self, swap_chain: &IDXGISwapChain1, clock: &SessionClock, stats: &mut Stats) {
+        if !self.has_presented {
+            return;
+        }
         let mut frame = DXGI_FRAME_STATISTICS::default();
         // SAFETY: COM call on a live swap chain, into a local.
         match unsafe { swap_chain.GetFrameStatistics(&mut frame) } {
@@ -307,16 +360,22 @@ impl DisplayTimes {
             Err(error) if error.code() == DXGI_ERROR_FRAME_STATISTICS_DISJOINT => {
                 self.vblanks = None;
                 self.on_the_way.clear();
-                self.direct_flip = None;
+                self.flip_state = None;
+                tracing::debug!("DXGI frame statistics disjoint; resetting");
+                return;
+            }
+            Err(error) if error.code() == DXGI_ERROR_NOT_CURRENTLY_AVAILABLE => {
+                if self.flip_state != Some(FlipState::Composed) {
+                    self.flip_state = Some(FlipState::Composed);
+                    tracing::info!("DXGI frame statistics unavailable (window composed by DWM)");
+                }
                 return;
             }
             Err(error) => {
-                if self.direct_flip != Some(false) {
-                    self.direct_flip = Some(false);
-                    tracing::debug!(
-                        code = ?error.code(),
-                        "DXGI frame statistics unavailable (window composed by DWM)"
-                    );
+                let code = error.code().0;
+                if self.flip_state != Some(FlipState::Error(code)) {
+                    self.flip_state = Some(FlipState::Error(code));
+                    tracing::debug!(code = ?error.code(), "DXGI frame statistics failed");
                 }
                 return;
             }
@@ -325,9 +384,9 @@ impl DisplayTimes {
         if frame.PresentCount == 0 || frame.SyncQPCTime == 0 {
             return;
         }
-        if self.direct_flip != Some(true) {
-            self.direct_flip = Some(true);
-            tracing::debug!("DXGI frame statistics available (Independent Flip active)");
+        if self.flip_state != Some(FlipState::IndependentFlip) {
+            self.flip_state = Some(FlipState::IndependentFlip);
+            tracing::info!("DXGI frame statistics available (Independent Flip active)");
         }
         let mut now_ticks = 0;
         // SAFETY: writes one integer.

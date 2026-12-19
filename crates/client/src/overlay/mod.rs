@@ -295,6 +295,14 @@ impl Painter {
             };
             column.pair(text, row, (face, &name, color), (value_face, &value, FG));
         }
+        if let Some(gpu_ms) = stats.reading.gpu_ms {
+            column.pair(
+                text,
+                row,
+                (Face::Regular, "GPU", MUTED_FG),
+                (Face::Mono, &ms(gpu_ms), FG),
+            );
+        }
         let (host, here) = stats.reading.dropped;
         column.pair(
             text,
@@ -755,6 +763,7 @@ mod tests {
                     fps: 60,
                     megabits: 33.1,
                     stages: Stage::ALL.iter().map(|stage| (*stage, Some(0.6))).collect(),
+                    gpu_ms: None,
                     estimated: false,
                     dropped: (0, 0),
                 },
@@ -816,5 +825,34 @@ mod tests {
             .unwrap();
         assert!(tall.height > 300, "{}", tall.height);
         assert!(short.height + 16 <= 720, "{}", short.height);
+    }
+
+    #[test]
+    fn full_overlay_adds_gpu_row_only_when_gpu_samples_exist() {
+        let mut without_gpu = compact();
+        without_gpu.notice = None;
+        if let Some(stats) = &mut without_gpu.stats {
+            stats.detail = Detail::Full;
+            stats.reading.gpu_ms = None;
+        }
+        let mut with_gpu = compact();
+        with_gpu.notice = None;
+        if let Some(stats) = &mut with_gpu.stats {
+            stats.detail = Detail::Full;
+            stats.reading.gpu_ms = Some(Some(1.4));
+        }
+        let mut painter = Painter::new();
+        let base = painter
+            .paint(&without_gpu, Corner::TopLeft, (1280, 720), 1.0)
+            .unwrap();
+        let gpu = painter
+            .paint(&with_gpu, Corner::TopLeft, (1280, 720), 1.0)
+            .unwrap();
+        assert!(
+            gpu.height > base.height,
+            "expected GPU row to add height: without={} with={}",
+            base.height,
+            gpu.height
+        );
     }
 }
