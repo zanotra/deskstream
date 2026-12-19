@@ -463,6 +463,7 @@ export component Launcher inherits Window {
     callback open-settings-file();
     callback minimize();
     callback close-window();
+    callback drag-window();
     // The title bar's regions, for Windows' hit-testing.
     out property <length> drag-from: bar.drag-from;
     out property <length> drag-to: bar.drag-to;
@@ -543,6 +544,7 @@ export component Launcher inherits Window {
             go-back => { root.go-back(); }
             minimize => { root.minimize(); }
             close => { root.close-window(); }
+            drag-window => { root.drag-window(); }
             if root.page == Page.hosts && root.hosts.length > 0: IconButton {
                 label: "Pair a device";
                 tip: "Pair a device";

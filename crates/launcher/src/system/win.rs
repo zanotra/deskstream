@@ -1,11 +1,16 @@
 //! What the launcher asks of Windows itself: one copy running, starting at sign-in, whether to
-//! animate, opening a file, and a last word when it cannot start.
+//! animate, opening a file, attaching to a parent console for CLI subcommands, and a last word
+//! when it cannot start.
 
 use std::path::Path;
 
 use anyhow::{Context, Result};
 use windows::Win32::Foundation::{
     ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, GetLastError, HANDLE,
+};
+use windows::Win32::System::Console::{
+    ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE,
+    STD_OUTPUT_HANDLE, SetStdHandle,
 };
 use windows::Win32::System::Registry::{
     HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW,
@@ -24,6 +29,34 @@ const RUN_VALUE: windows_core::PCWSTR = w!("deskstream");
 /// The sign-in entry from before the rename.
 const OLD_RUN_VALUE: windows_core::PCWSTR = w!("macstream");
 
+/// Attaches to the parent process's console when running a CLI subcommand from a terminal,
+/// preserving any standard handle that was already redirected (such as pipes from the launcher).
+/// Returns true if a console was attached or standard output/error is already connected.
+pub fn attach_parent_console() -> bool {
+    let valid =
+        |handle: Result<HANDLE, _>| handle.ok().filter(|h| !h.is_invalid() && !h.0.is_null());
+    // SAFETY: plain queries of this process's standard handles.
+    let saved_in = valid(unsafe { GetStdHandle(STD_INPUT_HANDLE) });
+    let saved_out = valid(unsafe { GetStdHandle(STD_OUTPUT_HANDLE) });
+    let saved_err = valid(unsafe { GetStdHandle(STD_ERROR_HANDLE) });
+
+    // SAFETY: attaches only to the parent's existing console; fails cleanly when there is none.
+    let attached = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) }.is_ok();
+    if attached {
+        // Restore any handle that was already redirected to a file or pipe before AttachConsole.
+        if let Some(handle) = saved_in {
+            let _ = unsafe { SetStdHandle(STD_INPUT_HANDLE, handle) };
+        }
+        if let Some(handle) = saved_out {
+            let _ = unsafe { SetStdHandle(STD_OUTPUT_HANDLE, handle) };
+        }
+        if let Some(handle) = saved_err {
+            let _ = unsafe { SetStdHandle(STD_ERROR_HANDLE, handle) };
+        }
+    }
+    attached || saved_out.is_some() || saved_err.is_some()
+}
+
 /// The running launcher's request to show itself. Holding it marks this copy as the one running.
 pub struct Instance(HANDLE);
 
@@ -33,7 +66,7 @@ unsafe impl Send for Instance {}
 impl Instance {
     /// Claims the launcher for this process, or None after asking the copy already running to
     /// show its window.
-    pub fn claim() -> Result<Option<Self>> {
+    pub fn claim(_data_dir: &Path) -> Result<Option<Self>> {
         let name = w!(r"Local\deskstream-launcher");
         // SAFETY: plain call; the name is a static wide string.
         let event = unsafe { CreateEventW(None, false, false, name) }

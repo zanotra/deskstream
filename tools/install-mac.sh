@@ -1,34 +1,34 @@
-# Builds, signs and installs one of deskstream's Mac apps. install-host.sh and install-client.sh
-# source it after setting:
-#   tool        the name messages start with
-#   app_name    the bundle's name, without .app
-#   bundle_id   its CFBundleIdentifier, which its signature's identifier repeats
-#   executable  the Cargo binary, which becomes the bundle's executable
-#   package     the Cargo package that builds it
-# and then call build_app, write "$app/Contents/Info.plist", and call sign_app and install_app.
+#!/bin/sh
+# Builds deskstream.app, signs it and installs it in ~/Applications. Run it on the Mac.
 #
 # macOS remembers privacy grants (Screen Recording, Accessibility, Local Network) by the app's
 # designated requirement. An ad-hoc signature's requirement is its code hash, which changes with
 # every build, so each rebuild would need the permissions granted again. Signing with a
 # certificate instead gives a requirement that names the certificate and the bundle identifier,
 # which stay the same across builds. The certificate is self-signed and lives in a keychain of
-# its own, created on first run; nothing else trusts it, and it signs nothing but these apps.
-# Since each requirement also names its app's identifier, one app cannot inherit another's grants.
+# its own, created on first run; nothing else trusts it, and it signs nothing but this app.
 #
-# Anyone who can use that key can sign code that inherits the apps' grants, so its password is
+# Anyone who can use that key can sign code that inherits the app's grants, so its password is
 # never stored: the script asks for it on every run, unlocks the keychain only to sign and locks
 # it again straight after, even on failure.
 #
-# Usage: tools/install-<app>.sh [install-dir]   (default ~/Applications)
+# Usage: tools/install-mac.sh [install-dir]   (default ~/Applications)
 # Environment:
 #   DESKSTREAM_SIGNING_PASSWORD  the keychain's password, instead of asking. It is visible to
 #                               other processes while the script runs.
 #   DESKSTREAM_SIGNING_KEYCHAIN  the signing keychain (default
 #                               ~/Library/Keychains/deskstream-signing.keychain-db)
+set -eu
+
+tool=install-mac
+app_name=deskstream
+bundle_id=com.zanotra.deskstream
+executable=deskstream
+package=deskstream-launcher
 
 repo=$(cd "$(dirname "$0")/.." && pwd)
 identity_name="deskstream local signing"
-# Kept out of the apps' data folder, which the apps create and move on their first start.
+# Kept out of the app's data folder, which the app creates and moves on its first start.
 keychain=${DESKSTREAM_SIGNING_KEYCHAIN:-$HOME/Library/Keychains/deskstream-signing.keychain-db}
 dest=${1:-$HOME/Applications}
 target_dir=${CARGO_TARGET_DIR:-$repo/target}
@@ -52,7 +52,6 @@ stage=$(mktemp -d -t deskstream-install)
 trap 'rm -rf "$stage"' EXIT
 app="$stage/$app_name.app"
 
-# Builds the executable into a bundle in the staging directory, which still needs its Info.plist.
 build_app() {
 	echo "$tool: building $package $version"
 	(cd "$repo" && cargo build --release --locked -p "$package")
@@ -118,7 +117,6 @@ close_keychain() {
 	return "$closed"
 }
 
-# Signs the staged bundle and checks that its designated requirement pins the certificate.
 sign_app() {
 	# Checked before anything changes: restoring an empty list would drop the login keychain.
 	search_list=$(security list-keychains -d user) || fail "could not read the keychain search list"
@@ -144,7 +142,6 @@ sign_app() {
 	esac
 }
 
-# Replaces any installed copy with the signed bundle.
 install_app() {
 	mkdir -p "$dest"
 	rm -rf "${dest:?}/$app_name.app"
@@ -152,3 +149,79 @@ install_app() {
 	echo "$tool: installed $dest/$app_name.app"
 	echo "$tool: $requirement" | sed -n "s/.*designated => /$tool: designated requirement: /p"
 }
+
+build_app
+cat >"$app/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleDisplayName</key>
+	<string>$app_name</string>
+	<key>CFBundleExecutable</key>
+	<string>$executable</string>
+	<key>CFBundleIconFile</key>
+	<string>deskstream.icns</string>
+	<key>CFBundleIdentifier</key>
+	<string>$bundle_id</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>$app_name</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>$version</string>
+	<key>CFBundleVersion</key>
+	<string>$version</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>14.2</string>
+	<key>LSUIElement</key>
+	<true/>
+	<key>NSAudioCaptureUsageDescription</key>
+	<string>deskstream sends this Mac's sound to the device you are connected from.</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>deskstream connects to computers running deskstream on your network.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>deskstream sends your microphone to the computer you are connected to, when you turn it on.</string>
+</dict>
+</plist>
+PLIST
+sign_app
+
+# Any deskstream (or replaced deskstream Host) running from the install directory holds the
+# instance socket, control socket or UDP port, so stop it before replacing the bundle. Copies
+# running from anywhere else are left alone.
+pids_of_replaced() {
+	[ -d "$dest" ] || return 0
+	dest_real="$(cd "$dest" && pwd -P)"
+	replaced="$dest_real/$app_name.app/Contents/MacOS/$executable"
+	legacy="$dest_real/deskstream Host.app/Contents/MacOS/deskstream-host"
+	ps -axo pid=,comm= | while read -r pid path; do
+		if [ "$path" = "$replaced" ] || [ "$path" = "$legacy" ]; then echo "$pid"; fi
+	done
+}
+pids=$(pids_of_replaced)
+if [ -n "$pids" ]; then
+	echo "$tool: stopping deskstream running from $dest"
+	# shellcheck disable=SC2086 # one argument per process id
+	kill $pids 2>/dev/null || true
+	for _ in 1 2 3 4 5 6 7 8 9 10; do
+		[ -n "$(pids_of_replaced)" ] || break
+		sleep 0.5
+	done
+	[ -z "$(pids_of_replaced)" ] || fail "deskstream running from $dest did not stop; quit it and try again"
+fi
+
+# Remove the old separate host bundle from the same install directory if present.
+if [ -d "$dest/deskstream Host.app" ]; then
+	rm -rf "${dest:?}/deskstream Host.app"
+	echo "$tool: removed replaced $dest/deskstream Host.app"
+fi
+
+install_app
+echo "$tool: start it with: open \"$dest/$app_name.app\""

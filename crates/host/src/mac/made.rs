@@ -1,7 +1,7 @@
 //! Displays the host makes for sessions, through CoreGraphics' private CGVirtualDisplay classes
 //! (the ones BetterDisplay uses).
 //!
-//! Each display lives in a child process, `deskstream-host make-display`: macOS shows a new
+//! Each display lives in a child process, `deskstream host make-display`: macOS shows a new
 //! display wherever it likes, moving the user's own ones aside, and once a process moves it back
 //! out of the way the display stays until that process exits. So the child makes the display,
 //! places it right of every other one, reports its id and waits; the display goes when the child
@@ -134,7 +134,7 @@ impl MadeDisplay {
         let program = std::env::current_exe()
             .map_err(|error| format!("cannot find the host's own program: {error}"))?;
         let mut child = Command::new(program)
-            .arg("make-display")
+            .args(["host", "make-display"])
             .arg(mode.to_string())
             .arg("--serial")
             .arg(serial.to_string())
@@ -185,7 +185,7 @@ impl MadeDisplay {
                 Err(said
                     .lines()
                     .last()
-                    .and_then(|line| line.strip_prefix("deskstream-host: "))
+                    .and_then(|line| line.strip_prefix("deskstream: "))
                     .map_or_else(
                         || "the process that makes displays did not answer".to_owned(),
                         str::to_owned,
@@ -269,7 +269,7 @@ impl Drop for Holder {
     }
 }
 
-/// The child's side, `deskstream-host make-display`: makes a display of `mode`, places it right
+/// The child's side, `deskstream host make-display`: makes a display of `mode`, places it right
 /// of every other display, writes its id on stdout and keeps it until stdin closes.
 pub fn serve(mode: VirtualMode, serial: u32, name: &str) -> Result<Infallible, String> {
     if !available() {

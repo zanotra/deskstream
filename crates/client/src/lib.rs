@@ -42,6 +42,11 @@ use win as platform;
 #[cfg(windows)]
 pub use win::sound_devices;
 
+#[cfg(not(windows))]
+pub fn sound_devices() -> Result<(settings::DeviceList, settings::DeviceList)> {
+    Ok((Vec::new(), Vec::new()))
+}
+
 use std::io::Write;
 use std::path::Path;
 use std::time::Duration;

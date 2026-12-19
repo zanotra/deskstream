@@ -1,6 +1,6 @@
-//! The deskstream launcher: a tray icon and a small window listing the devices this PC paired
-//! with, whether each answers, and its round trip, and the settings sessions follow. Each session
-//! runs as its own `deskstream.exe`.
+//! The deskstream desktop app: a tray or menu bar icon and a small window listing paired
+//! devices, whether each answers, its round trip, and the settings sessions follow. Each session
+//! runs as a child `deskstream connect` process.
 
 pub mod chrome;
 pub mod pages;

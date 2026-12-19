@@ -4,6 +4,7 @@
 //! apps need macOS or Windows.
 
 pub mod bitstream;
+pub mod cli;
 pub mod control;
 pub mod cursor_image;
 pub mod input_state;

@@ -1,45 +1,225 @@
-// The launcher is a windowed app: without this, starting it from the tray or Start opens a
-// console beside it.
+// The desktop app is a windowed app on Windows: without this, starting it from the tray or Start
+// opens a console beside it. CLI subcommands re-attach to the parent console when started from a
+// terminal.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod app;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod frame;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod session;
-#[cfg(windows)]
 mod system;
 
-#[cfg(windows)]
-fn main() -> std::process::ExitCode {
-    use clap::Parser;
+use std::io::IsTerminal;
+use std::path::PathBuf;
+use std::process::ExitCode;
 
-    let options = match app::Options::try_parse() {
-        Ok(options) => options,
-        // Help, the version and mistakes alike, since there is no console to print them on.
-        Err(error) => {
-            let failed = error.use_stderr();
-            system::tell(&error.to_string(), failed);
-            return if failed {
-                std::process::ExitCode::FAILURE
-            } else {
-                std::process::ExitCode::SUCCESS
-            };
-        }
+use clap::{Parser, Subcommand};
+
+/// Remote desktop for your Macs and Windows PCs.
+#[derive(Debug, Parser)]
+#[command(name = "deskstream", version)]
+struct Cli {
+    /// Wait in the tray or menu bar instead of opening the window, as at sign-in.
+    #[arg(long)]
+    background: bool,
+    /// Where to keep this computer's client identity, paired devices and settings, instead of
+    /// the per-user default.
+    #[arg(long, global = true, value_name = "DIR")]
+    data_dir: Option<PathBuf>,
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    #[command(flatten)]
+    Client(deskstream_client::cli::Command),
+    /// Share this computer's screen with paired clients, or control the running host.
+    Host(deskstream_host::cli::Cli),
+}
+
+fn main() -> ExitCode {
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(error) => return handle_parse_error(error),
     };
-    match app::run(options) {
-        Ok(()) => std::process::ExitCode::SUCCESS,
+    match cli.command {
+        Some(Command::Client(command)) => {
+            #[cfg(windows)]
+            let _ = system::attach_parent_console();
+            init_client_logging();
+            let client_cli = deskstream_client::cli::Cli {
+                data_dir: cli.data_dir,
+                command,
+            };
+            match deskstream_client::run(client_cli) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("deskstream: {error:#}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Some(Command::Host(host_cli)) => {
+            #[cfg(windows)]
+            let _ = system::attach_parent_console();
+            match deskstream_host::cli::run(host_cli) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("deskstream: {error:#}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        None => run_app(cli.background, cli.data_dir),
+    }
+}
+
+fn handle_parse_error(error: clap::Error) -> ExitCode {
+    let failed = error.use_stderr();
+    #[cfg(windows)]
+    {
+        if system::attach_parent_console() {
+            let _ = error.print();
+        } else {
+            system::tell(&error.to_string(), failed);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = error.print();
+    }
+    if failed {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+fn init_client_logging() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .with_writer(std::io::stderr)
+        // Colour codes would litter a log or report redirected to a file.
+        .with_ansi(std::io::stderr().is_terminal())
+        .init();
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn run_app(background: bool, data_dir: Option<PathBuf>) -> ExitCode {
+    match app::run(app::Options {
+        background,
+        data_dir,
+    }) {
+        Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             tracing::error!("{error:#}");
             system::tell(&format!("deskstream could not start.\n\n{error:#}"), true);
-            std::process::ExitCode::FAILURE
+            ExitCode::FAILURE
         }
     }
 }
 
-#[cfg(not(windows))]
-fn main() -> std::process::ExitCode {
-    eprintln!("deskstream-launcher: the launcher runs on Windows");
-    std::process::ExitCode::FAILURE
+#[cfg(not(any(windows, target_os = "macos")))]
+fn run_app(_background: bool, _data_dir: Option<PathBuf>) -> ExitCode {
+    eprintln!(
+        "deskstream: the desktop app runs on Windows and macOS; pass a subcommand such as `pair` or `hosts`"
+    );
+    ExitCode::FAILURE
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsString;
+    use std::path::Path;
+
+    use super::*;
+
+    #[test]
+    fn desktop_app_flags_parse() {
+        let cli = Cli::try_parse_from(["deskstream"]).unwrap();
+        assert!(!cli.background);
+        assert_eq!(cli.data_dir, None);
+        assert!(cli.command.is_none());
+
+        let cli =
+            Cli::try_parse_from(["deskstream", "--background", "--data-dir", "/tmp/ds"]).unwrap();
+        assert!(cli.background);
+        assert_eq!(cli.data_dir, Some(PathBuf::from("/tmp/ds")));
+        assert!(cli.command.is_none());
+    }
+
+    #[test]
+    fn launcher_session_args_parse_through_unified_cli() {
+        let program = std::iter::once(OsString::from("deskstream"));
+        let args = deskstream_client::cli::launcher_session(Path::new("/tmp/data"), "10.0.0.5");
+        let cli = Cli::try_parse_from(program.chain(args)).unwrap();
+        assert_eq!(cli.data_dir, Some(PathBuf::from("/tmp/data")));
+        assert!(matches!(
+            cli.command,
+            Some(Command::Client(deskstream_client::cli::Command::Connect {
+                host,
+                report: true,
+                end_with_stdin: true,
+                ..
+            })) if host == "10.0.0.5"
+        ));
+    }
+
+    #[test]
+    fn client_and_host_subcommands_parse() {
+        let cli = Cli::try_parse_from(["deskstream", "pair", "10.0.0.5", "123", "456"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Client(deskstream_client::cli::Command::Pair { address, pin }))
+                if address == "10.0.0.5" && pin == ["123", "456"]
+        ));
+
+        let cli = Cli::try_parse_from(["deskstream", "host", "--port", "9000", "--name", "Studio"])
+            .unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Host(deskstream_host::cli::Cli {
+                command: None,
+                port: 9000,
+                name: Some(name),
+                bitrate_mbps: None,
+            })) if name == "Studio"
+        ));
+
+        let cli = Cli::try_parse_from(["deskstream", "host", "pair"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Host(deskstream_host::cli::Cli {
+                command: Some(deskstream_host::cli::Command::Pair),
+                ..
+            }))
+        ));
+
+        let cli = Cli::try_parse_from(["deskstream", "host", "status"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Host(deskstream_host::cli::Cli {
+                command: Some(deskstream_host::cli::Command::Status),
+                ..
+            }))
+        ));
+
+        let cli = Cli::try_parse_from(["deskstream", "host", "clipboard", "PC", "off"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Host(deskstream_host::cli::Cli {
+                command: Some(deskstream_host::cli::Command::Clipboard {
+                    client,
+                    state: Some(state),
+                }),
+                ..
+            })) if client == "PC" && state == "off"
+        ));
+    }
 }

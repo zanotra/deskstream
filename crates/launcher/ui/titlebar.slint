@@ -67,22 +67,34 @@ component CaptionButton inherits Rectangle {
     }
 }
 
-// The window's own title bar, in place of Windows': the page's way back and title (the app's
+// The window's own title bar, in place of the OS's: the page's way back and title (the app's
 // wordmark on the list page), the page's actions as children, then minimise and close.
-// Between the title and the actions it moves the window like Windows' own.
+// Between the title and the actions it moves the window.
 export component TitleBar inherits Rectangle {
     in property <string> title;
     in property <bool> back;
     callback go-back();
     callback minimize();
     callback close();
+    callback drag-window();
     // For Windows' hit-testing, which runs where Slint cannot answer: the bar moves the window
-    // from `drag-from` to `drag-to`.
+    // from `drag-from` to `drag-to`. On macOS, the TouchArea below covers the same span.
     out property <length> drag-from: root.back ? title.x : 0px;
     out property <length> drag-to: actions.x;
 
     height: 40px;
     background: Theme.bg;
+
+    TouchArea {
+        x: root.drag-from;
+        width: max(0px, root.drag-to - root.drag-from);
+        height: parent.height;
+        pointer-event(event) => {
+            if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
+                root.drag-window();
+            }
+        }
+    }
 
     HorizontalLayout {
         padding-left: root.back ? 4px : 12px;

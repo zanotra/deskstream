@@ -1,5 +1,5 @@
-//! The launcher on Windows: the tray icon, the window, a watch on each paired device, the
-//! settings pages and the sessions it starts.
+//! The launcher on Windows and macOS: the tray or menu bar icon, the window, a watch on each
+//! paired device, the settings pages and the sessions it starts.
 
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -35,27 +35,16 @@ thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
 }
 
-/// The launcher's command line.
-#[derive(clap::Parser)]
-#[command(
-    name = "deskstream-launcher",
-    version,
-    about = "Lists your devices and connects to them"
-)]
+/// Options for the desktop app window and tray.
 pub struct Options {
-    /// Wait in the tray instead of opening the window, as at sign-in.
-    #[arg(long)]
-    background: bool,
-    /// Where to keep this PC's identity, paired devices and settings, instead of the per-user
-    /// default.
-    #[arg(long, value_name = "DIR")]
-    data_dir: Option<PathBuf>,
+    /// Wait in the tray or menu bar instead of opening the window, as at sign-in.
+    pub background: bool,
+    /// Where to keep this computer's client identity, paired devices and settings, instead of the
+    /// per-user default.
+    pub data_dir: Option<PathBuf>,
 }
 
 pub fn run(mut options: Options) -> Result<()> {
-    let Some(instance) = Instance::claim()? else {
-        return Ok(());
-    };
     // Absolute, so the sign-in entry finds the same place from any working directory.
     options.data_dir = options
         .data_dir
@@ -63,9 +52,12 @@ pub fn run(mut options: Options) -> Result<()> {
         .transpose()
         .context("could not resolve the data directory")?;
     let data = Data::open(options.data_dir.clone())?;
+    let Some(instance) = Instance::claim(data.dir())? else {
+        return Ok(());
+    };
     log_to(&data)?;
     tracing::info!(
-        "deskstream-launcher {} keeps its data in {}",
+        "deskstream {} keeps its data in {}",
         env!("CARGO_PKG_VERSION"),
         data.dir().display()
     );
@@ -77,15 +69,27 @@ pub fn run(mut options: Options) -> Result<()> {
     let theme = settings
         .as_ref()
         .map_or(Theme::System, |settings| settings.general.theme);
-    slint::BackendSelector::new()
-        .backend_name("winit".into())
+    let selector = slint::BackendSelector::new().backend_name("winit".into());
+    #[cfg(target_os = "macos")]
+    let selector = {
+        use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
+        let mut builder = winit::event_loop::EventLoop::with_user_event();
+        // Start in menu-bar mode so `--background` never flashes a Dock icon; `open()` switches
+        // to Regular when showing the window.
+        builder.with_activation_policy(ActivationPolicy::Accessory);
+        selector.with_winit_event_loop_builder(builder)
+    };
+    selector
         // In its theme from the first frame, so the title bar never flashes the other colour.
         .with_winit_window_attributes_hook(move |attributes| {
-            use winit::platform::windows::WindowAttributesExtWindows;
-            // Without Windows' frame the shadow and rounded corners would go too.
+            let attributes = attributes.with_theme(title_bar(theme));
+            #[cfg(windows)]
+            let attributes = {
+                use winit::platform::windows::WindowAttributesExtWindows;
+                // Without Windows' frame the shadow and rounded corners would go too.
+                attributes.with_undecorated_shadow(true)
+            };
             attributes
-                .with_theme(title_bar(theme))
-                .with_undecorated_shadow(true)
         })
         .select()
         .context("could not start the window system")?;
@@ -183,6 +187,12 @@ fn wire(window: &Launcher, tray: &Tray) {
         }
     });
     let ui = window.as_weak();
+    window.on_drag_window(move || {
+        if let Some(ui) = ui.upgrade() {
+            ui.window().with_winit_window(frame::start_drag);
+        }
+    });
+    let ui = window.as_weak();
     window.on_bar_changed(move || {
         if let Some(ui) = ui.upgrade() {
             frame::remember_bar(&ui);
@@ -193,6 +203,8 @@ fn wire(window: &Launcher, tray: &Tray) {
             if app.settings.general.close == Close::Quit && app.session.is_none() {
                 // Only fails when the loop has already stopped.
                 let _ = slint::quit_event_loop();
+            } else {
+                frame::hide_app();
             }
         });
         slint::CloseRequestResponse::HideWindow
@@ -458,6 +470,7 @@ impl App {
         let motion = self.window.global::<Motion>();
         motion.set_reduced(!system::animates());
         motion.set_double_click(system::double_click_time());
+        frame::show_app();
         if let Err(error) = self.window.show() {
             tracing::error!("could not show the window: {error}");
             return;

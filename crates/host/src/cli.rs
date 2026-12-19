@@ -1,27 +1,26 @@
-use std::process::ExitCode;
+//! The host's command line (`deskstream host`), running the host or sending a control command
+//! to the one already running.
 
-use clap::{Parser, Subcommand};
+use clap::{Args, Subcommand};
 
-/// The deskstream host: shares this computer's screen with a paired client and takes its keyboard
-/// and mouse.
-#[derive(Parser)]
-#[command(name = "deskstream-host", version)]
-struct Cli {
+/// Shares this computer's screen with paired clients, or controls the running host.
+#[derive(Debug, Args)]
+pub struct Cli {
     #[command(subcommand)]
-    command: Option<Command>,
+    pub command: Option<Command>,
     /// UDP port to listen on.
     #[arg(long, default_value_t = deskstream_proto::DEFAULT_PORT)]
-    port: u16,
+    pub port: u16,
     /// Name shown to clients. Defaults to the computer's name.
     #[arg(long)]
-    name: Option<String>,
+    pub name: Option<String>,
     /// Video bitrate in megabits per second. Defaults to one chosen from size and frame rate.
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..=1000))]
-    bitrate_mbps: Option<u32>,
+    pub bitrate_mbps: Option<u32>,
 }
 
-#[derive(Subcommand)]
-enum Command {
+#[derive(Debug, Subcommand)]
+pub enum Command {
     /// Ask the running host to open pairing and print the PIN.
     Pair,
     /// Print the running host's status and paired clients.
@@ -76,8 +75,8 @@ enum Command {
         /// differs. Defaults to the stream's.
         #[arg(long, value_parser = parse_size)]
         source: Option<(u32, u32)>,
-        #[arg(long, value_enum, default_value_t = deskstream_host::win::Pattern::Desktop)]
-        pattern: deskstream_host::win::Pattern,
+        #[arg(long, value_enum, default_value_t = crate::win::Pattern::Desktop)]
+        pattern: crate::win::Pattern,
     },
 }
 
@@ -90,29 +89,18 @@ fn parse_size(text: &str) -> Result<(u32, u32), String> {
         .ok_or_else(|| format!("{text} is not <width>x<height>"))
 }
 
-fn main() -> ExitCode {
-    let cli = Cli::parse();
-    match run(cli) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            eprintln!("deskstream-host: {error:#}");
-            ExitCode::FAILURE
-        }
-    }
-}
-
 #[cfg(not(any(target_os = "macos", windows)))]
-fn run(_cli: Cli) -> anyhow::Result<()> {
-    anyhow::bail!("deskstream-host runs on macOS and Windows only")
+pub fn run(_cli: Cli) -> anyhow::Result<()> {
+    anyhow::bail!("hosting runs on macOS and Windows only")
 }
 
 #[cfg(any(target_os = "macos", windows))]
-fn run(cli: Cli) -> anyhow::Result<()> {
-    use deskstream_host::control::{self, Reply, Request};
+pub fn run(cli: Cli) -> anyhow::Result<()> {
+    use crate::control::{self, Reply, Request};
 
     #[cfg(target_os = "macos")]
     if let Some(Command::MakeDisplay { mode, serial, name }) = &cli.command {
-        let Err(error) = deskstream_host::mac::serve_made_display(*mode, *serial, name);
+        let Err(error) = crate::mac::serve_made_display(*mode, *serial, name);
         anyhow::bail!(error);
     }
     let paths = host::paths()?;
@@ -141,7 +129,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             source,
             pattern,
         }) => {
-            return deskstream_host::win::encode_test(
+            return crate::win::encode_test(
                 format,
                 pattern,
                 source.unwrap_or((width, height)),
@@ -263,7 +251,7 @@ fn init_logging(path: &std::path::Path) -> anyhow::Result<()> {
 #[cfg(any(target_os = "macos", windows))]
 struct Paths {
     data: std::path::PathBuf,
-    control: deskstream_host::control::Address,
+    control: crate::control::Address,
     log: std::path::PathBuf,
 }
 
@@ -278,7 +266,7 @@ fn start(
     os: deskstream_proto::control::Os,
     machine: Option<deskstream_proto::control::Machine>,
     platform: std::sync::Arc<dyn deskstream_net::host::HostPlatform>,
-    keep_made: Option<std::sync::Arc<dyn deskstream_host::control::KeepMadeDisplays>>,
+    keep_made: Option<std::sync::Arc<dyn crate::control::KeepMadeDisplays>>,
 ) -> anyhow::Result<(
     tokio::runtime::Runtime,
     deskstream_net::host::Host,
@@ -287,19 +275,20 @@ fn start(
     use std::net::{Ipv6Addr, SocketAddr};
 
     use anyhow::Context;
-    use deskstream_host::control::{self, HostInfo};
     use deskstream_net::host::Host;
     use deskstream_net::identity::Identity;
     use deskstream_net::store::PairedClients;
     use deskstream_net::transport;
     use tracing::info;
 
+    use crate::control::{self, HostInfo};
+
     let identity = Identity::load_or_create(&paths.data)?;
     let clients = PairedClients::load(paths.data.join("paired-clients.json"))?;
     let mut builder = tokio::runtime::Builder::new_multi_thread();
     builder.enable_all().thread_name("deskstream-net");
     #[cfg(target_os = "macos")]
-    builder.on_thread_start(deskstream_host::mac::raise_thread_qos);
+    builder.on_thread_start(crate::mac::raise_thread_qos);
     let runtime = builder
         .build()
         .context("cannot start the network runtime")?;
@@ -337,11 +326,11 @@ mod host {
     use std::sync::Arc;
 
     use anyhow::Context;
-    use deskstream_host::mac::{self, MacPlatform, permissions};
     use deskstream_proto::control::Os;
     use objc2::MainThreadMarker;
 
     use super::{Paths, init_logging, start};
+    use crate::mac::{self, MacPlatform, permissions};
 
     pub fn paths() -> anyhow::Result<Paths> {
         let dirs = deskstream_net::store::app_dirs()?;
@@ -398,11 +387,11 @@ mod host {
 mod host {
     use std::sync::Arc;
 
-    use deskstream_host::control;
-    use deskstream_host::win::{self, WinPlatform};
     use deskstream_proto::control::Os;
 
     use super::{Paths, init_logging, start};
+    use crate::control;
+    use crate::win::{self, WinPlatform};
 
     pub fn paths() -> anyhow::Result<Paths> {
         let dirs = deskstream_net::store::app_dirs()?;

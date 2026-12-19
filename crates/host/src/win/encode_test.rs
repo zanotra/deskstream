@@ -5,7 +5,7 @@ use super::scale::Scaler;
 use super::{display, encoder};
 
 /// The moving picture to encode.
-#[derive(Clone, Copy, clap::ValueEnum)]
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
 pub enum Pattern {
     /// Like a desktop: colour bars, a gradient, text-like detail and one moving block.
     Desktop,
