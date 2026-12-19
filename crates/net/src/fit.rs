@@ -1,5 +1,5 @@
-//! Restarting the encoder while a session runs: in the video the client asks for, and when it
-//! makes frames larger than the client's decoder takes.
+//! Restarting the encoder while a session runs: in the video the client asks for, when it
+//! makes frames larger than the client's decoder takes, and when the platform's limits change.
 
 use std::time::Duration;
 
@@ -25,7 +25,8 @@ const KEYFRAME_RETRY: Duration = Duration::from_secs(1);
 /// The first frame too large halves the bitrate, which makes keyframes smaller; the next switches
 /// a full-chroma stream to the client's favourite 4:2:0 format, whose keyframes are far smaller
 /// still; any after that halve the bitrate again, down to a quarter. The session never ends over
-/// it. A change of video keeps the bitrate divisor the stream has.
+/// it. A change of video keeps the bitrate divisor the stream has, and so does a restart the
+/// platform asks for through the sink.
 pub(crate) async fn adapt_stream(
     changing: Changing,
     encodable: Vec<VideoFormat>,
@@ -43,6 +44,7 @@ pub(crate) async fn adapt_stream(
     loop {
         let going = tokio::select! {
             bytes = state.changing.sink.oversized() => state.fit(bytes).await,
+            () = state.changing.sink.refit_wanted() => state.refit().await,
             Ok(()) = wanted.changed() => {
                 let asked = wanted.borrow_and_update().clone();
                 match asked {
@@ -147,6 +149,19 @@ impl State {
         self.refuse(failed.join("; ")).await
     }
 
+    /// Restarts the stream in its format, fit and bitrate, for the platform to apply its limits
+    /// now. False once the session is gone.
+    async fn refit(&mut self) -> bool {
+        let format = self.changing.info.borrow().format;
+        match self.restart(format, self.fit, self.divisor).await {
+            Ok(restarted) => self.changed(restarted).await,
+            Err(reason) => {
+                warn!(slot = self.changing.slot, %reason, "could not restart the encoder to apply a changed limit; carrying on as before");
+                true
+            }
+        }
+    }
+
     /// Restarts the stream sized to `fit`, whose frame limit holds from the restart on; on an
     /// error the stream carries on at its own fit and limit.
     async fn restart(
@@ -181,6 +196,7 @@ impl State {
             format = restarted.format.name(),
             width = restarted.width,
             height = restarted.height,
+            fps = restarted.fps,
             "the stream changed"
         );
         self.changing.changed(restarted).await

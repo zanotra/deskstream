@@ -61,36 +61,82 @@ struct Shared {
     cursor: Option<CursorMonitor>,
     injector: Injector,
     displays: SessionDisplays,
-    /// The pixels a second each stream captures, so together they stay under
+    /// What each stream would capture alone, so that together they share
     /// [`sizing::MAX_PIXEL_RATE`].
-    rates: Mutex<[u64; MAX_STREAMS]>,
+    claims: Mutex<[Option<Claim>; MAX_STREAMS]>,
+}
+
+/// A stream's share of the session's pixel rate.
+struct Claim {
+    want: sizing::Want,
+    /// Restarts the stream when the share changes its frame rate.
+    sink: FrameSink,
 }
 
 impl Shared {
-    /// Sets stream `slot`'s pixel rate to `settings`', if the others leave room for it, and
-    /// returns what it was.
-    fn claim(&self, slot: Slot, settings: &Settings) -> Result<u64, String> {
-        let mut rates = self.rates();
-        let others: u64 = rates
-            .iter()
-            .enumerate()
-            .filter(|&(other, _)| other != usize::from(slot))
-            .map(|(_, rate)| rate)
-            .sum();
-        let rate = sizing::pixel_rate((settings.width, settings.height), settings.fps);
-        sizing::check_pixel_rate(others, rate)?;
-        Ok(std::mem::replace(&mut rates[usize::from(slot)], rate))
+    /// Claims the session's share for stream `slot` with `settings`, refused when it would slow
+    /// a stream below [`sizing::MIN_SHARED_FPS`]. Returns `settings` at the share's frame rate
+    /// and the claim it replaced.
+    fn claim(
+        &self,
+        slot: Slot,
+        settings: Settings,
+        sink: &FrameSink,
+    ) -> Result<(Settings, Option<Claim>), String> {
+        let want = sizing::Want {
+            size: (settings.width, settings.height),
+            fps: settings.fps,
+        };
+        let mut claims = self.claims();
+        let mut wanted = wants(&claims);
+        wanted[usize::from(slot)] = Some(want);
+        let share = sizing::check_share(&wanted)?;
+        let claim = Claim {
+            want,
+            sink: sink.clone(),
+        };
+        let was = Self::replace(&mut claims, slot, Some(claim));
+        let fps = sizing::fitted_fps(settings.fps, share);
+        Ok((Settings { fps, ..settings }, was))
     }
 
-    fn set_rate(&self, slot: Slot, rate: u64) {
-        self.rates()[usize::from(slot)] = rate;
+    /// Puts back what stream `slot` held before a claim, or None once it ends.
+    fn release(&self, slot: Slot, was: Option<Claim>) {
+        Self::replace(&mut self.claims(), slot, was);
     }
 
-    fn rates(&self) -> MutexGuard<'_, [u64; MAX_STREAMS]> {
-        self.rates
+    /// Sets stream `slot`'s claim and restarts the other streams whose frame rate that changes.
+    fn replace(
+        claims: &mut [Option<Claim>; MAX_STREAMS],
+        slot: Slot,
+        claim: Option<Claim>,
+    ) -> Option<Claim> {
+        let before = wants(claims);
+        let was = std::mem::replace(&mut claims[usize::from(slot)], claim);
+        let after = wants(claims);
+        let share = sizing::shared_fps(&after);
+        if sizing::shared_fps(&before) != share {
+            info!(slot, fps = ?share, "the session's streams share a new frame rate");
+        }
+        for other in sizing::refitted(&before, &after) {
+            if let Some(claim) = &claims[other] {
+                claim.sink.refit();
+            }
+        }
+        was
+    }
+
+    fn claims(&self) -> MutexGuard<'_, [Option<Claim>; MAX_STREAMS]> {
+        self.claims
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
+}
+
+fn wants(claims: &[Option<Claim>; MAX_STREAMS]) -> [Option<sizing::Want>; MAX_STREAMS] {
+    claims
+        .each_ref()
+        .map(|claim| claim.as_ref().map(|claim| claim.want))
 }
 
 /// What the stream shows now and the encoder and capture making it.
@@ -281,8 +327,21 @@ impl PlatformStream for MacStream {
             fit,
             ..running.view
         };
-        let settings = self.maker(&view).settings(&display);
-        let was = self.shared.claim(self.slot, &settings)?;
+        // Claimed again, since a new fit changes what the stream wants and the session's share
+        // may have changed since it started.
+        let wanted = self.maker(&view).settings(&display);
+        let (settings, was) = self.shared.claim(self.slot, wanted, &self.sink)?;
+        // A share that changed and changed back asks for a restart that changes nothing.
+        if (settings, format, bitrate_divisor, view)
+            == (
+                running.settings,
+                running.format,
+                running.bitrate_divisor,
+                running.view,
+            )
+        {
+            return Ok(settings.info(format, bitrate_divisor));
+        }
         let replaced = self
             .maker(&view)
             .encoder(&settings, format, bitrate_divisor)
@@ -298,7 +357,7 @@ impl PlatformStream for MacStream {
                 )
             });
         if let Err(error) = replaced {
-            self.shared.set_rate(self.slot, was);
+            self.shared.release(self.slot, was);
             return Err(error);
         }
         running.view = view;
@@ -316,8 +375,8 @@ impl PlatformStream for MacStream {
             return Ok(running.settings.info(format, divisor));
         }
         let view = running.view;
-        let settings = self.maker(&view).settings(&display);
-        let was = self.shared.claim(self.slot, &settings)?;
+        let wanted = self.maker(&view).settings(&display);
+        let (settings, was) = self.shared.claim(self.slot, wanted, &self.sink)?;
         let replaced = self
             .maker(&view)
             .encoder(&settings, format, divisor)
@@ -326,7 +385,7 @@ impl PlatformStream for MacStream {
                 self.replace(&mut running, display, settings, format, divisor, encoder)
             });
         if let Err(error) = replaced {
-            self.shared.set_rate(self.slot, was);
+            self.shared.release(self.slot, was);
             return Err(error);
         }
         // Under the lock, so input and the pointer follow the capture in step.
@@ -347,7 +406,7 @@ impl Drop for MacStream {
         running.capture.take();
         let shown = running.display.id;
         self.shared.injector.set_display(self.slot, None);
-        self.shared.set_rate(self.slot, 0);
+        self.shared.release(self.slot, None);
         self.shared.displays.unwatch(self.slot, shown);
     }
 }
@@ -407,8 +466,7 @@ impl PlatformSession for MacSession {
             Some(target) => self.shared.displays.resolve(target)?,
             None => display::find(None)?,
         };
-        let settings = maker.settings(&screen);
-        self.shared.claim(slot, &settings)?;
+        let (settings, _) = self.shared.claim(slot, maker.settings(&screen), &sink)?;
         let started = (|| {
             sink.begin_stream(settings.width, settings.height);
             let (format, encoder) = stream::first_encoder(&self.formats, |format| {
@@ -420,7 +478,7 @@ impl PlatformSession for MacSession {
         let (format, encoder, capture) = match started {
             Ok(started) => started,
             Err(error) => {
-                self.shared.set_rate(slot, 0);
+                self.shared.release(slot, None);
                 return Err(error);
             }
         };
@@ -530,7 +588,7 @@ impl HostPlatform for MacPlatform {
                 cursor: monitor,
                 injector: Injector::default(),
                 displays,
-                rates: Mutex::new([0; MAX_STREAMS]),
+                claims: Mutex::new([const { None }; MAX_STREAMS]),
             }),
             formats: request.formats.clone(),
             audio,

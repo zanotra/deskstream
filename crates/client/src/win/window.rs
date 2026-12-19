@@ -157,8 +157,7 @@ struct State {
     sound: Option<Sound>,
     microphone: Option<Microphone>,
     sharing: SharingControl,
-    /// The host's displays and the stream, for switching between them.
-    displays: watch::Receiver<Vec<Display>>,
+    /// The stream, for switching from the display it shows.
     stream: watch::Receiver<StreamInfo>,
     /// The display Ctrl+Alt+Shift+0 asks the host to make, when it can make one.
     made: Option<VirtualMode>,
@@ -244,9 +243,9 @@ pub struct Start {
     pub microphone: Option<Microphone>,
     pub made: Option<VirtualMode>,
     pub videos: Videos,
-    /// Each display made at connect with the monitor it was sized for, when it was sized for
-    /// one, for a window of its own there.
-    pub made_for: Vec<(DisplayId, Option<Monitor>)>,
+    /// The monitors other than the one the session's window opens on, which displays made at
+    /// connect fill.
+    pub free_monitors: Vec<Monitor>,
 }
 
 /// Shows the session until the user closes its window or the session ends.
@@ -261,7 +260,7 @@ pub fn run(runtime: &tokio::runtime::Runtime, start: Start, data: &Data) -> Resu
         microphone,
         made,
         videos,
-        made_for,
+        free_monitors,
     } = start;
     let offers = feed.offers;
     let shown = Arc::clone(&feed.windows);
@@ -302,7 +301,6 @@ pub fn run(runtime: &tokio::runtime::Runtime, start: Start, data: &Data) -> Resu
                 sound: sound.clone(),
                 microphone,
                 sharing: session.sharing.clone(),
-                displays: session.displays.clone(),
                 stream: session.stream.clone(),
                 made,
                 data: data.clone(),
@@ -403,7 +401,8 @@ pub fn run(runtime: &tokio::runtime::Runtime, start: Start, data: &Data) -> Resu
         let _ = unsafe { ShowWindow(hwnd, SW_SHOW) };
         // The session's window shows the first; each other made display opens in its own.
         if view.settings.made_windows == crate::settings::MadeWindows::Each {
-            for (display, monitor) in made_for.into_iter().filter(|(id, _)| *id != stream.display) {
+            let made = displays::placed(&session.made, stream.display, &free_monitors);
+            for (display, monitor) in made {
                 let place =
                     monitor.map_or(Place::Beside(window), |monitor| Place::filling(&monitor));
                 open_window(hwnd, Some(display), place);
@@ -637,11 +636,13 @@ fn perform(shortcut: Shortcut, hwnd: HWND) {
             with_state(hwnd, |state| state.sharing.cancel_files());
         }
         Shortcut::NextDisplay => {
-            with_state(hwnd, |state| state.show(displays::next));
+            with_app(|app| app.show(hwnd, displays::next_free));
         }
         Shortcut::ShowDisplay(number) => {
-            with_state(hwnd, |state| {
-                state.show(|displays, _| displays::numbered_at(displays, number.into()));
+            with_app(|app| {
+                app.show(hwnd, |displays, _, _| {
+                    displays::numbered_at(displays, number.into())
+                });
             });
         }
         Shortcut::MadeDisplay => {
@@ -667,7 +668,7 @@ fn perform(shortcut: Shortcut, hwnd: HWND) {
 fn act(item: Item, hwnd: HWND) {
     match item {
         Item::Display(display) => {
-            with_state(hwnd, |state| state.show(|_, _| Some(display)));
+            with_app(|app| app.show(hwnd, |_, _, _| Some(display)));
         }
         Item::OpenWindow(display) => {
             open_window(hwnd, Some(display), Place::Beside(handle(hwnd)));
@@ -704,6 +705,38 @@ fn act(item: Item, hwnd: HWND) {
 impl App {
     fn window(&mut self, hwnd: HWND) -> Option<&mut State> {
         self.windows.iter_mut().find(|state| state.hwnd == hwnd)
+    }
+
+    /// Asks the host to show in window `hwnd` the display `choose` picks from the host's
+    /// displays, the one the window shows now and those other windows show. One another window
+    /// shows is refused with a notice, so no two windows show the same display. The window
+    /// follows when the host's stream changes. Even the display shown now is asked for, since it
+    /// replaces an earlier ask the host may not have carried out yet.
+    fn show(
+        &mut self,
+        hwnd: HWND,
+        choose: impl FnOnce(&[Display], DisplayId, &[DisplayId]) -> Option<DisplayId>,
+    ) {
+        let Some((slot, current)) = self
+            .window(hwnd)
+            .map(|state| (state.slot, state.stream.borrow().display))
+        else {
+            return;
+        };
+        let elsewhere = self.shown.shown_by_others(slot);
+        let chosen = choose(&self.session.displays.borrow(), current, &elsewhere);
+        match chosen {
+            Some(display) if elsewhere.contains(&display) => {
+                let text = format!("{} already has a window", self.name(display));
+                self.tell(hwnd, text);
+            }
+            Some(display) => {
+                if let Some(state) = self.window(hwnd) {
+                    state.input.show(Target::Display(display));
+                }
+            }
+            None => debug!("the host has no such display, or another window shows it"),
+        }
     }
 }
 
@@ -883,17 +916,6 @@ impl State {
             unsafe { SetCursor(next.handle()) };
         }
         self.shown_pointer = next;
-    }
-
-    /// Asks the host to show the display `choose` picks from its displays and the one shown
-    /// now. The window follows when the host's stream changes. Even the display shown now is
-    /// asked for, since it replaces an earlier ask the host may not have carried out yet.
-    fn show(&mut self, choose: impl FnOnce(&[Display], DisplayId) -> Option<DisplayId>) {
-        let current = self.stream.borrow().display;
-        match choose(&self.displays.borrow(), current) {
-            Some(display) => self.input.show(Target::Display(display)),
-            None => debug!("the host has no such display"),
-        }
     }
 
     fn release_all(&mut self) {

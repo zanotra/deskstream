@@ -87,21 +87,72 @@ pub fn pixel_rate(size: (u32, u32), fps: u32) -> u64 {
     u64::from(size.0) * u64::from(size.1) * u64::from(fps)
 }
 
-/// Refuses a stream of `rate` pixels a second when the session's other streams take `others`
-/// together. A stream alone is never refused: it streams as fast as the machine encodes, as
-/// before a session had more than one. The error is a lower-case reason shown to the client after
-/// a colon.
-pub fn check_pixel_rate(others: u64, rate: u64) -> Result<(), String> {
-    if others == 0 || others + rate <= MAX_PIXEL_RATE {
-        return Ok(());
+/// The lowest frame rate streams share [`MAX_PIXEL_RATE`] down to. A stream that would take
+/// them below it is refused instead.
+pub const MIN_SHARED_FPS: u32 = 30;
+
+/// A stream's picture size and the frame rate it would have alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Want {
+    pub size: (u32, u32),
+    pub fps: u32,
+}
+
+/// The frame rate a session's `streams`, by slot, stay at or under so that together they capture
+/// at most [`MAX_PIXEL_RATE`], the same for each, or None for a stream alone, which streams as
+/// fast as the machine encodes.
+pub fn shared_fps(streams: &[Option<Want>]) -> Option<u32> {
+    let streams: Vec<&Want> = streams.iter().flatten().collect();
+    if streams.len() < 2 {
+        return None;
     }
-    let millions = |rate: u64| rate.div_ceil(1_000_000);
-    Err(format!(
-        "it needs {} million pixels a second and the session's other streams take {} of the {} million it may stream",
-        millions(rate),
-        millions(others),
-        MAX_PIXEL_RATE / 1_000_000
-    ))
+    let pixels: u64 = streams
+        .iter()
+        .map(|stream| pixel_rate(stream.size, 1))
+        .sum();
+    Some(u32::try_from(MAX_PIXEL_RATE / pixels.max(1)).unwrap_or(u32::MAX))
+}
+
+/// The frame rate `want` streams at under `share`, from [`shared_fps`].
+pub fn fitted_fps(want: u32, share: Option<u32>) -> u32 {
+    share.map_or(want, |share| want.min(share))
+}
+
+/// [`shared_fps`] for `streams`, refused when it would slow one of them below both
+/// [`MIN_SHARED_FPS`] and the rate it wants. The error is a lower-case reason shown to the
+/// client after a colon.
+pub fn check_share(streams: &[Option<Want>]) -> Result<Option<u32>, String> {
+    let share = shared_fps(streams);
+    let mut streams = streams.iter().flatten();
+    let starved = streams
+        .clone()
+        .any(|stream| fitted_fps(stream.fps, share) < stream.fps.min(MIN_SHARED_FPS));
+    if starved {
+        return Err(format!(
+            "{} streams would share the {} million pixels a second it may stream at {} fps each, under the {MIN_SHARED_FPS} it shares down to",
+            streams.by_ref().count(),
+            MAX_PIXEL_RATE / 1_000_000,
+            share.unwrap_or_default()
+        ));
+    }
+    Ok(share)
+}
+
+/// The slots of the streams whose frame rate going from `before` to `after` changes, apart from
+/// any whose own want changed, which starts at its new rate.
+pub fn refitted(before: &[Option<Want>], after: &[Option<Want>]) -> Vec<usize> {
+    let (was, now) = (shared_fps(before), shared_fps(after));
+    before
+        .iter()
+        .zip(after)
+        .enumerate()
+        .filter_map(|(slot, pair)| match pair {
+            (Some(old), Some(new)) if old == new => Some((slot, new.fps)),
+            _ => None,
+        })
+        .filter(|&(_, fps)| fitted_fps(fps, was) != fitted_fps(fps, now))
+        .map(|(slot, _)| slot)
+        .collect()
 }
 
 #[cfg(test)]
@@ -137,20 +188,75 @@ mod tests {
         assert_eq!(frame_rate(120.0, 60), 60);
     }
 
-    #[test]
-    fn streams_share_the_pixel_rate() {
-        let rate = pixel_rate((2560, 1440), 60);
-        assert_eq!(check_pixel_rate(rate, rate), Ok(()));
-        assert_eq!(check_pixel_rate(MAX_PIXEL_RATE - rate, rate), Ok(()));
-        let refused = check_pixel_rate(MAX_PIXEL_RATE - rate + 1, rate).unwrap_err();
-        assert!(refused.starts_with("it needs 222 million"), "{refused}");
+    fn want(size: (u32, u32), fps: u32) -> Option<Want> {
+        Some(Want { size, fps })
     }
 
     #[test]
-    fn a_stream_alone_is_never_refused() {
-        let rate = pixel_rate((5120, 2880), 120);
-        assert!(rate > MAX_PIXEL_RATE);
-        assert_eq!(check_pixel_rate(0, rate), Ok(()));
+    fn streams_share_one_frame_rate_under_the_pixel_rate() {
+        let uhd = want((3840, 2160), 60);
+        let qhd = want((2560, 1440), 60);
+        assert_eq!(check_share(&[uhd, uhd]), Ok(Some(30)));
+        assert_eq!(check_share(&[qhd, qhd, qhd]), Ok(Some(45)));
+        assert_eq!(check_share(&[uhd, qhd]), Ok(Some(41)));
+        assert_eq!(fitted_fps(60, Some(41)), 41);
+        assert_eq!(
+            fitted_fps(24, Some(41)),
+            24,
+            "one wanting less keeps its own"
+        );
+        assert_eq!(check_share(&[qhd, qhd]), Ok(Some(67)));
+        assert_eq!(
+            fitted_fps(60, Some(67)),
+            60,
+            "two that fit stream as they want"
+        );
+    }
+
+    #[test]
+    fn a_share_below_the_floor_is_refused() {
+        let uhd = want((3840, 2160), 60);
+        let refused = check_share(&[uhd, uhd, want((640, 480), 60)]).unwrap_err();
+        assert!(refused.starts_with("3 streams would share"), "{refused}");
+        assert!(refused.contains("at 29 fps each"), "{refused}");
+        // Streams wanting no more than the share are not slowed, so none starves.
+        let slow = want((3840, 2160), 24);
+        assert_eq!(
+            check_share(&[slow, slow, want((640, 480), 24)]),
+            Ok(Some(29))
+        );
+    }
+
+    #[test]
+    fn a_stream_alone_is_never_slowed_or_refused() {
+        let huge = want((7680, 4320), 120);
+        assert!(pixel_rate((7680, 4320), 120) > MAX_PIXEL_RATE);
+        assert_eq!(check_share(&[huge, None]), Ok(None));
+        assert_eq!(fitted_fps(120, None), 120);
+        assert_eq!(check_share(&[]), Ok(None));
+    }
+
+    #[test]
+    fn streams_whose_share_changes_restart() {
+        let uhd = want((3840, 2160), 60);
+        let qhd = want((2560, 1440), 60);
+        let slow = want((2560, 1440), 24);
+        assert_eq!(
+            refitted(&[uhd, None, slow], &[uhd, qhd, slow]),
+            [0],
+            "one opening slows the others, apart from one already slower"
+        );
+        assert_eq!(refitted(&[uhd, qhd, slow], &[uhd, None, slow]), [0]);
+        assert_eq!(
+            refitted(&[uhd, qhd], &[uhd, uhd]),
+            [0],
+            "a switch to a larger display slows the other, not itself"
+        );
+        assert_eq!(
+            refitted(&[qhd, None], &[qhd, qhd]),
+            [] as [usize; 0],
+            "a pair that fits slows none"
+        );
     }
 
     #[test]

@@ -159,6 +159,36 @@ pub fn next(displays: &[Display], current: DisplayId) -> Option<DisplayId> {
         .filter(|&id| id != current)
 }
 
+/// [`next`] among the displays no other window shows, those in `elsewhere`.
+pub fn next_free(
+    displays: &[Display],
+    current: DisplayId,
+    elsewhere: &[DisplayId],
+) -> Option<DisplayId> {
+    let free: Vec<Display> = displays
+        .iter()
+        .filter(|display| !elsewhere.contains(&display.id))
+        .cloned()
+        .collect();
+    next(&free, current)
+}
+
+/// Where each display made at connect opens, apart from `shown`, the one the session's window
+/// shows: full screen on each of `free`, the monitors with no window, in turn, then beside the
+/// session's window, as None.
+pub fn placed<M: Copy>(
+    made: &[Option<DisplayId>],
+    shown: DisplayId,
+    free: &[M],
+) -> Vec<(DisplayId, Option<M>)> {
+    let mut free = free.iter().copied();
+    made.iter()
+        .flatten()
+        .filter(|&&id| id != shown)
+        .map(|&id| (id, free.next()))
+        .collect()
+}
+
 /// The display numbered `number` from 1, if the host has that many.
 pub fn numbered_at(displays: &[Display], number: usize) -> Option<DisplayId> {
     displays
@@ -259,6 +289,53 @@ mod tests {
             Some("display 2 of 2 (Virtual 1)")
         );
         assert_eq!(numbered(&[]), "no displays");
+    }
+
+    #[test]
+    fn next_free_skips_displays_other_windows_show() {
+        let mut displays = displays();
+        displays.push(Display {
+            id: DisplayId(7),
+            ..displays[0].clone()
+        });
+        assert_eq!(
+            next_free(&displays, DisplayId(5), &[DisplayId(1)]),
+            Some(DisplayId(7))
+        );
+        assert_eq!(
+            next_free(&displays, DisplayId(7), &[DisplayId(1)]),
+            Some(DisplayId(5)),
+            "wrapping round past the one shown elsewhere"
+        );
+        assert_eq!(
+            next_free(&displays, DisplayId(5), &[DisplayId(1), DisplayId(7)]),
+            None,
+            "every other display has a window"
+        );
+    }
+
+    #[test]
+    fn made_displays_fill_free_monitors_then_open_beside() {
+        let made = [
+            Some(DisplayId(3)),
+            None,
+            Some(DisplayId(4)),
+            Some(DisplayId(5)),
+        ];
+        assert_eq!(
+            placed(&made, DisplayId(3), &["right"]),
+            [(DisplayId(4), Some("right")), (DisplayId(5), None)],
+            "one that was not made leaves no monitor empty"
+        );
+        assert_eq!(
+            placed(&made, DisplayId(1), &["right", "left"]),
+            [
+                (DisplayId(3), Some("right")),
+                (DisplayId(4), Some("left")),
+                (DisplayId(5), None)
+            ]
+        );
+        assert_eq!(placed::<()>(&[], DisplayId(1), &[]), []);
     }
 
     #[test]

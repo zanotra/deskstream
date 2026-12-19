@@ -300,7 +300,6 @@ fn add_window(
         sound: common.sound,
         microphone: common.microphone,
         sharing: common.session.sharing.clone(),
-        displays: common.session.displays.clone(),
         stream: stream.info.clone(),
         made: common.made,
         data: common.data,
@@ -428,7 +427,7 @@ pub(super) fn close_window(hwnd: HWND) {
 
 impl App {
     /// Shows `text` in window `hwnd`, or in the session's when that one is gone.
-    fn tell(&self, hwnd: HWND, text: String) {
+    pub(super) fn tell(&self, hwnd: HWND, text: String) {
         let at = self
             .windows
             .iter()
@@ -440,7 +439,7 @@ impl App {
     }
 
     /// `display`'s name for a notice.
-    fn name(&self, display: DisplayId) -> String {
+    pub(super) fn name(&self, display: DisplayId) -> String {
         displays::label(&self.session.displays.borrow(), display)
             .unwrap_or_else(|| format!("display {}", display.0))
     }

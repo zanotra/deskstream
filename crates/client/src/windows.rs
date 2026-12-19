@@ -18,6 +18,15 @@ enum Held {
     Open(watch::Receiver<StreamInfo>),
 }
 
+impl Held {
+    fn display(&self) -> DisplayId {
+        match self {
+            Self::Opening(display) => *display,
+            Self::Open(info) => info.borrow().display,
+        }
+    }
+}
+
 impl Windows {
     /// The session's window alone, showing stream 0.
     pub fn new(first: watch::Receiver<StreamInfo>) -> Self {
@@ -52,12 +61,15 @@ impl Windows {
 
     /// The displays the windows show or are opening on.
     pub fn shown(&self) -> Vec<DisplayId> {
+        self.slots().values().map(Held::display).collect()
+    }
+
+    /// The displays the windows other than stream `slot`'s show or are opening on.
+    pub fn shown_by_others(&self, slot: Slot) -> Vec<DisplayId> {
         self.slots()
-            .values()
-            .map(|held| match held {
-                Held::Opening(display) => *display,
-                Held::Open(info) => info.borrow().display,
-            })
+            .iter()
+            .filter(|&(&other, _)| other != slot)
+            .map(|(_, held)| held.display())
             .collect()
     }
 
@@ -93,6 +105,7 @@ mod tests {
         assert_eq!(windows.shown(), [DisplayId(1), DisplayId(7), DisplayId(8)]);
         windows.opened(1, showing(9));
         assert_eq!(windows.shown(), [DisplayId(1), DisplayId(9), DisplayId(8)]);
+        assert_eq!(windows.shown_by_others(1), [DisplayId(1), DisplayId(8)]);
         assert!(windows.room());
         assert_eq!(windows.reserve(DisplayId(10)), Some(3));
         assert!(!windows.room());

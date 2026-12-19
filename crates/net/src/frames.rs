@@ -46,6 +46,8 @@ struct SinkState {
     display_gone: Mutex<Option<DisplayId>>,
     /// The platform wants the stream on the main display.
     main_wanted: Notify,
+    /// The platform wants the stream restarted as it is, to apply a changed limit.
+    refit_wanted: Notify,
     limits: Mutex<Limits>,
     /// What [`Limits`] leave one frame, `usize::MAX` for no limit.
     frame_limit: AtomicUsize,
@@ -132,6 +134,7 @@ impl FrameSink {
             capture_ended: AtomicBool::new(false),
             display_gone: Mutex::new(None),
             main_wanted: Notify::new(),
+            refit_wanted: Notify::new(),
             limits: Mutex::new(Limits {
                 client: client_limit.map(per_pixels),
                 size: None,
@@ -250,6 +253,18 @@ impl FrameSink {
     /// Waits for [`FrameSink::show_main`].
     pub(crate) async fn main_wanted(&self) {
         self.state.main_wanted.notified().await;
+    }
+
+    /// Asks for the stream to restart in its format and bitrate, for the platform to apply a
+    /// limit that changed, such as a frame rate shared with the session's other streams, and
+    /// tells the client what changed.
+    pub fn refit(&self) {
+        self.state.refit_wanted.notify_one();
+    }
+
+    /// Waits for [`FrameSink::refit`].
+    pub(crate) async fn refit_wanted(&self) {
+        self.state.refit_wanted.notified().await;
     }
 
     /// Waits for the capture to stop or its display to go, and says which.

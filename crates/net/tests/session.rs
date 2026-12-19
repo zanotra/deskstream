@@ -2722,6 +2722,37 @@ async fn the_platform_can_move_a_session_to_the_main_display() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn the_platform_can_restart_a_stream_to_apply_a_changed_limit() {
+    let fixture = start_host(FakePlatform::default());
+    let (client, known) = paired(&fixture).await;
+    let (session, incoming) = open_session(&client, &known, options()).await.unwrap();
+    let mut frames = incoming.frames;
+    next_frame(&mut frames).await;
+    let format = session.stream.borrow().format;
+    fixture.platform.sinks.lock().unwrap()[0].refit();
+    tokio::time::timeout(WAIT, async {
+        while fixture.platform.restarts.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the stream restarts");
+    assert_eq!(*fixture.platform.restarts.lock().unwrap(), [(format, 1)]);
+    let frame = tokio::time::timeout(WAIT, async {
+        loop {
+            let frame = next_frame(&mut frames).await;
+            if frame.keyframe {
+                return frame;
+            }
+        }
+    })
+    .await
+    .expect("the restarted stream sends a keyframe");
+    assert!(frame.keyframe);
+    assert!(session.refused.borrow().is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_display_the_host_does_not_list_is_refused() {
     let fixture = start_host(FakePlatform {
         unshowable: Some(LEFT),

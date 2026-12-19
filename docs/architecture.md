@@ -189,7 +189,12 @@ The host serves one person, so it bounds what strangers on the network can make 
   (`MAX_SESSION_BITRATE`): each stream that opens gets what the open ones leave, and none opens
   with less than 8 Mbps left. The Mac host also bounds the pixels a second a session's streams
   capture and encode together (`sizing::MAX_PIXEL_RATE`, one 3840x2160 stream at 60 fps, from a
-  bench), refusing a stream or a switch past it; a stream alone is never refused.
+  bench). It shares that evenly: every stream runs at the same frame rate, the bound over the
+  streams' pixels, or slower when it wants less. A stream opening, closing, switching display
+  or changing video mode shares it again, and the others restart at the new rate
+  (`FrameSink::refit`) and tell the client. A stream, a switch or a video mode that would slow
+  one below 30 fps (`sizing::MIN_SHARED_FPS`), or below what it wants when that is less, is
+  refused; a stream alone is never slowed or refused.
 
 ## Session
 
@@ -278,8 +283,10 @@ host captured and encoded on its own, in the session's formats.
   opens for a display no window shows (Ctrl+Alt+Shift+W takes the next in the host's order, the
   menu's window icon a given one), on the monitor of the window that asked and sized to it, beside
   that window; with Windows set to One for each made display, each display made at the start
-  other than stream 0's gets one, filling the monitor it was made for when made for each
-  monitor. The video choice applies to every window's stream. A stream the host closes, or one
+  other than stream 0's gets one, filling the PC's monitors other than the first window's in
+  turn, left to right, then beside the first window once each has one. No two windows show one
+  display: Ctrl+Alt+Shift+D steps past displays other windows show, and a number or a menu row
+  naming one leaves the window as it is with a notice. The video choice applies to every window's stream. A stream the host closes, or one
   that cannot be shown, closes its window with a notice in the first. Only the first window's
   picture keeps the sound in step.
 ### Latency rules

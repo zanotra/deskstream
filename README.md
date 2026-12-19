@@ -112,6 +112,8 @@ Sessions show the Mac's main display. `macstream displays <mac>` lists them all,
 left to right as the Mac arranges them, and `macstream connect <mac> --display <number or name>`
 starts on another one (`bench` takes `--display` too). Within a session, Ctrl+Alt+Shift+D moves to the next display and
 Ctrl+Alt+Shift+1 to 9 to the one with that number; the stats overlay names the display shown.
+A window never moves to a display another window shows: Ctrl+Alt+Shift+D skips those, and a
+number or session menu row naming one says it already has a window.
 Virtual displays, from BetterDisplay for example, count like any other.
 
 The Mac can also make a display for the session alone, which goes when the session ends:
@@ -130,13 +132,17 @@ Displays Made for Sessions in the same menu or macstream Host quits, and the hos
 when it next starts. A session that asks for displays as it starts takes kept ones of the same
 shape first. Removing the display a session shows moves the session to the Mac's main display.
 
-Up to 4 of the Mac's displays show at once, each in its own window on the PC. Ctrl+Alt+Shift+W
-opens the next display no window shows, and the window icon beside a display in the session menu
-opens that one. With Windows set to One for each made display in Settings > Displays, each display
-made as the session starts opens in a window of its own, filling the monitor it was made for.
-Closing the first window ends the session; closing another closes only its display's stream. The
-trash icon beside a display the Mac made for this PC, kept ones included, removes it: the first
-window moves to the Mac's main display, and another window showing it closes.
+Up to 4 of the Mac's displays show at once, each in its own window on the PC. They share what
+the Mac can capture: when together they would pass one 4K display at 60 fps, each runs at the
+same lower frame rate, down to 30 fps, and a window that would take them below that does not
+open. Ctrl+Alt+Shift+W opens the next display no window shows, and the window icon beside a
+display in the session menu opens that one. With Windows set to One for each made display in
+Settings > Displays, each display made as the session starts opens in a window of its own,
+filling each of this PC's other monitors in turn, then beside the first window once every
+monitor has one. Closing the first window ends the session; closing another closes only its
+display's stream. The trash icon beside a display the Mac made for this PC, kept ones included,
+removes it: the first window moves to the Mac's main display, and another window showing it
+closes.
 
 ## Settings
 

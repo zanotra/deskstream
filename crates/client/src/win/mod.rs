@@ -38,7 +38,7 @@ use crate::decoding::Decoding;
 use crate::geometry::letterbox;
 use crate::render::{Audio, Feed};
 use crate::session::{self, Gpu};
-use crate::settings::{DeviceList, MadeDisplays};
+use crate::settings::DeviceList;
 use crate::stats::{MicrophoneState, SoundState, Startup};
 use crate::{Ended, View};
 
@@ -125,10 +125,8 @@ pub fn connect(
     window::enable_dpi_awareness();
     let monitor = monitor::under_pointer()?;
     let settings = &view.settings;
-    let monitors = match settings.made_displays {
-        MadeDisplays::PerMonitor => monitor::all(&monitor),
-        _ => vec![monitor],
-    };
+    // The session's window opens on the first; made displays fill the others.
+    let monitors = monitor::all(&monitor);
     let screens: Vec<session::Screen> = monitors.iter().map(|monitor| monitor.screen).collect();
     let make = crate::displays::to_make(settings.made_displays, &screens);
     let asked = make.len();
@@ -249,17 +247,6 @@ pub fn connect(
         moved: session.moved.clone(),
         windows: Arc::new(crate::windows::Windows::new(session.stream.clone())),
     };
-    // A display made for a monitor opens on it; one of a set shape beside the session's window.
-    let per_monitor = settings.made_displays == MadeDisplays::PerMonitor;
-    let made_for = session
-        .made
-        .iter()
-        .enumerate()
-        .filter_map(|(at, id)| {
-            let monitor = monitors.get(at).copied().filter(|_| per_monitor);
-            Some(((*id)?, monitor))
-        })
-        .collect();
     let outcome = window::run(
         &runtime,
         window::Start {
@@ -272,7 +259,7 @@ pub fn connect(
             microphone: mic,
             made,
             videos,
-            made_for,
+            free_monitors: monitors[1..].to_vec(),
         },
         data,
     );
