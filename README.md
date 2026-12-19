@@ -177,9 +177,10 @@ The two modes share out what the Mac's encoder can do in a frame's time, which f
 it encodes, whatever the format: on an M5 Pro about 16 ms for a 3840×2160 picture, nearly all of a
 frame at 60 fps, and about 8 ms for 2304×1296, within a frame at 120. So Highest quality stops at
 60 fps and Lowest latency sends fewer pixels to keep up with a faster display. Both keep the
-monitor's shape: a 3440×1440 monitor gets up to 2670×1118 in Lowest latency. A picture made
-smaller than the Mac's display is a multiple of 16 pixels on each side, which the encoder takes
-about 2 ms a frame faster.
+monitor's shape: a 3440×1440 monitor gets up to 2656×1104 in Lowest latency. A picture made
+smaller than the Mac's display fills the monitor on the side that limits it, and its other side,
+unless it meets the monitor's too, is a multiple of 16 pixels, which the encoder takes about 2 ms
+a frame faster.
 
 Highest quality at 3840×2160 and 60 fps sends about 200 Mbps, which the Mac's encoder needs to
 keep busy pictures whole rather than drop frames. A USB 2.0 Ethernet adapter on the Mac carries

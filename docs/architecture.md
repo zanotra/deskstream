@@ -677,8 +677,10 @@ Main 4:4:4, HEVC Main (4:2:0) and H.264 High (4:2:0).
 - The Mac's encoder takes time in proportion to the pixels, whatever the format or rate control:
   about 16 ms for a 3840x2160 frame on an M5 Pro, 8 to 9 ms for 2560x1440, one engine shared by
   every stream. A side that is not a multiple of 16 costs about 2 ms more (2400x1350 took 10.5 ms,
-  2304x1296 8.2 ms), so a stream smaller than its display is a multiple of 16 on both sides; one
-  at the display's size stays 1:1. Capture costs next to nothing, scaling included. ScreenCaptureKit gets no minimum
+  2304x1296 8.2 ms). So the client asks for multiples of 16 when it scales the monitor's size
+  for a mode, and a stream smaller than its display keeps the side that meets the client's size
+  and rounds the other down to 16, unless it meets the client's size too; one at the display's
+  size stays 1:1. Capture costs next to nothing, scaling included. ScreenCaptureKit gets no minimum
   frame interval when the stream runs at the display's rate, since a minimum of exactly one frame
   dropped about one frame in twenty. Below the display's rate the minimum is exactly one frame:
   at 4K60 on a 120 Hz display nine tenths of a frame let 61 fps through to a 15.8 ms encoder, and
@@ -734,7 +736,7 @@ pages and the command line (`macstream sound`, `macstream microphone`, `macstrea
 - The video mode spends the host encoder's frame time, which follows pixels. Highest quality asks
   for the sharpest format both can do, up to 3840x2160 worth of pixels at up to 60 fps; Lowest
   latency for HEVC 4:2:0, up to 2304x1296 worth at the monitor's rate, which a Mac encodes within
-  1/120 s. Both keep the monitor's aspect (3440x1440 gets 2670x1118 in Lowest latency). A format
+  1/120 s. Both keep the monitor's aspect (3440x1440 gets 2656x1104 in Lowest latency, each side a multiple of 16). A format
   chosen in Settings replaces the mode's; the maximum bitrate and frame rate limit apply to both.
   A file from before the modes with HEVC 4:2:0 as its format loads as Lowest latency with Auto.
 - The session applies the mode and format (the only format offered when one is chosen), the
