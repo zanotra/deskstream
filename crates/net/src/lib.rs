@@ -31,7 +31,7 @@ pub use cursor::CursorSink;
 pub use error::{NetError, Result};
 pub use frames::{EncodedFrame, FrameSink, FrameTiming, Frames, VideoFrame};
 pub use names::{MAX_NAME_CHARS, clean_name, file_name};
-pub use pairing::{MAX_PIN_FAILURES, PAIRING_WINDOW, pair};
+pub use pairing::{MAX_PIN_FAILURES, PAIRING_WINDOW, PairedPeer, pair};
 pub use pin::{BadPin, Pin};
 pub use share::{
     Clipboard, ClipboardChanges, Copied, FilesOutcome, LocalClipboard, Progress, ReceivedFiles,

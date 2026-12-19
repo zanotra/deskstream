@@ -159,7 +159,8 @@ mod tests {
     #[test]
     fn launcher_session_args_parse_through_unified_cli() {
         let program = std::iter::once(OsString::from("deskstream"));
-        let args = deskstream_client::cli::launcher_session(Path::new("/tmp/data"), "10.0.0.5");
+        let args =
+            deskstream_client::cli::launcher_session(Some(Path::new("/tmp/data")), "10.0.0.5");
         let cli = Cli::try_parse_from(program.chain(args)).unwrap();
         assert_eq!(cli.data_dir, Some(PathBuf::from("/tmp/data")));
         assert!(matches!(
@@ -171,6 +172,11 @@ mod tests {
                 ..
             })) if host == "10.0.0.5"
         ));
+
+        let program = std::iter::once(OsString::from("deskstream"));
+        let args = deskstream_client::cli::launcher_session(None, "10.0.0.5");
+        let cli = Cli::try_parse_from(program.chain(args)).unwrap();
+        assert_eq!(cli.data_dir, None);
     }
 
     #[test]

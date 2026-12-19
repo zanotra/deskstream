@@ -196,6 +196,14 @@ pub trait HostPlatform: Send + Sync + 'static {
     fn received_files(&self) -> Option<ReceivedFiles>;
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PairedEvent {
+    /// Monotonically increasing sequence number so listeners can tell a new pairing (including a
+    /// re-pairing of the same device) from one they already handled.
+    pub sequence: u64,
+    pub peer: PairedPeer,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HostStatus {
     /// The client in session.
@@ -203,7 +211,7 @@ pub struct HostStatus {
     /// The PIN while pairing is open.
     pub pairing_pin: Option<Pin>,
     /// The client that paired most recently.
-    pub last_paired: Option<String>,
+    pub last_paired: Option<PairedEvent>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -363,6 +371,14 @@ impl Host {
         if let Some(active) = lock(&self.inner.active).as_ref() {
             close(&active.connection, CloseCode::Normal);
         }
+    }
+
+    /// Records a peer as a paired client without running a PIN window, used when this device
+    /// initiated mutual pairing with that peer as a client.
+    pub fn add_paired(&self, name: String, fingerprint: Fingerprint) -> Result<()> {
+        lock(&self.inner.clients).add(name, fingerprint)?;
+        self.inner.status.send_modify(|_| {});
+        Ok(())
     }
 
     /// Forgets a client and ends its session if it has one.
@@ -551,9 +567,14 @@ impl PairingGate for Inner {
         }
         self.publish_pin(&mut slot);
         info!(client = %peer.name, fingerprint = %peer.fingerprint.short(), "paired");
-        let name = peer.name.clone();
-        self.status
-            .send_modify(|status| status.last_paired = Some(name));
+        let peer = peer.clone();
+        self.status.send_modify(|status| {
+            let sequence = status
+                .last_paired
+                .as_ref()
+                .map_or(1, |event| event.sequence + 1);
+            status.last_paired = Some(PairedEvent { sequence, peer });
+        });
         Ok(true)
     }
 }

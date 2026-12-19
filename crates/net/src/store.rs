@@ -56,6 +56,38 @@ pub fn app_dirs() -> Result<ProjectDirs, AppDirsError> {
     Ok(new)
 }
 
+pub const PAIRED_CLIENTS_FILE: &str = "paired-clients.json";
+
+/// Where this device keeps its single shared TLS identity (used for both client and host roles).
+///
+/// With no override, uses `app_dirs().data_dir()`, which is already where existing macOS host
+/// identities and Windows client identities live so upgrades preserve existing pairings.
+pub fn identity_dir(data_dir_override: Option<&Path>) -> Result<PathBuf, AppDirsError> {
+    if let Some(dir) = data_dir_override {
+        return Ok(dir.to_owned());
+    }
+    Ok(app_dirs()?.data_dir().to_owned())
+}
+
+/// Where the host keeps its paired clients and macOS display state.
+///
+/// With no override, preserves the existing per-OS paths so upgrades keep existing pairings:
+/// - macOS: `~/Library/Application Support/com.zanotra.deskstream/`
+/// - Windows: `%APPDATA%\zanotra\deskstream\data\host\`
+///
+/// With a `--data-dir` override, keeps host files in `<dir>/host` apart from client files.
+pub fn host_data_dir(data_dir_override: Option<&Path>) -> Result<PathBuf, AppDirsError> {
+    if let Some(dir) = data_dir_override {
+        return Ok(dir.join("host"));
+    }
+    let dirs = app_dirs()?;
+    if cfg!(target_os = "macos") {
+        Ok(dirs.data_dir().to_owned())
+    } else {
+        Ok(dirs.data_dir().join("host"))
+    }
+}
+
 /// Writes `contents` so that only the current user can read it, replacing the file atomically so
 /// a crash never leaves half a store behind.
 pub(crate) fn write_private(path: &Path, contents: &[u8]) -> io::Result<()> {
@@ -295,6 +327,18 @@ impl KnownHosts {
         replace(&self.path, &mut self.hosts, hosts)
     }
 
+    /// Records a host for automatic mutual pairing, replacing any earlier entry with the same
+    /// address or fingerprint so a device whose IP changed does not leave a duplicate behind.
+    pub fn upsert_peer(&mut self, host: KnownHost) -> Result<(), StoreError> {
+        let mut hosts = self.hosts.clone();
+        hosts.retain(|known| {
+            !known.address.eq_ignore_ascii_case(&host.address)
+                && known.fingerprint != host.fingerprint
+        });
+        hosts.push(host);
+        replace(&self.path, &mut self.hosts, hosts)
+    }
+
     /// Forgets the host paired at `address`. Returns whether there was one.
     pub fn remove(&mut self, address: &str) -> Result<bool, StoreError> {
         let mut hosts = self.hosts.clone();
@@ -304,6 +348,26 @@ impl KnownHosts {
         }
         replace(&self.path, &mut self.hosts, hosts)?;
         Ok(true)
+    }
+
+    /// Forgets every entry matching `fingerprint` and returns their addresses.
+    pub fn remove_by_fingerprint(
+        &mut self,
+        fingerprint: Fingerprint,
+    ) -> Result<Vec<String>, StoreError> {
+        let removed: Vec<String> = self
+            .hosts
+            .iter()
+            .filter(|known| known.fingerprint == fingerprint)
+            .map(|known| known.address.clone())
+            .collect();
+        if removed.is_empty() {
+            return Ok(removed);
+        }
+        let mut hosts = self.hosts.clone();
+        hosts.retain(|known| known.fingerprint != fingerprint);
+        replace(&self.path, &mut self.hosts, hosts)?;
+        Ok(removed)
     }
 }
 
@@ -375,6 +439,44 @@ mod tests {
         assert!(hosts.remove("10.0.0.6").unwrap());
         let reloaded = KnownHosts::load(dir.path().join("hosts.json")).unwrap();
         assert!(reloaded.find("Studio Mac").is_ok(), "the other host stays");
+    }
+
+    #[test]
+    fn upsert_peer_replaces_stale_address_and_remove_by_fingerprint_clears_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hosts.json");
+        let mut hosts = KnownHosts::load(path.clone()).unwrap();
+        let fp_a = Fingerprint([10; 32]);
+        let fp_b = Fingerprint([20; 32]);
+        hosts
+            .upsert_peer(KnownHost {
+                name: "PC".into(),
+                address: "10.0.0.10".into(),
+                fingerprint: fp_a,
+            })
+            .unwrap();
+        hosts
+            .upsert_peer(KnownHost {
+                name: "PC".into(),
+                address: "10.0.0.11".into(),
+                fingerprint: fp_a,
+            })
+            .unwrap();
+        hosts
+            .add(KnownHost {
+                name: "Mac".into(),
+                address: "10.0.0.20".into(),
+                fingerprint: fp_b,
+            })
+            .unwrap();
+        assert_eq!(hosts.list().len(), 2);
+        assert_eq!(hosts.find("PC").unwrap().address, "10.0.0.11");
+
+        let removed = hosts.remove_by_fingerprint(fp_a).unwrap();
+        assert_eq!(removed, vec!["10.0.0.11"]);
+        assert_eq!(hosts.list().len(), 1);
+        assert_eq!(hosts.list()[0].fingerprint, fp_b);
+        assert!(hosts.remove_by_fingerprint(fp_a).unwrap().is_empty());
     }
 
     #[test]

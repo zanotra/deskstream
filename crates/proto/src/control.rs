@@ -550,6 +550,9 @@ pub enum Datagram {
 pub struct PairStart {
     pub protocol: u32,
     pub client_name: String,
+    /// UDP port where this peer listens when hosting, so the host can also record it for mutual
+    /// two-way pairing. None for tools that do not host.
+    pub host_port: Option<u16>,
     pub spake: Vec<u8>,
 }
 

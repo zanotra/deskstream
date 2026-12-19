@@ -8,13 +8,14 @@ use std::time::Instant;
 use anyhow::Result;
 use deskstream_client::settings::Settings;
 use deskstream_host::engine::{
-    self, HostConfig, RunningHost, display_address, lan_address, load_paired_clients,
-    permissions_missing, set_sharing_offline, unpair_offline,
+    self, HostConfig, RunningHost, add_paired_offline, display_address, lan_address,
+    load_paired_clients, permissions_missing, set_sharing_offline, unpair_offline,
 };
 use deskstream_launcher::host_ui::{HostViewState, format_pin, paired_client_rows};
 use deskstream_launcher::ui::PairedClientRow;
 use deskstream_net::PAIRING_WINDOW;
-use deskstream_net::store::PairedClient;
+use deskstream_net::identity::Fingerprint;
+use deskstream_net::store::{KnownHost, PairedClient};
 use deskstream_proto::share::Sharing;
 use tokio::runtime::Handle;
 use tokio::task::JoinHandle;
@@ -45,6 +46,7 @@ pub struct HostController {
     applied: Option<AppliedConfig>,
     status_task: Option<JoinHandle<()>>,
     pin_expires: Option<Instant>,
+    seen_paired_seq: u64,
     error: Option<String>,
     paired: Vec<PairedClient>,
 }
@@ -110,6 +112,7 @@ impl HostController {
         self.running = None;
         self.applied = None;
         self.pin_expires = None;
+        self.seen_paired_seq = 0;
     }
 
     pub fn open_pairing(&mut self) -> bool {
@@ -152,16 +155,34 @@ impl HostController {
         Ok(())
     }
 
-    pub fn unpair(&mut self, data_dir: Option<&Path>, index: usize) -> Result<()> {
-        let Some(client) = self.paired.get(index) else {
-            return Ok(());
-        };
+    pub fn paired_client(&self, index: usize) -> Option<&PairedClient> {
+        self.paired.get(index)
+    }
+
+    pub fn add_paired(
+        &mut self,
+        data_dir: Option<&Path>,
+        name: String,
+        fingerprint: Fingerprint,
+    ) -> Result<()> {
         if let Some(running) = &self.running {
-            running.host().unpair(client.fingerprint)?;
+            running.host().add_paired(name, fingerprint)?;
         } else {
-            unpair_offline(data_dir, client.fingerprint)?;
+            add_paired_offline(data_dir, name, fingerprint)?;
         }
         Ok(())
+    }
+
+    pub fn unpair_fingerprint(
+        &mut self,
+        data_dir: Option<&Path>,
+        fingerprint: Fingerprint,
+    ) -> Result<bool> {
+        if let Some(running) = &self.running {
+            Ok(running.host().unpair(fingerprint)?)
+        } else {
+            unpair_offline(data_dir, fingerprint)
+        }
     }
 
     pub fn address(&self, settings: &Settings) -> String {
@@ -181,13 +202,14 @@ impl HostController {
         self.pin_expires.is_some()
     }
 
-    /// Reads the live host state and paired clients into UI view-model values.
+    /// Reads the live host state and paired clients into UI view-model values, plus any newly
+    /// paired peer whose advertised host address should be added for mutual two-way pairing.
     pub fn snapshot(
         &mut self,
         data_dir: Option<&Path>,
         settings: &Settings,
-    ) -> (HostViewState, Vec<PairedClientRow>) {
-        let (running, session_client, active_fp, pairing_pin, clients) =
+    ) -> (HostViewState, Vec<PairedClientRow>, Option<KnownHost>) {
+        let (running, session_client, active_fp, pairing_pin, clients, newly_paired) =
             if let Some(running) = &self.running {
                 let status = running.host().status().borrow().clone();
                 let clients = running.host().paired_clients();
@@ -195,10 +217,21 @@ impl HostController {
                     Some(client) => (Some(client.name), Some(client.fingerprint)),
                     None => (None, None),
                 };
-                (true, name, fp, status.pairing_pin, clients)
+                let newly_paired = status
+                    .last_paired
+                    .filter(|event| event.sequence > self.seen_paired_seq)
+                    .and_then(|event| {
+                        self.seen_paired_seq = event.sequence;
+                        event.peer.host_address.map(|address| KnownHost {
+                            name: event.peer.name,
+                            address,
+                            fingerprint: event.peer.fingerprint,
+                        })
+                    });
+                (true, name, fp, status.pairing_pin, clients, newly_paired)
             } else {
                 let clients = load_paired_clients(data_dir).unwrap_or_default();
-                (false, None, None, None, clients)
+                (false, None, None, None, clients, None)
             };
 
         let pairing_pin = pairing_pin.map(|pin| format_pin(&pin));
@@ -230,7 +263,7 @@ impl HostController {
             permissions_missing: settings.host.enabled && permissions_missing(),
             error: self.error.clone(),
         };
-        (state, rows)
+        (state, rows, newly_paired)
     }
 }
 

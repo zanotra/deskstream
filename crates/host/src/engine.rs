@@ -148,23 +148,9 @@ fn open_macos_url(url: &str) {
     }
 }
 
-/// Where the host keeps its identity and paired clients.
-///
-/// With no override, preserves the existing per-OS paths so upgrades keep existing pairings:
-/// - macOS: `~/Library/Application Support/com.zanotra.deskstream/`
-/// - Windows: `%APPDATA%\zanotra\deskstream\data\host\`
-///
-/// With a `--data-dir` override, keeps host data in `<dir>/host` apart from client files.
+/// Where the host keeps its paired clients and macOS display state.
 pub fn host_data_dir(data_dir_override: Option<&Path>) -> Result<PathBuf> {
-    if let Some(dir) = data_dir_override {
-        return Ok(dir.join("host"));
-    }
-    let dirs = deskstream_net::store::app_dirs()?;
-    if cfg!(target_os = "macos") {
-        Ok(dirs.data_dir().to_owned())
-    } else {
-        Ok(dirs.data_dir().join("host"))
-    }
+    Ok(deskstream_net::store::host_data_dir(data_dir_override)?)
 }
 
 /// Whether the host already has at least one paired client saved on disk.
@@ -175,11 +161,23 @@ pub fn has_existing_pairings(data_dir_override: Option<&Path>) -> bool {
 /// Reads paired clients from disk without requiring the host to be running.
 pub fn load_paired_clients(data_dir_override: Option<&Path>) -> Result<Vec<PairedClient>> {
     let dir = host_data_dir(data_dir_override)?;
-    let path = dir.join("paired-clients.json");
+    let path = dir.join(deskstream_net::store::PAIRED_CLIENTS_FILE);
     if !path.exists() {
         return Ok(Vec::new());
     }
     Ok(PairedClients::load(path)?.list().to_vec())
+}
+
+/// Records a paired client on disk when the host is stopped, used when this device initiated
+/// mutual pairing as a client.
+pub fn add_paired_offline(
+    data_dir_override: Option<&Path>,
+    name: String,
+    fingerprint: deskstream_net::identity::Fingerprint,
+) -> Result<()> {
+    let dir = host_data_dir(data_dir_override)?;
+    let path = dir.join(deskstream_net::store::PAIRED_CLIENTS_FILE);
+    Ok(PairedClients::load(path)?.add(name, fingerprint)?)
 }
 
 /// Removes a paired client on disk when the host is stopped.
@@ -188,7 +186,7 @@ pub fn unpair_offline(
     fingerprint: deskstream_net::identity::Fingerprint,
 ) -> Result<bool> {
     let dir = host_data_dir(data_dir_override)?;
-    let path = dir.join("paired-clients.json");
+    let path = dir.join(deskstream_net::store::PAIRED_CLIENTS_FILE);
     if !path.exists() {
         return Ok(false);
     }
@@ -202,7 +200,7 @@ pub fn set_sharing_offline(
     sharing: deskstream_proto::share::Sharing,
 ) -> Result<bool> {
     let dir = host_data_dir(data_dir_override)?;
-    let path = dir.join("paired-clients.json");
+    let path = dir.join(deskstream_net::store::PAIRED_CLIENTS_FILE);
     if !path.exists() {
         return Ok(false);
     }
@@ -261,13 +259,15 @@ mod running {
             runtime: Handle,
         ) -> Result<Self> {
             let data = host_data_dir(data_dir_override)?;
+            let identity_dir = deskstream_net::store::identity_dir(data_dir_override)?;
             let name = config
                 .name
                 .filter(|name| !name.trim().is_empty())
                 .unwrap_or_else(default_host_name);
-            let identity = Identity::load_or_create(&data)?;
+            let identity = Identity::load_or_create(&identity_dir)?;
             let fingerprint = identity.fingerprint();
-            let clients = PairedClients::load(data.join("paired-clients.json"))?;
+            let clients =
+                PairedClients::load(data.join(deskstream_net::store::PAIRED_CLIENTS_FILE))?;
 
             #[cfg(target_os = "macos")]
             let (os, machine, platform, made, keep_made, control_addr, control_sock) = {
@@ -473,11 +473,8 @@ mod tests {
         assert!(!has_existing_pairings(Some(dir.path())));
         assert!(load_paired_clients(Some(dir.path())).unwrap().is_empty());
 
-        let host_dir = host_data_dir(Some(dir.path())).unwrap();
-        std::fs::create_dir_all(&host_dir).unwrap();
-        let mut store = PairedClients::load(host_dir.join("paired-clients.json")).unwrap();
         let fp = Fingerprint([7; 32]);
-        store.add("Office PC".into(), fp).unwrap();
+        add_paired_offline(Some(dir.path()), "Office PC".into(), fp).unwrap();
 
         assert!(has_existing_pairings(Some(dir.path())));
         let listed = load_paired_clients(Some(dir.path())).unwrap();

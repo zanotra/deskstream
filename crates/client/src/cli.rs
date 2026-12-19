@@ -157,17 +157,22 @@ impl std::str::FromStr for Size {
     }
 }
 
-/// The arguments the launcher runs `deskstream` with for a session, with the launcher's data
-/// directory, so both find the same identity, paired hosts and settings.
-pub fn launcher_session(data_dir: &Path, host: &str) -> Vec<OsString> {
-    vec![
-        "--data-dir".into(),
-        data_dir.into(),
+/// The arguments the launcher runs `deskstream` with for a session, passing through `--data-dir`
+/// only when overridden so both launcher and child resolve the same unified identity, paired hosts
+/// and settings.
+pub fn launcher_session(data_dir: Option<&Path>, host: &str) -> Vec<OsString> {
+    let mut args = Vec::with_capacity(7);
+    if let Some(dir) = data_dir {
+        args.push("--data-dir".into());
+        args.push(dir.into());
+    }
+    args.extend([
         "connect".into(),
         host.into(),
         "--report".into(),
         "--end-with-stdin".into(),
-    ]
+    ]);
+    args
 }
 
 /// The codec a raw bitstream file holds, from its extension.
@@ -187,7 +192,7 @@ mod tests {
     #[test]
     fn the_launchers_session_arguments_parse() {
         let program = std::iter::once(OsString::from("deskstream"));
-        let arguments = launcher_session(Path::new(r"C:\data"), "10.0.0.5");
+        let arguments = launcher_session(Some(Path::new(r"C:\data")), "10.0.0.5");
         let cli = Cli::try_parse_from(program.chain(arguments)).unwrap();
         assert_eq!(cli.data_dir, Some(PathBuf::from(r"C:\data")));
         assert!(matches!(
@@ -201,6 +206,11 @@ mod tests {
                 display: None,
             } if host == "10.0.0.5"
         ));
+
+        let program = std::iter::once(OsString::from("deskstream"));
+        let arguments = launcher_session(None, "10.0.0.5");
+        let cli = Cli::try_parse_from(program.chain(arguments)).unwrap();
+        assert_eq!(cli.data_dir, None);
     }
 
     #[test]

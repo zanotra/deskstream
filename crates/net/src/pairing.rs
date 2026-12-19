@@ -4,6 +4,7 @@
 //! between two TLS sessions cannot complete it without the PIN, and a wrong guess costs one
 //! online attempt.
 
+use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use deskstream_proto::PROTOCOL_VERSION;
@@ -68,16 +69,19 @@ fn verify(key: &[u8], role: &[u8], exported: &[u8; 32], claimed: &[u8; 32]) -> b
     mac.verify_slice(claimed).is_ok()
 }
 
-/// Pairs with the host at `address` using the PIN it shows. On success the host has recorded this
-/// client, and the returned entry is what the client keeps to reconnect.
+/// Pairs with the host at `address` using the PIN it shows. `host_port` is the UDP port where
+/// this device listens when hosting (`None` for tools that do not host), allowing the host to
+/// record this device for mutual two-way pairing. On success the host has recorded this client,
+/// and the returned entry is what the client keeps to reconnect.
 pub async fn pair(
     identity: &Identity,
     address: &str,
     client_name: &str,
+    host_port: Option<u16>,
     pin: &Pin,
 ) -> Result<KnownHost> {
     let connection = transport::connect(identity, address, None).await?;
-    let result = pair_on(&connection, client_name, pin, address).await;
+    let result = pair_on(&connection, client_name, host_port, pin, address).await;
     connection.close(
         quinn::VarInt::from_u32(deskstream_proto::CloseCode::Paired as u32),
         b"",
@@ -88,6 +92,7 @@ pub async fn pair(
 async fn pair_on(
     connection: &quinn::Connection,
     client_name: &str,
+    host_port: Option<u16>,
     pin: &Pin,
     address: &str,
 ) -> Result<KnownHost> {
@@ -103,6 +108,7 @@ async fn pair_on(
         &ClientOpening::Pair(PairStart {
             protocol: PROTOCOL_VERSION,
             client_name: client_name.to_owned(),
+            host_port,
             spake: outbound,
         }),
     )
@@ -253,9 +259,27 @@ pub(crate) trait PairingGate {
 }
 
 /// What the host learns from a pairing attempt that succeeded.
-pub(crate) struct PairedPeer {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PairedPeer {
     pub name: String,
     pub fingerprint: Fingerprint,
+    /// Reachable address for this peer when it hosts, computed from the connection's source IP
+    /// and the host port the peer advertised in [`PairStart`].
+    pub host_address: Option<String>,
+}
+
+/// Formats a peer's observed IP and advertised host port into an address [`transport::resolve`]
+/// accepts. Omits the default port and unwraps IPv4-mapped IPv6 addresses.
+fn peer_address(ip: IpAddr, port: u16) -> Option<String> {
+    if port == 0 {
+        return None;
+    }
+    let ip = ip.to_canonical();
+    if port == deskstream_proto::DEFAULT_PORT {
+        Some(ip.to_string())
+    } else {
+        Some(SocketAddr::new(ip, port).to_string())
+    }
 }
 
 /// The host's side of pairing, after it has read the client's [`PairStart`].
@@ -301,6 +325,9 @@ pub(crate) async fn host_pair(
     let peer = PairedPeer {
         name: crate::names::clean_name(&start.client_name),
         fingerprint,
+        host_address: start
+            .host_port
+            .and_then(|port| peer_address(connection.remote_address().ip(), port)),
     };
     // Recorded before the client hears it succeeded, so a client told it paired always is.
     match gate.succeed(&ticket, &peer) {
@@ -369,5 +396,34 @@ mod tests {
 
     fn succeed(slot: &mut PairingSlot, ticket: &Ticket) -> bool {
         slot.succeed(ticket, || Ok::<_, ()>(())).unwrap()
+    }
+
+    #[test]
+    fn peer_address_formats_canonical_ips_and_ports() {
+        use std::net::{Ipv4Addr, Ipv6Addr};
+
+        let default_port = deskstream_proto::DEFAULT_PORT;
+        let v4 = IpAddr::V4(Ipv4Addr::new(10, 70, 10, 200));
+        assert_eq!(
+            peer_address(v4, default_port).as_deref(),
+            Some("192.0.2.20")
+        );
+        assert_eq!(peer_address(v4, 9420).as_deref(), Some("192.0.2.20:9420"));
+        assert_eq!(peer_address(v4, 0), None);
+
+        // Dual-stack IPv6 sockets report IPv4 peers as IPv4-mapped IPv6 addresses.
+        let mapped = IpAddr::V6(Ipv4Addr::new(10, 70, 10, 200).to_ipv6_mapped());
+        assert_eq!(
+            peer_address(mapped, default_port).as_deref(),
+            Some("192.0.2.20")
+        );
+        assert_eq!(
+            peer_address(mapped, 9420).as_deref(),
+            Some("192.0.2.20:9420")
+        );
+
+        let v6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
+        assert_eq!(peer_address(v6, default_port).as_deref(), Some("::1"));
+        assert_eq!(peer_address(v6, 9420).as_deref(), Some("[::1]:9420"));
     }
 }

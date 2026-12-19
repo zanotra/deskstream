@@ -720,7 +720,7 @@ fn options() -> SessionOptions {
 async fn paired(fixture: &Fixture) -> (Identity, KnownHost) {
     let client = Identity::generate().unwrap();
     let pin = fixture.host.open_pairing();
-    let known = pair(&client, &fixture.address, "Test PC", &pin)
+    let known = pair(&client, &fixture.address, "Test PC", None, &pin)
         .await
         .unwrap();
     (client, known)
@@ -783,6 +783,89 @@ async fn pairing_pins_both_certificates() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn mutual_pairing_lets_both_sides_connect_after_one_pin() {
+    let device_a = start_host(FakePlatform::default());
+    let device_b = start_host(FakePlatform::default());
+    let port_a = device_a.address.parse::<SocketAddr>().unwrap().port();
+
+    // Device A pairs with Device B once using B's PIN and A's single device identity.
+    let pin = device_b.host.open_pairing();
+    let known_b = pair(
+        &device_a.host_identity,
+        &device_b.address,
+        "Device A",
+        Some(port_a),
+        &pin,
+    )
+    .await
+    .unwrap();
+    device_a
+        .host
+        .add_paired(known_b.name.clone(), known_b.fingerprint)
+        .unwrap();
+
+    // Device B learns A's reachable host address from the single pairing exchange.
+    let event = device_b
+        .host
+        .status()
+        .borrow()
+        .last_paired
+        .clone()
+        .expect("host records the newly paired peer");
+    assert_eq!(event.sequence, 1);
+    assert_eq!(event.peer.name, "Device A");
+    assert_eq!(event.peer.fingerprint, device_a.host_identity.fingerprint());
+    let address_a = event
+        .peer
+        .host_address
+        .expect("host records peer's advertised host address");
+    assert_eq!(address_a, device_a.address);
+
+    let known_a = KnownHost {
+        name: event.peer.name,
+        address: address_a,
+        fingerprint: event.peer.fingerprint,
+    };
+
+    // Device B connects back to Device A without a second PIN pairing.
+    let (session_b_to_a, _incoming) = open_session(&device_b.host_identity, &known_a, options())
+        .await
+        .expect("B connects back to A using the mutual pairing");
+    session_b_to_a.close();
+    no_session(&device_a).await;
+
+    // Device A also connects to Device B as usual.
+    let (session_a_to_b, _incoming) = open_session(&device_a.host_identity, &known_b, options())
+        .await
+        .expect("A connects to B using the mutual pairing");
+    session_a_to_b.close();
+    no_session(&device_b).await;
+
+    // Re-pairing increments the sequence so listeners detect the fresh pairing.
+    let pin = device_b.host.open_pairing();
+    pair(
+        &device_a.host_identity,
+        &device_b.address,
+        "Device A",
+        Some(port_a),
+        &pin,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        device_b
+            .host
+            .status()
+            .borrow()
+            .last_paired
+            .as_ref()
+            .unwrap()
+            .sequence,
+        2
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn wrong_pins_are_refused_and_close_pairing() {
     let fixture = start_host(FakePlatform::default());
     let client = Identity::generate().unwrap();
@@ -793,7 +876,7 @@ async fn wrong_pins_are_refused_and_close_pairing() {
         "000000".parse().unwrap()
     };
     for attempt in 1..=deskstream_net::MAX_PIN_FAILURES {
-        let error = pair(&client, &fixture.address, "Test PC", &wrong)
+        let error = pair(&client, &fixture.address, "Test PC", None, &wrong)
             .await
             .unwrap_err();
         let expected = if attempt < deskstream_net::MAX_PIN_FAILURES {
@@ -806,7 +889,7 @@ async fn wrong_pins_are_refused_and_close_pairing() {
             "attempt {attempt}: {error}"
         );
     }
-    let error = pair(&client, &fixture.address, "Test PC", &pin)
+    let error = pair(&client, &fixture.address, "Test PC", None, &pin)
         .await
         .unwrap_err();
     assert!(
@@ -824,6 +907,7 @@ async fn pairing_requires_an_open_window() {
         &client,
         &fixture.address,
         "Test PC",
+        None,
         &"123456".parse().unwrap(),
     )
     .await
@@ -1554,9 +1638,15 @@ async fn names_from_the_network_are_cleaned_where_they_arrive() {
     let fixture = start_host(FakePlatform::default());
     let client = Identity::generate().unwrap();
     let pin = fixture.host.open_pairing();
-    pair(&client, &fixture.address, "PC\u{1b}]0;owned\u{7}", &pin)
-        .await
-        .unwrap();
+    pair(
+        &client,
+        &fixture.address,
+        "PC\u{1b}]0;owned\u{7}",
+        None,
+        &pin,
+    )
+    .await
+    .unwrap();
     assert_eq!(fixture.host.paired_clients()[0].name, "PC ]0;owned");
 }
 

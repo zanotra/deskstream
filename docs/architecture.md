@@ -141,6 +141,18 @@ from the host. The export binds the proof to this TLS session and so to both cer
   client hears why.
 - Unpairing a client ends its session. Checking that a client is paired and making it the active
   session happen under one lock, so an unpair cannot miss a session that is starting.
+- Pairing is mutual. Each device uses one shared TLS identity (`store::identity_dir`:
+  `~/Library/Application Support/com.zanotra.deskstream/` on macOS,
+  `%APPDATA%\zanotra\deskstream\data\` on Windows, or `<dir>` with `--data-dir`) for both
+  hosting and connecting. During pairing, `PairStart` carries the connecting device's configured
+  host UDP port (`host_port: Option<u16>`). On success, the connecting side saves the host in
+  both `known_hosts.json` and local `paired-clients.json`, while the hosting side saves the peer
+  in `paired-clients.json` and records its source IP plus `host_port` in `known_hosts.json`.
+  When the other device has hosting turned off, it appears offline until hosting is enabled, and
+  becomes connectable automatically without a second PIN.
+- Forgetting a device on the home screen (when no other address remains for that fingerprint) or
+  unpairing it on the Host page removes both directions locally (`known_hosts.json` and
+  `paired-clients.json`, plus any active session or per-device overrides).
 - Identities and pairings live in the data folder `store::app_dirs` names: `com.zanotra.deskstream`
   on a Mac, `zanotra\deskstream` on Windows. The apps were called macstream before. On its first
   start each app moves the old folder to the new place in one rename, only when the new one does
@@ -955,8 +967,9 @@ points. The Windows host maps them to the display's rectangle on the virtual des
   through the named pipe `\\.\pipe\deskstream-host-<user SID>`, which that user owns, only that
   user can open, and which refuses remote clients. Any account may make a pipe of a free name, so
   the commands, and a host finding its name taken, use a pipe only when that user owns it, and
-  open it at identification level so its server cannot act as them. Its identity and pairings
-  live in the user's `%APPDATA%\zanotra\deskstream\data\host`, apart from the client's.
+  open it at identification level so its server cannot act as them. Its paired-client store
+  lives in the user's `%APPDATA%\zanotra\deskstream\data\host`, sharing the single device
+  identity in `%APPDATA%\zanotra\deskstream\data\`.
 - Input from the network cannot reach the secure desktop (UAC prompts, the lock and sign-in
   screens) or windows of elevated programs (UIPI): Windows drops those events, and the host logs
   the ones `SendInput` refuses at debug level. The service will run the host as SYSTEM on the
@@ -988,6 +1001,7 @@ points. The Windows host maps them to the display's rectangle on the virtual des
   `POINTS_PER_NOTCH` points each, with the remainder carried; a wheel's lines are a notch each.
 - `tools/install-mac.sh` builds the unified `deskstream.app` (`com.zanotra.deskstream`), signed
   with a persistent self-signed certificate so that macOS keeps its Screen Recording, Local
-  Network, Accessibility and Microphone permissions across rebuilds. Its client data lives in
-  `~/Library/Application Support/com.zanotra.deskstream/client`, apart from the host's identity
-  and pairings in `~/Library/Application Support/com.zanotra.deskstream/`.
+  Network, Accessibility and Microphone permissions across rebuilds. Its client settings and
+  known hosts live in `~/Library/Application Support/com.zanotra.deskstream/client`, while host
+  pairings and the single shared device identity live in
+  `~/Library/Application Support/com.zanotra.deskstream/`.

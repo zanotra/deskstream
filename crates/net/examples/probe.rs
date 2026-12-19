@@ -109,7 +109,7 @@ async fn run(mut args: Vec<String>) -> Result<(), String> {
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["pair", address, pin] => {
             let pin: deskstream_net::Pin = pin.parse().map_err(|error| format!("{error}"))?;
-            let host = deskstream_net::pair(&identity, address, "deskstream probe", &pin)
+            let host = deskstream_net::pair(&identity, address, "deskstream probe", None, &pin)
                 .await
                 .map_err(|error| error.to_string())?;
             println!("paired with {} ({})", host.name, host.fingerprint.short());

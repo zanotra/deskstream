@@ -397,15 +397,26 @@ fn pair(data: &Data, address: &str, pin: &[String]) -> Result<()> {
         .parse()
         .context("the PIN is the six digits the host shows under \"Pair a Device\"")?;
     let identity = data.identity()?;
+    let settings = data.settings().unwrap_or_default();
+    let local_name = settings
+        .host
+        .name
+        .as_deref()
+        .filter(|name| !name.trim().is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(data::client_name);
     let host = runtime()?
         .block_on(deskstream_net::pair(
             &identity,
             address,
-            &data::client_name(),
+            &local_name,
+            Some(settings.host.port),
             &pin,
         ))
         .with_context(|| format!("could not pair with {address}"))?;
     data.known_hosts()?.add(host.clone())?;
+    data.paired_clients()?
+        .add(host.name.clone(), host.fingerprint)?;
     println!("Paired with {} ({}).", host.name, host.fingerprint.short());
     println!("Connect with: deskstream connect {address}");
     Ok(())

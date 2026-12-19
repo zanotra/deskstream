@@ -247,9 +247,10 @@ fn init_logging(path: &std::path::Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Where the host keeps its identity and pairings, takes control requests and logs.
+/// Where the host keeps its shared device identity and pairings, takes control requests and logs.
 #[cfg(any(target_os = "macos", windows))]
 struct Paths {
+    identity: std::path::PathBuf,
     data: std::path::PathBuf,
     control: crate::control::Address,
     log: std::path::PathBuf,
@@ -283,8 +284,8 @@ fn start(
 
     use crate::control::{self, HostInfo};
 
-    let identity = Identity::load_or_create(&paths.data)?;
-    let clients = PairedClients::load(paths.data.join("paired-clients.json"))?;
+    let identity = Identity::load_or_create(&paths.identity)?;
+    let clients = PairedClients::load(paths.data.join(deskstream_net::store::PAIRED_CLIENTS_FILE))?;
     let mut builder = tokio::runtime::Builder::new_multi_thread();
     builder.enable_all().thread_name("deskstream-net");
     #[cfg(target_os = "macos")]
@@ -333,12 +334,13 @@ mod host {
     use crate::mac::{self, MacPlatform, permissions};
 
     pub fn paths() -> anyhow::Result<Paths> {
-        let dirs = deskstream_net::store::app_dirs()?;
+        let identity = deskstream_net::store::identity_dir(None)?;
+        let data = deskstream_net::store::host_data_dir(None)?;
         let base = directories::BaseDirs::new().context("cannot find the home directory")?;
-        let data = dirs.data_dir().to_owned();
         Ok(Paths {
             control: data.join("control.sock"),
             log: base.home_dir().join("Library/Logs/deskstream/host.log"),
+            identity,
             data,
         })
     }
@@ -396,9 +398,8 @@ mod host {
     pub fn paths() -> anyhow::Result<Paths> {
         let dirs = deskstream_net::store::app_dirs()?;
         Ok(Paths {
-            // Apart from the client's data on the same PC, so each role has an identity of its
-            // own.
-            data: dirs.data_dir().join("host"),
+            identity: deskstream_net::store::identity_dir(None)?,
+            data: deskstream_net::store::host_data_dir(None)?,
             control: control::pipe_name()?,
             log: dirs.data_local_dir().join("host").join("host.log"),
         })

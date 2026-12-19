@@ -28,7 +28,7 @@ impl Disconnect {
 }
 
 /// Starts a session with `host`. The session reads its standard input only to see it close.
-pub fn start(data_dir: &Path, host: &str) -> Result<(Running, Disconnect)> {
+pub fn start(data_dir: Option<&Path>, host: &str) -> Result<(Running, Disconnect)> {
     let program = std::env::current_exe().context("could not find the deskstream executable")?;
     let mut command = Command::new(&program);
     command

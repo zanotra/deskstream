@@ -893,10 +893,62 @@ impl App {
         let Ok(index) = usize::try_from(index) else {
             return;
         };
-        if let Err(error) = self.host.unpair(self.data_dir.as_deref(), index) {
+        let Some((name, fingerprint)) = self
+            .host
+            .paired_client(index)
+            .map(|client| (client.name.clone(), client.fingerprint))
+        else {
+            return;
+        };
+        if self.hosts.iter().any(|watched| {
+            watched.entry.known.fingerprint == fingerprint && watched.entry.session_here
+        }) {
+            self.tell(format!("End the session with {name} before unpairing it."));
+            return;
+        }
+        if let Err(error) = self
+            .host
+            .unpair_fingerprint(self.data_dir.as_deref(), fingerprint)
+        {
+            self.failed(&error);
+            self.refresh_host();
+            return;
+        }
+        // Unified unpair: also remove outgoing entries and per-device settings for this device.
+        let outgoing_error = match self
+            .data
+            .known_hosts()
+            .and_then(|mut known| Ok(known.remove_by_fingerprint(fingerprint)?))
+        {
+            Ok(removed_addresses) => {
+                if !removed_addresses.is_empty() {
+                    for address in &removed_addresses {
+                        self.remembered.forget(address);
+                    }
+                    self.save();
+                }
+                None
+            }
+            Err(error) => Some(error),
+        };
+        self.hosts
+            .retain(|watched| watched.entry.known.fingerprint != fingerprint);
+        if self.device == Some(fingerprint) {
+            self.device = None;
+        }
+        if self.reload() {
+            let mut settings = self.settings.clone();
+            if settings.devices.remove(&fingerprint).is_some() {
+                self.save_settings(settings);
+            }
+        }
+        self.window.set_selected(-1);
+        self.window.set_confirming_forget(false);
+        self.retell();
+        self.refresh_host();
+        if let Some(error) = outgoing_error {
             self.failed(&error);
         }
-        self.refresh_host();
     }
 
     fn host_rename(&mut self, name: &str) {
@@ -921,7 +973,11 @@ impl App {
 
     fn refresh_host(&mut self) {
         self.refresh_permissions();
-        let (state, paired) = self.host.snapshot(self.data_dir.as_deref(), &self.settings);
+        let (state, paired, newly_paired) =
+            self.host.snapshot(self.data_dir.as_deref(), &self.settings);
+        if let Some(host) = newly_paired {
+            self.record_mutual_host(host);
+        }
         let (badge, badge_tone) = state.header_badge();
         let (status, status_tone, detail) = state.status_card();
         self.window.set_host_badge(badge.into());
@@ -1244,7 +1300,7 @@ impl App {
         self.remembered.used(&host.address, now);
         self.window.set_notice("".into());
         self.save();
-        let (running, disconnect) = match session::start(self.data.dir(), &host.address) {
+        let (running, disconnect) = match session::start(self.data_dir.as_deref(), &host.address) {
             Ok(started) => started,
             Err(error) => return self.ended(id, &name, Err(error)),
         };
@@ -1329,9 +1385,18 @@ impl App {
         self.window.set_pair_error("".into());
         self.window.set_pairing(true);
         let identity = Arc::clone(&self.identity);
+        let local_name = self
+            .settings
+            .host
+            .name
+            .as_deref()
+            .filter(|name| !name.trim().is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(data::client_name);
+        let host_port = self.settings.host.port;
         self.runtime.spawn(async move {
             let paired =
-                deskstream_net::pair(&identity, &address, &data::client_name(), &pin).await;
+                deskstream_net::pair(&identity, &address, &local_name, Some(host_port), &pin).await;
             post(move |app| app.paired(&address, paired));
         });
     }
@@ -1357,6 +1422,16 @@ impl App {
             );
             return;
         }
+        // Mutual pairing: also allow this newly paired device to connect back when hosting is on.
+        let host_pair_error = self
+            .host
+            .add_paired(
+                self.data_dir.as_deref(),
+                host.name.clone(),
+                host.fingerprint,
+            )
+            .err();
+        let host_name = host.name.clone();
         // Pairing again replaces the device's old card, as it replaced its entry on disk.
         self.hosts.retain(|watched| {
             !watched
@@ -1372,6 +1447,44 @@ impl App {
         self.window
             .set_selected(i32::try_from(self.hosts.len() - 1).unwrap_or(-1));
         self.window.set_page(Page::Hosts);
+        self.retell();
+        self.refresh_host();
+        if let Some(error) = host_pair_error {
+            tracing::warn!("could not save incoming pairing for {host_name}: {error:#}");
+            self.say(format!(
+                "Paired with {host_name}, but could not allow it to connect back: {error:#}."
+            ));
+        }
+    }
+
+    /// Saves a device that just paired with our in-app host into the local Home list so both
+    /// directions are paired without a second PIN.
+    fn record_mutual_host(&mut self, host: KnownHost) {
+        if let Err(error) = self
+            .data
+            .known_hosts()
+            .and_then(|mut known| Ok(known.upsert_peer(host.clone())?))
+        {
+            tracing::warn!(
+                "could not save mutual pairing for {} ({}): {error:#}",
+                host.name,
+                host.address
+            );
+            self.tell(format!(
+                "Paired with {}, but could not add it to your device list: {error:#}.",
+                host.name
+            ));
+            return;
+        }
+        self.hosts.retain(|watched| {
+            !watched
+                .entry
+                .known
+                .address
+                .eq_ignore_ascii_case(&host.address)
+                && watched.entry.known.fingerprint != host.fingerprint
+        });
+        self.watch(host);
         self.retell();
     }
 
@@ -1411,12 +1524,22 @@ impl App {
         self.hosts.remove(index);
         self.remembered.forget(&address);
         self.save();
-        // Its own settings go with it, unless it is still paired at another address; pairing it
-        // again starts from every device's.
-        if !paired_elsewhere && self.reload() {
-            let mut settings = self.settings.clone();
-            if settings.devices.remove(&fingerprint).is_some() {
-                self.save_settings(settings);
+        // Unified forget: once no other address remains for this device, also unpair it as an
+        // incoming client and remove its per-device settings.
+        if !paired_elsewhere {
+            let unpair_error = self
+                .host
+                .unpair_fingerprint(self.data_dir.as_deref(), fingerprint)
+                .err();
+            if self.reload() {
+                let mut settings = self.settings.clone();
+                if settings.devices.remove(&fingerprint).is_some() {
+                    self.save_settings(settings);
+                }
+            }
+            self.refresh_host();
+            if let Some(error) = unpair_error {
+                self.failed(&error);
             }
         }
         self.window.set_selected(-1);

@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use deskstream_net::identity::Identity;
-use deskstream_net::store::{self, KnownHosts};
+use deskstream_net::store::{self, KnownHosts, PairedClients};
 
 use crate::decoding::Decoding;
 use crate::periods::Periods;
@@ -14,18 +14,25 @@ use crate::settings::{self, Settings};
 #[derive(Clone)]
 pub struct Data {
     dir: PathBuf,
+    /// Shared TLS identity directory used by both client and host roles on this device.
+    identity_dir: PathBuf,
+    /// Directory where the host keeps `paired-clients.json` alongside this data directory.
+    host_dir: PathBuf,
 }
 
 impl Data {
     /// `%APPDATA%\zanotra\deskstream\data` on Windows and
     /// `~/Library/Application Support/com.zanotra.deskstream/client` on a Mac, unless `dir`
     /// overrides it, which also leaves any folder from before the rename where it is.
-    pub fn open(dir: Option<PathBuf>) -> Result<Self> {
-        let dir = match dir {
+    pub fn open(override_dir: Option<PathBuf>) -> Result<Self> {
+        let identity_dir = store::identity_dir(override_dir.as_deref())?;
+        let host_dir = store::host_data_dir(override_dir.as_deref())?;
+        let dir = match override_dir {
             Some(dir) => dir,
             None => {
                 let dirs = store::app_dirs()?;
-                // The Mac host keeps its own identity in the directory itself.
+                // Keep client settings and known hosts apart from the Mac host's own files,
+                // while sharing the single device identity in `dirs.data_dir()`.
                 if cfg!(target_os = "macos") {
                     dirs.data_dir().join("client")
                 } else {
@@ -33,7 +40,11 @@ impl Data {
                 }
             }
         };
-        Ok(Self { dir })
+        Ok(Self {
+            dir,
+            identity_dir,
+            host_dir,
+        })
     }
 
     /// Where everything is kept, for other files that belong beside it.
@@ -42,7 +53,13 @@ impl Data {
     }
 
     pub fn identity(&self) -> Result<Identity> {
-        Ok(Identity::load_or_create(&self.dir)?)
+        Ok(Identity::load_or_create(&self.identity_dir)?)
+    }
+
+    pub fn paired_clients(&self) -> Result<PairedClients> {
+        Ok(PairedClients::load(
+            self.host_dir.join(store::PAIRED_CLIENTS_FILE),
+        )?)
     }
 
     pub fn known_hosts(&self) -> Result<KnownHosts> {
@@ -157,5 +174,28 @@ mod tests {
         data.set_periods(&periods).unwrap();
         let reopened = Data::open(Some(dir.path().join("data"))).unwrap();
         assert_eq!(reopened.periods().unwrap(), periods);
+    }
+
+    #[test]
+    fn client_and_host_share_identity_and_paired_clients_under_data_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = Data::open(Some(dir.path().to_owned())).unwrap();
+        let client_id = data.identity().unwrap();
+        let shared_id =
+            Identity::load_or_create(&store::identity_dir(Some(dir.path())).unwrap()).unwrap();
+        assert_eq!(client_id.fingerprint(), shared_id.fingerprint());
+
+        let peer_fp = Fingerprint([9; 32]);
+        data.paired_clients()
+            .unwrap()
+            .add("Studio Mac".into(), peer_fp)
+            .unwrap();
+        let host_clients = deskstream_net::store::PairedClients::load(
+            store::host_data_dir(Some(dir.path()))
+                .unwrap()
+                .join(store::PAIRED_CLIENTS_FILE),
+        )
+        .unwrap();
+        assert_eq!(host_clients.find(peer_fp).unwrap().name, "Studio Mac");
     }
 }

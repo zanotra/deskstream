@@ -92,8 +92,10 @@ From a terminal:
    `deskstream pair 192.168.1.20 740 938`.
 3. Then `deskstream connect <address>`, or the host's name.
 
-Pairing pins each side's certificate, so a later connection to anything else fails. Three wrong
-PINs close the pairing window.
+Pairing is two-way and pins each side's certificate, so a later connection to anything else fails.
+Pairing once from either side records both directions: if hosting is currently turned off on the
+other device, it appears as offline until hosting is switched on, and can then be connected to
+without pairing a second time. Three wrong PINs close the pairing window.
 
 In the session window:
 
@@ -298,12 +300,13 @@ else HEVC or H.264 at 4:2:0, unless Settings choose one. `--format hevc-444-10`,
 
 ## Manage pairings
 
-Paired clients allowed to connect to this computer appear in Settings > Host, where you can toggle
-clipboard sharing or unpair them. From a terminal, `deskstream host status` lists paired clients
-and the current session, and `deskstream host unpair <name or fingerprint start>` forgets a client
-and ends its session (on a Mac the binary lives at
-`~/Applications/deskstream.app/Contents/MacOS/deskstream`). On the connecting side, the home screen
-lists paired devices and forgets one from its card, and `deskstream hosts` lists them too.
+Paired devices appear both on the home screen and in Settings > Host (where you can toggle
+clipboard sharing or unpair them). Forgetting a device on the home screen or unpairing it in
+Settings > Host removes both directions on that computer. From a terminal,
+`deskstream host status` lists paired clients and the current session, `deskstream host unpair
+<name or fingerprint start>` forgets a client and ends its session (on a Mac the binary lives at
+`~/Applications/deskstream.app/Contents/MacOS/deskstream`), and `deskstream hosts` lists outgoing
+paired hosts.
 
 The host listens on UDP 7420 by default. You can change the port in Settings > Host (or pass
 `deskstream host --port <port>` for a headless host) and pair with `<address>:<port>`.

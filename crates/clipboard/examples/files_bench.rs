@@ -89,7 +89,7 @@ async fn main() -> Result<()> {
             let file = dir.join("sent.bin");
             write_file(&file, mib << 20)?;
             let identity = Identity::generate()?;
-            let known = pair(&identity, address, "files bench", &pin).await?;
+            let known = pair(&identity, address, "files bench", None, &pin).await?;
             let (session, incoming) = client::connect(&identity, &known)
                 .await?
                 .start(options())
@@ -123,6 +123,7 @@ async fn loopback(mib: u64, round_trip: Duration) -> Result<()> {
         &identity,
         &address.to_string(),
         "files bench",
+        None,
         &host.open_pairing(),
     )
     .await?;
