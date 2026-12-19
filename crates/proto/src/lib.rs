@@ -14,9 +14,36 @@ pub mod video;
 /// The ALPN both ends offer. A peer speaking another protocol fails the TLS handshake.
 pub const ALPN: &[u8] = b"deskstream/1";
 
-/// Bumped whenever a message or header changes shape. Hello carries it so a mismatch is reported
-/// by version instead of as a decode error.
+/// Highest protocol version this build speaks. Handshakes advertise
+/// `MIN_PROTOCOL_VERSION..=PROTOCOL_VERSION` and negotiate the highest version both ends share,
+/// so mismatched updates stay connectable whenever their ranges overlap.
 pub const PROTOCOL_VERSION: u32 = 20;
+
+/// Oldest protocol version this build still accepts and falls back to.
+pub const MIN_PROTOCOL_VERSION: u32 = 19;
+
+/// Capability advertised during pairing when a peer supports mutual two-way pairing.
+pub const CAPABILITY_MUTUAL_PAIRING: &str = "mutual-pairing";
+
+/// Capabilities supported by this build, exchanged in extensible handshakes.
+pub fn local_capabilities() -> Vec<String> {
+    vec![CAPABILITY_MUTUAL_PAIRING.to_owned()]
+}
+
+/// Negotiates the highest protocol version both ends support, or `None` when their ranges do not
+/// overlap.
+pub fn negotiate_protocol(
+    local_min: u32,
+    local_max: u32,
+    peer_min: u32,
+    peer_max: u32,
+) -> Option<u32> {
+    if local_min > local_max || peer_min > peer_max {
+        return None;
+    }
+    let agreed = local_max.min(peer_max);
+    (agreed >= local_min.max(peer_min)).then_some(agreed)
+}
 
 /// The UDP port a host listens on unless configured otherwise.
 pub const DEFAULT_PORT: u16 = 7420;

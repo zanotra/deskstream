@@ -104,12 +104,159 @@ impl std::str::FromStr for VideoFormat {
 /// The first message a client sends. It decides what the connection is for.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ClientOpening {
+    /// Legacy v19 pairing (positional postcard, kept byte-compatible with protocol 19 peers).
     Pair(PairStart),
+    /// Legacy v19 session opening (positional postcard, kept byte-compatible with protocol 19 peers).
     Session(ClientHello),
-    /// Asks for the host's [`Presence`] now and each time it changes, for as long as the client
-    /// keeps the connection open. The connection's round trip time doubles as a ping.
-    Presence {
+    /// Legacy v19 presence opening (positional postcard, kept byte-compatible with protocol 19 peers).
+    Presence { protocol: u32 },
+    /// Self-describing JSON opening (protocol 20+): carries a supported protocol range
+    /// (`min_protocol..=max_protocol`) and capabilities, ignoring unknown fields so mismatched
+    /// versions connect cleanly whenever their ranges overlap.
+    Extensible(Vec<u8>),
+}
+
+/// Self-describing opening carried inside [`ClientOpening::Extensible`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ExtensibleOpening {
+    Pair(ExtensiblePairStart),
+    Session(ExtensibleClientHello),
+    Presence(ExtensiblePresenceRequest),
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ExtensiblePresenceRequest {
+    pub min_protocol: u32,
+    pub max_protocol: u32,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+}
+
+/// Host reply to [`ExtensibleOpening::Presence`], encoded as JSON so future fields are ignored by
+/// older peers and missing fields default cleanly.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ExtensiblePresence {
+    /// Negotiated protocol version, or `0` when the host and client ranges did not overlap.
+    pub protocol: u32,
+    pub min_protocol: u32,
+    pub max_protocol: u32,
+    pub host_name: String,
+    pub streaming: Streaming,
+    pub os: Os,
+    #[serde(default)]
+    pub machine: Option<Machine>,
+    #[serde(default)]
+    pub displays: Vec<Display>,
+    #[serde(default)]
+    pub makes_displays: bool,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ExtensibleClientHello {
+    pub min_protocol: u32,
+    pub max_protocol: u32,
+    pub formats: Vec<VideoFormat>,
+    pub fit: Fit,
+    #[serde(default)]
+    pub audio: ClientAudio,
+    #[serde(default)]
+    pub sharing: Sharing,
+    #[serde(default)]
+    pub show: Option<Target>,
+    #[serde(default)]
+    pub make: Vec<VirtualMode>,
+    #[serde(default)]
+    pub max_bitrate: Option<u32>,
+    #[serde(default)]
+    pub requests: SessionRequests,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+}
+
+impl ExtensibleClientHello {
+    pub fn into_legacy(self, protocol: u32) -> ClientHello {
+        ClientHello {
+            protocol,
+            formats: self.formats,
+            fit: self.fit,
+            audio: self.audio,
+            sharing: self.sharing,
+            show: self.show,
+            make: self.make,
+            max_bitrate: self.max_bitrate,
+            requests: self.requests,
+        }
+    }
+}
+
+/// Host reply to [`ExtensibleOpening::Session`], encoded as JSON.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ExtensibleHostHello {
+    Accepted {
         protocol: u32,
+        min_protocol: u32,
+        max_protocol: u32,
+        host_name: String,
+        os: Os,
+        stream: StreamInfo,
+        audio: HostAudio,
+        #[serde(default)]
+        sharing: Sharing,
+        #[serde(default)]
+        displays: Vec<Display>,
+        #[serde(default)]
+        makes_displays: bool,
+        #[serde(default)]
+        made: Vec<Option<DisplayId>>,
+        #[serde(default)]
+        capabilities: Vec<String>,
+    },
+    Refused {
+        /// Negotiated protocol version, or `0` when refused for version mismatch.
+        protocol: u32,
+        min_protocol: u32,
+        max_protocol: u32,
+        reason: String,
+    },
+}
+
+/// Pairing request carried inside [`ExtensibleOpening::Pair`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ExtensiblePairStart {
+    pub min_protocol: u32,
+    pub max_protocol: u32,
+    pub client_name: String,
+    /// UDP port where this peer listens when hosting, so the host can also record it for mutual
+    /// two-way pairing. None for tools that do not host.
+    #[serde(default)]
+    pub host_port: Option<u16>,
+    pub spake: Vec<u8>,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+}
+
+/// Host reply to [`ExtensibleOpening::Pair`], encoded as JSON.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ExtensiblePairReply {
+    Spake {
+        protocol: u32,
+        min_protocol: u32,
+        max_protocol: u32,
+        host_name: String,
+        spake: Vec<u8>,
+        #[serde(default)]
+        capabilities: Vec<String>,
+    },
+    Refused {
+        protocol: u32,
+        min_protocol: u32,
+        max_protocol: u32,
+        refusal: PairRefusal,
     },
 }
 
@@ -543,16 +690,12 @@ pub enum Datagram {
     Audio(AudioPacket),
 }
 
-/// Pairing proves both ends know the PIN the host shows, with SPAKE2 so a wrong guess teaches an
-/// attacker nothing offline, and binds the result to this TLS session so a machine in the middle
-/// cannot relay it.
+/// Legacy v19 pairing start (positional postcard). Protocol 20+ peers use
+/// [`ExtensibleOpening::Pair`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PairStart {
     pub protocol: u32,
     pub client_name: String,
-    /// UDP port where this peer listens when hosting, so the host can also record it for mutual
-    /// two-way pairing. None for tools that do not host.
-    pub host_port: Option<u16>,
     pub spake: Vec<u8>,
 }
 
@@ -605,17 +748,38 @@ pub enum FrameError {
     TooLarge(usize),
     #[error("malformed control message: {0}")]
     Malformed(#[from] postcard::Error),
+    #[error("malformed extensible control message: {0}")]
+    MalformedJson(#[from] serde_json::Error),
 }
 
 /// Encodes `message` with its length prefix, ready to write to a stream.
 pub fn encode_frame<T: Serialize>(message: &T) -> Result<Vec<u8>, FrameError> {
     let body = postcard::to_stdvec(message)?;
+    prefix_frame(&body)
+}
+
+/// Encodes `message` as JSON with a 4-byte little-endian length prefix.
+pub fn encode_json_frame<T: Serialize>(message: &T) -> Result<Vec<u8>, FrameError> {
+    let body = encode_json_body(message)?;
+    prefix_frame(&body)
+}
+
+/// Encodes `message` as a size-checked JSON body.
+pub fn encode_json_body<T: Serialize>(message: &T) -> Result<Vec<u8>, FrameError> {
+    let body = serde_json::to_vec(message)?;
+    if body.len() > MAX_CONTROL_MESSAGE {
+        return Err(FrameError::TooLarge(body.len()));
+    }
+    Ok(body)
+}
+
+fn prefix_frame(body: &[u8]) -> Result<Vec<u8>, FrameError> {
     if body.len() > MAX_CONTROL_MESSAGE {
         return Err(FrameError::TooLarge(body.len()));
     }
     let mut frame = Vec::with_capacity(4 + body.len());
     frame.extend_from_slice(&(body.len() as u32).to_le_bytes());
-    frame.extend_from_slice(&body);
+    frame.extend_from_slice(body);
     Ok(frame)
 }
 
@@ -630,6 +794,10 @@ pub fn frame_len(prefix: [u8; 4]) -> Result<usize, FrameError> {
 
 pub fn decode_body<T: DeserializeOwned>(body: &[u8]) -> Result<T, FrameError> {
     Ok(postcard::from_bytes(body)?)
+}
+
+pub fn decode_json_body<T: DeserializeOwned>(body: &[u8]) -> Result<T, FrameError> {
+    Ok(serde_json::from_slice(body)?)
 }
 
 pub fn encode_datagram(datagram: &Datagram) -> Vec<u8> {
@@ -790,5 +958,55 @@ mod tests {
                 datagram
             );
         }
+    }
+
+    #[test]
+    fn protocol_negotiation_picks_highest_shared_version() {
+        assert_eq!(crate::negotiate_protocol(19, 20, 19, 19), Some(19));
+        assert_eq!(crate::negotiate_protocol(19, 20, 19, 20), Some(20));
+        assert_eq!(crate::negotiate_protocol(19, 20, 20, 25), Some(20));
+        assert_eq!(crate::negotiate_protocol(20, 25, 19, 20), Some(20));
+        assert_eq!(crate::negotiate_protocol(19, 20, 18, 18), None);
+        assert_eq!(crate::negotiate_protocol(19, 20, 21, 25), None);
+        assert_eq!(crate::negotiate_protocol(21, 20, 19, 25), None);
+    }
+
+    #[test]
+    fn extensible_json_handshakes_ignore_unknown_fields_and_default_missing_ones() {
+        let future_presence = br#"{
+            "kind": "presence",
+            "min_protocol": 20,
+            "max_protocol": 25,
+            "future_flag": true,
+            "nested_extension": { "a": 1, "b": "two" }
+        }"#;
+        let opening: ExtensibleOpening = decode_json_body(future_presence).unwrap();
+        assert_eq!(
+            opening,
+            ExtensibleOpening::Presence(ExtensiblePresenceRequest {
+                min_protocol: 20,
+                max_protocol: 25,
+                capabilities: Vec::new(),
+            })
+        );
+
+        let future_pair = br#"{
+            "kind": "pair",
+            "min_protocol": 20,
+            "max_protocol": 24,
+            "client_name": "Studio PC",
+            "spake": [1, 2, 3],
+            "unknown_extra": 42
+        }"#;
+        let opening: ExtensibleOpening = decode_json_body(future_pair).unwrap();
+        assert!(matches!(
+            opening,
+            ExtensibleOpening::Pair(ExtensiblePairStart {
+                min_protocol: 20,
+                max_protocol: 24,
+                host_port: None,
+                ..
+            })
+        ));
     }
 }

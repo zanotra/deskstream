@@ -180,10 +180,18 @@ to show whether it answers and who is streaming from it.
   The card's name is the nickname from [Settings](#settings) when there is one.
 - Only paired clients get one. Others, and a watch whose client is unpaired later, are closed with
   `CloseCode::NotPaired`.
-- When the protocol versions differ, the host still sends its `Presence`, then closes with
-  `CloseCode::VersionMismatch`, so the launcher can say which side to update. The version leads
-  every `Presence` and the client reads it before the rest, so this holds even when the message
-  has changed shape between the versions.
+- Protocol 20+ openings (`Presence`, `Session`, and `Pair`) use `ClientOpening::Extensible`, which
+  carries a self-describing JSON payload advertising `min_protocol..=max_protocol` and capability
+  strings. Both ends negotiate the highest overlapping version (`negotiate_protocol`), ignoring
+  unknown fields and defaulting missing optional fields so future releases stay compatible across
+  mismatched updates while hot-path video, audio, and input remain compact binary. Legacy v19
+  openings (`ClientOpening::Presence`, `Session`, `Pair`) remain supported in both directions:
+  v20+ hosts accept v19 directly, and v20+ clients automatically fall back to v19 if an older
+  host drops `ClientOpening::Extensible` without replying.
+- When compatible peers are on different versions, connections stay allowed and the launcher shows
+  a non-blocking update hint on the card. Only when version ranges do not overlap does the host
+  reply with `protocol: 0` (extensible) or its own version (legacy) and close with
+  `CloseCode::VersionMismatch`, so the launcher can say which side to update.
 - The round trip on each card is QUIC's own estimate, which the keep-alive refreshes each second,
   so watching costs no traffic beyond the keep-alive.
 

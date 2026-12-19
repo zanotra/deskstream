@@ -81,6 +81,8 @@ pub struct HostEntry {
     pub machine: Option<Machine>,
     /// How its last session from this PC streamed.
     pub last_stream: Option<Format>,
+    /// Highest protocol version the device reported in its last presence answer.
+    host_protocol: Option<u32>,
     /// This launcher is running a session with the device.
     pub session_here: bool,
 }
@@ -99,6 +101,7 @@ impl HostEntry {
             last_used,
             machine: notes.machine,
             last_stream: notes.stream,
+            host_protocol: None,
             session_here: false,
         }
     }
@@ -120,6 +123,7 @@ impl HostEntry {
             Observation::Presence(presence) => {
                 self.name = Some(presence.host_name);
                 self.machine = presence.machine;
+                self.host_protocol = Some(presence.protocol);
                 self.reach = Reach::Answering {
                     streaming: presence.streaming,
                 };
@@ -136,6 +140,7 @@ impl HostEntry {
             }
             Observation::Failed(error) => {
                 self.round_trips.clear();
+                self.host_protocol = None;
                 self.reach = match error {
                     NetError::Closed(CloseCode::NotPaired) => Reach::NotPaired,
                     NetError::VersionMismatch { host } => Reach::Outdated { host },
@@ -244,6 +249,16 @@ impl HostEntry {
             Reach::Answering {
                 streaming: Streaming::Nobody,
             } => {
+                if let Some(protocol) = self.host_protocol
+                    && protocol != PROTOCOL_VERSION
+                {
+                    let hint = if protocol > PROTOCOL_VERSION {
+                        format!("Update available on {}", deskstream_client::this_computer())
+                    } else {
+                        "Update available on the device".to_owned()
+                    };
+                    row.detail = format!("{address} · {hint}").into();
+                }
                 if let Some(latest) = self.round_trips.back() {
                     row.reading = (latest.as_secs_f64() * 1e3) as f32;
                     row.history = graph(&self.round_trips).into();
@@ -616,6 +631,50 @@ mod tests {
         assert_eq!(
             row.detail,
             "Protocol error: the host sent a malformed reply."
+        );
+    }
+
+    #[test]
+    fn compatible_version_difference_stays_connectable_with_update_hint() {
+        let mut host = entry();
+        host.observe(
+            Observation::Presence(Presence {
+                protocol: PROTOCOL_VERSION - 1,
+                host_name: "Studio Mac".into(),
+                streaming: Streaming::Nobody,
+                os: deskstream_proto::control::Os::MacOs,
+                machine: Some(Machine::Compact),
+                displays: Vec::new(),
+                makes_displays: true,
+            }),
+            at(0),
+        );
+        assert!(host.is_online());
+        assert_eq!(host.action(), Some(Action::Connect));
+        let row = host.row(at(0));
+        assert!(row.can_act);
+        assert_eq!(row.detail, "192.168.1.31 · Update available on the device");
+
+        host.observe(
+            Observation::Presence(Presence {
+                protocol: PROTOCOL_VERSION + 2,
+                host_name: "Studio Mac".into(),
+                streaming: Streaming::Nobody,
+                os: deskstream_proto::control::Os::MacOs,
+                machine: Some(Machine::Compact),
+                displays: Vec::new(),
+                makes_displays: true,
+            }),
+            at(1),
+        );
+        assert!(host.is_online());
+        assert_eq!(host.action(), Some(Action::Connect));
+        assert_eq!(
+            host.row(at(1)).detail,
+            format!(
+                "192.168.1.31 · Update available on {}",
+                deskstream_client::this_computer()
+            )
         );
     }
 

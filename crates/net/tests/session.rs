@@ -1929,6 +1929,247 @@ async fn presence_reports_an_unanswered_address() {
     assert!(error.is_unanswered(), "{error}");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn legacy_v19_client_works_against_v20_host() {
+    use deskstream_proto::control::{
+        ClientHello, ClientOpening, HostHello, Presence, decode_body, encode_frame, frame_len,
+    };
+
+    let fixture = start_host(FakePlatform::default());
+    let (client, known) = paired(&fixture).await;
+
+    // 1. Legacy v19 Presence opening succeeds and replies with protocol 19.
+    let conn = transport::connect(&client, &known.address, Some(known.fingerprint))
+        .await
+        .unwrap();
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    send.write_all(&encode_frame(&ClientOpening::Presence { protocol: 19 }).unwrap())
+        .await
+        .unwrap();
+    let _ = send.finish();
+    let mut prefix = [0u8; 4];
+    recv.read_exact(&mut prefix).await.unwrap();
+    let mut body = vec![0u8; frame_len(prefix).unwrap()];
+    recv.read_exact(&mut body).await.unwrap();
+    let presence: Presence = decode_body(&body).unwrap();
+    assert_eq!(presence.protocol, 19);
+    assert_eq!(presence.host_name, "Test PC");
+    conn.close(0u32.into(), b"");
+
+    // 2. Legacy v19 Session opening succeeds and replies with Accepted (protocol 19).
+    let conn = transport::connect(&client, &known.address, Some(known.fingerprint))
+        .await
+        .unwrap();
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    let hello = ClientHello {
+        protocol: 19,
+        formats: vec![VideoFormat::H264],
+        fit: FIT,
+        audio: ClientAudio::default(),
+        sharing: Sharing::NONE,
+        show: None,
+        make: Vec::new(),
+        max_bitrate: None,
+        requests: SessionRequests::default(),
+    };
+    send.write_all(&encode_frame(&ClientOpening::Session(hello)).unwrap())
+        .await
+        .unwrap();
+    let mut prefix = [0u8; 4];
+    recv.read_exact(&mut prefix).await.unwrap();
+    let mut body = vec![0u8; frame_len(prefix).unwrap()];
+    recv.read_exact(&mut body).await.unwrap();
+    let reply: HostHello = decode_body(&body).unwrap();
+    assert!(matches!(reply, HostHello::Accepted { protocol: 19, .. }));
+    conn.close(0u32.into(), b"");
+    no_session(&fixture).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn v20_client_falls_back_to_unmodified_v19_host() {
+    use deskstream_proto::control::{
+        ClientOpening, HostHello, Presence, Streaming, decode_body, encode_frame, frame_len,
+    };
+
+    let host_identity = Identity::generate().unwrap();
+    let endpoint =
+        transport::host_endpoint(&host_identity, SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+    let address = endpoint.local_addr().unwrap().to_string();
+    let known = KnownHost {
+        name: "Legacy Mac".into(),
+        address,
+        fingerprint: host_identity.fingerprint(),
+    };
+    let client = Identity::generate().unwrap();
+
+    // Simulated unmodified v19 host: drops unknown ClientOpening::Extensible without replying,
+    // and accepts only legacy v19 Presence / Session openings with protocol == 19.
+    let server = tokio::spawn(async move {
+        while let Some(incoming) = endpoint.accept().await {
+            if !incoming.remote_address_validated() {
+                let _ = incoming.retry();
+                continue;
+            }
+            tokio::spawn(async move {
+                let Ok(conn) = incoming.await else { return };
+                let Ok((mut send, mut recv)) = conn.accept_bi().await else {
+                    return;
+                };
+                let mut prefix = [0u8; 4];
+                if recv.read_exact(&mut prefix).await.is_err() {
+                    return;
+                }
+                let mut body = vec![0u8; frame_len(prefix).unwrap()];
+                if recv.read_exact(&mut body).await.is_err() {
+                    return;
+                }
+                let Ok(opening) = decode_body::<ClientOpening>(&body) else {
+                    return;
+                };
+                match opening {
+                    ClientOpening::Extensible(_) => {
+                        // Unmodified v19 host cannot decode variant 3 and drops the connection.
+                    }
+                    ClientOpening::Presence { protocol: 19 } => {
+                        let presence = Presence {
+                            protocol: 19,
+                            host_name: "Legacy Mac".into(),
+                            streaming: Streaming::Nobody,
+                            os: Os::MacOs,
+                            machine: Some(Machine::Compact),
+                            displays: fake_displays(),
+                            makes_displays: true,
+                        };
+                        let _ = send.write_all(&encode_frame(&presence).unwrap()).await;
+                        conn.closed().await;
+                    }
+                    ClientOpening::Session(hello) if hello.protocol == 19 => {
+                        let reply = HostHello::Accepted {
+                            protocol: 19,
+                            host_name: "Legacy Mac".into(),
+                            os: Os::MacOs,
+                            stream: StreamInfo {
+                                format: VideoFormat::H264,
+                                width: 1920,
+                                height: 1080,
+                                fps: 60,
+                                display: DisplayId(1),
+                                bitrate: 16_000_000,
+                            },
+                            audio: HostAudio::default(),
+                            sharing: Sharing::NONE,
+                            displays: fake_displays(),
+                            makes_displays: true,
+                            made: Vec::new(),
+                        };
+                        let _ = send.write_all(&encode_frame(&reply).unwrap()).await;
+                        conn.closed().await;
+                    }
+                    _ => {}
+                }
+            });
+        }
+    });
+
+    // PresenceWatch falls back cleanly to v19.
+    let (_watch, presence) = PresenceWatch::open(&client, &known).await.unwrap();
+    assert_eq!(presence.protocol, 19);
+    assert_eq!(presence.host_name, "Legacy Mac");
+
+    // Session connect falls back cleanly to v19.
+    let (session, _incoming) = open_session(&client, &known, options()).await.unwrap();
+    assert_eq!(session.host_name, "Legacy Mac");
+    session.close();
+
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn future_and_breaking_extensible_peers_negotiate_cleanly() {
+    use deskstream_proto::control::{
+        ClientOpening, ExtensiblePresence, decode_json_body, encode_frame, encode_json_frame,
+        frame_len,
+    };
+
+    // 1. Future v25 client with unknown JSON fields connects to our v20 host.
+    let fixture = start_host(FakePlatform::default());
+    let (client, known) = paired(&fixture).await;
+    let conn = transport::connect(&client, &known.address, Some(known.fingerprint))
+        .await
+        .unwrap();
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    let future_req = br#"{
+        "kind": "presence",
+        "min_protocol": 20,
+        "max_protocol": 25,
+        "capabilities": ["mutual-pairing", "hdr"],
+        "unknown_future_field": "ignored"
+    }"#;
+    send.write_all(&encode_frame(&ClientOpening::Extensible(future_req.to_vec())).unwrap())
+        .await
+        .unwrap();
+    let _ = send.finish();
+    let mut prefix = [0u8; 4];
+    recv.read_exact(&mut prefix).await.unwrap();
+    let mut body = vec![0u8; frame_len(prefix).unwrap()];
+    recv.read_exact(&mut body).await.unwrap();
+    let reply: ExtensiblePresence = decode_json_body(&body).unwrap();
+    assert_eq!(reply.protocol, deskstream_proto::PROTOCOL_VERSION);
+    assert_eq!(reply.max_protocol, deskstream_proto::PROTOCOL_VERSION);
+    conn.close(0u32.into(), b"");
+
+    // 2. Simulated future breaking v30 host refuses with VersionMismatch without falling back.
+    let host_identity = Identity::generate().unwrap();
+    let endpoint =
+        transport::host_endpoint(&host_identity, SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+    let address = endpoint.local_addr().unwrap().to_string();
+    let future_known = KnownHost {
+        name: "Future Mac".into(),
+        address,
+        fingerprint: host_identity.fingerprint(),
+    };
+    let server = tokio::spawn(async move {
+        if let Some(incoming) = endpoint.accept().await {
+            let incoming = if !incoming.remote_address_validated() {
+                let _ = incoming.retry();
+                endpoint.accept().await.unwrap()
+            } else {
+                incoming
+            };
+            let conn = incoming.await.unwrap();
+            let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+            let mut prefix = [0u8; 4];
+            recv.read_exact(&mut prefix).await.unwrap();
+            let mut body = vec![0u8; frame_len(prefix).unwrap()];
+            recv.read_exact(&mut body).await.unwrap();
+            let refused = ExtensiblePresence {
+                protocol: 0,
+                min_protocol: 30,
+                max_protocol: 30,
+                host_name: "Future Mac".into(),
+                streaming: Streaming::Nobody,
+                os: Os::MacOs,
+                machine: None,
+                displays: Vec::new(),
+                makes_displays: false,
+                capabilities: Vec::new(),
+            };
+            let _ = send.write_all(&encode_json_frame(&refused).unwrap()).await;
+            let _ = send.finish();
+            conn.closed().await;
+        }
+    });
+    let error = PresenceWatch::open(&client, &future_known)
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        matches!(error, NetError::VersionMismatch { host: Some(30) }),
+        "{error}"
+    );
+    server.abort();
+}
+
 /// Pushes a packet into `sink` every 5 ms, each captured 5 ms before it is pushed, until the
 /// returned flag is set. Also returns when each packet was captured, by sequence number.
 fn play_sound(sink: AudioSink) -> (Arc<AtomicBool>, Arc<Mutex<Vec<std::time::Instant>>>) {

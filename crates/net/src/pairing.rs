@@ -7,9 +7,12 @@
 use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
-use deskstream_proto::PROTOCOL_VERSION;
 use deskstream_proto::control::{
-    ClientOpening, PairConfirm, PairRefusal, PairReply, PairResult, PairStart,
+    ClientOpening, ExtensibleOpening, ExtensiblePairReply, ExtensiblePairStart, PairConfirm,
+    PairRefusal, PairReply, PairResult, PairStart, decode_json_body, encode_json_body,
+};
+use deskstream_proto::{
+    MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, local_capabilities, negotiate_protocol,
 };
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
@@ -71,7 +74,8 @@ fn verify(key: &[u8], role: &[u8], exported: &[u8; 32], claimed: &[u8; 32]) -> b
 
 /// Pairs with the host at `address` using the PIN it shows. `host_port` is the UDP port where
 /// this device listens when hosting (`None` for tools that do not host), allowing the host to
-/// record this device for mutual two-way pairing. On success the host has recorded this client,
+/// record this device for mutual two-way pairing. Falls back to legacy protocol 19 if an older
+/// host does not understand the extensible opening. On success the host has recorded this client,
 /// and the returned entry is what the client keeps to reconnect.
 pub async fn pair(
     identity: &Identity,
@@ -81,18 +85,82 @@ pub async fn pair(
     pin: &Pin,
 ) -> Result<KnownHost> {
     let connection = transport::connect(identity, address, None).await?;
-    let result = pair_on(&connection, client_name, host_port, pin, address).await;
+    let first = pair_extensible(&connection, client_name, host_port, pin, address).await;
     connection.close(
         quinn::VarInt::from_u32(deskstream_proto::CloseCode::Paired as u32),
         b"",
     );
-    result
+    match first {
+        Ok(Some(known)) => Ok(known),
+        Ok(None) => {
+            let connection = transport::connect(identity, address, None).await?;
+            let result = pair_legacy(&connection, client_name, pin, address).await;
+            connection.close(
+                quinn::VarInt::from_u32(deskstream_proto::CloseCode::Paired as u32),
+                b"",
+            );
+            result
+        }
+        Err(error) => Err(error),
+    }
 }
 
-async fn pair_on(
+/// Returns `Ok(None)` when a legacy host closed before replying to [`ClientOpening::Extensible`].
+async fn pair_extensible(
     connection: &quinn::Connection,
     client_name: &str,
     host_port: Option<u16>,
+    pin: &Pin,
+    address: &str,
+) -> Result<Option<KnownHost>> {
+    let host_fingerprint =
+        peer_fingerprint(connection).ok_or(NetError::Protocol("host presented no certificate"))?;
+    let (mut send, mut recv) = connection
+        .open_bi()
+        .await
+        .map_err(NetError::from_connection)?;
+    let (spake, outbound) = spake_start(pin, false);
+    let payload = encode_json_body(&ExtensibleOpening::Pair(ExtensiblePairStart {
+        min_protocol: MIN_PROTOCOL_VERSION,
+        max_protocol: PROTOCOL_VERSION,
+        client_name: client_name.to_owned(),
+        host_port,
+        spake: outbound,
+        capabilities: local_capabilities(),
+    }))?;
+    framing::send(&mut send, &ClientOpening::Extensible(payload)).await?;
+    let body = match framing::recv_body(&mut recv).await {
+        Ok(Some(body)) => body,
+        Ok(None) => return Ok(None),
+        Err(error) if framing::should_fallback_to_legacy(&error) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let reply: ExtensiblePairReply = decode_json_body(&body)?;
+    let (host_name, inbound) = match reply {
+        ExtensiblePairReply::Spake {
+            host_name, spake, ..
+        } => (crate::names::clean_name(&host_name), spake),
+        ExtensiblePairReply::Refused { refusal, .. } => {
+            return Err(NetError::PairingRefused(refusal));
+        }
+    };
+    finish_pair(
+        connection,
+        &mut send,
+        &mut recv,
+        spake,
+        &inbound,
+        host_name,
+        address,
+        host_fingerprint,
+    )
+    .await
+    .map(Some)
+}
+
+async fn pair_legacy(
+    connection: &quinn::Connection,
+    client_name: &str,
     pin: &Pin,
     address: &str,
 ) -> Result<KnownHost> {
@@ -106,9 +174,8 @@ async fn pair_on(
     framing::send(
         &mut send,
         &ClientOpening::Pair(PairStart {
-            protocol: PROTOCOL_VERSION,
+            protocol: MIN_PROTOCOL_VERSION,
             client_name: client_name.to_owned(),
-            host_port,
             spake: outbound,
         }),
     )
@@ -117,18 +184,42 @@ async fn pair_on(
         PairReply::Spake { host_name, spake } => (crate::names::clean_name(&host_name), spake),
         PairReply::Refused(refusal) => return Err(NetError::PairingRefused(refusal)),
     };
+    finish_pair(
+        connection,
+        &mut send,
+        &mut recv,
+        spake,
+        &inbound,
+        host_name,
+        address,
+        host_fingerprint,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn finish_pair(
+    connection: &quinn::Connection,
+    send: &mut quinn::SendStream,
+    recv: &mut quinn::RecvStream,
+    spake: Spake2<Ed25519Group>,
+    inbound: &[u8],
+    host_name: String,
+    address: &str,
+    host_fingerprint: Fingerprint,
+) -> Result<KnownHost> {
     let key = spake
-        .finish(&inbound)
+        .finish(inbound)
         .map_err(|_| NetError::Protocol("malformed SPAKE2 message"))?;
     let exported = exported(connection)?;
     framing::send(
-        &mut send,
+        send,
         &PairConfirm {
             mac: confirmation(&key, CLIENT_ROLE, &exported),
         },
     )
     .await?;
-    match framing::expect(&mut recv, "host ended pairing").await? {
+    match framing::expect(recv, "host ended pairing").await? {
         PairResult::Confirmed { mac } if verify(&key, HOST_ROLE, &exported, &mac) => {
             Ok(KnownHost {
                 name: host_name,
@@ -282,8 +373,8 @@ fn peer_address(ip: IpAddr, port: u16) -> Option<String> {
     }
 }
 
-/// The host's side of pairing, after it has read the client's [`PairStart`].
-pub(crate) async fn host_pair(
+/// The host's side of legacy v19 pairing, after it has read the client's [`PairStart`].
+pub(crate) async fn host_pair_legacy(
     connection: &quinn::Connection,
     send: &mut quinn::SendStream,
     recv: &mut quinn::RecvStream,
@@ -291,7 +382,14 @@ pub(crate) async fn host_pair(
     host_name: &str,
     gate: &impl PairingGate,
 ) -> Result<Option<PairedPeer>> {
-    if start.protocol != PROTOCOL_VERSION {
+    if negotiate_protocol(
+        MIN_PROTOCOL_VERSION,
+        PROTOCOL_VERSION,
+        start.protocol,
+        start.protocol,
+    )
+    .is_none()
+    {
         framing::send(send, &PairReply::Refused(PairRefusal::VersionMismatch)).await?;
         return Ok(None);
     }
@@ -313,15 +411,81 @@ pub(crate) async fn host_pair(
         },
     )
     .await?;
-    let confirm: PairConfirm = framing::expect(recv, "client ended pairing").await?;
-    let key = spake
-        .finish(&start.spake)
-        .map_err(|_| NetError::Protocol("malformed SPAKE2 message"))?;
-    let exported = exported(connection)?;
-    if !verify(&key, CLIENT_ROLE, &exported, &confirm.mac) {
-        framing::send(send, &PairResult::Refused(gate.fail(&ticket))).await?;
+    finish_host_pair(
+        connection,
+        send,
+        recv,
+        spake,
+        &start.spake,
+        PairedPeer {
+            name: crate::names::clean_name(&start.client_name),
+            fingerprint,
+            host_address: None,
+        },
+        &ticket,
+        gate,
+    )
+    .await
+}
+
+/// The host's side of extensible (protocol 20+) pairing.
+pub(crate) async fn host_pair_extensible(
+    connection: &quinn::Connection,
+    send: &mut quinn::SendStream,
+    recv: &mut quinn::RecvStream,
+    start: ExtensiblePairStart,
+    host_name: &str,
+    gate: &impl PairingGate,
+) -> Result<Option<PairedPeer>> {
+    let Some(negotiated) = negotiate_protocol(
+        MIN_PROTOCOL_VERSION,
+        PROTOCOL_VERSION,
+        start.min_protocol,
+        start.max_protocol,
+    ) else {
+        framing::send_json(
+            send,
+            &ExtensiblePairReply::Refused {
+                protocol: 0,
+                min_protocol: MIN_PROTOCOL_VERSION,
+                max_protocol: PROTOCOL_VERSION,
+                refusal: PairRefusal::VersionMismatch,
+            },
+        )
+        .await?;
         return Ok(None);
-    }
+    };
+    let ticket = match gate.begin() {
+        Ok(ticket) => ticket,
+        Err(refusal) => {
+            framing::send_json(
+                send,
+                &ExtensiblePairReply::Refused {
+                    protocol: negotiated,
+                    min_protocol: MIN_PROTOCOL_VERSION,
+                    max_protocol: PROTOCOL_VERSION,
+                    refusal,
+                },
+            )
+            .await?;
+            return Ok(None);
+        }
+    };
+    let fingerprint = peer_fingerprint(connection)
+        .ok_or(NetError::Protocol("client presented no certificate"))?;
+    let (spake, outbound) = spake_start(&ticket.pin, true);
+    framing::send_json(
+        send,
+        &ExtensiblePairReply::Spake {
+            protocol: negotiated,
+            min_protocol: MIN_PROTOCOL_VERSION,
+            max_protocol: PROTOCOL_VERSION,
+            host_name: host_name.to_owned(),
+            spake: outbound,
+            capabilities: local_capabilities(),
+        },
+    )
+    .await?;
     let peer = PairedPeer {
         name: crate::names::clean_name(&start.client_name),
         fingerprint,
@@ -329,8 +493,41 @@ pub(crate) async fn host_pair(
             .host_port
             .and_then(|port| peer_address(connection.remote_address().ip(), port)),
     };
+    finish_host_pair(
+        connection,
+        send,
+        recv,
+        spake,
+        &start.spake,
+        peer,
+        &ticket,
+        gate,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn finish_host_pair(
+    connection: &quinn::Connection,
+    send: &mut quinn::SendStream,
+    recv: &mut quinn::RecvStream,
+    spake: Spake2<Ed25519Group>,
+    client_spake: &[u8],
+    peer: PairedPeer,
+    ticket: &Ticket,
+    gate: &impl PairingGate,
+) -> Result<Option<PairedPeer>> {
+    let confirm: PairConfirm = framing::expect(recv, "client ended pairing").await?;
+    let key = spake
+        .finish(client_spake)
+        .map_err(|_| NetError::Protocol("malformed SPAKE2 message"))?;
+    let exported = exported(connection)?;
+    if !verify(&key, CLIENT_ROLE, &exported, &confirm.mac) {
+        framing::send(send, &PairResult::Refused(gate.fail(ticket))).await?;
+        return Ok(None);
+    }
     // Recorded before the client hears it succeeded, so a client told it paired always is.
-    match gate.succeed(&ticket, &peer) {
+    match gate.succeed(ticket, &peer) {
         Ok(true) => {}
         Ok(false) => {
             framing::send(send, &PairResult::Refused(PairRefusal::NotPairing)).await?;

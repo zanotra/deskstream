@@ -9,13 +9,16 @@ use std::time::Duration;
 
 use deskstream_proto::audio::{AudioPacket, ClientAudio, HostAudio, MAX_PACKET_BYTES};
 use deskstream_proto::control::{
-    ClientHello, ClientMessage, ClientOpening, CursorImage, Datagram, Display, DisplayId, Fit,
-    HostHello, HostMessage, Machine, Os, PairRefusal, Presence, Slot, StreamInfo, Streaming,
-    Target, VideoFormat, VirtualMode,
+    ClientHello, ClientMessage, ClientOpening, CursorImage, Datagram, Display, DisplayId,
+    ExtensibleHostHello, ExtensibleOpening, ExtensiblePresence, Fit, HostHello, HostMessage,
+    Machine, Os, PairRefusal, Presence, Slot, StreamInfo, Streaming, Target, VideoFormat,
+    VirtualMode, decode_json_body,
 };
 use deskstream_proto::input::InputEvent;
 use deskstream_proto::share::{MAX_TRANSFERS, Sharing};
-use deskstream_proto::{CloseCode, PROTOCOL_VERSION};
+use deskstream_proto::{
+    CloseCode, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, local_capabilities, negotiate_protocol,
+};
 use tokio::runtime::Handle;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tracing::{debug, info, warn};
@@ -627,7 +630,7 @@ impl Inner {
             Ok::<_, NetError>((send, recv, opening))
         })
         .await;
-        let (mut send, mut recv, opening) = match opened {
+        let (send, recv, opening) = match opened {
             Ok(result) => result?,
             Err(_) => {
                 close(&connection, CloseCode::ProtocolError);
@@ -636,41 +639,103 @@ impl Inner {
         };
         match opening {
             ClientOpening::Pair(start) => {
-                let pairing = async {
-                    let result = pairing::host_pair(
-                        &connection,
-                        &mut send,
-                        &mut recv,
-                        start,
-                        &self.name,
-                        &*self,
-                    )
-                    .await;
-                    // The client closes once it has read the result; finishing lets it arrive.
-                    let _ = send.finish();
-                    connection.closed().await;
-                    result
-                };
-                let result = match tokio::time::timeout_at(deadline, pairing).await {
-                    Ok(result) => result,
-                    Err(_) => Err(NetError::Protocol("client did not finish pairing in time")),
-                };
-                let code = match result {
-                    Ok(Some(_)) => CloseCode::Paired,
-                    Ok(None) => CloseCode::Normal,
-                    Err(_) => CloseCode::ProtocolError,
-                };
-                close(&connection, code);
-                result.map(|_| ())
+                self.finish_pairing(
+                    &connection,
+                    deadline,
+                    send,
+                    recv,
+                    PairRequest::Legacy(start),
+                )
+                .await
             }
             ClientOpening::Session(hello) => {
-                self.session(connection, fingerprint, send, recv, hello)
+                self.session(connection, fingerprint, send, recv, hello, None)
                     .await
             }
             ClientOpening::Presence { protocol } => {
-                self.presence(connection, fingerprint, send, protocol).await
+                self.presence(connection, fingerprint, send, protocol, protocol, false)
+                    .await
+            }
+            ClientOpening::Extensible(bytes) => {
+                let opening: ExtensibleOpening = match decode_json_body(&bytes) {
+                    Ok(opening) => opening,
+                    Err(error) => {
+                        close(&connection, CloseCode::ProtocolError);
+                        return Err(error.into());
+                    }
+                };
+                match opening {
+                    ExtensibleOpening::Pair(start) => {
+                        self.finish_pairing(
+                            &connection,
+                            deadline,
+                            send,
+                            recv,
+                            PairRequest::Extensible(start),
+                        )
+                        .await
+                    }
+                    ExtensibleOpening::Session(ext) => {
+                        let range = (ext.min_protocol, ext.max_protocol);
+                        let hello = ext.into_legacy(range.1);
+                        self.session(connection, fingerprint, send, recv, hello, Some(range))
+                            .await
+                    }
+                    ExtensibleOpening::Presence(req) => {
+                        self.presence(
+                            connection,
+                            fingerprint,
+                            send,
+                            req.min_protocol,
+                            req.max_protocol,
+                            true,
+                        )
+                        .await
+                    }
+                }
             }
         }
+    }
+
+    async fn finish_pairing(
+        &self,
+        connection: &quinn::Connection,
+        deadline: tokio::time::Instant,
+        mut send: quinn::SendStream,
+        mut recv: quinn::RecvStream,
+        request: PairRequest,
+    ) -> Result<()> {
+        let pairing = async {
+            let result = match request {
+                PairRequest::Legacy(start) => {
+                    pairing::host_pair_legacy(
+                        connection, &mut send, &mut recv, start, &self.name, self,
+                    )
+                    .await
+                }
+                PairRequest::Extensible(start) => {
+                    pairing::host_pair_extensible(
+                        connection, &mut send, &mut recv, start, &self.name, self,
+                    )
+                    .await
+                }
+            };
+            // The client closes once it has read the result; finishing lets it arrive.
+            let _ = send.finish();
+            connection.closed().await;
+            result
+        };
+        let result = match tokio::time::timeout_at(deadline, pairing).await {
+            Ok(result) => result,
+            Err(_) => Err(NetError::Protocol("client did not finish pairing in time")),
+        };
+        let code = match result {
+            Ok(Some(_)) => CloseCode::Paired,
+            Ok(None) => CloseCode::Normal,
+            Err(_) => CloseCode::ProtocolError,
+        };
+        close(connection, code);
+        result.map(|_| ())
     }
 
     /// Tells a paired client whether the host is free, then again on every change, until the
@@ -680,7 +745,9 @@ impl Inner {
         connection: quinn::Connection,
         fingerprint: Fingerprint,
         mut send: quinn::SendStream,
-        protocol: u32,
+        min_protocol: u32,
+        max_protocol: u32,
+        extensible: bool,
     ) -> Result<()> {
         let mut unpaired = self.unpaired.subscribe();
         // Watched beside the replies rather than between them, so a client that stops reading
@@ -701,7 +768,14 @@ impl Inner {
             }
             // Lent rather than given: select drops the losing branch before running the winner,
             // and a dropped stream ends cleanly, which the client would read before the close.
-            answered = self.answer_presence(&connection, fingerprint, &mut send, protocol) => answered,
+            answered = self.answer_presence(
+                &connection,
+                fingerprint,
+                &mut send,
+                min_protocol,
+                max_protocol,
+                extensible,
+            ) => answered,
         }
     }
 
@@ -710,8 +784,16 @@ impl Inner {
         connection: &quinn::Connection,
         fingerprint: Fingerprint,
         send: &mut quinn::SendStream,
-        protocol: u32,
+        min_protocol: u32,
+        max_protocol: u32,
+        extensible: bool,
     ) -> Result<()> {
+        let negotiated = negotiate_protocol(
+            MIN_PROTOCOL_VERSION,
+            PROTOCOL_VERSION,
+            min_protocol,
+            max_protocol,
+        );
         let mut status = self.status.subscribe();
         let mut displays = self.displays.subscribe();
         let mut sent = None;
@@ -723,19 +805,35 @@ impl Inner {
             };
             let now = (streaming, displays.borrow_and_update().clone());
             if sent.as_ref() != Some(&now) {
-                let presence = Presence {
-                    protocol: PROTOCOL_VERSION,
-                    host_name: self.name.clone(),
-                    streaming: now.0.clone(),
-                    os: self.os,
-                    machine: self.machine,
-                    displays: now.1.clone(),
-                    makes_displays: self.platform.makes_displays(),
-                };
-                framing::send(send, &presence).await?;
+                if extensible {
+                    let presence = ExtensiblePresence {
+                        protocol: negotiated.unwrap_or(0),
+                        min_protocol: MIN_PROTOCOL_VERSION,
+                        max_protocol: PROTOCOL_VERSION,
+                        host_name: self.name.clone(),
+                        streaming: now.0.clone(),
+                        os: self.os,
+                        machine: self.machine,
+                        displays: now.1.clone(),
+                        makes_displays: self.platform.makes_displays(),
+                        capabilities: local_capabilities(),
+                    };
+                    framing::send_json(send, &presence).await?;
+                } else {
+                    let presence = Presence {
+                        protocol: negotiated.unwrap_or(PROTOCOL_VERSION),
+                        host_name: self.name.clone(),
+                        streaming: now.0.clone(),
+                        os: self.os,
+                        machine: self.machine,
+                        displays: now.1.clone(),
+                        makes_displays: self.platform.makes_displays(),
+                    };
+                    framing::send(send, &presence).await?;
+                }
                 sent = Some(now);
             }
-            if protocol != PROTOCOL_VERSION {
+            if negotiated.is_none() {
                 // The client reads the host's version from the reply, then closes.
                 let _ = send.finish();
                 let _ = tokio::time::timeout(OPENING_TIMEOUT, connection.closed()).await;
@@ -765,6 +863,7 @@ impl Inner {
         mut send: quinn::SendStream,
         recv: quinn::RecvStream,
         hello: ClientHello,
+        extensible_range: Option<(u32, u32)>,
     ) -> Result<()> {
         // Refused early so an unpaired peer never gets as far as a reply; `register` repeats
         // the check under the lock that makes it final.
@@ -772,22 +871,43 @@ impl Inner {
             close(&connection, CloseCode::NotPaired);
             return Err(NetError::Closed(CloseCode::NotPaired));
         }
-        if hello.protocol != PROTOCOL_VERSION {
+        let (peer_min, peer_max) = extensible_range.unwrap_or((hello.protocol, hello.protocol));
+        let extensible = extensible_range.is_some();
+        let Some(negotiated) =
+            negotiate_protocol(MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, peer_min, peer_max)
+        else {
             let reason = format!(
-                "the host speaks protocol {PROTOCOL_VERSION} and the client {}",
-                hello.protocol
+                "the host speaks protocol {MIN_PROTOCOL_VERSION}..={PROTOCOL_VERSION} and the client {peer_min}..={peer_max}"
             );
-            framing::send(
-                &mut send,
-                &HostHello::Refused {
-                    protocol: PROTOCOL_VERSION,
-                    reason,
-                },
-            )
-            .await?;
+            if extensible {
+                framing::send_json(
+                    &mut send,
+                    &ExtensibleHostHello::Refused {
+                        protocol: 0,
+                        min_protocol: MIN_PROTOCOL_VERSION,
+                        max_protocol: PROTOCOL_VERSION,
+                        reason,
+                    },
+                )
+                .await?;
+            } else {
+                framing::send(
+                    &mut send,
+                    &HostHello::Refused {
+                        protocol: PROTOCOL_VERSION,
+                        reason,
+                    },
+                )
+                .await?;
+            }
             close(&connection, CloseCode::VersionMismatch);
             return Err(NetError::Closed(CloseCode::VersionMismatch));
-        }
+        };
+        let wire = if extensible {
+            WireFormat::Extensible(negotiated)
+        } else {
+            WireFormat::Legacy(negotiated)
+        };
 
         // Before registering, which would end the session already running.
         let encodable = self.platform.formats();
@@ -798,14 +918,14 @@ impl Inner {
                 VideoFormat::names(&encodable),
                 VideoFormat::names(&hello.formats)
             );
-            return refuse(&connection, &mut send, reason).await;
+            return refuse(&connection, &mut send, wire, reason).await;
         }
         if let Some(target) = &hello.show {
             let displays = self.displays.borrow().clone();
             if let Err(reason) =
                 check_target(target, &displays, &[], self.platform.makes_displays())
             {
-                return refuse(&connection, &mut send, reason).await;
+                return refuse(&connection, &mut send, wire, reason).await;
             }
             // Taking over that session would remove the display.
             if let Target::Display(id) = target
@@ -817,11 +937,11 @@ impl Inner {
                     "display {} was made for the session running now and goes when it ends",
                     id.0
                 );
-                return refuse(&connection, &mut send, reason).await;
+                return refuse(&connection, &mut send, wire, reason).await;
             }
         }
         if let Err(reason) = check_make(&hello.make, hello.show.as_ref()) {
-            return refuse(&connection, &mut send, reason).await;
+            return refuse(&connection, &mut send, wire, reason).await;
         }
 
         let Some((client, mut registration, controls)) =
@@ -859,12 +979,12 @@ impl Inner {
             Ok(Ok(platform)) => platform.into(),
             Ok(Err(reason)) => {
                 drop(registration);
-                return refuse(&connection, &mut send, reason).await;
+                return refuse(&connection, &mut send, wire, reason).await;
             }
             Err(_) => {
                 drop(registration);
                 let reason = "the capture crashed while starting".to_owned();
-                return refuse(&connection, &mut send, reason).await;
+                return refuse(&connection, &mut send, wire, reason).await;
             }
         };
         registration.platform = Some(Arc::clone(&platform));
@@ -903,7 +1023,7 @@ impl Inner {
                 registration.streams = streams.end().await;
                 drop(platform);
                 drop(registration);
-                return refuse(&connection, &mut send, reason).await;
+                return refuse(&connection, &mut send, wire, reason).await;
             }
         };
         let audio = platform.audio().within(hello.audio);
@@ -917,21 +1037,45 @@ impl Inner {
         // Control replies (pongs, cursor updates, stream changes) preempt queued video frames.
         let _ = send.set_priority(transport::CONTROL_PRIORITY);
         let allowed = *controls.mine.borrow();
-        let accepted = framing::send(
-            &mut send,
-            &HostHello::Accepted {
-                protocol: PROTOCOL_VERSION,
-                host_name: self.name.clone(),
-                os: self.os,
-                stream: info,
-                audio,
-                sharing: allowed,
-                displays: marked(&*platform, displays),
-                makes_displays: self.platform.makes_displays(),
-                made,
-            },
-        )
-        .await;
+        let accepted = match wire {
+            WireFormat::Extensible(protocol) => {
+                framing::send_json(
+                    &mut send,
+                    &ExtensibleHostHello::Accepted {
+                        protocol,
+                        min_protocol: MIN_PROTOCOL_VERSION,
+                        max_protocol: PROTOCOL_VERSION,
+                        host_name: self.name.clone(),
+                        os: self.os,
+                        stream: info,
+                        audio,
+                        sharing: allowed,
+                        displays: marked(&*platform, displays),
+                        makes_displays: self.platform.makes_displays(),
+                        made,
+                        capabilities: local_capabilities(),
+                    },
+                )
+                .await
+            }
+            WireFormat::Legacy(protocol) => {
+                framing::send(
+                    &mut send,
+                    &HostHello::Accepted {
+                        protocol,
+                        host_name: self.name.clone(),
+                        os: self.os,
+                        stream: info,
+                        audio,
+                        sharing: allowed,
+                        displays: marked(&*platform, displays),
+                        makes_displays: self.platform.makes_displays(),
+                        made,
+                    },
+                )
+                .await
+            }
+        };
         if let Err(error) = accepted {
             // Stream 0's tasks hold its capture until the streams end.
             registration.streams = streams.end().await;
@@ -1154,20 +1298,41 @@ pub(crate) fn common_formats(client: &[VideoFormat], host: &[VideoFormat]) -> Ve
     common
 }
 
+enum PairRequest {
+    Legacy(deskstream_proto::control::PairStart),
+    Extensible(deskstream_proto::control::ExtensiblePairStart),
+}
+
+#[derive(Clone, Copy)]
+enum WireFormat {
+    Legacy(u32),
+    Extensible(u32),
+}
+
 async fn refuse(
     connection: &quinn::Connection,
     send: &mut quinn::SendStream,
+    wire: WireFormat,
     reason: String,
 ) -> Result<()> {
     warn!(%reason, "could not start the stream");
-    framing::send(
-        send,
-        &HostHello::Refused {
-            protocol: PROTOCOL_VERSION,
-            reason,
-        },
-    )
-    .await?;
+    match wire {
+        WireFormat::Extensible(protocol) => {
+            framing::send_json(
+                send,
+                &ExtensibleHostHello::Refused {
+                    protocol,
+                    min_protocol: MIN_PROTOCOL_VERSION,
+                    max_protocol: PROTOCOL_VERSION,
+                    reason,
+                },
+            )
+            .await?;
+        }
+        WireFormat::Legacy(protocol) => {
+            framing::send(send, &HostHello::Refused { protocol, reason }).await?;
+        }
+    }
     let _ = send.finish();
     let _ = tokio::time::timeout(OPENING_TIMEOUT, connection.closed()).await;
     close(connection, CloseCode::StreamFailed);
