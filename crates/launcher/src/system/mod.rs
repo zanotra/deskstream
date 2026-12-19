@@ -8,13 +8,13 @@ mod win;
 
 #[cfg(target_os = "macos")]
 pub use mac::{
-    Instance, animates, carry_over_sign_in, double_click_time, open_file, start_at_sign_in,
-    starts_at_sign_in, tell,
+    Instance, animates, carry_over_sign_in, copy_text, double_click_time, open_file,
+    start_at_sign_in, starts_at_sign_in, tell,
 };
 #[cfg(windows)]
 pub use win::{
-    Instance, animates, attach_parent_console, carry_over_sign_in, double_click_time, open_file,
-    start_at_sign_in, starts_at_sign_in, tell,
+    Instance, animates, attach_parent_console, carry_over_sign_in, copy_text, double_click_time,
+    open_file, start_at_sign_in, starts_at_sign_in, tell,
 };
 
 /// Builds the macOS LaunchAgent property list for `exe` starting in the background at sign-in.

@@ -14,7 +14,9 @@ use deskstream_client::settings::{Close, OnOpen, Settings, Theme};
 use deskstream_launcher::pages::{self, Change, Outcome, Section, Target};
 use deskstream_launcher::rows::{self, Action, HostEntry};
 use deskstream_launcher::state::{Format, Remembered, Store};
-use deskstream_launcher::ui::{self, HostRow, Launcher, Motion, Page, SettingRow, Tray, TrayHost};
+use deskstream_launcher::ui::{
+    self, HostRow, Launcher, Motion, Page, PairedClientRow, SettingRow, Tray, TrayHost,
+};
 use deskstream_launcher::update;
 use deskstream_launcher::watch::watch;
 use deskstream_net::identity::{Fingerprint, Identity};
@@ -24,6 +26,7 @@ use slint::winit_030::{WinitWindowAccessor, winit};
 use slint::{ComponentHandle, ModelRc, VecModel};
 
 use crate::frame;
+use crate::host_control::HostController;
 use crate::session;
 use crate::system::{self, Instance};
 
@@ -148,6 +151,17 @@ fn wire(window: &Launcher, tray: &Tray) {
     window.on_dismiss_notice(|| with_app(|app| app.window.set_notice("".into())));
     window.on_open_section(|index| with_app(move |app| app.open_section(index)));
     window.on_open_device_settings(|index| with_app(move |app| app.open_device(index)));
+    window.on_open_host(|| with_app(|app| app.open_host(None)));
+    window.on_host_toggled(|on| with_app(move |app| app.toggle_host(on)));
+    window.on_host_pair(|| with_app(App::host_pair));
+    window.on_host_cancel_pair(|| with_app(App::host_cancel_pair));
+    window.on_host_disconnect(|| with_app(App::host_disconnect));
+    window.on_host_copy_address(|| with_app(App::host_copy_address));
+    window.on_host_client_clipboard(|index, on| {
+        with_app(move |app| app.host_client_clipboard(index, on));
+    });
+    window.on_host_client_unpair(|index| with_app(move |app| app.host_client_unpair(index)));
+    window.on_host_name_entered(|name| with_app(move |app| app.host_rename(&name)));
     window.on_setting_toggled(|id, on| {
         with_app(move |app| app.change(&id, Change::Toggled(on)));
     });
@@ -200,7 +214,11 @@ fn wire(window: &Launcher, tray: &Tray) {
     });
     window.window().on_close_requested(|| {
         with_app(|app| {
-            if app.settings.general.close == Close::Quit && app.session.is_none() {
+            // Keep hosting alive in the tray/menu bar when the window closes; Tray -> Quit exits.
+            if app.settings.general.close == Close::Quit
+                && app.session.is_none()
+                && !app.settings.host.enabled
+            {
                 // Only fails when the loop has already stopped.
                 let _ = slint::quit_event_loop();
             } else {
@@ -210,6 +228,19 @@ fn wire(window: &Launcher, tray: &Tray) {
         slint::CloseRequestResponse::HideWindow
     });
     tray.on_open(|| with_app(App::open));
+    tray.on_open_host(|| {
+        with_app(|app| {
+            app.open();
+            app.open_host(Some(Page::Hosts));
+        });
+    });
+    tray.on_pair_host(|| {
+        with_app(|app| {
+            app.open();
+            app.open_host(Some(Page::Hosts));
+            app.host_pair();
+        });
+    });
     tray.on_act(|index| with_app(move |app| app.act(index)));
     tray.on_quit(|| {
         // Only fails when the loop has already stopped, which is what quitting asks for.
@@ -247,6 +278,8 @@ struct App {
     /// The data directory given on the command line, which the sign-in entry passes on.
     data_dir: Option<PathBuf>,
     identity: Arc<Identity>,
+    /// Declared before `runtime` so the in-app host shuts down while the runtime is still live.
+    host: HostController,
     runtime: tokio::runtime::Runtime,
     store: Store,
     remembered: Remembered,
@@ -255,7 +288,7 @@ struct App {
     remembered_read: bool,
     /// As last read from the settings file, which sessions read too.
     settings: Settings,
-    /// What Windows keeps for the settings pages.
+    /// What the OS and host runtime keep for the settings pages.
     system: pages::System,
     /// The section page open, and the device whose page is open.
     section: Section,
@@ -273,6 +306,10 @@ struct App {
     /// Updated in place, so a control that changes keeps its element and animates.
     section_rows: Rc<VecModel<SettingRow>>,
     device_rows: Rc<VecModel<SettingRow>>,
+    paired_clients: Rc<VecModel<PairedClientRow>>,
+    host_rows: Rc<VecModel<SettingRow>>,
+    /// Ticks once a second only while a pairing PIN is open so its countdown stays current.
+    pin_timer: slint::Timer,
 }
 
 /// A paired device and the task watching it, which stops when this is dropped.
@@ -295,7 +332,7 @@ impl App {
         let store = Store::new(data.dir());
         let window = Launcher::new().context("could not create the window")?;
         let tray = Tray::new().context("could not create the tray icon")?;
-        let settings = settings.unwrap_or_else(|error| {
+        let mut settings = settings.unwrap_or_else(|error| {
             tracing::error!("{error:#}");
             window.set_notice(
                 rows::capitalized(&format!(
@@ -305,6 +342,12 @@ impl App {
             );
             Settings::default()
         });
+        if settings.adopt_existing_host(deskstream_host::engine::has_existing_pairings(
+            data_dir.as_deref(),
+        )) && let Err(error) = data.set_settings(&settings)
+        {
+            tracing::warn!("could not save adopted host settings: {error:#}");
+        }
         let loaded = store.load();
         let remembered_read = loaded.is_ok();
         let remembered = loaded.unwrap_or_else(|error| {
@@ -327,9 +370,13 @@ impl App {
         let tray_hosts = Rc::new(VecModel::default());
         let section_rows = Rc::new(VecModel::default());
         let device_rows = Rc::new(VecModel::default());
+        let paired_clients = Rc::new(VecModel::default());
+        let host_rows = Rc::new(VecModel::default());
         window.set_hosts(ModelRc::from(Rc::clone(&rows)));
         window.set_section_rows(ModelRc::from(Rc::clone(&section_rows)));
         window.set_device_rows(ModelRc::from(Rc::clone(&device_rows)));
+        window.set_paired_clients(ModelRc::from(Rc::clone(&paired_clients)));
+        window.set_host_rows(ModelRc::from(Rc::clone(&host_rows)));
         window.set_version(env!("CARGO_PKG_VERSION").into());
         // The title bar is the launcher's own: once the window exists, Windows asks it where
         // the bar and edges are, and it follows focus.
@@ -352,12 +399,15 @@ impl App {
             .window()
             .set_size(slint::LogicalSize::new(540.0, 600.0));
         tray.set_hosts(ModelRc::from(Rc::clone(&tray_hosts)));
+        let host = HostController::default();
+        window.set_host_default_name(host.default_name().into());
         let mut app = Self {
             window,
             tray,
             data,
             data_dir,
             identity,
+            host,
             runtime,
             store,
             remembered,
@@ -365,6 +415,7 @@ impl App {
             settings,
             system: pages::System {
                 start_at_sign_in: system::starts_at_sign_in(),
+                mac_keep_displays: cfg!(target_os = "macos"),
                 ..pages::System::default()
             },
             section: Section::General,
@@ -378,6 +429,9 @@ impl App {
             tray_hosts,
             section_rows,
             device_rows,
+            paired_clients,
+            host_rows,
+            pin_timer: slint::Timer::default(),
         };
         if app.system.start_at_sign_in {
             // Keeps the entry pointing here after the launcher moves or updates.
@@ -386,6 +440,8 @@ impl App {
         for host in known.list() {
             app.watch(host.clone());
         }
+        app.sync_host();
+        app.refresh_host();
         app.apply_theme();
         Ok(app)
     }
@@ -479,6 +535,7 @@ impl App {
             window.set_minimized(false);
             window.focus_window();
         });
+        self.refresh_host();
         self.apply_theme();
     }
 
@@ -537,6 +594,10 @@ impl App {
         else {
             return;
         };
+        if *section == Section::Host {
+            self.open_host(Some(Page::Settings));
+            return;
+        }
         self.section = *section;
         if self.section == Section::Sound {
             self.list_sound_devices();
@@ -548,6 +609,157 @@ impl App {
         self.reload();
         self.show_settings();
         self.window.set_page(Page::Section);
+    }
+
+    fn open_host(&mut self, return_to: Option<Page>) {
+        if let Some(page) = return_to {
+            self.window.set_host_return_page(page);
+        }
+        self.window.set_host_notice("".into());
+        self.window.set_confirming_unpair(-1);
+        self.window.set_open_select("".into());
+        self.reload();
+        self.sync_host();
+        self.refresh_host();
+        self.window.set_page(Page::Host);
+    }
+
+    fn toggle_host(&mut self, on: bool) {
+        if !self.reload() {
+            self.refresh_host();
+            return;
+        }
+        let mut settings = self.settings.clone();
+        settings.host.enabled = on;
+        settings.general.setup_completed = true;
+        self.save_settings(settings);
+    }
+
+    fn host_pair(&mut self) {
+        if !self.host.open_pairing() {
+            self.window
+                .set_host_notice("Turn hosting on before pairing a device.".into());
+            return;
+        }
+        self.refresh_host();
+    }
+
+    fn host_cancel_pair(&mut self) {
+        self.host.cancel_pairing();
+        self.refresh_host();
+    }
+
+    fn host_disconnect(&mut self) {
+        self.host.disconnect();
+    }
+
+    fn host_copy_address(&mut self) {
+        let address = self.host.address(&self.settings);
+        if let Err(error) = system::copy_text(&address) {
+            self.failed(&error);
+            return;
+        }
+        self.window.set_host_copied(true);
+        let ui = self.window.as_weak();
+        slint::Timer::single_shot(Duration::from_secs(2), move || {
+            if let Some(ui) = ui.upgrade() {
+                ui.set_host_copied(false);
+            }
+        });
+    }
+
+    fn host_client_clipboard(&mut self, index: i32, share: bool) {
+        let Ok(index) = usize::try_from(index) else {
+            return;
+        };
+        if let Err(error) = self
+            .host
+            .set_clipboard(self.data_dir.as_deref(), index, share)
+        {
+            self.failed(&error);
+        }
+        self.refresh_host();
+    }
+
+    fn host_client_unpair(&mut self, index: i32) {
+        let Ok(index) = usize::try_from(index) else {
+            return;
+        };
+        if let Err(error) = self.host.unpair(self.data_dir.as_deref(), index) {
+            self.failed(&error);
+        }
+        self.refresh_host();
+    }
+
+    fn host_rename(&mut self, name: &str) {
+        if self.reload() {
+            let mut settings = self.settings.clone();
+            if pages::host_rename(&mut settings, name) == Outcome::Changed {
+                self.save_settings(settings);
+                return;
+            }
+        }
+        self.refresh_host();
+    }
+
+    fn sync_host(&mut self) {
+        self.host.sync(
+            self.data_dir.as_deref(),
+            &self.settings,
+            self.runtime.handle(),
+            || post(App::refresh_host),
+        );
+    }
+
+    fn refresh_host(&mut self) {
+        let (state, paired) = self.host.snapshot(self.data_dir.as_deref(), &self.settings);
+        let (badge, badge_tone) = state.header_badge();
+        let (status, status_tone, detail) = state.status_card();
+        self.window.set_host_badge(badge.into());
+        self.window.set_host_badge_tone(badge_tone);
+        self.window.set_host_enabled(state.enabled);
+        self.window.set_host_running(state.running);
+        self.window.set_host_status(status.into());
+        self.window.set_host_status_tone(status_tone);
+        self.window.set_host_detail(detail.into());
+        self.window.set_host_address(state.address.clone().into());
+        self.window
+            .set_host_session_client(state.session_client.as_deref().unwrap_or_default().into());
+        self.window
+            .set_host_pin(state.pairing_pin.as_deref().unwrap_or_default().into());
+        self.window
+            .set_host_pin_countdown(state.countdown_text().into());
+        self.window.set_host_name(
+            self.settings
+                .host
+                .name
+                .as_deref()
+                .unwrap_or_default()
+                .into(),
+        );
+        update(&self.paired_clients, paired);
+        update(
+            &self.host_rows,
+            pages::host_rows(&self.settings, self.system.mac_keep_displays),
+        );
+        self.tray.set_host_status(state.tray_status().into());
+        self.tray.set_host_running(state.running);
+        self.system.host_summary = state.settings_summary();
+        self.window
+            .set_sections(ModelRc::from(Rc::new(VecModel::from(pages::links(
+                &self.settings,
+                &self.system,
+            )))));
+        if self.host.has_active_pin() {
+            if !self.pin_timer.running() {
+                self.pin_timer
+                    .start(slint::TimerMode::Repeated, Duration::from_secs(1), || {
+                        with_app(App::refresh_host)
+                    });
+            }
+        } else if self.pin_timer.running() {
+            self.pin_timer.stop();
+        }
     }
 
     fn open_device(&mut self, index: i32) {
@@ -686,6 +898,9 @@ impl App {
             Ok(()) => {
                 self.settings = settings;
                 self.window.set_page_notice("".into());
+                self.window.set_host_notice("".into());
+                self.sync_host();
+                self.refresh_host();
             }
             Err(error) => self.failed(&error),
         }
@@ -709,6 +924,7 @@ impl App {
             Page::Settings | Page::Section | Page::Device => {
                 self.window.set_page_notice(text.into());
             }
+            Page::Host => self.window.set_host_notice(text.into()),
             Page::Hosts | Page::Pair => self.say(text),
         }
     }

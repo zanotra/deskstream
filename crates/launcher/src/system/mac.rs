@@ -8,7 +8,10 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use objc2::MainThreadMarker;
-use objc2_app_kit::{NSAlert, NSAlertStyle, NSApplication, NSEvent, NSWorkspace};
+use objc2_app_kit::{
+    NSAlert, NSAlertStyle, NSApplication, NSEvent, NSPasteboard, NSPasteboardTypeString,
+    NSWorkspace,
+};
 use objc2_foundation::{NSString, ns_string};
 
 use super::launch_agent_plist;
@@ -117,6 +120,19 @@ pub fn open_file(path: &Path) -> Result<()> {
         .arg(path)
         .spawn()
         .with_context(|| format!("could not open {}", path.display()))?;
+    Ok(())
+}
+
+/// Copies plain text to the Mac's general pasteboard.
+pub fn copy_text(text: &str) -> Result<()> {
+    let pasteboard = NSPasteboard::generalPasteboard();
+    pasteboard.clearContents();
+    // SAFETY: `NSPasteboardTypeString` is a constant AppKit pasteboard type string.
+    let ok =
+        pasteboard.setString_forType(&NSString::from_str(text), unsafe { NSPasteboardTypeString });
+    if !ok {
+        anyhow::bail!("could not copy to the clipboard");
+    }
     Ok(())
 }
 

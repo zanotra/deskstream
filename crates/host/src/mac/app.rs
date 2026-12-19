@@ -282,7 +282,7 @@ fn open_url(url: &str) {
 pub fn run(mtm: MainThreadMarker, host: Host, made: MadeDisplays) {
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
-    display::publish(mtm, host.clone(), made.clone());
+    let _displays = display::publish(mtm, host.clone(), made.clone());
 
     let controller = MenuController::new(mtm, host, made);
     let menu = NSMenu::new(mtm);

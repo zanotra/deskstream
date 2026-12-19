@@ -12,6 +12,10 @@ use windows::Win32::System::Console::{
     ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE,
     STD_OUTPUT_HANDLE, SetStdHandle,
 };
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+};
+use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::Win32::System::Registry::{
     HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW,
 };
@@ -214,6 +218,32 @@ pub fn open_file(path: &Path) -> Result<()> {
         return Ok(());
     }
     anyhow::bail!("could not open {} (Windows error {code})", path.display())
+}
+
+/// Copies plain text to the Windows clipboard as Unicode text.
+pub fn copy_text(text: &str) -> Result<()> {
+    const CF_UNICODETEXT: u32 = 13;
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let bytes = wide.len() * size_of::<u16>();
+    // SAFETY: Win32 clipboard sequence; `OpenClipboard` is always paired with `CloseClipboard`.
+    unsafe {
+        OpenClipboard(None).context("could not open the clipboard")?;
+        let result = (|| -> Result<()> {
+            EmptyClipboard().context("could not clear the clipboard")?;
+            let mem = GlobalAlloc(GMEM_MOVEABLE, bytes).context("could not allocate clipboard")?;
+            let ptr = GlobalLock(mem);
+            if ptr.is_null() {
+                anyhow::bail!("could not lock clipboard memory");
+            }
+            std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr.cast::<u16>(), wide.len());
+            let _ = GlobalUnlock(mem);
+            SetClipboardData(CF_UNICODETEXT, Some(HANDLE(mem.0)))
+                .context("could not copy to the clipboard")?;
+            Ok(())
+        })();
+        let _ = CloseClipboard();
+        result
+    }
 }
 
 /// Shows `text` in a message box: the launcher has no console to say it on.

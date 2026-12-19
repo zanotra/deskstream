@@ -9,7 +9,7 @@ mod input;
 mod platform;
 mod scale;
 
-pub use display::publish as publish_displays;
+pub use display::{DisplayPublisher, publish as publish_displays};
 pub use encode_test::{Pattern, encode_test};
 pub use platform::WinPlatform;
 

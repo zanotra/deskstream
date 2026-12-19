@@ -1486,6 +1486,7 @@ dependencies = [
  "objc2-io-kit",
  "objc2-screen-capture-kit",
  "objc2-video-toolbox",
+ "quinn",
  "serde",
  "serde_json",
  "tempfile",

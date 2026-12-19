@@ -17,6 +17,7 @@ use crate::ui::{Control, SectionLink, SettingRow};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Section {
     General,
+    Host,
     Video,
     Sound,
     Input,
@@ -27,8 +28,9 @@ pub enum Section {
 }
 
 impl Section {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::General,
+        Self::Host,
         Self::Video,
         Self::Sound,
         Self::Input,
@@ -41,6 +43,7 @@ impl Section {
     pub fn title(self) -> &'static str {
         match self {
             Self::General => "General",
+            Self::Host => "Host",
             Self::Video => "Video",
             Self::Sound => "Sound",
             Self::Input => "Keyboard",
@@ -54,6 +57,7 @@ impl Section {
     pub fn purpose(self) -> &'static str {
         match self {
             Self::General => "How deskstream starts, where it waits and how it looks.",
+            Self::Host => "Share this computer's screen, sound and input with paired devices.",
             Self::Video => "What the device sends. Changes apply from the next session.",
             Self::Sound => {
                 "The device's sound on this PC, and this PC's microphone on the device. Changes \
@@ -75,12 +79,16 @@ impl Section {
     }
 }
 
-/// What Windows keeps rather than the settings file.
+/// What the OS or live host runtime keeps rather than the settings file.
 #[derive(Clone, Debug, Default)]
 pub struct System {
     pub start_at_sign_in: bool,
     pub speakers: DeviceList,
     pub microphones: DeviceList,
+    /// Live summary for the Host section row on Settings, e.g. `"Listening on 192.0.2.21"`.
+    pub host_summary: String,
+    /// Whether this computer is a Mac whose host can keep virtual displays.
+    pub mac_keep_displays: bool,
 }
 
 /// Which settings a change is to: every device's, or one device's own.
@@ -216,6 +224,13 @@ fn summary(section: Section, settings: &Settings, system: &System) -> String {
             }
             .into(),
         ],
+        Section::Host => vec![if !system.host_summary.is_empty() {
+            system.host_summary.clone()
+        } else if settings.host.enabled {
+            "On".into()
+        } else {
+            "Off".into()
+        }],
         Section::Video => {
             let video = &settings.video;
             let mut parts = vec![label(MODES, video.mode).to_owned()];
@@ -299,9 +314,10 @@ fn summary(section: Section, settings: &Settings, system: &System) -> String {
     parts.join(" · ")
 }
 
-/// A section's rows as the settings and Windows have them.
+/// A section's rows as the settings and the OS have them.
 pub fn rows(section: Section, settings: &Settings, system: &System) -> Vec<SettingRow> {
     match section {
+        Section::Host => host_rows(settings, system.mac_keep_displays),
         Section::General => vec![
             toggle(
                 "start-at-sign-in",
@@ -772,6 +788,33 @@ fn apply_every(
             }
         }
         ("clipboard", Change::Toggled(on)) => settings.sharing.clipboard = on,
+        ("host-port", Change::Entered(text)) => {
+            settings.host.port = match text.trim() {
+                "" => deskstream_proto::DEFAULT_PORT,
+                text => settings::parse_port(text).ok_or_else(|| {
+                    format!(
+                        "enter a port from 1 to 65535, or leave it empty for {}",
+                        deskstream_proto::DEFAULT_PORT
+                    )
+                })?,
+            };
+        }
+        ("host-bitrate", Change::Entered(text)) => {
+            settings.host.bitrate_mbps = match text.trim() {
+                "" => None,
+                text if text.eq_ignore_ascii_case("auto") => None,
+                text => Some(settings::parse_host_bitrate(text).ok_or_else(|| {
+                    format!(
+                        "enter a bitrate from {} to {}, or leave it empty for Auto",
+                        settings::HOST_BITRATE_MBPS.start(),
+                        settings::HOST_BITRATE_MBPS.end()
+                    )
+                })?),
+            };
+        }
+        ("host-keep-displays", Change::Toggled(on)) => {
+            settings.host.keep_made_displays = on;
+        }
         (id, change) => return Err(format!("the setting {id} does not take {change:?}")),
     }
     Ok(Outcome::Changed)
@@ -823,6 +866,51 @@ pub fn rename(settings: &mut Settings, fingerprint: Fingerprint, nickname: &str)
     own.nickname = nickname;
     settings.set_device(fingerprint, own);
     Outcome::Changed
+}
+
+/// Sets the host name shown to connecting devices; empty uses the computer's OS name.
+pub fn host_rename(settings: &mut Settings, name: &str) -> Outcome {
+    let name = settings::clean_nickname(name);
+    if settings.host.name == name {
+        return Outcome::Unchanged;
+    }
+    settings.host.name = name;
+    Outcome::Changed
+}
+
+/// Rows for the Host page's options section.
+pub fn host_rows(settings: &Settings, mac_keep_displays: bool) -> Vec<SettingRow> {
+    let mut rows = vec![
+        number_with_unit(
+            "host-port",
+            "Port",
+            "UDP port this computer listens on.",
+            settings.host.port.to_string(),
+            &deskstream_proto::DEFAULT_PORT.to_string(),
+            "UDP",
+        ),
+        number_with_unit(
+            "host-bitrate",
+            "Maximum bitrate",
+            "Cap on video sent from this computer. Leave empty for automatic.",
+            settings
+                .host
+                .bitrate_mbps
+                .map(|mbps| mbps.to_string())
+                .unwrap_or_default(),
+            "Auto",
+            "Mb/s",
+        ),
+    ];
+    if mac_keep_displays {
+        rows.push(toggle(
+            "host-keep-displays",
+            "Keep made displays",
+            "Displays made for sessions stay after they end, until removed or deskstream quits.",
+            settings.host.keep_made_displays,
+        ));
+    }
+    rows
 }
 
 fn pick<T: Copy>(index: i32, values: &[T]) -> Result<T, String> {
@@ -1056,13 +1144,24 @@ fn number(
     value: String,
     placeholder: &str,
 ) -> SettingRow {
+    number_with_unit(id, label, explanation, value, placeholder, "Mb/s")
+}
+
+fn number_with_unit(
+    id: &str,
+    label: &str,
+    explanation: &str,
+    value: String,
+    placeholder: &str,
+    unit: &str,
+) -> SettingRow {
     SettingRow {
         id: id.into(),
         control: Control::Number,
         label: label.into(),
         explanation: explanation.into(),
         value: value.into(),
-        unit: "Mb/s".into(),
+        unit: unit.into(),
         placeholder: placeholder.into(),
         ..SettingRow::default()
     }
@@ -1086,6 +1185,7 @@ mod tests {
                 ("{headphones}".into(), "Headphones (USB Audio)".into()),
             ],
             microphones: vec![("{usb}".into(), "Microphone (USB Audio)".into())],
+            ..System::default()
         }
     }
 
@@ -1446,6 +1546,7 @@ mod tests {
                     "General",
                     "Starts at sign-in · Stays in the tray · Follows Windows"
                 ),
+                ("Host", "Off"),
                 ("Video", "Highest quality · 80 Mb/s · Display's rate"),
                 ("Sound", "Device's sound on · Microphone off · Lowest delay"),
                 ("Keyboard", "Keys as they sit"),
@@ -1535,5 +1636,97 @@ mod tests {
             summary(Section::Displays, &settings, &system),
             "One for each monitor"
         );
+    }
+
+    #[test]
+    fn host_options_validate_and_save() {
+        let mut settings = Settings::default();
+        let system = System {
+            mac_keep_displays: true,
+            host_summary: "Listening on 192.0.2.21".into(),
+            ..System::default()
+        };
+        assert_eq!(
+            summary(Section::Host, &settings, &system),
+            "Listening on 192.0.2.21"
+        );
+        let mac_rows = host_rows(&settings, true);
+        assert_eq!(mac_rows.len(), 3);
+        let win_rows = host_rows(&settings, false);
+        assert_eq!(win_rows.len(), 2);
+
+        apply(
+            &mut settings,
+            &system,
+            Target::Every,
+            "host-port",
+            Change::Entered("9000".into()),
+        )
+        .unwrap();
+        assert_eq!(settings.host.port, 9000);
+        assert!(
+            apply(
+                &mut settings,
+                &system,
+                Target::Every,
+                "host-port",
+                Change::Entered("0".into()),
+            )
+            .is_err()
+        );
+        apply(
+            &mut settings,
+            &system,
+            Target::Every,
+            "host-port",
+            Change::Entered("".into()),
+        )
+        .unwrap();
+        assert_eq!(settings.host.port, deskstream_proto::DEFAULT_PORT);
+
+        apply(
+            &mut settings,
+            &system,
+            Target::Every,
+            "host-bitrate",
+            Change::Entered("120".into()),
+        )
+        .unwrap();
+        assert_eq!(settings.host.bitrate_mbps, Some(120));
+        apply(
+            &mut settings,
+            &system,
+            Target::Every,
+            "host-bitrate",
+            Change::Entered("Auto".into()),
+        )
+        .unwrap();
+        assert_eq!(settings.host.bitrate_mbps, None);
+        assert!(
+            apply(
+                &mut settings,
+                &system,
+                Target::Every,
+                "host-bitrate",
+                Change::Entered("9999".into()),
+            )
+            .is_err()
+        );
+
+        apply(
+            &mut settings,
+            &system,
+            Target::Every,
+            "host-keep-displays",
+            Change::Toggled(true),
+        )
+        .unwrap();
+        assert!(settings.host.keep_made_displays);
+
+        assert_eq!(host_rename(&mut settings, "  Mac Pro  "), Outcome::Changed);
+        assert_eq!(settings.host.name.as_deref(), Some("Mac Pro"));
+        assert_eq!(host_rename(&mut settings, "Mac Pro"), Outcome::Unchanged);
+        assert_eq!(host_rename(&mut settings, "   "), Outcome::Changed);
+        assert_eq!(settings.host.name, None);
     }
 }

@@ -1,6 +1,6 @@
-import { Launcher, HostRow, Tone, Page, Glyph, Motion, Theme, Control, SectionLink, SettingRow, Chrome } from "launcher.slint";
+import { Launcher, HostRow, PairedClientRow, Tone, Page, Glyph, Motion, Theme, Control, SectionLink, SettingRow, Chrome } from "launcher.slint";
 
-export { Launcher, HostRow, Tone, Page, Glyph, Motion, Theme, Control, SectionLink, SettingRow, Chrome }
+export { Launcher, HostRow, PairedClientRow, Tone, Page, Glyph, Motion, Theme, Control, SectionLink, SettingRow, Chrome }
 
 export struct TrayHost {
     title: string,
@@ -11,7 +11,12 @@ export component Tray inherits SystemTrayIcon {
     in property <[TrayHost]> hosts;
     // A session is running, and quitting would cut it off without telling the device.
     in property <bool> busy;
+    // Empty when hosting is off; otherwise e.g. "Hosting on 192.0.2.21".
+    in property <string> host-status;
+    in property <bool> host-running;
     callback open();
+    callback open-host();
+    callback pair-host();
     // Connects, or disconnects the device with a session from here.
     callback act(int);
     callback quit();
@@ -24,6 +29,16 @@ export component Tray inherits SystemTrayIcon {
         MenuItem {
             title: "Open deskstream";
             activated => { root.open(); }
+        }
+        if root.host-status != "": MenuSeparator { }
+        if root.host-status != "": MenuItem {
+            title: root.host-status;
+            activated => { root.open-host(); }
+        }
+        if root.host-status != "": MenuItem {
+            title: "Pair a device…";
+            enabled: root.host-running;
+            activated => { root.pair-host(); }
         }
         MenuSeparator { }
         for host[index] in root.hosts: MenuItem {

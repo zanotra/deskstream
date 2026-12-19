@@ -8,6 +8,8 @@ mod app;
 #[cfg(any(windows, target_os = "macos"))]
 mod frame;
 #[cfg(any(windows, target_os = "macos"))]
+mod host_control;
+#[cfg(any(windows, target_os = "macos"))]
 mod session;
 mod system;
 

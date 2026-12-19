@@ -7,13 +7,20 @@ import { Theme, Motion } from "theme.slint";
 import { Glyph, Icon } from "icons.slint";
 import { TitleBar, Chrome } from "titlebar.slint";
 import { Button, IconButton, Notice, Field, Rule } from "controls.slint";
-import { Control, SettingRow, SectionLink, Setting, SectionLine } from "settings.slint";
+import { Control, SettingRow, SectionLink, Setting, SectionLine, Toggle } from "settings.slint";
 
 export { Glyph, Motion, Theme, Control, SettingRow, SectionLink, Chrome }
 
 export enum Tone { neutral, ok, warn, error }
 
-export enum Page { hosts, pair, settings, section, device }
+export enum Page { hosts, pair, settings, section, device, host }
+
+export struct PairedClientRow {
+    name: string,
+    fingerprint: string,
+    share-clipboard: bool,
+    connected: bool,
+}
 
 export struct HostRow {
     name: string,
@@ -417,6 +424,168 @@ component Scroll inherits Rectangle {
     }
 }
 
+// Quiet header pill for live hosting status; clicking opens the Host page.
+component HostPill inherits Rectangle {
+    in property <string> text;
+    in property <Tone> tone;
+    callback clicked();
+    property <bool> keyboard-focus;
+    property <color> ink: root.tone == Tone.ok ? Theme.ok : root.tone == Tone.warn ? Theme.warn : root.tone == Tone.error ? Theme.error : Theme.chip-text;
+
+    height: 26px;
+    border-radius: 8px;
+    border-width: 1px;
+    background: root.tone == Tone.ok ? Theme.ok-surface : root.tone == Tone.warn ? Theme.warn-surface : root.tone == Tone.error ? Theme.error-surface : Theme.chip-surface;
+    border-color: touch.has-hover ? root.ink : root.tone == Tone.ok ? Theme.ok-border : root.tone == Tone.warn ? Theme.warn-border : root.tone == Tone.error ? Theme.error-border : Theme.chip-border;
+    animate border-color { duration: Motion.reduced ? 0ms : 120ms; }
+    accessible-role: button;
+    accessible-label: "Host: " + root.text;
+    accessible-action-default => { root.clicked(); }
+    forward-focus: focus;
+
+    focus := FocusScope {
+        focus-gained(reason) => { root.keyboard-focus = reason == FocusReason.tab-navigation; }
+        focus-lost => { root.keyboard-focus = false; }
+        key-pressed(event) => {
+            if (event.text == Key.Return || event.text == " ") {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            focus.focus();
+            root.clicked();
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 9px;
+        spacing: 6px;
+        alignment: center;
+        Rectangle {
+            y: (parent.height - self.height) / 2;
+            width: 6px;
+            height: 6px;
+            border-radius: 3px;
+            background: root.ink;
+        }
+        Text {
+            text: root.text;
+            font-size: 12px;
+            font-weight: 600;
+            color: root.ink;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+
+    Rectangle {
+        border-radius: 10px;
+        x: -2px;
+        y: -2px;
+        width: parent.width + 4px;
+        height: parent.height + 4px;
+        border-width: root.keyboard-focus ? 2px : 0;
+        border-color: Theme.focus;
+    }
+}
+
+component PairedClientCard inherits Rectangle {
+    in property <PairedClientRow> client;
+    in property <bool> confirming-unpair;
+    callback toggle-clipboard(bool);
+    callback request-unpair();
+    callback confirm-unpair();
+    callback cancel-unpair();
+
+    border-radius: 12px;
+    border-width: 1px;
+    border-color: Theme.border;
+    background: Theme.card;
+
+    VerticalLayout {
+        padding: 12px;
+        padding-left: 14px;
+        padding-right: 14px;
+        spacing: 10px;
+
+        HorizontalLayout {
+            spacing: 10px;
+            VerticalLayout {
+                horizontal-stretch: 1;
+                spacing: 2px;
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: start;
+                    Text {
+                        text: root.client.name;
+                        color: Theme.fg;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    if root.client.connected: Chip {
+                        y: (parent.height - self.height) / 2;
+                        text: "CONNECTED";
+                        tone: Tone.warn;
+                        glyph: Glyph.cast;
+                    }
+                }
+                Text {
+                    text: root.client.fingerprint;
+                    font-family: Theme.mono;
+                    font-size: 12px;
+                    color: Theme.muted-fg;
+                }
+            }
+            if !root.confirming-unpair: HorizontalLayout {
+                spacing: 8px;
+                alignment: end;
+                Button {
+                    y: (parent.height - self.height) / 2;
+                    text: root.client.share-clipboard ? "Clipboard on" : "Clipboard off";
+                    clicked => { root.toggle-clipboard(!root.client.share-clipboard); }
+                }
+                IconButton {
+                    y: (parent.height - self.height) / 2;
+                    label: "Unpair " + root.client.name;
+                    tip: "Unpair";
+                    icon: Glyph.trash;
+                    clicked => { root.request-unpair(); }
+                }
+            }
+        }
+
+        if root.confirming-unpair: HorizontalLayout {
+            spacing: 8px;
+            alignment: end;
+            Text {
+                horizontal-stretch: 1;
+                text: "Unpair " + root.client.name + "?";
+                font-size: 13px;
+                color: Theme.muted-fg;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            Button {
+                text: "Cancel";
+                clicked => { root.cancel-unpair(); }
+            }
+            Button {
+                text: "Unpair";
+                destructive: true;
+                clicked => { root.confirm-unpair(); }
+            }
+        }
+    }
+}
+
 export component Launcher inherits Window {
     in property <[HostRow]> hosts;
     in-out property <int> selected: -1;
@@ -445,12 +614,42 @@ export component Launcher inherits Window {
     in-out property <string> device-nickname;
     in property <[SettingRow]> device-rows;
 
+    // Live hosting state for the header pill and Host page.
+    in property <string> host-badge;
+    in property <Tone> host-badge-tone;
+    in property <bool> host-enabled;
+    in property <bool> host-running;
+    in property <string> host-status;
+    in property <Tone> host-status-tone;
+    in property <string> host-detail;
+    in property <string> host-address;
+    in property <bool> host-copied;
+    in property <string> host-session-client;
+    in property <string> host-pin;
+    in property <string> host-pin-countdown;
+    in-out property <string> host-notice;
+    in property <string> host-default-name;
+    in-out property <string> host-name;
+    in property <[PairedClientRow]> paired-clients;
+    in-out property <int> confirming-unpair: -1;
+    in property <[SettingRow]> host-rows;
+    in-out property <Page> host-return-page: Page.hosts;
+
     callback act(int);
     callback forget(int);
     callback pair(string, string);
     callback dismiss-notice();
     callback open-section(int);
     callback open-device-settings(int);
+    callback open-host();
+    callback host-toggled(bool);
+    callback host-pair();
+    callback host-cancel-pair();
+    callback host-disconnect();
+    callback host-copy-address();
+    callback host-client-clipboard(int, bool);
+    callback host-client-unpair(int);
+    callback host-name-entered(string);
     callback setting-toggled(string, bool);
     callback setting-chosen(string, int);
     callback setting-entered(string, string);
@@ -503,6 +702,9 @@ export component Launcher inherits Window {
         if (page == Page.section) {
             return 2;
         }
+        if (page == Page.host) {
+            return root.host-return-page == Page.settings ? 2 : 1;
+        }
         return 1;
     }
 
@@ -525,6 +727,12 @@ export component Launcher inherits Window {
             root.page = Page.hosts;
             root.open-select = "";
             root.left-page();
+        } else if (root.page == Page.host) {
+            root.host-name-entered(root.host-name);
+            root.confirming-unpair = -1;
+            root.host-notice = "";
+            root.page = root.host-return-page;
+            root.left-page();
         }
     }
 
@@ -539,12 +747,23 @@ export component Launcher inherits Window {
                 : root.page == Page.pair ? "Pair a device"
                 : root.page == Page.settings ? "Settings"
                 : root.page == Page.section ? root.section-title
+                : root.page == Page.host ? "Host"
                 : root.device-title;
             back: root.page != Page.hosts;
             go-back => { root.go-back(); }
             minimize => { root.minimize(); }
             close => { root.close-window(); }
             drag-window => { root.drag-window(); }
+            if root.page == Page.hosts && root.host-badge != "": HostPill {
+                y: (parent.height - self.height) / 2;
+                text: root.host-badge;
+                tone: root.host-badge-tone;
+                clicked => {
+                    root.confirming-forget = false;
+                    root.host-return-page = Page.hosts;
+                    root.open-host();
+                }
+            }
             if root.page == Page.hosts && root.hosts.length > 0: IconButton {
                 label: "Pair a device";
                 tip: "Pair a device";
@@ -636,7 +855,7 @@ export component Launcher inherits Window {
                                 horizontal-alignment: center;
                             }
                             Text {
-                                text: "Pair a device running deskstream Host to stream its screen here. You'll need its address and the PIN it shows.";
+                                text: "Pair a device running deskstream to stream its screen here. You'll need its address and the PIN it shows.";
                                 color: Theme.muted-fg;
                                 wrap: word-wrap;
                                 horizontal-alignment: center;
@@ -718,7 +937,7 @@ export component Launcher inherits Window {
                             spacing: 16px;
                             alignment: start;
                             Text {
-                                text: "On the device, choose Pair a Device in deskstream Host. It shows a six-digit PIN for two minutes.";
+                                text: "On the device, open Host in deskstream and choose Pair a device. It shows a six-digit PIN for two minutes.";
                                 color: Theme.muted-fg;
                                 wrap: word-wrap;
                             }
@@ -881,6 +1100,208 @@ export component Launcher inherits Window {
                                         typed(text) => { root.setting-typed(row.id, text); }
                                         reset => { root.setting-reset(row.id); }
                                         open-changed(open) => { root.open-select = open ? row.id : ""; }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if root.page == Page.host: PageFrame {
+                    back: root.went-back;
+                    VerticalLayout {
+                        Scroll {
+                            VerticalLayout {
+                                padding: 16px;
+                                padding-top: 0px;
+                                spacing: 16px;
+                                if root.host-notice != "": Notice {
+                                    text: root.host-notice;
+                                    dismissable: true;
+                                    dismissed => { root.host-notice = ""; }
+                                }
+                                Toggle {
+                                    label: "Allow connections to this device";
+                                    explanation: "Share this computer's screen, sound and input with paired devices.";
+                                    checked: root.host-enabled;
+                                    toggled(on) => { root.host-toggled(on); }
+                                }
+                                if root.host-enabled: Rectangle {
+                                    border-radius: 14px;
+                                    border-width: 1px;
+                                    border-color: Theme.border;
+                                    background: Theme.card;
+
+                                    VerticalLayout {
+                                        padding: 14px;
+                                        spacing: 12px;
+
+                                        HorizontalLayout {
+                                            spacing: 10px;
+                                            VerticalLayout {
+                                                horizontal-stretch: 1;
+                                                spacing: 4px;
+                                                HorizontalLayout {
+                                                    spacing: 8px;
+                                                    alignment: start;
+                                                    Chip {
+                                                        y: (parent.height - self.height) / 2;
+                                                        text: root.host-status;
+                                                        tone: root.host-status-tone;
+                                                        glyph: root.host-status-tone == Tone.ok ? Glyph.wifi
+                                                            : root.host-status-tone == Tone.warn ? Glyph.cast
+                                                            : root.host-status-tone == Tone.error ? Glyph.alert
+                                                            : Glyph.none;
+                                                    }
+                                                }
+                                                Text {
+                                                    text: root.host-detail;
+                                                    font-size: 13px;
+                                                    color: Theme.muted-fg;
+                                                    wrap: word-wrap;
+                                                }
+                                            }
+                                            if root.host-session-client != "": Button {
+                                                y: (parent.height - self.height) / 2;
+                                                text: "Disconnect";
+                                                destructive: true;
+                                                clicked => { root.host-disconnect(); }
+                                            }
+                                        }
+
+                                        if root.host-running && root.host-address != "": HorizontalLayout {
+                                            spacing: 8px;
+                                            VerticalLayout {
+                                                horizontal-stretch: 1;
+                                                spacing: 2px;
+                                                Text {
+                                                    text: "Address";
+                                                    font-size: 12px;
+                                                    color: Theme.muted-fg;
+                                                }
+                                                Text {
+                                                    text: root.host-address;
+                                                    font-family: Theme.mono;
+                                                    font-size: 14px;
+                                                    font-weight: 600;
+                                                    color: Theme.fg;
+                                                }
+                                            }
+                                            Button {
+                                                y: (parent.height - self.height) / 2;
+                                                text: root.host-copied ? "Copied" : "Copy";
+                                                icon: root.host-copied ? Glyph.check : Glyph.copy;
+                                                clicked => { root.host-copy-address(); }
+                                            }
+                                        }
+
+                                        if root.host-running && root.host-pin == "": HorizontalLayout {
+                                            alignment: start;
+                                            Button {
+                                                text: "Pair a device";
+                                                icon: Glyph.link;
+                                                primary: true;
+                                                clicked => { root.host-pair(); }
+                                            }
+                                        }
+
+                                        if root.host-pin != "": Rectangle {
+                                            border-radius: 10px;
+                                            border-width: 1px;
+                                            border-color: Theme.selected-border;
+                                            background: Theme.bg;
+
+                                            HorizontalLayout {
+                                                padding: 12px;
+                                                spacing: 12px;
+                                                VerticalLayout {
+                                                    horizontal-stretch: 1;
+                                                    spacing: 2px;
+                                                    Text {
+                                                        text: "Pairing PIN";
+                                                        font-size: 12px;
+                                                        color: Theme.muted-fg;
+                                                    }
+                                                    Text {
+                                                        text: root.host-pin;
+                                                        font-family: Theme.mono;
+                                                        font-size: 22px;
+                                                        font-weight: 600;
+                                                        letter-spacing: 2px;
+                                                        color: Theme.fg;
+                                                    }
+                                                    if root.host-pin-countdown != "": Text {
+                                                        text: root.host-pin-countdown;
+                                                        font-size: 12px;
+                                                        color: Theme.muted-fg;
+                                                    }
+                                                }
+                                                Button {
+                                                    y: (parent.height - self.height) / 2;
+                                                    text: "Cancel";
+                                                    clicked => { root.host-cancel-pair(); }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                if root.host-enabled || root.paired-clients.length > 0: VerticalLayout {
+                                    spacing: 8px;
+                                    Text {
+                                        text: "Paired devices";
+                                        font-weight: 600;
+                                        color: Theme.fg;
+                                    }
+                                    Text {
+                                        text: "Devices allowed to connect to this computer.";
+                                        font-size: 12px;
+                                        color: Theme.muted-fg;
+                                    }
+                                    if root.paired-clients.length == 0: Text {
+                                        text: "No devices paired with this computer yet.";
+                                        font-size: 13px;
+                                        color: Theme.muted-fg;
+                                    }
+                                    for client[index] in root.paired-clients: PairedClientCard {
+                                        client: client;
+                                        confirming-unpair: root.confirming-unpair == index;
+                                        toggle-clipboard(on) => { root.host-client-clipboard(index, on); }
+                                        request-unpair => { root.confirming-unpair = index; }
+                                        cancel-unpair => { root.confirming-unpair = -1; }
+                                        confirm-unpair => {
+                                            root.confirming-unpair = -1;
+                                            root.host-client-unpair(index);
+                                        }
+                                    }
+                                }
+
+                                if root.host-enabled: VerticalLayout {
+                                    spacing: 16px;
+                                    Rule { }
+                                    Field {
+                                        label: "Device name";
+                                        placeholder: root.host-default-name;
+                                        text <=> root.host-name;
+                                        accepted => { root.host-name-entered(root.host-name); }
+                                        left => { root.host-name-entered(root.host-name); }
+                                    }
+                                    for row[index] in root.host-rows: VerticalLayout {
+                                        spacing: 16px;
+                                        Rule { }
+                                        Setting {
+                                            setting: row;
+                                            room: root.row-room;
+                                            open: root.open-select == row.id;
+                                            toggled(on) => { root.setting-toggled(row.id, on); }
+                                            chosen(choice) => {
+                                                root.open-select = "";
+                                                root.setting-chosen(row.id, choice);
+                                            }
+                                            entered(text) => { root.setting-entered(row.id, text); }
+                                            typed(text) => { root.setting-typed(row.id, text); }
+                                            open-changed(open) => { root.open-select = open ? row.id : ""; }
+                                        }
                                     }
                                 }
                             }

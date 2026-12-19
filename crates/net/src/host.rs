@@ -358,6 +358,13 @@ impl Host {
         lock(&self.inner.clients).list().to_vec()
     }
 
+    /// Ends the active session, if any.
+    pub fn disconnect(&self) {
+        if let Some(active) = lock(&self.inner.active).as_ref() {
+            close(&active.connection, CloseCode::Normal);
+        }
+    }
+
     /// Forgets a client and ends its session if it has one.
     pub fn unpair(&self, fingerprint: Fingerprint) -> Result<bool> {
         let removed = lock(&self.inner.clients).remove(fingerprint)?;
@@ -366,6 +373,9 @@ impl Host {
             && active.fingerprint == fingerprint
         {
             close(&active.connection, CloseCode::NotPaired);
+        }
+        if removed {
+            self.inner.status.send_modify(|_| {});
         }
         Ok(removed)
     }
@@ -401,6 +411,7 @@ impl Host {
                 .sharing
                 .send_if_modified(|current| std::mem::replace(current, sharing) != sharing);
         }
+        self.inner.status.send_modify(|_| {});
         Ok(true)
     }
 

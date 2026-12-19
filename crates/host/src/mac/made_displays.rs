@@ -176,6 +176,11 @@ impl MadeDisplays {
             .collect()
     }
 
+    /// Closes every live virtual display helper without erasing saved kept displays.
+    pub fn shutdown(&self) {
+        self.shared.lock().displays.clear();
+    }
+
     /// Removes the made displays `ids`, as [`Shared::remove`] does.
     pub fn remove(&self, ids: &[CGDirectDisplayID]) {
         self.shared.remove(ids);

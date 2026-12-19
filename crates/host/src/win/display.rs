@@ -169,19 +169,36 @@ pub fn list() -> Vec<control::Display> {
 /// `WM_DISPLAYCHANGE` with, and listing them takes well under a millisecond.
 const LIST_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// Tells `host` the displays now and after every change, for as long as the process runs.
-pub fn publish(host: Host) {
+/// Stops the display-polling thread when dropped.
+pub struct DisplayPublisher {
+    stop: Option<std::sync::mpsc::Sender<()>>,
+}
+
+impl Drop for DisplayPublisher {
+    fn drop(&mut self) {
+        self.stop.take();
+    }
+}
+
+/// Tells `host` the displays now and after every change, until the returned publisher is dropped.
+pub fn publish(host: Host) -> DisplayPublisher {
     host.set_displays(list());
+    let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
     let spawned = std::thread::Builder::new()
         .name("deskstream-displays".into())
         .spawn(move || {
-            loop {
-                std::thread::sleep(LIST_INTERVAL);
+            while matches!(
+                stop_rx.recv_timeout(LIST_INTERVAL),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ) {
                 host.set_displays(list());
             }
         });
     if let Err(error) = spawned {
         tracing::warn!(%error, "will not notice displays changing");
+    }
+    DisplayPublisher {
+        stop: Some(stop_tx),
     }
 }
 

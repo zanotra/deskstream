@@ -11,14 +11,17 @@ use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result};
 use deskstream_client::settings::Settings;
+use deskstream_launcher::host_ui::{self, HostViewState};
 use deskstream_launcher::pages::{self, Change, Section, System, Target};
 use deskstream_launcher::rows::{HostEntry, Observation};
 use deskstream_launcher::state::{Format, Notes};
-use deskstream_launcher::ui::{Chrome, HostRow, Launcher, Page, SettingRow, Theme};
+use deskstream_launcher::ui::{
+    Chrome, HostRow, Launcher, Page, PairedClientRow, SettingRow, Theme,
+};
 use deskstream_launcher::update;
 use deskstream_net::NetError;
 use deskstream_net::identity::Fingerprint;
-use deskstream_net::store::KnownHost;
+use deskstream_net::store::{KnownHost, PairedClient};
 use deskstream_proto::PROTOCOL_VERSION;
 use deskstream_proto::control::{Machine, Os, Presence, Streaming, VideoFormat};
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
@@ -299,6 +302,8 @@ fn settings_pages(camera: &Camera, list: &[HostEntry], now: SystemTime) -> Resul
             ("{headphones}".into(), "Headphones (USB Audio)".into()),
         ],
         microphones: vec![("{usb}".into(), "Microphone (USB Audio)".into())],
+        host_summary: "Listening on 192.0.2.21".into(),
+        mac_keep_displays: true,
     };
     let studio = list[1].known.fingerprint;
     let mut settings = Settings::default();
@@ -348,6 +353,9 @@ fn settings_pages(camera: &Camera, list: &[HostEntry], now: SystemTime) -> Resul
             camera.advance(SETTLE);
         }
         for section in Section::ALL {
+            if section == Section::Host {
+                continue;
+            }
             ui.set_page(Page::Section);
             ui.set_section_title(section.title().into());
             ui.set_section_purpose(section.purpose().into());
@@ -356,6 +364,7 @@ fn settings_pages(camera: &Camera, list: &[HostEntry], now: SystemTime) -> Resul
             let slug = section.title().to_lowercase().replace(' ', "-");
             camera.settled(&format!("{theme}-{slug}"))?;
         }
+        host_pages(camera, &settings, &system, theme)?;
         ui.set_section_title(Section::Video.title().into());
         ui.set_section_purpose(Section::Video.purpose().into());
         update(
@@ -445,6 +454,101 @@ fn settings_pages(camera: &Camera, list: &[HostEntry], now: SystemTime) -> Resul
         ui.set_open_select("".into());
     }
     ui.global::<Theme>().set_light(false);
+    Ok(())
+}
+
+fn host_pages(camera: &Camera, settings: &Settings, system: &System, theme: &str) -> Result<()> {
+    let ui = &camera.ui;
+    let paired_clients: Rc<VecModel<PairedClientRow>> = Rc::new(VecModel::default());
+    let host_rows: Rc<VecModel<SettingRow>> = Rc::new(VecModel::default());
+    ui.set_paired_clients(ModelRc::from(Rc::clone(&paired_clients)));
+    ui.set_host_rows(ModelRc::from(Rc::clone(&host_rows)));
+    ui.set_host_default_name("Mac Pro".into());
+    ui.set_host_name("".into());
+    ui.set_host_return_page(Page::Settings);
+
+    let fp1 = Fingerprint([0x1a; 32]);
+    let fp2 = Fingerprint([0x2b; 32]);
+    let clients = vec![
+        PairedClient {
+            name: "Office PC".into(),
+            fingerprint: fp1,
+            paired_at: 0,
+            share_clipboard: true,
+        },
+        PairedClient {
+            name: "MacBook Pro".into(),
+            fingerprint: fp2,
+            paired_at: 0,
+            share_clipboard: false,
+        },
+    ];
+
+    let apply_state = |state: &HostViewState, active: Option<Fingerprint>| {
+        let (badge, badge_tone) = state.header_badge();
+        let (status, status_tone, detail) = state.status_card();
+        ui.set_host_badge(badge.into());
+        ui.set_host_badge_tone(badge_tone);
+        ui.set_host_enabled(state.enabled);
+        ui.set_host_running(state.running);
+        ui.set_host_status(status.into());
+        ui.set_host_status_tone(status_tone);
+        ui.set_host_detail(detail.into());
+        ui.set_host_address(state.address.clone().into());
+        ui.set_host_session_client(state.session_client.as_deref().unwrap_or_default().into());
+        ui.set_host_pin(state.pairing_pin.as_deref().unwrap_or_default().into());
+        ui.set_host_pin_countdown(state.countdown_text().into());
+        update(
+            &paired_clients,
+            host_ui::paired_client_rows(&clients, active),
+        );
+        update(
+            &host_rows,
+            pages::host_rows(settings, system.mac_keep_displays),
+        );
+    };
+
+    // Host off.
+    apply_state(&HostViewState::default(), None);
+    ui.set_page(Page::Host);
+    camera.settled(&format!("{theme}-host-off"))?;
+
+    // Host listening with paired clients and open pairing PIN.
+    let listening = HostViewState {
+        enabled: true,
+        running: true,
+        address: "192.0.2.21".into(),
+        pairing_pin: Some("482 915".into()),
+        pairing_remaining_secs: Some(107),
+        ..HostViewState::default()
+    };
+    apply_state(&listening, None);
+    camera.settled(&format!("{theme}-host-pairing"))?;
+
+    // Host streaming to a connected client.
+    let streaming = HostViewState {
+        enabled: true,
+        running: true,
+        address: "192.0.2.21".into(),
+        session_client: Some("Office PC".into()),
+        ..HostViewState::default()
+    };
+    apply_state(&streaming, Some(fp1));
+    camera.settled(&format!("{theme}-host-streaming"))?;
+
+    // Home page with the quiet Hosting pill in the header.
+    let idle = HostViewState {
+        enabled: true,
+        running: true,
+        address: "192.0.2.21".into(),
+        ..HostViewState::default()
+    };
+    apply_state(&idle, None);
+    ui.set_page(Page::Hosts);
+    camera.settled(&format!("{theme}-home-hosting"))?;
+
+    // Reset badge so subsequent snapshots match the original client-only header.
+    apply_state(&HostViewState::default(), None);
     Ok(())
 }
 

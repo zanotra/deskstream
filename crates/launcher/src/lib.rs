@@ -3,6 +3,7 @@
 //! runs as a child `deskstream connect` process.
 
 pub mod chrome;
+pub mod host_ui;
 pub mod pages;
 pub mod rows;
 pub mod state;

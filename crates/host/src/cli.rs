@@ -423,7 +423,7 @@ mod host {
             platform,
             None,
         )?;
-        win::publish_displays(host);
+        let _displays = win::publish_displays(host);
         runtime.block_on(serve);
         Ok(())
     }

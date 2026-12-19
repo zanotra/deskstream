@@ -12,8 +12,8 @@ use objc2_app_kit::NSScreen;
 use objc2_core_graphics::{
     CGDirectDisplayID, CGDisplayBounds, CGDisplayChangeSummaryFlags, CGDisplayCopyDisplayMode,
     CGDisplayIsMain, CGDisplayMirrorsDisplay, CGDisplayMode,
-    CGDisplayRegisterReconfigurationCallback, CGError, CGGetOnlineDisplayList,
-    kCGNullDirectDisplay,
+    CGDisplayRegisterReconfigurationCallback, CGDisplayRemoveReconfigurationCallback, CGError,
+    CGGetOnlineDisplayList, kCGNullDirectDisplay,
 };
 use objc2_foundation::{NSNumber, ns_string};
 use tracing::warn;
@@ -144,20 +144,38 @@ fn names(mtm: MainThreadMarker) -> HashMap<CGDirectDisplayID, String> {
 /// What the display list is made from.
 type Published = (Host, MadeDisplays);
 
-/// Tells `host` the displays now and after every change, for as long as the app runs.
-pub fn publish(mtm: MainThreadMarker, host: Host, made: MadeDisplays) {
+/// Keeps the display reconfiguration callback alive until dropped.
+pub struct DisplayPublisher {
+    published: Option<*mut Published>,
+}
+
+impl Drop for DisplayPublisher {
+    fn drop(&mut self) {
+        if let Some(published) = self.published.take() {
+            // SAFETY: `published` was registered in `publish` and is removed before freeing.
+            unsafe {
+                CGDisplayRemoveReconfigurationCallback(Some(reconfigured), published.cast());
+                drop(Box::from_raw(published));
+            }
+        }
+    }
+}
+
+/// Tells `host` the displays now and after every change, until the returned publisher is dropped.
+pub fn publish(mtm: MainThreadMarker, host: Host, made: MadeDisplays) -> DisplayPublisher {
     host.set_displays(list(mtm, &made));
-    // Lives as long as the process: the callback is never removed.
-    let published: &'static Published = Box::leak(Box::new((host, made)));
-    // SAFETY: the callback only reads `user_info`, a 'static Published.
-    let error = unsafe {
-        CGDisplayRegisterReconfigurationCallback(
-            Some(reconfigured),
-            std::ptr::from_ref(published).cast_mut().cast(),
-        )
-    };
+    let published = Box::into_raw(Box::new((host, made)));
+    // SAFETY: `published` stays alive until `DisplayPublisher::drop` unregisters the callback.
+    let error =
+        unsafe { CGDisplayRegisterReconfigurationCallback(Some(reconfigured), published.cast()) };
     if error != CGError::Success {
         warn!(?error, "will not notice displays changing");
+        // SAFETY: registration failed, so CoreGraphics never stored `published`.
+        unsafe { drop(Box::from_raw(published)) };
+        return DisplayPublisher { published: None };
+    }
+    DisplayPublisher {
+        published: Some(published),
     }
 }
 
@@ -171,8 +189,9 @@ unsafe extern "C-unwind" fn reconfigured(
     if flags.contains(CGDisplayChangeSummaryFlags::BeginConfigurationFlag) {
         return;
     }
-    // SAFETY: `publish` passed a leaked, never freed Published.
-    let (host, made): &'static Published = unsafe { &*user_info.cast::<Published>() };
+    // SAFETY: `publish` registered `user_info` and `DisplayPublisher::drop` removes the callback
+    // before freeing it.
+    let (host, made): &Published = unsafe { &*user_info.cast::<Published>() };
     republish(host.clone(), made.clone());
 }
 

@@ -23,13 +23,16 @@ pub(crate) const KNOWN_HOSTS_FILE: &str = "known_hosts.json";
 
 /// The bitrate limits a person can type, in megabits per second.
 pub const BITRATE_MBPS: std::ops::RangeInclusive<u32> = 2..=500;
-/// The longest nickname kept, in characters.
+/// The bitrate cap limits for this computer's host, in megabits per second.
+pub const HOST_BITRATE_MBPS: std::ops::RangeInclusive<u32> = 1..=1000;
+/// The longest nickname or host name kept, in characters.
 pub const NICKNAME_CHARS: usize = 64;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub general: General,
+    pub host: Host,
     pub video: Video,
     pub sound: Sound,
     pub input: Input,
@@ -43,12 +46,57 @@ pub struct Settings {
     pub devices: BTreeMap<Fingerprint, DeviceSettings>,
 }
 
+impl Settings {
+    /// Enables hosting automatically once when upgrading a machine that already has paired
+    /// clients, without forcing it through first-run setup or overriding a later disable.
+    pub fn adopt_existing_host(&mut self, has_paired_clients: bool) -> bool {
+        if !self.general.setup_completed && !self.host.enabled && has_paired_clients {
+            self.host.enabled = true;
+            self.general.setup_completed = true;
+            return true;
+        }
+        false
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct General {
     pub close: Close,
     pub theme: Theme,
     pub on_open: OnOpen,
+    /// Set once the first-run setup flow finishes or is skipped on an upgraded install.
+    pub setup_completed: bool,
+    /// Persisted before macOS restarts deskstream to apply Screen Recording permission.
+    pub resume_mac_permissions: bool,
+}
+
+/// Hosting on this computer: whether it accepts incoming connections and how it advertises and
+/// streams itself.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Host {
+    pub enabled: bool,
+    /// Name shown to connecting devices. None uses the computer's name.
+    pub name: Option<String>,
+    /// UDP port to listen on.
+    pub port: u16,
+    /// Optional video bitrate cap in megabits per second. None chooses automatically.
+    pub bitrate_mbps: Option<u32>,
+    /// On macOS, keep virtual displays made for sessions after they end.
+    pub keep_made_displays: bool,
+}
+
+impl Default for Host {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            name: None,
+            port: deskstream_proto::DEFAULT_PORT,
+            bitrate_mbps: None,
+            keep_made_displays: false,
+        }
+    }
 }
 
 /// What closing the launcher's window does.
@@ -572,6 +620,19 @@ pub fn parse_bitrate(text: &str) -> Option<u32> {
         .filter(|mbps| BITRATE_MBPS.contains(mbps))
 }
 
+/// A typed host bitrate cap, or None when it is not a number in [`HOST_BITRATE_MBPS`].
+pub fn parse_host_bitrate(text: &str) -> Option<u32> {
+    text.trim()
+        .parse()
+        .ok()
+        .filter(|mbps| HOST_BITRATE_MBPS.contains(mbps))
+}
+
+/// A typed UDP port, or None when it is not in `1..=65535`.
+pub fn parse_port(text: &str) -> Option<u16> {
+    text.trim().parse().ok().filter(|&port| port > 0)
+}
+
 /// Reads the settings in `dir`, made by [`create`] the first time.
 pub fn load(dir: &Path) -> Result<Settings> {
     match create(dir)? {
@@ -895,5 +956,39 @@ mod tests {
             clean_nickname(&"x".repeat(100)).unwrap().len(),
             NICKNAME_CHARS
         );
+        assert_eq!(parse_host_bitrate(" 150 "), Some(150));
+        assert_eq!(parse_host_bitrate("0"), None);
+        assert_eq!(parse_host_bitrate("1001"), None);
+        assert_eq!(parse_port("7420"), Some(7420));
+        assert_eq!(parse_port("0"), None);
+        assert_eq!(parse_port("70000"), None);
+    }
+
+    #[test]
+    fn host_settings_round_trip_and_adopt_existing_pairings_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut settings = Settings::default();
+        assert!(!settings.host.enabled);
+        assert_eq!(settings.host.port, deskstream_proto::DEFAULT_PORT);
+        assert!(!settings.adopt_existing_host(false));
+        assert!(!settings.host.enabled);
+        assert!(settings.adopt_existing_host(true));
+        assert!(settings.host.enabled);
+        assert!(settings.general.setup_completed);
+
+        // Turning hosting off afterward does not get overridden on future starts.
+        settings.host.enabled = false;
+        assert!(!settings.adopt_existing_host(true));
+        assert!(!settings.host.enabled);
+
+        settings.host = Host {
+            enabled: true,
+            name: Some("Studio Mac".into()),
+            port: 9000,
+            bitrate_mbps: Some(80),
+            keep_made_displays: true,
+        };
+        save(dir.path(), &settings).unwrap();
+        assert_eq!(load(dir.path()).unwrap(), settings);
     }
 }
