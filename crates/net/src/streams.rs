@@ -687,8 +687,10 @@ async fn send_video(
             codec: frame.codec,
             keyframe: frame.keyframe,
         };
-        stream.write_all(&header.encode()).await?;
-        stream.write_chunk(frame.data).await?;
+        // Queue header and payload together so the first packet carries frame data rather than a
+        // 29-byte header on its own.
+        let mut chunks = [bytes::Bytes::copy_from_slice(&header.encode()), frame.data];
+        stream.write_all_chunks(&mut chunks).await?;
         // Finishing only fails on a stream already reset, which ends the session anyway.
         let _ = stream.finish();
         number += 1;

@@ -17,6 +17,7 @@ pub mod permissions;
 mod platform;
 mod sound;
 
+pub use awake::raise_thread_qos;
 pub use machine::machine;
 pub use made::serve as serve_made_display;
 pub use made_displays::MadeDisplays;

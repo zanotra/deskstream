@@ -85,8 +85,37 @@ fn bind(addr: SocketAddr) -> std::io::Result<std::net::UdpSocket> {
     if let Err(error) = socket.set_send_buffer_size(SOCKET_BUFFER) {
         warn!(%error, "could not enlarge the socket's send buffer");
     }
+    #[cfg(target_os = "macos")]
+    set_interactive_video_service_type(&socket);
     socket.bind(&addr.into())?;
     Ok(socket.into())
+}
+
+/// Marks the socket as interactive video (`NET_SERVICE_TYPE_VI`) so macOS Skywalk / DriverKit
+/// interfaces schedule video bursts ahead of best-effort traffic.
+#[cfg(target_os = "macos")]
+fn set_interactive_video_service_type(socket: &Socket) {
+    use std::os::fd::AsRawFd;
+
+    // From macOS <sys/socket.h>: not exported by the libc crate.
+    const SO_NET_SERVICE_TYPE: libc::c_int = 0x1116;
+    const NET_SERVICE_TYPE_VI: libc::c_int = 3;
+
+    let value = NET_SERVICE_TYPE_VI;
+    // SAFETY: `socket` is a live UDP fd and `value` is a valid c_int with matching size.
+    let status = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            SO_NET_SERVICE_TYPE,
+            (&raw const value).cast(),
+            std::mem::size_of_val(&value) as libc::socklen_t,
+        )
+    };
+    if status != 0 {
+        let error = std::io::Error::last_os_error();
+        warn!(%error, "could not set SO_NET_SERVICE_TYPE to interactive video");
+    }
 }
 
 /// The address a host listens on by default: every interface, IPv4 and IPv6.

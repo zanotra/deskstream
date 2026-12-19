@@ -3243,6 +3243,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "hmac 0.13.0",
+ "libc",
  "macstream-audio",
  "macstream-proto",
  "postcard",

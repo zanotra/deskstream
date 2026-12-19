@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use block2::RcBlock;
-use dispatch2::{DispatchQueue, DispatchQueueAttr, DispatchRetained};
+use dispatch2::{DispatchQoS, DispatchQueue, DispatchQueueAttr, DispatchRetained};
 use macstream_net::FrameSink;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -237,7 +237,12 @@ pub fn start(
             &config,
             Some(ProtocolObject::from_ref(&*output)),
         );
-        let queue = DispatchQueue::new("com.zanotra.macstream.capture", DispatchQueueAttr::SERIAL);
+        let queue_attr = DispatchQueueAttr::with_qos_class(
+            DispatchQueueAttr::SERIAL,
+            DispatchQoS::UserInteractive,
+            0,
+        );
+        let queue = DispatchQueue::new("com.zanotra.macstream.capture", Some(&queue_attr));
         stream
             .addStreamOutput_type_sampleHandlerQueue_error(
                 ProtocolObject::from_ref(&*output),

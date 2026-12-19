@@ -1,18 +1,67 @@
-//! Wakes the Mac's display as a session starts and keeps it awake while the session shows it.
-//! A display that is off has nothing for ScreenCaptureKit to capture, and with nobody at the Mac
-//! and no input from the PC, macOS would turn it off on its idle timer and then sleep.
+//! Keeps the Mac's display on and prevents macOS from throttling the host while a session runs.
+//! A display that is off has nothing for ScreenCaptureKit to capture, and an LSUIElement menu-bar
+//! app with no visible window can be moved to background QoS and timer coalescing unless it holds
+//! a latency-critical activity.
 
+use dispatch2::DispatchQoS;
+use objc2::rc::Retained;
+use objc2::runtime::ProtocolObject;
 use objc2_core_foundation::CFString;
+use objc2_foundation::{NSActivityOptions, NSObjectProtocol, NSProcessInfo, ns_string};
 use objc2_io_kit::{
     IOPMAssertionCreateWithName, IOPMAssertionDeclareUserActivity, IOPMAssertionID,
     IOPMAssertionRelease, IOPMUserActiveType, IOReturn, kIOPMAssertionLevelOn, kIOReturnSuccess,
 };
 use tracing::warn;
 
-/// Holds the display awake until dropped.
+/// Holds the display awake and a latency-critical activity token until dropped.
 pub struct KeepAwake {
     /// The activity that woke the display, and the hold that keeps it on.
     ids: Vec<IOPMAssertionID>,
+    /// Disables App Nap and timer coalescing while a session is active.
+    _activity: LatencyActivity,
+}
+
+struct LatencyActivity(Retained<ProtocolObject<dyn NSObjectProtocol>>);
+
+// SAFETY: NSProcessInfo's beginActivityWithOptions:reason: and endActivity: are thread-safe, and
+// the opaque token is only handed back to endActivity: on Drop.
+unsafe impl Send for LatencyActivity {}
+unsafe impl Sync for LatencyActivity {}
+
+impl LatencyActivity {
+    fn new() -> Self {
+        let token = NSProcessInfo::processInfo().beginActivityWithOptions_reason(
+            NSActivityOptions::UserInteractive,
+            ns_string!("macstream session"),
+        );
+        Self(token)
+    }
+}
+
+impl Drop for LatencyActivity {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is the token returned by `beginActivityWithOptions_reason`.
+        unsafe {
+            NSProcessInfo::processInfo().endActivity(&self.0);
+        }
+    }
+}
+
+/// Requests user-interactive QoS for the calling thread so macOS schedules packet and frame work
+/// on performance cores instead of throttling an LSUIElement host to efficiency cores.
+pub fn raise_thread_qos() {
+    unsafe extern "C" {
+        fn pthread_set_qos_class_self_np(
+            qos_class: u32,
+            relative_priority: libc::c_int,
+        ) -> libc::c_int;
+    }
+    // SAFETY: QOS_CLASS_USER_INTERACTIVE with relative priority 0 is valid on macOS.
+    let status = unsafe { pthread_set_qos_class_self_np(DispatchQoS::UserInteractive.0, 0) };
+    if status != 0 {
+        warn!(status, "could not raise thread QoS class");
+    }
 }
 
 impl KeepAwake {
@@ -48,7 +97,10 @@ impl KeepAwake {
             &mut ids,
             "could not keep the display awake for the session",
         );
-        Self { ids }
+        Self {
+            ids,
+            _activity: LatencyActivity::new(),
+        }
     }
 }
 

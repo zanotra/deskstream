@@ -296,9 +296,11 @@ fn start(
 
     let identity = Identity::load_or_create(&paths.data)?;
     let clients = PairedClients::load(paths.data.join("paired-clients.json"))?;
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .thread_name("macstream-net")
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    builder.enable_all().thread_name("macstream-net");
+    #[cfg(target_os = "macos")]
+    builder.on_thread_start(macstream_host::mac::raise_thread_qos);
+    let runtime = builder
         .build()
         .context("cannot start the network runtime")?;
     let host = Host::new(
