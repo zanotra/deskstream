@@ -20,7 +20,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows_core::{HSTRING, w};
 
 const RUN_KEY: windows_core::PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
-const RUN_VALUE: windows_core::PCWSTR = w!("macstream");
+const RUN_VALUE: windows_core::PCWSTR = w!("deskstream");
+/// The sign-in entry from before the rename.
+const OLD_RUN_VALUE: windows_core::PCWSTR = w!("macstream");
 
 /// The running launcher's request to show itself. Holding it marks this copy as the one running.
 pub struct Instance(HANDLE);
@@ -32,7 +34,7 @@ impl Instance {
     /// Claims the launcher for this process, or None after asking the copy already running to
     /// show its window.
     pub fn claim() -> Result<Option<Self>> {
-        let name = w!(r"Local\macstream-launcher");
+        let name = w!(r"Local\deskstream-launcher");
         // SAFETY: plain call; the name is a static wide string.
         let event = unsafe { CreateEventW(None, false, false, name) }
             .context("could not create the launcher's event")?;
@@ -53,7 +55,7 @@ impl Instance {
     /// Calls `show` each time another copy starts, for as long as the process runs.
     pub fn listen(self, show: impl Fn() + Send + 'static) -> Result<()> {
         std::thread::Builder::new()
-            .name("macstream-instance".into())
+            .name("deskstream-instance".into())
             .spawn(move || {
                 loop {
                     self.wait();
@@ -88,12 +90,16 @@ pub fn double_click_time() -> i64 {
 
 /// Whether Windows starts the launcher at sign-in.
 pub fn starts_at_sign_in() -> bool {
+    has_run_value(RUN_VALUE)
+}
+
+fn has_run_value(name: windows_core::PCWSTR) -> bool {
     // SAFETY: plain call with no output buffer; only the result is read.
     let found = unsafe {
         RegGetValueW(
             HKEY_CURRENT_USER,
             RUN_KEY,
-            RUN_VALUE,
+            name,
             RRF_RT_REG_SZ,
             None,
             None,
@@ -101,6 +107,19 @@ pub fn starts_at_sign_in() -> bool {
         )
     };
     found.is_ok()
+}
+
+/// Replaces the sign-in entry from before the rename, which starts an executable that is gone,
+/// with one for this launcher.
+pub fn carry_over_sign_in(data_dir: Option<&Path>) -> Result<()> {
+    if !has_run_value(OLD_RUN_VALUE) {
+        return Ok(());
+    }
+    start_at_sign_in(true, data_dir)?;
+    // SAFETY: plain call with static wide strings.
+    unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, OLD_RUN_VALUE) }
+        .ok()
+        .context("could not remove the sign-in entry from before the rename")
 }
 
 /// Adds or removes the sign-in entry. Adding again points it at this executable, wherever it now
@@ -114,7 +133,7 @@ pub fn start_at_sign_in(enabled: bool, data_dir: Option<&Path>) -> Result<()> {
         }
         return removed
             .ok()
-            .context("could not remove macstream from sign-in");
+            .context("could not remove deskstream from sign-in");
     }
     let exe = std::env::current_exe().context("could not find the launcher's executable")?;
     let mut command = format!("\"{}\" --background", exe.display());
@@ -140,7 +159,7 @@ pub fn start_at_sign_in(enabled: bool, data_dir: Option<&Path>) -> Result<()> {
         )
     }
     .ok()
-    .context("could not add macstream to sign-in")
+    .context("could not add deskstream to sign-in")
 }
 
 /// Opens `path` in the app Windows opens its kind of file with, or in Notepad when there is
@@ -172,5 +191,5 @@ pub fn tell(text: &str, error: bool) {
         MB_ICONINFORMATION
     };
     // SAFETY: plain call with owned wide strings that outlive it.
-    unsafe { MessageBoxW(None, &HSTRING::from(text), w!("macstream"), MB_OK | icon) };
+    unsafe { MessageBoxW(None, &HSTRING::from(text), w!("deskstream"), MB_OK | icon) };
 }

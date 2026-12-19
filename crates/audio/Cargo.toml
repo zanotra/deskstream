@@ -1,6 +1,6 @@
 [package]
-name = "macstream-audio"
-description = "Opus coding and the jitter buffer of macstream's audio, independent of platform"
+name = "deskstream-audio"
+description = "Opus coding and the jitter buffer of deskstream's audio, independent of platform"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,7 +13,7 @@ cpal = ["dep:cpal"]
 [dependencies]
 cpal = { workspace = true, optional = true }
 hdrhistogram.workspace = true
-macstream-proto.workspace = true
+deskstream-proto.workspace = true
 opus = "0.4"
 rubato = "5.1"
 thiserror.workspace = true

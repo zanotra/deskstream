@@ -1,10 +1,12 @@
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use macstream_net::host::{HostPlatform, PlatformSession, PlatformStream, SessionRequest, View};
-use macstream_net::{AudioSink, Clipboard, CursorSink, FrameSink, MicrophonePacket, ReceivedFiles};
-use macstream_proto::audio::HostAudio;
-use macstream_proto::control::{DisplayId, Fit, Slot, StreamInfo, Target, VideoFormat};
-use macstream_proto::input::InputEvent;
+use deskstream_net::host::{HostPlatform, PlatformSession, PlatformStream, SessionRequest, View};
+use deskstream_net::{
+    AudioSink, Clipboard, CursorSink, FrameSink, MicrophonePacket, ReceivedFiles,
+};
+use deskstream_proto::audio::HostAudio;
+use deskstream_proto::control::{DisplayId, Fit, Slot, StreamInfo, Target, VideoFormat};
+use deskstream_proto::input::InputEvent;
 use tracing::info;
 
 use super::capture::{Capture, Source};
@@ -347,7 +349,7 @@ impl HostPlatform for WinPlatform {
     }
 
     fn clipboard(&self) -> Option<Arc<dyn Clipboard>> {
-        macstream_clipboard::system()
+        deskstream_clipboard::system()
     }
 
     fn lock_screen(&self) -> Result<(), String> {
@@ -359,7 +361,7 @@ impl HostPlatform for WinPlatform {
     }
 
     fn received_files(&self) -> Option<ReceivedFiles> {
-        macstream_clipboard::received_files()
+        deskstream_clipboard::received_files()
     }
 
     fn start_session(

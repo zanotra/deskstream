@@ -1,7 +1,7 @@
-//! Wire types shared by the macstream host and client: the messages on the control stream, the
+//! Wire types shared by the deskstream host and client: the messages on the control stream, the
 //! header of each video frame, audio packets, input events, what the clipboard carries and the
 //! key code tables both ends translate through.
-//! Nothing here does I/O; `macstream-net` carries these over QUIC.
+//! Nothing here does I/O; `deskstream-net` carries these over QUIC.
 
 pub mod audio;
 pub mod control;
@@ -12,7 +12,7 @@ pub mod share;
 pub mod video;
 
 /// The ALPN both ends offer. A peer speaking another protocol fails the TLS handshake.
-pub const ALPN: &[u8] = b"macstream/1";
+pub const ALPN: &[u8] = b"deskstream/1";
 
 /// Bumped whenever a message or header changes shape. Hello carries it so a mismatch is reported
 /// by version instead of as a decode error.

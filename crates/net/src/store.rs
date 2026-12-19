@@ -5,10 +5,11 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use directories::ProjectDirs;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use macstream_proto::share::Sharing;
+use deskstream_proto::share::Sharing;
 
 use crate::identity::Fingerprint;
 
@@ -21,6 +22,38 @@ pub enum StoreError {
         path: PathBuf,
         source: serde_json::Error,
     },
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum AppDirsError {
+    #[error("could not find this user's app data folder")]
+    NotFound,
+    #[error(
+        "could not move {} to {}: {source}. Quit any macstream still running and start again",
+        from.display(),
+        to.display()
+    )]
+    Move {
+        from: PathBuf,
+        to: PathBuf,
+        source: io::Error,
+    },
+}
+
+/// Where this user's data lives, once the folder from before the rename has moved there. A move
+/// that fails is an error rather than a fresh folder, whose new identity would lose every pairing.
+pub fn app_dirs() -> Result<ProjectDirs, AppDirsError> {
+    let new = ProjectDirs::from("com", "zanotra", "deskstream").ok_or(AppDirsError::NotFound)?;
+    let old = ProjectDirs::from("com", "zanotra", crate::renamed::OLD_NAME)
+        .ok_or(AppDirsError::NotFound)?;
+    crate::renamed::move_data(old.data_dir(), new.data_dir()).map_err(|source| {
+        AppDirsError::Move {
+            from: old.data_dir().to_owned(),
+            to: new.data_dir().to_owned(),
+            source,
+        }
+    })?;
+    Ok(new)
 }
 
 /// Writes `contents` so that only the current user can read it, replacing the file atomically so

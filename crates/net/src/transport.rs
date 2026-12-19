@@ -4,7 +4,7 @@ use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
-use macstream_proto::share::{FILE_CREDIT, MAX_TRANSFERS};
+use deskstream_proto::share::{FILE_CREDIT, MAX_TRANSFERS};
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use socket2::{Domain, Protocol, Socket, Type};
 use tracing::warn;
@@ -15,7 +15,7 @@ use crate::tls;
 
 /// The name every client connects to. Certificates are pinned by fingerprint, so it is never
 /// checked; it only has to be a valid DNS name for the TLS handshake.
-const SERVER_NAME: &str = "macstream";
+const SERVER_NAME: &str = "deskstream";
 
 /// Room in each endpoint socket for packets the network task has not read yet.
 const SOCKET_BUFFER: usize = 4 << 20;
@@ -122,7 +122,7 @@ fn set_interactive_video_service_type(socket: &Socket) {
 pub fn default_listen_addr() -> SocketAddr {
     SocketAddr::new(
         IpAddr::V6(Ipv6Addr::UNSPECIFIED),
-        macstream_proto::DEFAULT_PORT,
+        deskstream_proto::DEFAULT_PORT,
     )
 }
 
@@ -179,11 +179,11 @@ pub async fn resolve(address: &str) -> Result<SocketAddr> {
         return Ok(addr);
     }
     if let Ok(ip) = address.trim_matches(['[', ']']).parse::<IpAddr>() {
-        return Ok(SocketAddr::new(ip, macstream_proto::DEFAULT_PORT));
+        return Ok(SocketAddr::new(ip, deskstream_proto::DEFAULT_PORT));
     }
     let with_port = match address.rsplit_once(':') {
         Some((_, port)) if port.parse::<u16>().is_ok() => address.to_owned(),
-        _ => format!("{address}:{}", macstream_proto::DEFAULT_PORT),
+        _ => format!("{address}:{}", deskstream_proto::DEFAULT_PORT),
     };
     let resolve_error = |reason: String| NetError::Resolve {
         address: address.to_owned(),
@@ -203,11 +203,13 @@ pub async fn resolve(address: &str) -> Result<SocketAddr> {
 
 #[cfg(test)]
 mod tests {
+    use deskstream_proto::CloseCode;
+
     use super::*;
 
     #[tokio::test]
     async fn addresses_get_the_default_port() {
-        let port = macstream_proto::DEFAULT_PORT;
+        let port = deskstream_proto::DEFAULT_PORT;
         assert_eq!(
             resolve("10.1.2.3").await.unwrap(),
             SocketAddr::from(([10, 1, 2, 3], port))
@@ -221,5 +223,32 @@ mod tests {
             SocketAddr::from((Ipv6Addr::LOCALHOST, port))
         );
         assert_eq!(resolve("localhost").await.unwrap().port(), port);
+    }
+
+    #[tokio::test]
+    async fn a_host_on_another_alpn_reads_as_another_protocol_version() {
+        let host = Identity::generate().unwrap();
+        let mut tls = tls::server_config(&host).unwrap();
+        tls.alpn_protocols = vec![b"elsewhere/1".to_vec()];
+        let crypto = QuicServerConfig::try_from(tls).unwrap();
+        let endpoint = quinn::Endpoint::server(
+            quinn::ServerConfig::with_crypto(Arc::new(crypto)),
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+        )
+        .unwrap();
+        let address = endpoint.local_addr().unwrap().to_string();
+        let accepting = tokio::spawn(async move {
+            let incoming = endpoint.accept().await.unwrap();
+            assert!(incoming.await.is_err());
+        });
+        let client = Identity::generate().unwrap();
+        let error = connect(&client, &address, Some(host.fingerprint()))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, NetError::Closed(CloseCode::VersionMismatch)),
+            "{error}"
+        );
+        accepting.await.unwrap();
     }
 }

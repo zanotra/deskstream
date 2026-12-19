@@ -3,7 +3,7 @@ use std::io::IsTerminal;
 use clap::Parser;
 
 fn main() -> std::process::ExitCode {
-    let cli = macstream_client::cli::Cli::parse();
+    let cli = deskstream_client::cli::Cli::parse();
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -13,10 +13,10 @@ fn main() -> std::process::ExitCode {
         // Colour codes would litter a log or report redirected to a file.
         .with_ansi(std::io::stderr().is_terminal())
         .init();
-    match macstream_client::run(cli) {
+    match deskstream_client::run(cli) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("macstream: {error:#}");
+            eprintln!("deskstream: {error:#}");
             std::process::ExitCode::FAILURE
         }
     }

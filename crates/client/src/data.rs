@@ -3,9 +3,9 @@
 
 use std::path::PathBuf;
 
-use anyhow::{Context, Result};
-use macstream_net::identity::Identity;
-use macstream_net::store::{self, KnownHosts};
+use anyhow::Result;
+use deskstream_net::identity::Identity;
+use deskstream_net::store::{self, KnownHosts};
 
 use crate::decoding::Decoding;
 use crate::periods::Periods;
@@ -17,15 +17,14 @@ pub struct Data {
 }
 
 impl Data {
-    /// `%APPDATA%\zanotra\macstream\data` on Windows and
-    /// `~/Library/Application Support/com.zanotra.macstream/client` on a Mac, unless `dir`
-    /// overrides it.
+    /// `%APPDATA%\zanotra\deskstream\data` on Windows and
+    /// `~/Library/Application Support/com.zanotra.deskstream/client` on a Mac, unless `dir`
+    /// overrides it, which also leaves any folder from before the rename where it is.
     pub fn open(dir: Option<PathBuf>) -> Result<Self> {
         let dir = match dir {
             Some(dir) => dir,
             None => {
-                let dirs = directories::ProjectDirs::from("com", "zanotra", "macstream")
-                    .context("could not find the per-user app data directory")?;
+                let dirs = store::app_dirs()?;
                 // The Mac host keeps its own identity in the directory itself.
                 if cfg!(target_os = "macos") {
                     dirs.data_dir().join("client")
@@ -104,12 +103,12 @@ pub fn client_name() -> String {
     ["COMPUTERNAME", "HOSTNAME"]
         .iter()
         .find_map(|name| std::env::var(name).ok().filter(|value| !value.is_empty()))
-        .unwrap_or_else(|| "macstream client".to_owned())
+        .unwrap_or_else(|| "deskstream client".to_owned())
 }
 
 #[cfg(test)]
 mod tests {
-    use macstream_net::identity::Fingerprint;
+    use deskstream_net::identity::Fingerprint;
 
     use super::*;
 
@@ -138,7 +137,10 @@ mod tests {
         let decoding = Decoding {
             gpu: "10de:2684 driver 1".into(),
             screen: (2560, 1440),
-            formats: vec![(macstream_proto::control::VideoFormat::HevcMain, Some(6_000))],
+            formats: vec![(
+                deskstream_proto::control::VideoFormat::HevcMain,
+                Some(6_000),
+            )],
         };
         data.set_decoding(&decoding).unwrap();
         let reopened = Data::open(Some(dir.path().join("data"))).unwrap();

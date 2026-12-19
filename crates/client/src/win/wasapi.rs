@@ -12,7 +12,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, anyhow, bail};
-use macstream_audio::{DevicePlayout, Failed};
+use deskstream_audio::{DevicePlayout, Failed};
 use tracing::{debug, info, warn};
 use wasapi::{
     AudioCaptureClient, AudioClient, AudioRenderClient, DeviceEnumerator, DeviceEventCallbacks,
@@ -148,7 +148,7 @@ impl Verdicts {
     pub fn warm(&self, direction: Direction, which: AudioDevice) {
         let verdicts = self.clone();
         let warming = std::thread::Builder::new()
-            .name("macstream-probe".to_owned())
+            .name("deskstream-probe".to_owned())
             .spawn(move || {
                 com();
                 let _mmcss = Mmcss::join();
@@ -357,7 +357,7 @@ fn run(
     let thread = {
         let stop = Arc::clone(&stop);
         std::thread::Builder::new()
-            .name(format!("macstream-{what}-device"))
+            .name(format!("deskstream-{what}-device"))
             .spawn(move || {
                 com();
                 let _mmcss = Mmcss::join();

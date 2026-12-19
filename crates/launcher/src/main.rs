@@ -32,7 +32,7 @@ fn main() -> std::process::ExitCode {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
             tracing::error!("{error:#}");
-            system::tell(&format!("macstream could not start.\n\n{error:#}"), true);
+            system::tell(&format!("deskstream could not start.\n\n{error:#}"), true);
             std::process::ExitCode::FAILURE
         }
     }
@@ -40,6 +40,6 @@ fn main() -> std::process::ExitCode {
 
 #[cfg(not(windows))]
 fn main() -> std::process::ExitCode {
-    eprintln!("macstream-launcher: the launcher runs on Windows");
+    eprintln!("deskstream-launcher: the launcher runs on Windows");
     std::process::ExitCode::FAILURE
 }

@@ -1,15 +1,16 @@
 [package]
-name = "macstream-net"
-description = "QUIC transport, pairing and the session protocol of macstream, independent of platform"
+name = "deskstream-net"
+description = "QUIC transport, pairing and the session protocol of deskstream, independent of platform"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+directories.workspace = true
 bytes.workspace = true
 hmac.workspace = true
-macstream-proto.workspace = true
+deskstream-proto.workspace = true
 postcard.workspace = true
 quinn.workspace = true
 rand.workspace = true
@@ -28,7 +29,7 @@ tracing.workspace = true
 libc = "0.2"
 
 [dev-dependencies]
-macstream-audio.workspace = true
+deskstream-audio.workspace = true
 tempfile = "3"
 tokio = { workspace = true, features = ["test-util"] }
 tracing-subscriber.workspace = true

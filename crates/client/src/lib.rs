@@ -1,4 +1,4 @@
-//! The macstream client: pairs with a computer running the host, then shows its screen in a
+//! The deskstream client: pairs with a computer running the host, then shows its screen in a
 //! window and sends keyboard and mouse back. Sessions run on Windows and macOS; pairing and the
 //! host list work anywhere.
 
@@ -47,9 +47,9 @@ use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use macstream_net::presence::PresenceWatch;
-use macstream_net::store::{KnownHost, LookupError};
-use macstream_proto::control::{Presence, StreamInfo};
+use deskstream_net::presence::PresenceWatch;
+use deskstream_net::store::{KnownHost, LookupError};
+use deskstream_proto::control::{Presence, StreamInfo};
 use serde::{Deserialize, Serialize};
 
 use crate::cli::{Cli, Command};
@@ -82,7 +82,7 @@ pub struct Ended {
     pub stream: StreamInfo,
 }
 
-/// How a session ended. `macstream connect --report` prints it, or why the session failed, as one
+/// How a session ended. `deskstream connect --report` prints it, or why the session failed, as one
 /// line of JSON (`Result<Report, String>`) for the launcher.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub struct Report {
@@ -114,7 +114,7 @@ pub fn run(cli: Cli) -> Result<()> {
         Command::Hosts => {
             let hosts = data.known_hosts()?;
             if hosts.list().is_empty() {
-                println!("No paired hosts. Pair with: macstream pair <address> <pin>");
+                println!("No paired hosts. Pair with: deskstream pair <address> <pin>");
             }
             for host in hosts.list() {
                 println!(
@@ -302,7 +302,7 @@ fn known_host(data: &Data, host: &str) -> Result<KnownHost> {
     match data.known_hosts()?.find(host) {
         Ok(known) => Ok(known.clone()),
         Err(error @ LookupError::NotFound(_)) => {
-            anyhow::bail!("{error}; pair with: macstream pair {host} <pin>")
+            anyhow::bail!("{error}; pair with: deskstream pair {host} <pin>")
         }
         Err(error) => Err(error.into()),
     }
@@ -373,7 +373,7 @@ fn write_json(path: &Path, report: &BenchReport) -> Result<()> {
 fn runtime() -> Result<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
-        .thread_name("macstream-net")
+        .thread_name("deskstream-net")
         .enable_all()
         .build()
         .context("could not start the network runtime")
@@ -390,13 +390,13 @@ pub fn this_computer() -> &'static str {
 
 fn pair(data: &Data, address: &str, pin: &[String]) -> Result<()> {
     // The host shows the PIN with a space, which a shell splits into two arguments.
-    let pin: macstream_net::Pin = pin
+    let pin: deskstream_net::Pin = pin
         .concat()
         .parse()
         .context("the PIN is the six digits the host shows under \"Pair a Device\"")?;
     let identity = data.identity()?;
     let host = runtime()?
-        .block_on(macstream_net::pair(
+        .block_on(deskstream_net::pair(
             &identity,
             address,
             &data::client_name(),
@@ -405,7 +405,7 @@ fn pair(data: &Data, address: &str, pin: &[String]) -> Result<()> {
         .with_context(|| format!("could not pair with {address}"))?;
     data.known_hosts()?.add(host.clone())?;
     println!("Paired with {} ({}).", host.name, host.fingerprint.short());
-    println!("Connect with: macstream connect {address}");
+    println!("Connect with: deskstream connect {address}");
     Ok(())
 }
 
@@ -424,7 +424,7 @@ fn session(_data: &Data, _host: KnownHost, _view: View) -> Result<Ended> {
 #[cfg(any(windows, target_os = "macos"))]
 fn decode_test(
     file: &Path,
-    codec: macstream_proto::control::Codec,
+    codec: deskstream_proto::control::Codec,
     reference: Option<&Path>,
 ) -> Result<()> {
     platform::decode_test(file, codec, reference)
@@ -433,7 +433,7 @@ fn decode_test(
 #[cfg(not(any(windows, target_os = "macos")))]
 fn decode_test(
     _file: &Path,
-    _codec: macstream_proto::control::Codec,
+    _codec: deskstream_proto::control::Codec,
     _reference: Option<&Path>,
 ) -> Result<()> {
     anyhow::bail!("decoding runs on Windows and macOS")
@@ -443,7 +443,7 @@ fn decode_test(
 mod tests {
     use std::time::Instant;
 
-    use macstream_proto::control::{DisplayId, StreamInfo, VideoFormat};
+    use deskstream_proto::control::{DisplayId, StreamInfo, VideoFormat};
 
     use super::*;
     use crate::stats::{Startup, Stats};

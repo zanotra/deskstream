@@ -4,7 +4,7 @@
 
 use std::sync::Mutex;
 
-use macstream_proto::input::{InputEvent, MouseButton};
+use deskstream_proto::input::{InputEvent, MouseButton};
 use tracing::debug;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT,

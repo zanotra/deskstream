@@ -1,7 +1,7 @@
 //! Turning a rendered pointer into what the client draws. Kept apart from the Mac code so it
 //! builds and tests on any OS.
 
-use macstream_proto::control::CursorImage;
+use deskstream_proto::control::CursorImage;
 
 /// Converts premultiplied RGBA rows, as Core Graphics renders them, into a [`CursorImage`] with
 /// straight alpha. None when every pixel is transparent: apps hide the pointer that way.

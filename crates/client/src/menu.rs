@@ -7,7 +7,7 @@
 
 use std::time::{Duration, Instant};
 
-use macstream_proto::control::DisplayId;
+use deskstream_proto::control::DisplayId;
 
 use crate::held::Shortcut;
 use crate::settings::Mode;

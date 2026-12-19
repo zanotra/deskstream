@@ -6,7 +6,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use macstream_proto::control::Codec;
+use deskstream_proto::control::Codec;
 
 use crate::annexb::AccessUnit;
 use crate::fidelity::{Fidelity, mean_rgb};

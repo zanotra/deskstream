@@ -3,7 +3,7 @@
 
 use std::time::{Duration, Instant};
 
-use macstream_proto::audio::SAMPLE_RATE;
+use deskstream_proto::audio::SAMPLE_RATE;
 use rubato::audioadapter_buffers::direct::InterleavedSlice;
 use rubato::{Async, Resampler};
 

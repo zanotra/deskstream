@@ -3,7 +3,7 @@
 //! decodes.
 
 use anyhow::Result;
-use macstream_proto::control::VideoFormat;
+use deskstream_proto::control::VideoFormat;
 use serde::{Deserialize, Serialize};
 
 /// The formats the GPU decodes and shows, as measured on one adapter, driver and screen size.

@@ -8,9 +8,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use macstream_net::client::InputSender;
-use macstream_net::{Frames, SessionClock, ShareStatus, VideoFrame};
-use macstream_proto::control::{Codec, Display, StreamInfo};
+use deskstream_net::client::InputSender;
+use deskstream_net::{Frames, SessionClock, ShareStatus, VideoFrame};
+use deskstream_proto::control::{Codec, Display, StreamInfo};
 use tokio::sync::{Notify, watch};
 use tracing::{debug, warn};
 
@@ -274,7 +274,7 @@ pub fn spawn<P: Pipeline>(
     failed: impl FnOnce(String) + Send + 'static,
 ) -> std::io::Result<std::thread::JoinHandle<Summary>> {
     std::thread::Builder::new()
-        .name("macstream-render".into())
+        .name("deskstream-render".into())
         .spawn(move || {
             let clock = Arc::clone(&feed.clock);
             let video_bytes = Arc::clone(&feed.video_bytes);

@@ -1,6 +1,6 @@
 //! Length-prefixed control messages on QUIC streams.
 
-use macstream_proto::control::{decode_body, encode_frame, frame_len};
+use deskstream_proto::control::{decode_body, encode_frame, frame_len};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 

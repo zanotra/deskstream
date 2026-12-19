@@ -5,9 +5,9 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::time::Instant;
 
+use deskstream_audio::PlayoutStats;
+use deskstream_net::FrameTiming;
 use hdrhistogram::Histogram;
-use macstream_audio::PlayoutStats;
-use macstream_net::FrameTiming;
 use serde::Serialize;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

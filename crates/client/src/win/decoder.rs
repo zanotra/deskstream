@@ -6,7 +6,7 @@ use std::ffi::c_int;
 use std::ptr;
 
 use anyhow::{Context, Result, bail};
-use macstream_proto::control::{Codec, VideoFormat};
+use deskstream_proto::control::{Codec, VideoFormat};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_DECODER, D3D11_DECODER_PROFILE_H264_VLD_NOFGT, D3D11_DECODER_PROFILE_HEVC_VLD_MAIN,
@@ -23,7 +23,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
 use windows_core::{GUID, Interface};
 
 use super::d3d::Device;
-use macstream_ffmpeg::{
+use deskstream_ffmpeg::{
     self as ffmpeg, AVCodecContext, AVCodecID, AVFrame, AVPacket, AVPixelFormat, Ffmpeg,
 };
 

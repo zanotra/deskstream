@@ -13,7 +13,7 @@ pub use display::publish as publish_displays;
 pub use encode_test::{Pattern, encode_test};
 pub use platform::WinPlatform;
 
-use macstream_proto::control::Machine;
+use deskstream_proto::control::Machine;
 use windows::Win32::System::SystemInformation::{
     ComputerNamePhysicalDnsHostname, GetComputerNameExW, GetSystemFirmwareTable, RSMB,
 };

@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
 use bytes::{Bytes, BytesMut};
-use macstream_proto::share::{FILE_CREDIT, FileEntry, MAX_FILES, TransferCode, TransferOpening};
+use deskstream_proto::share::{FILE_CREDIT, FileEntry, MAX_FILES, TransferCode, TransferOpening};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::sync::mpsc;
 use tracing::{debug, info};

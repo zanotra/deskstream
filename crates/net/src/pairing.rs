@@ -6,11 +6,11 @@
 
 use std::time::{Duration, Instant};
 
-use hmac::{Hmac, KeyInit, Mac};
-use macstream_proto::PROTOCOL_VERSION;
-use macstream_proto::control::{
+use deskstream_proto::PROTOCOL_VERSION;
+use deskstream_proto::control::{
     ClientOpening, PairConfirm, PairRefusal, PairReply, PairResult, PairStart,
 };
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 use spake2::{Ed25519Group, Identity as SpakeIdentity, Password, Spake2};
 
@@ -22,9 +22,9 @@ use crate::store::KnownHost;
 use crate::tls::peer_fingerprint;
 use crate::transport;
 
-const EXPORT_LABEL: &[u8] = b"EXPORTER-macstream-pairing";
-const CLIENT_ROLE: &[u8] = b"macstream client";
-const HOST_ROLE: &[u8] = b"macstream host";
+const EXPORT_LABEL: &[u8] = b"EXPORTER-deskstream-pairing";
+const CLIENT_ROLE: &[u8] = b"deskstream client";
+const HOST_ROLE: &[u8] = b"deskstream host";
 
 /// How long a PIN stays valid after the host opens pairing.
 pub const PAIRING_WINDOW: Duration = Duration::from_secs(120);
@@ -79,7 +79,7 @@ pub async fn pair(
     let connection = transport::connect(identity, address, None).await?;
     let result = pair_on(&connection, client_name, pin, address).await;
     connection.close(
-        quinn::VarInt::from_u32(macstream_proto::CloseCode::Paired as u32),
+        quinn::VarInt::from_u32(deskstream_proto::CloseCode::Paired as u32),
         b"",
     );
     result

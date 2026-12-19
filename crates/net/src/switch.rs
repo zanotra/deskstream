@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use macstream_proto::control::{
+use deskstream_proto::control::{
     Display, DisplayId, HostMessage, MAX_MADE_DISPLAYS, Target, VirtualMode,
 };
 use tokio::sync::watch;

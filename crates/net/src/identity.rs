@@ -95,7 +95,7 @@ pub enum IdentityError {
 impl Identity {
     pub fn generate() -> Result<Self, IdentityError> {
         // The name is never checked: peers pin the fingerprint, not a name.
-        let certified = rcgen::generate_simple_self_signed(vec!["macstream".to_owned()])?;
+        let certified = rcgen::generate_simple_self_signed(vec!["deskstream".to_owned()])?;
         Ok(Self {
             cert: certified.cert.der().clone(),
             key: PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der()),

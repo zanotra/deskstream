@@ -2,8 +2,8 @@
 //! brief notice when sharing starts or stops, a copy is too large to share, or files go to the
 //! device. They name the device, never a platform.
 
-use macstream_net::{FilesOutcome, ShareStatus};
-use macstream_proto::share::DeliveryRefusal;
+use deskstream_net::{FilesOutcome, ShareStatus};
+use deskstream_proto::share::DeliveryRefusal;
 
 /// The stats overlay's line for the clipboard shared with `host`, the device's name.
 pub fn line(status: &ShareStatus, host: &str) -> String {
@@ -72,7 +72,7 @@ fn ended(outcome: FilesOutcome, host: &str) -> String {
             pasteable,
             left_out,
         } => {
-            let mut notice = format!("{} in Downloads/macstream on {host}", count(files));
+            let mut notice = format!("{} in Downloads/deskstream on {host}", count(files));
             if pasteable {
                 notice.push_str(", ready to paste");
             }
@@ -105,7 +105,7 @@ fn ended(outcome: FilesOutcome, host: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use macstream_proto::share::Sharing;
+    use deskstream_proto::share::Sharing;
 
     use super::*;
 
@@ -174,7 +174,7 @@ mod tests {
     fn files_say_how_far_they_got_and_how_they_ended() {
         let shared = status(ON, ON);
         let listing = ShareStatus {
-            sending: Some(macstream_net::Progress::default()),
+            sending: Some(deskstream_net::Progress::default()),
             ..shared
         };
         assert!(
@@ -183,7 +183,7 @@ mod tests {
                 .starts_with("Sending files")
         );
         let half = ShareStatus {
-            sending: Some(macstream_net::Progress {
+            sending: Some(deskstream_net::Progress {
                 files: 3,
                 bytes: 200,
                 done: 100,
@@ -196,7 +196,7 @@ mod tests {
         );
         // Bytes within the same percent are no news.
         let a_little_more = ShareStatus {
-            sending: half.sending.map(|sending| macstream_net::Progress {
+            sending: half.sending.map(|sending| deskstream_net::Progress {
                 done: 101,
                 ..sending
             }),
@@ -214,7 +214,7 @@ mod tests {
         };
         assert_eq!(
             notice(&half, &delivered, HOST).as_deref(),
-            Some("1 file in Downloads/macstream on Mac Studio, ready to paste")
+            Some("1 file in Downloads/deskstream on Mac Studio, ready to paste")
         );
         let partly = ShareStatus {
             files_sent: 2,
@@ -227,7 +227,7 @@ mod tests {
         };
         assert_eq!(
             notice(&delivered, &partly, HOST).as_deref(),
-            Some("3 files in Downloads/macstream on Mac Studio; 1 could not be read here")
+            Some("3 files in Downloads/deskstream on Mac Studio; 1 could not be read here")
         );
         let refused = ShareStatus {
             files_sent: 3,

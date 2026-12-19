@@ -1,6 +1,6 @@
 [package]
-name = "macstream-proto"
-description = "Wire types shared by the macstream host and client"
+name = "deskstream-proto"
+description = "Wire types shared by the deskstream host and client"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

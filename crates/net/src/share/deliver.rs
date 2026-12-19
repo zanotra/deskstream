@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-use macstream_proto::share::{
+use deskstream_proto::share::{
     DeliveryRefusal, DeliveryReply, FileEntry, MAX_CLIPBOARD_BYTES, MAX_FILES, TransferCode,
     TransferOpening,
 };
@@ -81,7 +81,7 @@ const HEADROOM: u64 = 1 << 30;
 /// How often the side keeping a delivery says how far it got.
 const PROGRESS_EVERY: Duration = Duration::from_millis(200);
 /// The folder in the received-files folder that holds unfinished files.
-const PARTIAL: &str = ".macstream-partial";
+const PARTIAL: &str = ".deskstream-partial";
 /// Unfinished files no delivery continued for this long are deleted.
 const STALE: Duration = Duration::from_secs(7 * 24 * 3600);
 

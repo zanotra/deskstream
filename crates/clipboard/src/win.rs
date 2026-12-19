@@ -13,8 +13,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use macstream_net::{Clipboard, ClipboardChanges, Copied, LocalClipboard, RemoteFiles};
-use macstream_proto::share::{ClipboardItem, MAX_CLIPBOARD_BYTES};
+use deskstream_net::{Clipboard, ClipboardChanges, Copied, LocalClipboard, RemoteFiles};
+use deskstream_proto::share::{ClipboardItem, MAX_CLIPBOARD_BYTES};
 use tracing::warn;
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
@@ -71,7 +71,7 @@ impl Clipboard for WindowsClipboard {
             files: Mutex::new(None),
             watcher: Worker::start(
                 "the clipboard watcher",
-                "macstream-clipboard",
+                "deskstream-clipboard",
                 |requests, ready| {
                     run(changes, requests, ready);
                 },
@@ -187,7 +187,7 @@ impl Watching {
             Some(worker) => worker,
             none => none.insert(Worker::start(
                 "the file offer",
-                "macstream-files",
+                "deskstream-files",
                 files::run,
             )?),
         };
@@ -228,7 +228,7 @@ struct Formats {
     rtf: u32,
     /// What browsers and image apps put beside a bitmap.
     png: u32,
-    /// Marks what macstream wrote, so the watcher does not report it back.
+    /// Marks what deskstream wrote, so the watcher does not report it back.
     marker: u32,
     /// Set by password managers and similar apps on copies that clipboard histories and syncing
     /// must leave alone.
@@ -252,7 +252,7 @@ impl Formats {
                 html: RegisterClipboardFormatW(w!("HTML Format")),
                 rtf: RegisterClipboardFormatW(w!("Rich Text Format")),
                 png: RegisterClipboardFormatW(w!("PNG")),
-                marker: RegisterClipboardFormatW(w!("macstream.remote")),
+                marker: RegisterClipboardFormatW(w!("deskstream.remote")),
                 exclude: RegisterClipboardFormatW(w!(
                     "ExcludeClipboardContentFromMonitorProcessing"
                 )),
@@ -320,7 +320,7 @@ fn pump() {
 }
 
 fn create() -> Result<HWND, String> {
-    message_window(w!("macstream.clipboard"), Some(window_proc))
+    message_window(w!("deskstream.clipboard"), Some(window_proc))
 }
 
 /// A message-only window of `class`, which `procedure` handles, on this thread.
@@ -701,7 +701,7 @@ mod tests {
         local.write(&item, None).unwrap();
         std::thread::sleep(Duration::from_millis(300));
         assert!(!rx.has_changed().unwrap(), "our own copy was reported");
-        assert_eq!(local.read(), None, "what macstream wrote reads as its own");
+        assert_eq!(local.read(), None, "what deskstream wrote reads as its own");
 
         // Another app copies, here a second window that knows nothing of the marker.
         let other = std::thread::spawn(|| {
@@ -764,7 +764,7 @@ mod tests {
     }
 
     fn received_dir(name: &str) -> (PathBuf, [PathBuf; 2]) {
-        let dir = std::env::temp_dir().join(format!("macstream-{name}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("deskstream-{name}-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("Trip")).unwrap();
         std::fs::write(dir.join("notes.txt"), "hi").unwrap();
         let paths = [dir.join("Trip"), dir.join("notes.txt")];
@@ -801,7 +801,7 @@ mod tests {
         local.write_files(&paths).unwrap();
         std::thread::sleep(Duration::from_millis(300));
         assert!(!rx.has_changed().unwrap(), "our own copy was reported");
-        assert_eq!(local.read(), None, "what macstream wrote reads as its own");
+        assert_eq!(local.read(), None, "what deskstream wrote reads as its own");
         assert_eq!(copied_files(), paths);
         let effect = std::thread::spawn(|| {
             let hwnd = create().unwrap();

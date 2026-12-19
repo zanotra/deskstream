@@ -33,7 +33,7 @@ impl LatencyActivity {
     fn new() -> Self {
         let token = NSProcessInfo::processInfo().beginActivityWithOptions_reason(
             NSActivityOptions::UserInteractive,
-            ns_string!("macstream session"),
+            ns_string!("deskstream session"),
         );
         Self(token)
     }
@@ -67,7 +67,7 @@ pub fn raise_thread_qos() {
 impl KeepAwake {
     /// Whatever macOS refuses is logged and left out; the display may then sleep as before.
     pub fn new() -> Self {
-        let name = CFString::from_static_str("macstream session");
+        let name = CFString::from_static_str("deskstream session");
         let mut ids = Vec::with_capacity(2);
         let mut woke: IOPMAssertionID = 0;
         // As if someone at the Mac touched it, which turns the display on.
@@ -148,7 +148,7 @@ mod tests {
         let held = listed();
         println!("{held}");
         assert!(
-            held.contains("PreventUserIdleDisplaySleep named: \"macstream session\""),
+            held.contains("PreventUserIdleDisplaySleep named: \"deskstream session\""),
             "{held}"
         );
         drop(awake);

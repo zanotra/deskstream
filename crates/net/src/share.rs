@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use macstream_proto::share::{
+use deskstream_proto::share::{
     ClipboardItem, MAX_CLIPBOARD_BYTES, MAX_FILES, Sharing, TransferCode, TransferOpening,
 };
 use sha2::{Digest, Sha256};

@@ -2,7 +2,7 @@
 //! each format is asked about with the parameter sets of a real stream in it: what the PC host's
 //! NVENC wrote for 1920x1080 at the start of each.
 
-use macstream_proto::control::VideoFormat;
+use deskstream_proto::control::VideoFormat;
 
 use super::decoder;
 
@@ -71,7 +71,7 @@ const H264_PPS: &[u8] = &[0x68, 0xeb, 0x8f, 0x2c];
 
 #[cfg(test)]
 mod tests {
-    use macstream_proto::control::Codec;
+    use deskstream_proto::control::Codec;
 
     use super::*;
     use crate::annexb::is_parameter_set;

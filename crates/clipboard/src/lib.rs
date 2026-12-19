@@ -20,10 +20,10 @@ mod win;
 use std::sync::Arc;
 
 #[cfg(any(target_os = "macos", windows))]
-use macstream_net::Copied;
-use macstream_net::{Clipboard, ReceivedFiles};
+use deskstream_net::Copied;
+use deskstream_net::{Clipboard, ReceivedFiles};
 #[cfg(any(target_os = "macos", windows))]
-use macstream_proto::share::ClipboardItem;
+use deskstream_proto::share::ClipboardItem;
 
 #[cfg(target_os = "macos")]
 pub use mac::Pasteboard;
@@ -59,12 +59,12 @@ impl Reading {
 /// The most bytes one delivery of files may add up to.
 pub const LARGEST_DELIVERY: u64 = 64 << 30;
 
-/// Where files the other machine sends are kept: `macstream` in this user's Downloads folder, or
+/// Where files the other machine sends are kept: `deskstream` in this user's Downloads folder, or
 /// None when this user has none.
 pub fn received_files() -> Option<ReceivedFiles> {
     let downloads = directories::UserDirs::new()?.download_dir()?.to_path_buf();
     Some(ReceivedFiles {
-        folder: downloads.join("macstream"),
+        folder: downloads.join("deskstream"),
         largest: LARGEST_DELIVERY,
     })
 }
@@ -80,7 +80,7 @@ pub fn copied_files() -> Vec<std::path::PathBuf> {
     Vec::new()
 }
 
-/// This machine's clipboard, or None on a platform macstream does not share one on.
+/// This machine's clipboard, or None on a platform deskstream does not share one on.
 pub fn system() -> Option<Arc<dyn Clipboard>> {
     #[cfg(target_os = "macos")]
     return Some(Arc::new(mac::Pasteboard::general()));

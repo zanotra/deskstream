@@ -9,8 +9,8 @@ use std::io::{self, Read};
 use std::mem::ManuallyDrop;
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 
-use macstream_net::RemoteFiles;
-use macstream_proto::share::FileEntry;
+use deskstream_net::RemoteFiles;
+use deskstream_proto::share::FileEntry;
 use tracing::{info, warn};
 use windows::Win32::Foundation::{
     DV_E_DVASPECT, DV_E_FORMATETC, DV_E_LINDEX, DV_E_TYMED, E_NOTIMPL, E_OUTOFMEMORY, E_POINTER,
@@ -64,7 +64,7 @@ pub(super) fn run(requests: mpsc::Receiver<Offer>, ready: &mpsc::Sender<Result<W
         let _ = ready.send(Err(format!("could not start OLE: {error}")));
         return;
     }
-    match message_window(w!("macstream.files"), Some(window_proc)) {
+    match message_window(w!("deskstream.files"), Some(window_proc)) {
         Ok(window) => {
             CONTEXT.with(|context| {
                 *context.borrow_mut() = Some(Context {
@@ -170,7 +170,7 @@ fn descriptor(entries: &[FileEntry]) -> (Vec<u8>, Vec<Option<(u32, u64)>>) {
         let Some(names) = entry.names() else {
             continue;
         };
-        let names: Vec<String> = names.into_iter().map(macstream_net::file_name).collect();
+        let names: Vec<String> = names.into_iter().map(deskstream_net::file_name).collect();
         let path: Vec<u16> = names.join("\\").encode_utf16().collect();
         let mut name = [0u16; 260];
         // The path and its NUL must fit in MAX_PATH.
@@ -575,8 +575,8 @@ mod tests {
 
     use std::time::Duration;
 
-    use macstream_net::{Clipboard, ClipboardChanges};
-    use macstream_proto::share::ClipboardItem;
+    use deskstream_net::{Clipboard, ClipboardChanges};
+    use deskstream_proto::share::ClipboardItem;
     use windows::Win32::System::DataExchange::IsClipboardFormatAvailable;
     use windows::Win32::System::Ole::{OleGetClipboard, ReleaseStgMedium};
 
@@ -584,7 +584,7 @@ mod tests {
     use crate::win::WindowsClipboard;
 
     /// Where [`paste_where_another_test_says`] pastes.
-    const PASTE_INTO: &str = "MACSTREAM_PASTE_INTO";
+    const PASTE_INTO: &str = "DESKSTREAM_PASTE_INTO";
 
     /// Pastes the clipboard into the folder `PASTE_INTO` names through the folder's drop target,
     /// as Explorer does, for a test that needs the paste in another process. Without it, does
@@ -734,12 +734,12 @@ mod tests {
             .unwrap();
         std::thread::sleep(Duration::from_millis(300));
         assert!(!rx.has_changed().unwrap(), "the offer was reported back");
-        assert_eq!(local.read(), None, "the offer reads as macstream's own");
+        assert_eq!(local.read(), None, "the offer reads as deskstream's own");
 
         assert_eq!(read_from_1000(), photo[1000..]);
 
         // Explorer's own paste, from another process as Ctrl+V in a folder does it.
-        let folder = std::env::temp_dir().join(format!("macstream-paste-{}", std::process::id()));
+        let folder = std::env::temp_dir().join(format!("deskstream-paste-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--ignored", "--exact", "--test-threads=1"])

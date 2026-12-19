@@ -373,6 +373,15 @@ component HostCard inherits Rectangle {
     }
 }
 
+// The launcher's version, at the foot of a page.
+component Version inherits Text {
+    in property <string> version;
+    text: "v" + root.version;
+    font-size: 12px;
+    color: Theme.muted-fg;
+    vertical-alignment: center;
+}
+
 // A page coming in: it fades in while sliding 12px, from the right going deeper and from the
 // left going back.
 component PageFrame inherits Rectangle {
@@ -410,7 +419,6 @@ component Scroll inherits Rectangle {
 
 export component Launcher inherits Window {
     in property <[HostRow]> hosts;
-    in property <int> online;
     in-out property <int> selected: -1;
     in-out property <bool> confirming-forget;
     in-out property <Page> page: Page.hosts;
@@ -463,7 +471,7 @@ export component Launcher inherits Window {
     changed drag-from => { root.bar-changed(); }
     changed drag-to => { root.bar-changed(); }
 
-    title: "macstream";
+    title: "deskstream";
     no-frame: true;
     // On Windows this is the window's only icon, shown at taskbar sizes, so it takes the small drawing.
     icon: @image-url("icon-small.svg");
@@ -626,7 +634,7 @@ export component Launcher inherits Window {
                                 horizontal-alignment: center;
                             }
                             Text {
-                                text: "Pair a device running macstream Host to stream its screen here. You'll need its address and the PIN it shows.";
+                                text: "Pair a device running deskstream Host to stream its screen here. You'll need its address and the PIN it shows.";
                                 color: Theme.muted-fg;
                                 wrap: word-wrap;
                                 horizontal-alignment: center;
@@ -685,17 +693,14 @@ export component Launcher inherits Window {
                             }
                         }
 
-                        if root.hosts.length > 0: VerticalLayout {
-                            Rule { }
+                        VerticalLayout {
+                            if root.hosts.length > 0: Rule { }
                             HorizontalLayout {
                                 padding: 12px;
                                 padding-left: 16px;
                                 height: 56px;
-                                Text {
-                                    text: root.hosts.length == 1 ? "1 device, " + (root.online == 1 ? "online" : "offline") : root.hosts.length + " devices, " + root.online + " online";
-                                    font-size: 12px;
-                                    color: Theme.muted-fg;
-                                    vertical-alignment: center;
+                                Version {
+                                    version: root.version;
                                 }
                             }
                         }
@@ -711,7 +716,7 @@ export component Launcher inherits Window {
                             spacing: 16px;
                             alignment: start;
                             Text {
-                                text: "On the device, choose Pair a Device in macstream Host. It shows a six-digit PIN for two minutes.";
+                                text: "On the device, choose Pair a Device in deskstream Host. It shows a six-digit PIN for two minutes.";
                                 color: Theme.muted-fg;
                                 wrap: word-wrap;
                             }
@@ -778,16 +783,14 @@ export component Launcher inherits Window {
                             padding: 12px;
                             padding-left: 16px;
                             height: 56px;
-                            Text {
-                                text: "macstream " + root.version;
-                                font-size: 12px;
-                                color: Theme.muted-fg;
-                                vertical-alignment: center;
+                            Version {
+                                version: root.version;
                                 horizontal-stretch: 1;
                             }
                             Button {
                                 y: (parent.height - self.height) / 2;
                                 text: "Open settings file";
+                                icon: Glyph.external;
                                 clicked => { root.open-settings-file(); }
                             }
                         }

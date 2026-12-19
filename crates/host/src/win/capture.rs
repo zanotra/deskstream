@@ -9,9 +9,9 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use macstream_net::host::View;
-use macstream_net::{CursorSink, EncodedFrame, FrameSink};
-use macstream_proto::control::CursorImage;
+use deskstream_net::host::View;
+use deskstream_net::{CursorSink, EncodedFrame, FrameSink};
+use deskstream_proto::control::CursorImage;
 use tracing::{info, warn};
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -72,7 +72,7 @@ impl Capture {
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = Arc::clone(&stop);
         let thread = std::thread::Builder::new()
-            .name("macstream-capture".into())
+            .name("deskstream-capture".into())
             .spawn(move || run(&source, duplication, encoder, &stopping))
             .map_err(|error| format!("could not start the capture thread: {error}"))?;
         Ok(Self {

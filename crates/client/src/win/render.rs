@@ -4,8 +4,8 @@
 use std::collections::VecDeque;
 
 use anyhow::{Context, Result};
-use macstream_net::SessionClock;
-use macstream_proto::control::Codec;
+use deskstream_net::SessionClock;
+use deskstream_proto::control::Codec;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::Graphics::Dxgi::Common::{

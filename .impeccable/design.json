@@ -1,7 +1,7 @@
 {
   "schemaVersion": 2,
   "generatedAt": "2026-12-15T23:43:57+00:00",
-  "title": "Design System: macstream",
+  "title": "Design System: deskstream",
   "extensions": {
     "platform": "Native Windows desktop app in Slint 1.19 (software renderer, winit backend, system tray), not the web. Component snippets below are HTML/CSS approximations for preview only; launcher.slint is the source.",
     "colorMeta": {
@@ -527,7 +527,7 @@
       "minimum": "360x440",
       "maximize": false,
       "resizable": true,
-      "title": "macstream"
+      "title": "deskstream"
     },
     "breakpoints": [],
     "copy": {
@@ -568,7 +568,7 @@
         "4 days ago"
       ],
       "tray": [
-        "Open macstream",
+        "Open deskstream",
         "Connect to <name>",
         "<name> (connected)",
         "<name> (offline)",
@@ -765,8 +765,8 @@
       "**Do** keep one primary (Chalk Key) button per view, and keep a disabled primary visible when it explains what the card would do.",
       "**Do** show keyboard focus as a 2px Focus Gray ring (or border swap on cards and fields) and only after Tab, except in text fields, which show focus on any focus.",
       "**Do** give every interactive element an accessible role and label, and Enter or Space activation.",
-      "**Do** write statuses as one or two upper-case words and every other label in sentence case; write \"macstream\" in lower case everywhere.",
-      "**Do** make every refusal say what to do next: \"Pair it again\", \"Update macstream on the Mac\", \"Check the six digits the Mac shows and try again\".",
+      "**Do** write statuses as one or two upper-case words and every other label in sentence case; write \"deskstream\" in lower case everywhere.",
+      "**Do** make every refusal say what to do next: \"Pair it again\", \"Update deskstream on the Mac\", \"Check the six digits the Mac shows and try again\".",
       "**Do** end full-sentence notices and failure reasons with a period, capitalizing a lower-case reason from the network layer when it stands alone.",
       "**Do** say time as plain phrases (\"just now\", \"3 min ago\", \"2 h ago\", \"yesterday\", \"4 days ago\") and readings to a tenth of a millisecond below 100 ms.",
       "**Do** call the machines \"the Mac\" and \"this PC\"."

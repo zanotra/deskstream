@@ -3,7 +3,7 @@
 //! overrides that could make one name read as another, and a bounded length. Names of files it
 //! sends are made ones any system can create in the folder they go to.
 
-use macstream_proto::control::{Display, MAX_DISPLAYS};
+use deskstream_proto::control::{Display, MAX_DISPLAYS};
 
 /// Longest name kept, in characters.
 pub const MAX_NAME_CHARS: usize = 64;

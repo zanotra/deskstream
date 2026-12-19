@@ -1,7 +1,7 @@
 //! Windows pointer shapes, as Desktop Duplication hands them over, turned into the straight-alpha
 //! RGBA image the client draws. Kept apart from the Windows code so it builds and tests on any OS.
 
-use macstream_proto::control::{CursorImage, MAX_CURSOR_SIDE};
+use deskstream_proto::control::{CursorImage, MAX_CURSOR_SIDE};
 
 /// `DXGI_OUTDUPL_POINTER_SHAPE_TYPE`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

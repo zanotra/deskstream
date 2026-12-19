@@ -1,5 +1,5 @@
-use macstream_proto::CloseCode;
-use macstream_proto::control::{FrameError, PairRefusal};
+use deskstream_proto::CloseCode;
+use deskstream_proto::control::{FrameError, PairRefusal};
 
 #[derive(Debug, thiserror::Error)]
 pub enum NetError {
@@ -46,8 +46,17 @@ impl NetError {
         matches!(self, Self::Connection(quinn::ConnectionError::TimedOut))
     }
 
-    /// Turns a connection loss caused by the peer's close code into [`NetError::Closed`].
+    /// Turns a connection loss caused by the peer's close code into [`NetError::Closed`]. A peer
+    /// on another ALPN refuses the TLS handshake, which reads as another protocol version.
     pub(crate) fn from_connection(error: quinn::ConnectionError) -> Self {
+        let no_alpn = quinn::TransportErrorCode::crypto(
+            rustls::AlertDescription::NoApplicationProtocol.into(),
+        );
+        if let quinn::ConnectionError::ConnectionClosed(close) = &error
+            && close.error_code == no_alpn
+        {
+            return Self::Closed(CloseCode::VersionMismatch);
+        }
         if let quinn::ConnectionError::ApplicationClosed(close) = &error
             && let Some(code) = u32::try_from(close.error_code.into_inner())
                 .ok()
@@ -60,7 +69,7 @@ impl NetError {
 }
 
 fn version_mismatch(host: Option<u32>) -> String {
-    let client = macstream_proto::PROTOCOL_VERSION;
+    let client = deskstream_proto::PROTOCOL_VERSION;
     match host {
         Some(host) => format!("the host speaks protocol {host} and this client {client}"),
         None => format!("the host speaks a protocol older than this client's {client}"),

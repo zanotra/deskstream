@@ -8,8 +8,8 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use cpal::traits::{DeviceTrait, HostTrait};
-use macstream_audio::{DevicePlayout, Failed, KeepOpen, MARGIN_US, MICROPHONE_CHANNELS};
-use macstream_net::MicrophonePacket;
+use deskstream_audio::{DevicePlayout, Failed, KeepOpen, MARGIN_US, MICROPHONE_CHANNELS};
+use deskstream_net::MicrophonePacket;
 use tracing::info;
 
 /// BlackHole names its devices by their channel count; any of them takes a mono voice.
@@ -45,7 +45,7 @@ impl Microphone {
         let device = {
             let playout = Arc::clone(&playout);
             KeepOpen::start(
-                "macstream-microphone",
+                "deskstream-microphone",
                 "microphone",
                 move |failed| open(&playout, failed),
                 |_| {},

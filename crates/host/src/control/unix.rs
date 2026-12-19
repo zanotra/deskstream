@@ -6,7 +6,7 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::Duration;
 
-use macstream_net::host::Host;
+use deskstream_net::host::Host;
 use tokio::net::UnixListener;
 use tracing::debug;
 

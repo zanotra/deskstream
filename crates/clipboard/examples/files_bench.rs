@@ -1,8 +1,8 @@
 //! Measures how fast files go from a client to a host, and how the video fares meanwhile.
 //!
-//! cargo run --release -p macstream-clipboard --example files_bench -- loopback <MiB> [round trip ms]
-//! cargo run --release -p macstream-clipboard --example files_bench -- host <listen address> <folder>
-//! cargo run --release -p macstream-clipboard --example files_bench -- send <host address> <PIN> <MiB>
+//! cargo run --release -p deskstream-clipboard --example files_bench -- loopback <MiB> [round trip ms]
+//! cargo run --release -p deskstream-clipboard --example files_bench -- host <listen address> <folder>
+//! cargo run --release -p deskstream-clipboard --example files_bench -- send <host address> <PIN> <MiB>
 //!
 //! The host streams made-up frames of `FRAME_BYTES` at `FPS`, and keeps its identity and the
 //! files it receives in the folder, marked as this machine marks downloads; it never touches the
@@ -19,23 +19,23 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
-use macstream_net::client::{self, SessionOptions};
-use macstream_net::host::{
+use deskstream_net::client::{self, SessionOptions};
+use deskstream_net::host::{
     Host, HostPlatform, PlatformSession, PlatformStream, SessionRequest, View,
 };
-use macstream_net::identity::Identity;
-use macstream_net::store::PairedClients;
-use macstream_net::{
+use deskstream_net::identity::Identity;
+use deskstream_net::store::PairedClients;
+use deskstream_net::{
     AudioSink, Clipboard, ClipboardChanges, Copied, CursorSink, EncodedFrame, FilesOutcome,
     FrameSink, LocalClipboard, MicrophonePacket, ReceivedFiles, RemoteFiles, pair, transport,
 };
-use macstream_proto::audio::{ClientAudio, HostAudio};
-use macstream_proto::control::{
+use deskstream_proto::audio::{ClientAudio, HostAudio};
+use deskstream_proto::control::{
     Display, DisplayBounds, DisplayId, Fit, Machine, Os, SessionRequests, Slot, StreamInfo, Target,
     VideoFormat,
 };
-use macstream_proto::input::InputEvent;
-use macstream_proto::share::{ClipboardItem, Sharing};
+use deskstream_proto::input::InputEvent;
+use deskstream_proto::share::{ClipboardItem, Sharing};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 
@@ -52,7 +52,7 @@ async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "warn,macstream_net=info".into()),
+                .unwrap_or_else(|_| "warn,deskstream_net=info".into()),
         )
         .init();
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -436,11 +436,11 @@ impl Clipboard for Marking {
     }
 
     fn mark_received(&self, path: &Path) -> std::io::Result<()> {
-        macstream_clipboard::system().map_or(Ok(()), |system| system.mark_received(path))
+        deskstream_clipboard::system().map_or(Ok(()), |system| system.mark_received(path))
     }
 
     fn free_space(&self, folder: &Path) -> std::io::Result<u64> {
-        macstream_clipboard::system().map_or(Ok(u64::MAX), |system| system.free_space(folder))
+        deskstream_clipboard::system().map_or(Ok(u64::MAX), |system| system.free_space(folder))
     }
 }
 
@@ -539,7 +539,7 @@ fn write_file(path: &Path, len: u64) -> Result<()> {
 }
 
 fn tempdir() -> Result<PathBuf> {
-    let dir = std::env::temp_dir().join(format!("macstream-files-bench-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("deskstream-files-bench-{}", std::process::id()));
     std::fs::create_dir_all(&dir)?;
     Ok(dir)
 }

@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 use anyhow::{Context, Result};
-use macstream_audio::{Capture, Failed, KeepOpen, MICROPHONE_BITRATE, MICROPHONE_CHANNELS};
-use macstream_net::MicrophoneSender;
+use deskstream_audio::{Capture, Failed, KeepOpen, MICROPHONE_BITRATE, MICROPHONE_CHANNELS};
+use deskstream_net::MicrophoneSender;
 use tracing::{debug, warn};
 
 use super::wasapi::{self, Format};
@@ -93,7 +93,7 @@ impl MicrophoneCapture {
         let device = {
             let (shared, opened) = (Arc::clone(&microphone.0), Arc::clone(&microphone.0));
             KeepOpen::start(
-                "macstream-microphone",
+                "deskstream-microphone",
                 "microphone",
                 move |failed| open(&shared, which.clone(), verdicts.clone(), failed),
                 move |open| opened.open.store(open, Ordering::Release),

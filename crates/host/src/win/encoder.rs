@@ -4,12 +4,12 @@
 use std::ffi::{CString, c_int};
 use std::ptr;
 
-use macstream_ffmpeg::{
+use deskstream_ffmpeg::{
     self as ffmpeg, AV_OPT_SEARCH_CHILDREN, AV_PKT_FLAG_KEY, AVBufferRef, AVCodecContext,
     AVD3D11VADeviceContext, AVD3D11VAFramesContext, AVFrame, AVHWDeviceContext, AVHWDeviceType,
     AVHWFramesContext, AVPacket, AVPictureType, AVPixelFormat, AVRational, Ffmpeg,
 };
-use macstream_proto::control::{Codec, VideoFormat};
+use deskstream_proto::control::{Codec, VideoFormat};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_RENDER_TARGET, ID3D11Device, ID3D11Texture2D,
 };

@@ -1,8 +1,8 @@
 //! What a stream sends, decided the same way on every OS: the picture's size and frame rate,
 //! each encoder's bitrate, and which of the client's formats the session starts in.
 
-use macstream_net::host::View;
-use macstream_proto::control::{DisplayId, StreamInfo, VideoFormat};
+use deskstream_net::host::View;
+use deskstream_proto::control::{DisplayId, StreamInfo, VideoFormat};
 use tracing::info;
 
 use crate::sizing;
@@ -94,7 +94,7 @@ pub fn first_encoder<E>(
 
 #[cfg(test)]
 mod tests {
-    use macstream_proto::control::Fit;
+    use deskstream_proto::control::Fit;
 
     use super::*;
 

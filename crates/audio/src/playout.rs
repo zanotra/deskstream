@@ -16,8 +16,8 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
+use deskstream_proto::audio::{FRAME_SAMPLES, SAMPLE_RATE};
 use hdrhistogram::Histogram;
-use macstream_proto::audio::{FRAME_SAMPLES, SAMPLE_RATE};
 use rubato::audioadapter_buffers::direct::InterleavedSlice;
 use rubato::{Adjustable, Async, Resampler};
 

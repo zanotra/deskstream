@@ -1,22 +1,22 @@
 //! The client's side of a session: receiving video in order and sound as it comes, and sending
 //! input and the microphone.
 
-use macstream_proto::audio::{ClientAudio, HostAudio, MAX_PACKET_BYTES};
-use macstream_proto::control::{
+use deskstream_proto::audio::{ClientAudio, HostAudio, MAX_PACKET_BYTES};
+use deskstream_proto::control::{
     ClientHello, ClientMessage, ClientOpening, CursorImage, Datagram, Display, DisplayId, Fit,
     HostHello, HostMessage, MAX_STREAMS, Os, SessionRequests, Slot, StreamInfo, Target,
     VideoFormat, VirtualMode, encode_datagram,
 };
-use macstream_proto::input::InputEvent;
-use macstream_proto::share::{MAX_TRANSFERS, Sharing};
-use macstream_proto::video::{FrameHeader, HEADER_LEN, MAX_FRAME_BYTES, first_frame};
+use deskstream_proto::input::InputEvent;
+use deskstream_proto::share::{MAX_TRANSFERS, Sharing};
+use deskstream_proto::video::{FrameHeader, HEADER_LEN, MAX_FRAME_BYTES, first_frame};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use macstream_proto::{CloseCode, PROTOCOL_VERSION};
+use deskstream_proto::{CloseCode, PROTOCOL_VERSION};
 use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{debug, warn};
 
@@ -558,7 +558,7 @@ async fn receive_sound(
 ) {
     while let Ok(bytes) = connection.read_datagram().await {
         // Anything else from the host is ignored: a datagram can be lost anyway.
-        let Ok(Datagram::Audio(packet)) = macstream_proto::control::decode_datagram(&bytes) else {
+        let Ok(Datagram::Audio(packet)) = deskstream_proto::control::decode_datagram(&bytes) else {
             continue;
         };
         if packet.data.len() > MAX_PACKET_BYTES {

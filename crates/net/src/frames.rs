@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use bytes::Bytes;
-use macstream_proto::CloseCode;
-use macstream_proto::control::{Codec, DisplayId, Fit};
+use deskstream_proto::CloseCode;
+use deskstream_proto::control::{Codec, DisplayId, Fit};
 use tokio::sync::{Notify, mpsc};
 
 /// One encoded picture from the host's encoder, in Annex B form with parameter sets ahead of

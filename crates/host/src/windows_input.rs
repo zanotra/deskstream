@@ -4,8 +4,8 @@
 //! is what is held down, to let go of it on `ReleaseAll`. Kept apart from the Windows code so it
 //! builds and tests on any OS.
 
-use macstream_proto::input::{InputEvent, MouseButton, POINTER_MAX};
-use macstream_proto::keys;
+use deskstream_proto::input::{InputEvent, MouseButton, POINTER_MAX};
+use deskstream_proto::keys;
 
 /// Pause has no scan code of its own that `SendInput` turns back into Pause: Windows reports it
 /// as 0x45 without the extended flag, which a scan code input reads as NumLock. So it goes by

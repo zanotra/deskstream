@@ -13,12 +13,12 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use anyhow::{Context, Result};
-use macstream_net::client::{ClientSession, ClientStream, InputSender, SharingControl};
-use macstream_proto::control::{
+use deskstream_net::client::{ClientSession, ClientStream, InputSender, SharingControl};
+use deskstream_proto::control::{
     CursorImage, Display, DisplayId, Os, Slot, StreamInfo, Target, VirtualMode,
 };
-use macstream_proto::input::{InputEvent, MouseButton};
-use macstream_proto::share::Sharing;
+use deskstream_proto::input::{InputEvent, MouseButton};
+use deskstream_proto::share::Sharing;
 use tokio::sync::watch;
 use tracing::{debug, warn};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -464,7 +464,7 @@ pub fn run(runtime: &tokio::runtime::Runtime, start: Start, data: &Data) -> Resu
 }
 
 fn title(host: &str) -> String {
-    format!("{host} (macstream)")
+    format!("{host} (deskstream)")
 }
 
 /// A window's render state, with the menu and stats as the settings start them.
@@ -500,7 +500,7 @@ fn create(title: &str, placed: Rect) -> Result<HWND> {
                 PCWSTR(std::ptr::without_provenance(1)),
             )
             .context("could not load the session icon from resource 1")?,
-            lpszClassName: w!("macstream.session"),
+            lpszClassName: w!("deskstream.session"),
             ..Default::default()
         };
         // Registering twice in one process fails harmlessly; the first registration stays.
@@ -508,7 +508,7 @@ fn create(title: &str, placed: Rect) -> Result<HWND> {
         CreateWindowExW(
             // Files dropped on the window go to the host.
             WS_EX_ACCEPTFILES,
-            PCWSTR(w!("macstream.session").as_ptr()),
+            PCWSTR(w!("deskstream.session").as_ptr()),
             &HSTRING::from(title),
             WS_OVERLAPPEDWINDOW,
             placed.left,
@@ -653,7 +653,9 @@ fn perform(shortcut: Shortcut, hwnd: HWND) {
             with_state(hwnd, |state| {
                 let sharing = state.sharing.clone();
                 // Reading the clipboard may wait for another app; the window does not.
-                std::thread::spawn(move || sharing.send_files(macstream_clipboard::copied_files()));
+                std::thread::spawn(move || {
+                    sharing.send_files(deskstream_clipboard::copied_files())
+                });
             });
         }
         Shortcut::CancelFiles => {

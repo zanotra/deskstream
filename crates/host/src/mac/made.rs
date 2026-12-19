@@ -1,7 +1,7 @@
 //! Displays the host makes for sessions, through CoreGraphics' private CGVirtualDisplay classes
 //! (the ones BetterDisplay uses).
 //!
-//! Each display lives in a child process, `macstream-host make-display`: macOS shows a new
+//! Each display lives in a child process, `deskstream-host make-display`: macOS shows a new
 //! display wherever it likes, moving the user's own ones aside, and once a process moves it back
 //! out of the way the display stays until that process exits. So the child makes the display,
 //! places it right of every other one, reports its id and waits; the display goes when the child
@@ -19,8 +19,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use deskstream_proto::control::VirtualMode;
 use dispatch2::{DispatchQueue, DispatchQueueAttr};
-use macstream_proto::control::VirtualMode;
 use objc2::rc::{Allocated, Retained};
 use objc2::runtime::{AnyClass, AnyObject, Bool, Sel};
 use objc2::{msg_send, sel};
@@ -154,7 +154,7 @@ impl MadeDisplay {
         let gone = Arc::new(AtomicBool::new(false));
         let (reported, report) = mpsc::channel();
         std::thread::Builder::new()
-            .name("macstream-made-display".to_owned())
+            .name("deskstream-made-display".to_owned())
             .spawn({
                 let (released, gone) = (Arc::clone(&released), Arc::clone(&gone));
                 move || watch(stdout, &reported, &released, &gone, lost)
@@ -185,7 +185,7 @@ impl MadeDisplay {
                 Err(said
                     .lines()
                     .last()
-                    .and_then(|line| line.strip_prefix("macstream-host: "))
+                    .and_then(|line| line.strip_prefix("deskstream-host: "))
                     .map_or_else(
                         || "the process that makes displays did not answer".to_owned(),
                         str::to_owned,
@@ -269,14 +269,14 @@ impl Drop for Holder {
     }
 }
 
-/// The child's side, `macstream-host make-display`: makes a display of `mode`, places it right
+/// The child's side, `deskstream-host make-display`: makes a display of `mode`, places it right
 /// of every other display, writes its id on stdout and keeps it until stdin closes.
 pub fn serve(mode: VirtualMode, serial: u32, name: &str) -> Result<Infallible, String> {
     if !available() {
         return Err("this macOS cannot make displays".to_owned());
     }
     mode.check()?;
-    let queue = DispatchQueue::new("macstream-display", DispatchQueueAttr::SERIAL);
+    let queue = DispatchQueue::new("deskstream-display", DispatchQueueAttr::SERIAL);
     let (pixels_wide, pixels_high) = mode.pixels();
     let size = CGSize {
         width: f64::from(mode.width) * 25.4 / POINTS_PER_INCH,

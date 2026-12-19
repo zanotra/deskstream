@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use macstream_net::CursorSink;
-use macstream_proto::control::{CursorImage, MAX_CURSOR_SIDE};
+use deskstream_net::CursorSink;
+use deskstream_proto::control::{CursorImage, MAX_CURSOR_SIDE};
 use objc2::rc::{Retained, autoreleasepool};
 use objc2_app_kit::NSCursor;
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
@@ -54,7 +54,7 @@ impl CursorMonitor {
         let scale = Arc::new(AtomicU64::new(scale.to_bits()));
         let (stopped, scaled) = (Arc::clone(&stop), Arc::clone(&scale));
         let thread = std::thread::Builder::new()
-            .name("macstream-cursor".into())
+            .name("deskstream-cursor".into())
             .spawn(move || watch(&scaled, &sink, &stopped))
             .inspect_err(|error| warn!(%error, "could not start watching the pointer"))
             .ok()?;

@@ -3,7 +3,7 @@
 
 use std::time::{Duration, Instant};
 
-use macstream_proto::audio::{FRAME_SAMPLES, MAX_PACKET_BYTES, SAMPLE_RATE};
+use deskstream_proto::audio::{FRAME_SAMPLES, MAX_PACKET_BYTES, SAMPLE_RATE};
 
 use crate::{AudioError, opus_channels};
 

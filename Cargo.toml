@@ -9,12 +9,12 @@ rust-version = "1.100"
 publish = false
 
 [workspace.dependencies]
-macstream-app-icon = { path = "crates/app-icon" }
-macstream-audio = { path = "crates/audio" }
-macstream-clipboard = { path = "crates/clipboard" }
-macstream-ffmpeg = { path = "crates/ffmpeg" }
-macstream-net = { path = "crates/net" }
-macstream-proto = { path = "crates/proto" }
+deskstream-app-icon = { path = "crates/app-icon" }
+deskstream-audio = { path = "crates/audio" }
+deskstream-clipboard = { path = "crates/clipboard" }
+deskstream-ffmpeg = { path = "crates/ffmpeg" }
+deskstream-net = { path = "crates/net" }
+deskstream-proto = { path = "crates/proto" }
 
 anyhow = "1.0.105"
 bytes = "1.12"

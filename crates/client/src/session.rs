@@ -8,12 +8,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use anyhow::{Context, Result};
-use macstream_net::Clipboard;
-use macstream_net::client::{ClientSession, Incoming, SessionOptions};
-use macstream_net::store::KnownHost;
-use macstream_proto::audio::ClientAudio;
-use macstream_proto::control::{Fit, StreamInfo, VideoFormat, VirtualMode};
-use macstream_proto::share::Sharing;
+use deskstream_net::Clipboard;
+use deskstream_net::client::{ClientSession, Incoming, SessionOptions};
+use deskstream_net::store::KnownHost;
+use deskstream_proto::audio::ClientAudio;
+use deskstream_proto::control::{Fit, StreamInfo, VideoFormat, VirtualMode};
+use deskstream_proto::share::Sharing;
 
 use crate::data::Data;
 use crate::decoding::Decoding;
@@ -220,7 +220,7 @@ pub fn open<G: Gpu>(
     let (gpu_tx, gpu_rx) = tokio::sync::oneshot::channel();
     let (measured_tx, measured_rx) = tokio::sync::oneshot::channel();
     let device = std::thread::Builder::new()
-        .name("macstream-device".into())
+        .name("deskstream-device".into())
         .spawn(move || {
             let gpu = G::identity().unwrap_or_else(|error| {
                 tracing::warn!("could not identify the GPU: {error:#}");
@@ -254,7 +254,7 @@ pub fn open<G: Gpu>(
         .context("could not start making the GPU device")?;
     eprintln!("Connecting to {} at {}...", host.name, host.address);
     let connected = runtime.block_on(async {
-        let connected = macstream_net::client::connect(&identity, host)
+        let connected = deskstream_net::client::connect(&identity, host)
             .await
             .with_context(|| format!("could not connect to {}", host.name))?;
         startup.handshake_ms = startup.at(Instant::now());
@@ -348,7 +348,7 @@ pub fn open<G: Gpu>(
 mod tests {
     use super::*;
     use VideoFormat::*;
-    use macstream_net::identity::Fingerprint;
+    use deskstream_net::identity::Fingerprint;
 
     fn videos(formats: &[VideoFormat], screen: Screen) -> Videos {
         let decoding = Decoding {

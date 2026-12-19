@@ -17,7 +17,7 @@ fn main() {
     });
     let bound = MainThreadBound::new(NSObject::new(), mtm);
     let thread = std::thread::spawn(move || drop(bound));
-    macstream_client::main_thread::join(mtm, thread).expect("the thread panicked");
+    deskstream_client::main_thread::join(mtm, thread).expect("the thread panicked");
     println!("joining a thread that drops a MainThreadBound: ok");
 }
 

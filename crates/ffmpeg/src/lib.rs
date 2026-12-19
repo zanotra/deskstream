@@ -67,9 +67,9 @@ fn load() -> Result<Ffmpeg> {
     let ffmpeg = unsafe {
         Ffmpeg {
             avutil: sys::avutil::Avutil::from_library(avutil)
-                .with_context(|| format!("{AVUTIL_DLL} lacks a function macstream needs"))?,
+                .with_context(|| format!("{AVUTIL_DLL} lacks a function deskstream needs"))?,
             avcodec: sys::avcodec::Avcodec::from_library(avcodec)
-                .with_context(|| format!("{AVCODEC_DLL} lacks a function macstream needs"))?,
+                .with_context(|| format!("{AVCODEC_DLL} lacks a function deskstream needs"))?,
         }
     };
     // SAFETY: plain calls into the loaded DLLs.
@@ -82,7 +82,7 @@ fn load() -> Result<Ffmpeg> {
     if avcodec != LIBAVCODEC_VERSION_MAJOR || avutil != LIBAVUTIL_VERSION_MAJOR {
         bail!(
             "{AVCODEC_DLL} is avcodec {avcodec} and {AVUTIL_DLL} avutil {avutil}, \
-             not the {LIBAVCODEC_VERSION_MAJOR} and {LIBAVUTIL_VERSION_MAJOR} macstream was built for"
+             not the {LIBAVCODEC_VERSION_MAJOR} and {LIBAVUTIL_VERSION_MAJOR} deskstream was built for"
         );
     }
     // SAFETY: the callback is a plain function that outlives the process's use of FFmpeg.

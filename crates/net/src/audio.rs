@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use macstream_proto::audio::{AudioPacket, MAX_PACKET_BYTES};
-use macstream_proto::control::{Datagram, encode_datagram};
+use deskstream_proto::audio::{AudioPacket, MAX_PACKET_BYTES};
+use deskstream_proto::control::{Datagram, encode_datagram};
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
 

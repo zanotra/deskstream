@@ -10,7 +10,7 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::time::{Duration, Instant};
 
-use macstream_net::host::Host;
+use deskstream_net::host::Host;
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 use tracing::debug;
 use windows::Win32::Foundation::{CloseHandle, ERROR_PIPE_BUSY, HANDLE, HLOCAL, LocalFree};
@@ -31,10 +31,10 @@ use super::{ControlError, HostInfo, Reply, Request, answer, exchange, io_error};
 /// How long a request waits while the host is busy answering another.
 const BUSY_WAIT: Duration = Duration::from_secs(2);
 
-/// The pipe of the user running this process: `\\.\pipe\macstream-host-<SID>`.
+/// The pipe of the user running this process: `\\.\pipe\deskstream-host-<SID>`.
 pub fn pipe_name() -> Result<String, ControlError> {
     Ok(format!(
-        r"\\.\pipe\macstream-host-{}",
+        r"\\.\pipe\deskstream-host-{}",
         user_sid().map_err(io_error("the user's SID"))?
     ))
 }

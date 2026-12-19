@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds macstream.app, the client that shows a PC or another Mac, signs it and installs it in
+# Builds deskstream.app, the client that shows a PC or another Mac, signs it and installs it in
 # ~/Applications. Run it on the Mac. tools/mac-app.sh explains the signing and the environment
 # it reads.
 #
@@ -10,10 +10,10 @@
 set -eu
 
 tool=install-client
-app_name=macstream
-bundle_id=com.zanotra.macstream.client
-executable=macstream
-package=macstream-client
+app_name=deskstream
+bundle_id=com.zanotra.deskstream.client
+executable=deskstream
+package=deskstream-client
 . "$(dirname "$0")/mac-app.sh"
 
 build_app
@@ -29,7 +29,7 @@ cat >"$app/Contents/Info.plist" <<PLIST
 	<key>CFBundleExecutable</key>
 	<string>$executable</string>
 	<key>CFBundleIconFile</key>
-	<string>macstream.icns</string>
+	<string>deskstream.icns</string>
 	<key>CFBundleIdentifier</key>
 	<string>$bundle_id</string>
 	<key>CFBundleInfoDictionaryVersion</key>
@@ -45,9 +45,9 @@ cat >"$app/Contents/Info.plist" <<PLIST
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>macstream connects to the computers running macstream Host on your network.</string>
+	<string>deskstream connects to the computers running deskstream Host on your network.</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>macstream sends your microphone to the computer you are connected to, when you turn it on.</string>
+	<string>deskstream sends your microphone to the computer you are connected to, when you turn it on.</string>
 </dict>
 </plist>
 PLIST

@@ -5,9 +5,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use anyhow::{Context, Result};
-use macstream_net::Frames;
-use macstream_net::client::{ClientSession, ClientStream};
-use macstream_proto::control::{DisplayId, MAX_STREAMS, Slot, Target, VirtualMode};
+use deskstream_net::Frames;
+use deskstream_net::client::{ClientSession, ClientStream};
+use deskstream_proto::control::{DisplayId, MAX_STREAMS, Slot, Target, VirtualMode};
 use tokio::sync::watch;
 use tracing::{info, warn};
 use windows::Win32::Foundation::{HWND, RECT};

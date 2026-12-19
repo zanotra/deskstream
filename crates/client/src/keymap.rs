@@ -1,7 +1,7 @@
 //! Keyboard events to HID usages, and the usage each key sends to a host of another OS.
 
-use macstream_proto::control::Os;
-use macstream_proto::keys::{
+use deskstream_proto::control::Os;
+use deskstream_proto::keys::{
     ALT_LEFT, ALT_RIGHT, CAPS_LOCK, CONTROL_LEFT, CONTROL_RIGHT, META_LEFT, META_RIGHT, SHIFT_LEFT,
     SHIFT_RIGHT,
 };
@@ -27,7 +27,7 @@ pub fn from_windows(
         scan if extended => 0xe000 | scan as u16,
         scan => scan as u16,
     };
-    macstream_proto::keys::usage_from_windows_scancode(code)
+    deskstream_proto::keys::usage_from_windows_scancode(code)
 }
 
 /// A modifier key's change, from a macOS `flagsChanged` event.
@@ -48,7 +48,7 @@ pub fn from_mac_flags(keycode: u16, flags: u64) -> Option<FlagChange> {
     const CONTROL: u64 = 1 << 18;
     const OPTION: u64 = 1 << 19;
     const COMMAND: u64 = 1 << 20;
-    let usage = macstream_proto::keys::usage_from_mac_keycode(keycode)?;
+    let usage = deskstream_proto::keys::usage_from_mac_keycode(keycode)?;
     let (device, side_blind) = match usage {
         CAPS_LOCK => return Some(FlagChange::CapsLock),
         CONTROL_LEFT => (0x0001, CONTROL),
@@ -95,7 +95,7 @@ pub fn for_host(usage: u16, swap: bool) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use macstream_proto::keys;
+    use deskstream_proto::keys;
 
     fn no_fallback() -> u32 {
         panic!("a key with a scan code needs no fallback")

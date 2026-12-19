@@ -21,7 +21,7 @@ A Rust host and a native Windows client speaking their own QUIC protocol, with n
 ## Operating Context
 
 - The launcher lives in the Windows system tray, with a small window opened from it. It stays out of the way: during a session the stream window is the product.
-- The user keeps a list of devices (Macs today, and Windows PCs as macstream-host grows), picks one and connects. The list shows which hosts are online, checked by pinging them, so a dead host is visible before clicking.
+- The user keeps a list of devices (Macs today, and Windows PCs as deskstream-host grows), picks one and connects. The list shows which hosts are online, checked by pinging them, so a dead host is visible before clicking.
 - Pairing a new device: the device shows a six-digit PIN under "Pair a Device" in its menu bar app; the user types its address and the PIN on the PC.
 - The session window is fullscreen raw Win32 and Direct3D, with Direct2D overlays (the stats overlay, Ctrl+Alt+Shift+S). The launcher never draws inside it.
 
@@ -34,12 +34,12 @@ A Rust host and a native Windows client speaking their own QUIC protocol, with n
 
 ## Brand Commitments
 
-- The name is macstream, written in lower case.
+- The name is deskstream, written in lower case.
 - The user pointed to two references for the launcher's look: their own Plant Notice client (`~/projects/plant-notice/apps/client/DESIGN.md`, a graphite and chalk "instrument panel") "but in a small simple window", or the style of T3 Code.
 
 ## Evidence on Hand
 
-- Measured latency from `macstream bench`: a full-screen video at 57.8 fps with a 5.5 ms median from the Mac's screen to the PC's, and a round trip of 0.8 ms on the LAN. These were taken with Parsec also running and are not yet a clean baseline.
+- Measured latency from `deskstream bench`: a full-screen video at 57.8 fps with a 5.5 ms median from the Mac's screen to the PC's, and a round trip of 0.8 ms on the LAN. These were taken with Parsec also running and are not yet a clean baseline.
 - No users, testimonials or comparisons with other products exist. None may be invented.
 
 ## Product Principles

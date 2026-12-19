@@ -1,7 +1,7 @@
 //! Where the window opens, where the video sits in it, and turning window positions into the
 //! protocol's normalized pointer coordinates.
 
-use macstream_proto::input::POINTER_MAX;
+use deskstream_proto::input::POINTER_MAX;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Rect {

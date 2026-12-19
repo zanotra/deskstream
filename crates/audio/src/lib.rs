@@ -15,7 +15,7 @@ pub use encoder::Encoder;
 pub use output::DevicePlayout;
 pub use playout::{MARGIN_US, Playout, PlayoutStats};
 
-pub use macstream_proto::audio::{FRAME_SAMPLES, SAMPLE_RATE};
+pub use deskstream_proto::audio::{FRAME_SAMPLES, SAMPLE_RATE};
 use rubato::{
     Async, FixedAsync, SincInterpolationParameters, SincInterpolationType, WindowFunction,
 };

@@ -14,9 +14,9 @@ use std::time::{Duration, Instant};
 
 use block2::RcBlock;
 use bytes::Bytes;
+use deskstream_audio::{Capture, Failed, KeepOpen, SOUND_BITRATE, SOUND_CHANNELS};
+use deskstream_net::{AudioSink, EncodedAudio};
 use dispatch2::{DispatchQueue, DispatchQueueAttr, DispatchRetained};
-use macstream_audio::{Capture, Failed, KeepOpen, SOUND_BITRATE, SOUND_CHANNELS};
-use macstream_net::{AudioSink, EncodedAudio};
 use objc2::AnyThread;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
@@ -83,7 +83,7 @@ impl SoundTap {
         let device = {
             let heard = Arc::clone(&heard);
             KeepOpen::start(
-                "macstream-sound",
+                "deskstream-sound",
                 "the Mac's sound",
                 move |failed| Tap::open(&sink, &heard, failed),
                 opened,
@@ -106,7 +106,7 @@ impl Drop for SoundTap {
             warn!(
                 blocks,
                 "the Mac's sound was silent for the whole session; if something played, allow \
-                 macstream Host under System Audio Recording in Privacy & Security"
+                 deskstream Host under System Audio Recording in Privacy & Security"
             );
         } else {
             debug!(blocks, peak, "the Mac's sound ended");
@@ -152,7 +152,7 @@ impl Tap {
                 CATapDescription::alloc(),
                 &excluded,
             );
-            description.setName(&NSString::from_str("macstream sound"));
+            description.setName(&NSString::from_str("deskstream sound"));
             description.setPrivate(true);
             description.setMuteBehavior(CATapMuteBehavior::Unmuted);
             description
@@ -270,7 +270,7 @@ impl Listener {
             address: address(selector),
             block: RcBlock::new(move |_count: u32, _addresses| changed()),
             queue: DispatchQueue::new(
-                "com.zanotra.macstream.sound-change",
+                "com.zanotra.deskstream.sound-change",
                 DispatchQueueAttr::SERIAL,
             ),
         };
@@ -461,7 +461,7 @@ fn aggregate_device(description: &CATapDescription) -> Result<AudioObjectID, Str
             ],
             &[
                 any(NSUUID::new().UUIDString()),
-                any(NSString::from_str("macstream sound")),
+                any(NSString::from_str("deskstream sound")),
                 number(1),
                 number(1),
                 any(NSArray::from_retained_slice(&[sub_tap])),

@@ -29,6 +29,7 @@ export enum Glyph {
     sliders,
     undo,
     power,
+    external,
 }
 
 export component Icon {
@@ -88,6 +89,8 @@ export component Icon {
             // Lucide's rotate-ccw.
             : root.glyph == Glyph.undo ? "M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8M3 3v5h5"
             : root.glyph == Glyph.power ? "M12 2v10M18.4 6.6a9 9 0 1 1-12.77.04"
+            // Lucide's external-link.
+            : root.glyph == Glyph.external ? "M15 3h6v6M10 14L21 3M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"
             : "";
     }
 }

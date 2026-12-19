@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use block2::RcBlock;
+use deskstream_net::FrameSink;
 use dispatch2::{DispatchQoS, DispatchQueue, DispatchQueueAttr, DispatchRetained};
-use macstream_net::FrameSink;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::{AnyThread, DefinedClass, define_class, msg_send};
@@ -47,7 +47,7 @@ impl OutputIvars {
 define_class!(
     // SAFETY: NSObject has no subclassing requirements and the class adds no Drop.
     #[unsafe(super(NSObject))]
-    #[name = "MacstreamCaptureOutput"]
+    #[name = "DeskstreamCaptureOutput"]
     #[ivars = OutputIvars]
     pub struct CaptureOutput;
 
@@ -93,7 +93,7 @@ define_class!(
             } else {
                 ivars
                     .sink
-                    .display_gone(macstream_proto::control::DisplayId(ivars.display));
+                    .display_gone(deskstream_proto::control::DisplayId(ivars.display));
             }
         }
     }
@@ -242,7 +242,7 @@ pub fn start(
             DispatchQoS::UserInteractive,
             0,
         );
-        let queue = DispatchQueue::new("com.zanotra.macstream.capture", Some(&queue_attr));
+        let queue = DispatchQueue::new("com.zanotra.deskstream.capture", Some(&queue_attr));
         stream
             .addStreamOutput_type_sampleHandlerQueue_error(
                 ProtocolObject::from_ref(&*output),

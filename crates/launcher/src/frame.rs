@@ -5,8 +5,8 @@
 
 use std::cell::Cell;
 
-use macstream_launcher::chrome::{self, Bar, Edge, Region};
-use macstream_launcher::ui::{Chrome, Launcher};
+use deskstream_launcher::chrome::{self, Bar, Edge, Region};
+use deskstream_launcher::ui::{Chrome, Launcher};
 use slint::ComponentHandle;
 use slint::winit_030::winit;
 use slint::winit_030::winit::window::WindowButtons;

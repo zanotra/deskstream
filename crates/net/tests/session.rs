@@ -11,28 +11,28 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
-use macstream_net::CursorSink;
-use macstream_net::client::{self, SessionOptions};
-use macstream_net::host::{
+use deskstream_net::CursorSink;
+use deskstream_net::client::{self, SessionOptions};
+use deskstream_net::host::{
     Host, HostPlatform, PlatformSession, PlatformStream, SessionRequest, View,
 };
-use macstream_net::identity::{Fingerprint, Identity};
-use macstream_net::presence::PresenceWatch;
-use macstream_net::store::{KnownHost, PairedClients};
-use macstream_net::{
+use deskstream_net::identity::{Fingerprint, Identity};
+use deskstream_net::presence::PresenceWatch;
+use deskstream_net::store::{KnownHost, PairedClients};
+use deskstream_net::{
     AudioSink, Clipboard, ClipboardChanges, Copied, EncodedAudio, EncodedFrame, FilesOutcome,
     FrameSink, Frames, LocalClipboard, MicrophonePacket, NetError, ReceivedFiles, RemoteFiles,
     SoundPacket, VideoFrame, pair, transport,
 };
-use macstream_proto::CloseCode;
-use macstream_proto::audio::{ClientAudio, HostAudio};
-use macstream_proto::control::{
+use deskstream_proto::CloseCode;
+use deskstream_proto::audio::{ClientAudio, HostAudio};
+use deskstream_proto::control::{
     Codec, CursorImage, Display, DisplayBounds, DisplayId, Fit, MAX_MADE_DISPLAYS, Machine, Os,
     PairRefusal, SessionRequests, Slot, StreamInfo, Streaming, Target, VideoFormat, VirtualMode,
 };
-use macstream_proto::input::{InputEvent, MouseButton};
-use macstream_proto::share::{ClipboardItem, DeliveryRefusal, MAX_CLIPBOARD_BYTES, Sharing};
-use macstream_proto::video::first_frame;
+use deskstream_proto::input::{InputEvent, MouseButton};
+use deskstream_proto::share::{ClipboardItem, DeliveryRefusal, MAX_CLIPBOARD_BYTES, Sharing};
+use deskstream_proto::video::first_frame;
 use tokio::sync::mpsc;
 
 const WAIT: Duration = Duration::from_secs(5);
@@ -730,7 +730,7 @@ async fn open_session(
     client: &Identity,
     known: &KnownHost,
     options: client::SessionOptions,
-) -> macstream_net::Result<(client::ClientSession, client::Incoming)> {
+) -> deskstream_net::Result<(client::ClientSession, client::Incoming)> {
     client::connect(client, known).await?.start(options).await
 }
 
@@ -787,16 +787,16 @@ async fn wrong_pins_are_refused_and_close_pairing() {
     let fixture = start_host(FakePlatform::default());
     let client = Identity::generate().unwrap();
     let pin = fixture.host.open_pairing();
-    let wrong: macstream_net::Pin = if pin.to_string() == "000 000" {
+    let wrong: deskstream_net::Pin = if pin.to_string() == "000 000" {
         "000001".parse().unwrap()
     } else {
         "000000".parse().unwrap()
     };
-    for attempt in 1..=macstream_net::MAX_PIN_FAILURES {
+    for attempt in 1..=deskstream_net::MAX_PIN_FAILURES {
         let error = pair(&client, &fixture.address, "Test PC", &wrong)
             .await
             .unwrap_err();
-        let expected = if attempt < macstream_net::MAX_PIN_FAILURES {
+        let expected = if attempt < deskstream_net::MAX_PIN_FAILURES {
             PairRefusal::WrongPin
         } else {
             PairRefusal::TooManyAttempts
@@ -2378,7 +2378,7 @@ async fn nothing_goes_when_sharing_stops_while_the_clipboard_opens() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn only_a_session_opens_more_than_one_stream() {
-    use macstream_proto::control::ClientOpening;
+    use deskstream_proto::control::ClientOpening;
     let fixture = start_host(FakePlatform::default());
     let (client, _known) = paired(&fixture).await;
     let connection = transport::connect(
@@ -2390,9 +2390,9 @@ async fn only_a_session_opens_more_than_one_stream() {
     .unwrap();
     let (mut send, _recv) = connection.open_bi().await.unwrap();
     let opening = ClientOpening::Presence {
-        protocol: macstream_proto::PROTOCOL_VERSION,
+        protocol: deskstream_proto::PROTOCOL_VERSION,
     };
-    send.write_all(&macstream_proto::control::encode_frame(&opening).unwrap())
+    send.write_all(&deskstream_proto::control::encode_frame(&opening).unwrap())
         .await
         .unwrap();
     assert!(
@@ -3124,7 +3124,7 @@ async fn pastes_that_stall_never_hold_up_the_video() {
     // connection's, which video needs.
     let files = pc.remote_files().unwrap();
     let readers = tokio::task::spawn_blocking(move || {
-        (0..macstream_proto::share::MAX_TRANSFERS)
+        (0..deskstream_proto::share::MAX_TRANSFERS)
             .map(|_| {
                 let mut reader = files.open(0, 0);
                 std::io::Read::read_exact(&mut reader, &mut [0]).unwrap();
@@ -3223,7 +3223,7 @@ async fn send_and_cut(
 }
 
 fn unfinished(folder: &std::path::Path) -> Vec<std::path::PathBuf> {
-    match std::fs::read_dir(folder.join(".macstream-partial")) {
+    match std::fs::read_dir(folder.join(".deskstream-partial")) {
         Ok(entries) => entries.map(|entry| entry.unwrap().path()).collect(),
         Err(_) => Vec::new(),
     }
@@ -3242,7 +3242,7 @@ async fn files_sent_from_the_pc_are_kept_on_the_mac_and_put_on_its_clipboard() {
     let photo = patterned(&trip.join("Day 1/photo.jpg"), 3 << 20);
     std::fs::write(sent.path().join("empty.txt"), "").unwrap();
     let kept = tempfile::tempdir().unwrap();
-    let folder = kept.path().join("macstream");
+    let folder = kept.path().join("deskstream");
     // A file by that name is already there, and stays.
     std::fs::create_dir_all(&folder).unwrap();
     std::fs::write(folder.join("empty.txt"), "mine").unwrap();
@@ -3272,7 +3272,7 @@ async fn files_sent_from_the_pc_are_kept_on_the_mac_and_put_on_its_clipboard() {
     let marked = mac.0.marked.lock().unwrap().clone();
     let (parts, mut folders): (Vec<_>, Vec<_>) = marked
         .into_iter()
-        .partition(|path| path.starts_with(folder.join(".macstream-partial")));
+        .partition(|path| path.starts_with(folder.join(".deskstream-partial")));
     folders.sort();
     assert_eq!(folders, [folder.join("Trip"), folder.join("Trip/Day 1")]);
     assert_eq!(parts.len(), 3);
@@ -3293,7 +3293,7 @@ async fn files_the_mac_cannot_or_does_not_take_are_refused_whole() {
     let small = sent.path().join("small.txt");
     std::fs::write(&small, "small").unwrap();
     let kept = tempfile::tempdir().unwrap();
-    let folder = kept.path().join("macstream");
+    let folder = kept.path().join("deskstream");
     let (mac, pc) = (FakeClipboard::default(), FakeClipboard::default());
     let (_fixture, _identity, session, _incoming) =
         delivering_session(mac.clone(), &pc, &folder, 1 << 20).await;
@@ -3336,7 +3336,7 @@ async fn a_cancel_leaves_nothing_and_a_cut_delivery_continues_where_it_stopped()
     let path = sent.path().join("big.bin");
     let big = patterned(&path, 16 << 20);
     let kept = tempfile::tempdir().unwrap();
-    let folder = kept.path().join("macstream");
+    let folder = kept.path().join("deskstream");
     let (mac, pc) = (FakeClipboard::default(), FakeClipboard::default());
     let (fixture, identity, session, _incoming) =
         delivering_session(mac.clone(), &pc, &folder, 1 << 30).await;
@@ -3553,7 +3553,7 @@ async fn a_new_session_cannot_open_on_a_display_made_for_the_running_one() {
     let mut listed = fake_displays();
     listed.push(Display {
         id: MADE,
-        name: "macstream for probe".into(),
+        name: "deskstream for probe".into(),
         main: false,
         for_session: true,
         yours: false,
@@ -3592,7 +3592,7 @@ async fn a_client_removes_only_the_displays_made_for_it() {
     let mut listed = fake_displays();
     listed.push(Display {
         id: MADE,
-        name: "macstream for Test PC".into(),
+        name: "deskstream for Test PC".into(),
         main: false,
         for_session: true,
         ..listed[0].clone()

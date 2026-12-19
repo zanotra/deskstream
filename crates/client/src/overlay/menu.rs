@@ -5,7 +5,7 @@ use tiny_skia::{Pixmap, Rect as Pixels, Transform};
 use super::icons::{self, Icon};
 use super::text::{Face, Text};
 use super::{BORDER, BORDER_STRONG, CARD, Color, FG, Image, MUTED_FG, Painter, paint, rounded};
-use macstream_proto::control::DisplayId;
+use deskstream_proto::control::DisplayId;
 
 use crate::menu::{
     ACTION, ACTION_GAP, BUTTON, INSET, Item, Layout, Looks, Part, Point, Rect, Status, Toggle,

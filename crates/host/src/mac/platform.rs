@@ -2,13 +2,15 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use macstream_net::host::{HostPlatform, PlatformSession, PlatformStream, SessionRequest, View};
-use macstream_net::{AudioSink, Clipboard, CursorSink, FrameSink, MicrophonePacket, ReceivedFiles};
-use macstream_proto::audio::HostAudio;
-use macstream_proto::control::{
+use deskstream_net::host::{HostPlatform, PlatformSession, PlatformStream, SessionRequest, View};
+use deskstream_net::{
+    AudioSink, Clipboard, CursorSink, FrameSink, MicrophonePacket, ReceivedFiles,
+};
+use deskstream_proto::audio::HostAudio;
+use deskstream_proto::control::{
     DisplayId, Fit, MAX_STREAMS, Slot, StreamInfo, Target, VideoFormat,
 };
-use macstream_proto::input::InputEvent;
+use deskstream_proto::input::InputEvent;
 use objc2_core_graphics::CGDisplayBounds;
 use tracing::{info, warn};
 
@@ -519,7 +521,7 @@ impl HostPlatform for MacPlatform {
     }
 
     fn clipboard(&self) -> Option<Arc<dyn Clipboard>> {
-        macstream_clipboard::system()
+        deskstream_clipboard::system()
     }
 
     fn lock_screen(&self) -> Result<(), String> {
@@ -531,7 +533,7 @@ impl HostPlatform for MacPlatform {
     }
 
     fn received_files(&self) -> Option<ReceivedFiles> {
-        macstream_clipboard::received_files()
+        deskstream_clipboard::received_files()
     }
 
     fn start_session(
@@ -541,11 +543,13 @@ impl HostPlatform for MacPlatform {
         sound: AudioSink,
     ) -> Result<Box<dyn PlatformSession>, String> {
         if !permissions::screen_recording_allowed() {
-            return Err("Screen Recording is not allowed for macstream Host on the Mac".to_owned());
+            return Err(
+                "Screen Recording is not allowed for deskstream Host on the Mac".to_owned(),
+            );
         }
         if !permissions::accessibility_allowed(false) {
             return Err(
-                "Accessibility is not allowed for macstream Host on the Mac, so it cannot use the keyboard and mouse"
+                "Accessibility is not allowed for deskstream Host on the Mac, so it cannot use the keyboard and mouse"
                     .to_owned(),
             );
         }

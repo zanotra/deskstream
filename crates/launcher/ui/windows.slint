@@ -17,12 +17,12 @@ export component Tray inherits SystemTrayIcon {
     callback quit();
 
     icon: @image-url("icon-small.svg");
-    tooltip: "macstream";
+    tooltip: "deskstream";
     clicked => { root.open(); }
 
     Menu {
         MenuItem {
-            title: "Open macstream";
+            title: "Open deskstream";
             activated => { root.open(); }
         }
         MenuSeparator { }

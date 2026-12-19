@@ -16,9 +16,9 @@ use std::ptr::{self, NonNull};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use macstream_net::store::KnownHost;
-use macstream_proto::audio::ClientAudio;
-use macstream_proto::control::{Codec, VideoFormat};
+use deskstream_net::store::KnownHost;
+use deskstream_proto::audio::ClientAudio;
+use deskstream_proto::control::{Codec, VideoFormat};
 use objc2::MainThreadMarker;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;

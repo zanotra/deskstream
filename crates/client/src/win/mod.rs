@@ -18,9 +18,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use macstream_net::store::KnownHost;
-use macstream_proto::audio::ClientAudio;
-use macstream_proto::control::{Codec, VideoFormat};
+use deskstream_net::store::KnownHost;
+use deskstream_proto::audio::ClientAudio;
+use deskstream_proto::control::{Codec, VideoFormat};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_RENDER_TARGET, D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
     D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, ID3D11Texture2D,
@@ -157,7 +157,7 @@ pub fn connect(
             }
             offered
         },
-        macstream_clipboard::system(),
+        deskstream_clipboard::system(),
     )?;
     let session::Opened {
         session,

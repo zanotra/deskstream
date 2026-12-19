@@ -22,7 +22,7 @@ fn main() -> Result<()> {
         RGBA32_512x512,
         RGBA32_512x512_2x,
     ] {
-        let png = macstream_app_icon::mac_tile(kind.pixel_width())?.encode_png()?;
+        let png = deskstream_app_icon::mac_tile(kind.pixel_width())?.encode_png()?;
         family.elements.push(IconElement::new(kind.ostype(), png));
     }
     family.write(File::create(&path).with_context(|| format!("could not create {path:?}"))?)?;

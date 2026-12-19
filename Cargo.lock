@@ -1363,6 +1363,203 @@ dependencies = [
 ]
 
 [[package]]
+name = "deskstream-app-icon"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "icns",
+ "ico",
+ "resvg",
+ "winresource",
+]
+
+[[package]]
+name = "deskstream-audio"
+version = "0.1.0"
+dependencies = [
+ "cpal",
+ "deskstream-proto",
+ "hdrhistogram",
+ "opus",
+ "rubato",
+ "thiserror 2.0.21",
+ "tracing",
+]
+
+[[package]]
+name = "deskstream-client"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "block2 0.6.2",
+ "bytes",
+ "clap",
+ "deskstream-app-icon",
+ "deskstream-audio",
+ "deskstream-clipboard",
+ "deskstream-ffmpeg",
+ "deskstream-net",
+ "deskstream-proto",
+ "dispatch2",
+ "hdrhistogram",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
+ "objc2-core-media",
+ "objc2-core-video",
+ "objc2-foundation 0.3.2",
+ "objc2-metal 0.3.2",
+ "objc2-quartz-core 0.3.2",
+ "objc2-video-toolbox",
+ "serde",
+ "serde_json",
+ "svgtypes",
+ "swash",
+ "tempfile",
+ "tiny-skia 0.12.0",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "wasapi",
+ "windows 0.101.0",
+ "windows-core 0.101.0",
+]
+
+[[package]]
+name = "deskstream-clipboard"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "deskstream-net",
+ "deskstream-proto",
+ "directories",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
+ "png",
+ "quinn",
+ "socket2",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "windows 0.101.0",
+ "windows-core 0.101.0",
+]
+
+[[package]]
+name = "deskstream-ffmpeg"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "libloading",
+ "tracing",
+]
+
+[[package]]
+name = "deskstream-host"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "block2 0.6.2",
+ "bytes",
+ "clap",
+ "cpal",
+ "deskstream-app-icon",
+ "deskstream-audio",
+ "deskstream-clipboard",
+ "deskstream-ffmpeg",
+ "deskstream-net",
+ "deskstream-proto",
+ "directories",
+ "dispatch2",
+ "libc",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-core-audio",
+ "objc2-core-audio-types",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
+ "objc2-core-media",
+ "objc2-core-video",
+ "objc2-foundation 0.3.2",
+ "objc2-io-kit",
+ "objc2-screen-capture-kit",
+ "objc2-video-toolbox",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "windows 0.101.0",
+ "windows-core 0.101.0",
+]
+
+[[package]]
+name = "deskstream-launcher"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "deskstream-app-icon",
+ "deskstream-client",
+ "deskstream-net",
+ "deskstream-proto",
+ "i-slint-core",
+ "png",
+ "quinn",
+ "serde",
+ "serde_json",
+ "slint",
+ "slint-build",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "windows 0.101.0",
+ "windows-core 0.101.0",
+]
+
+[[package]]
+name = "deskstream-net"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "deskstream-audio",
+ "deskstream-proto",
+ "directories",
+ "hmac 0.13.0",
+ "libc",
+ "postcard",
+ "quinn",
+ "rand",
+ "rcgen",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "socket2",
+ "spake2",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "deskstream-proto"
+version = "0.1.0"
+dependencies = [
+ "postcard",
+ "serde",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "digest"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3074,203 +3271,6 @@ name = "mach2"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dae608c151f68243f2b000364e1f7b186d9c29845f7d2d85bd31b9ad77ad552b"
-
-[[package]]
-name = "macstream-app-icon"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "icns",
- "ico",
- "resvg",
- "winresource",
-]
-
-[[package]]
-name = "macstream-audio"
-version = "0.1.0"
-dependencies = [
- "cpal",
- "hdrhistogram",
- "macstream-proto",
- "opus",
- "rubato",
- "thiserror 2.0.21",
- "tracing",
-]
-
-[[package]]
-name = "macstream-client"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "block2 0.6.2",
- "bytes",
- "clap",
- "directories",
- "dispatch2",
- "hdrhistogram",
- "macstream-app-icon",
- "macstream-audio",
- "macstream-clipboard",
- "macstream-ffmpeg",
- "macstream-net",
- "macstream-proto",
- "objc2 0.6.5",
- "objc2-app-kit 0.3.2",
- "objc2-core-foundation",
- "objc2-core-graphics",
- "objc2-core-media",
- "objc2-core-video",
- "objc2-foundation 0.3.2",
- "objc2-metal 0.3.2",
- "objc2-quartz-core 0.3.2",
- "objc2-video-toolbox",
- "serde",
- "serde_json",
- "svgtypes",
- "swash",
- "tempfile",
- "tiny-skia 0.12.0",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "wasapi",
- "windows 0.101.0",
- "windows-core 0.101.0",
-]
-
-[[package]]
-name = "macstream-clipboard"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "bytes",
- "directories",
- "macstream-net",
- "macstream-proto",
- "objc2 0.6.5",
- "objc2-app-kit 0.3.2",
- "objc2-foundation 0.3.2",
- "png",
- "quinn",
- "socket2",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "windows 0.101.0",
- "windows-core 0.101.0",
-]
-
-[[package]]
-name = "macstream-ffmpeg"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "libloading",
- "tracing",
-]
-
-[[package]]
-name = "macstream-host"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "block2 0.6.2",
- "bytes",
- "clap",
- "cpal",
- "directories",
- "dispatch2",
- "libc",
- "macstream-app-icon",
- "macstream-audio",
- "macstream-clipboard",
- "macstream-ffmpeg",
- "macstream-net",
- "macstream-proto",
- "objc2 0.6.5",
- "objc2-app-kit 0.3.2",
- "objc2-core-audio",
- "objc2-core-audio-types",
- "objc2-core-foundation",
- "objc2-core-graphics",
- "objc2-core-media",
- "objc2-core-video",
- "objc2-foundation 0.3.2",
- "objc2-io-kit",
- "objc2-screen-capture-kit",
- "objc2-video-toolbox",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "windows 0.101.0",
- "windows-core 0.101.0",
-]
-
-[[package]]
-name = "macstream-launcher"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "clap",
- "i-slint-core",
- "macstream-app-icon",
- "macstream-client",
- "macstream-net",
- "macstream-proto",
- "png",
- "quinn",
- "serde",
- "serde_json",
- "slint",
- "slint-build",
- "tempfile",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "windows 0.101.0",
- "windows-core 0.101.0",
-]
-
-[[package]]
-name = "macstream-net"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "hmac 0.13.0",
- "libc",
- "macstream-audio",
- "macstream-proto",
- "postcard",
- "quinn",
- "rand",
- "rcgen",
- "rustls",
- "serde",
- "serde_json",
- "sha2 0.11.3",
- "socket2",
- "spake2",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "macstream-proto"
-version = "0.1.0"
-dependencies = [
- "postcard",
- "serde",
- "thiserror 2.0.21",
-]
 
 [[package]]
 name = "matchers"

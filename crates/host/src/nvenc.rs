@@ -1,7 +1,7 @@
 //! How the Windows host asks FFmpeg's NVENC encoders for each video format. Kept apart from the
 //! Windows code so it builds and tests on any OS.
 
-use macstream_proto::control::VideoFormat;
+use deskstream_proto::control::VideoFormat;
 
 /// The FFmpeg encoder that makes `format`, and its private options. Every format starts from the
 /// same BGRA texture: NVENC converts it to YUV on the GPU, in full chroma when `rgb_mode` says so,

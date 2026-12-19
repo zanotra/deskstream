@@ -1,6 +1,6 @@
 //! How big, how fast and at what bitrate to stream, from the display and what the client asked for.
 
-use macstream_proto::control::VideoFormat;
+use deskstream_proto::control::VideoFormat;
 
 /// Frame rates above this gain little on a desktop and cost encoder time.
 pub const MAX_FPS: u32 = 120;

@@ -13,11 +13,11 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use block2::RcBlock;
+use deskstream_net::client::{ClientSession, InputSender};
+use deskstream_proto::control::{CursorImage, Display, DisplayId, Os, StreamInfo, Target};
+use deskstream_proto::input::{InputEvent, MouseButton};
+use deskstream_proto::keys::{CAPS_LOCK, usage_from_mac_keycode};
 use dispatch2::{DispatchQueue, MainThreadBound};
-use macstream_net::client::{ClientSession, InputSender};
-use macstream_proto::control::{CursorImage, Display, DisplayId, Os, StreamInfo, Target};
-use macstream_proto::input::{InputEvent, MouseButton};
-use macstream_proto::keys::{CAPS_LOCK, usage_from_mac_keycode};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::{
@@ -172,7 +172,7 @@ define_class!(
     // delegate methods with their documented signatures.
     #[unsafe(super(objc2_app_kit::NSView, objc2_app_kit::NSResponder, objc2_foundation::NSObject))]
     #[thread_kind = MainThreadOnly]
-    #[name = "MacstreamSessionView"]
+    #[name = "DeskstreamSessionView"]
     #[ivars = ViewIvars]
     pub struct SessionView;
 
@@ -789,7 +789,7 @@ pub fn run(
     // SAFETY: the window stays retained here, so closing must not release it again.
     unsafe { window.setReleasedWhenClosed(false) };
     window.setTitle(&NSString::from_str(&format!(
-        "{} (macstream)",
+        "{} (deskstream)",
         session.host_name
     )));
     window.setCollectionBehavior(NSWindowCollectionBehavior::FullScreenPrimary);
@@ -959,7 +959,7 @@ pub fn run(
     if tap.is_none() {
         eprintln!(
             "System shortcuts such as Command+Tab stay with this Mac. To send them to the host, \
-             allow macstream in System Settings > Privacy & Security > Accessibility."
+             allow deskstream in System Settings > Privacy & Security > Accessibility."
         );
     }
 

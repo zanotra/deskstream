@@ -2,13 +2,13 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand, ValueEnum};
-use macstream_proto::control::{Codec, VideoFormat};
+use deskstream_proto::control::{Codec, VideoFormat};
 
 use crate::displays::Choice;
 
-/// Remote desktop to a device running macstream Host.
+/// Remote desktop to a device running deskstream Host.
 #[derive(Debug, Parser)]
-#[command(name = "macstream", version)]
+#[command(name = "deskstream", version)]
 pub struct Cli {
     /// Where to keep this client's identity and paired hosts, instead of the per-user default.
     #[arg(long, global = true, value_name = "DIR")]
@@ -112,7 +112,7 @@ pub enum Command {
 }
 
 const DISPLAY_HELP: &str = "Show this display of the host instead of its main one: its number, from 1 left to right as \
-     `macstream displays` lists them, or its name. `virtual` asks the host to make a display for \
+     `deskstream displays` lists them, or its name. `virtual` asks the host to make a display for \
      the session sized to this PC's monitor, and `virtual=1280x720@120,hidpi` one of that size in \
      points, at that rate, at two pixels per point or not";
 
@@ -159,7 +159,7 @@ impl std::str::FromStr for Size {
     }
 }
 
-/// The arguments the launcher runs `macstream` with for a session, with the launcher's data
+/// The arguments the launcher runs `deskstream` with for a session, with the launcher's data
 /// directory, so both find the same identity, paired hosts and settings.
 pub fn launcher_session(data_dir: &Path, host: &str) -> Vec<OsString> {
     vec![
@@ -188,7 +188,7 @@ mod tests {
 
     #[test]
     fn the_launchers_session_arguments_parse() {
-        let program = std::iter::once(OsString::from("macstream"));
+        let program = std::iter::once(OsString::from("deskstream"));
         let arguments = launcher_session(Path::new(r"C:\data"), "10.0.0.5");
         let cli = Cli::try_parse_from(program.chain(arguments)).unwrap();
         assert_eq!(cli.data_dir, Some(PathBuf::from(r"C:\data")));
@@ -207,12 +207,12 @@ mod tests {
 
     #[test]
     fn commands_parse() {
-        let cli = Cli::parse_from(["macstream", "pair", "10.0.0.5", "123", "456"]);
+        let cli = Cli::parse_from(["deskstream", "pair", "10.0.0.5", "123", "456"]);
         assert!(
             matches!(cli.command, Command::Pair { address, pin } if address == "10.0.0.5" && pin == ["123", "456"])
         );
-        assert!(Cli::try_parse_from(["macstream", "pair", "10.0.0.5"]).is_err());
-        let cli = Cli::parse_from(["macstream", "--data-dir", "x", "connect", "Studio"]);
+        assert!(Cli::try_parse_from(["deskstream", "pair", "10.0.0.5"]).is_err());
+        let cli = Cli::parse_from(["deskstream", "--data-dir", "x", "connect", "Studio"]);
         assert_eq!(cli.data_dir, Some(PathBuf::from("x")));
         assert!(matches!(
             cli.command,
@@ -225,7 +225,7 @@ mod tests {
                 display: None,
             } if host == "Studio"
         ));
-        let cli = Cli::parse_from(["macstream", "connect", "Studio", "--display", "2"]);
+        let cli = Cli::parse_from(["deskstream", "connect", "Studio", "--display", "2"]);
         assert!(matches!(
             cli.command,
             Command::Connect {
@@ -233,7 +233,7 @@ mod tests {
                 ..
             }
         ));
-        let cli = Cli::parse_from(["macstream", "bench", "Studio", "--display", "Virtual 1"]);
+        let cli = Cli::parse_from(["deskstream", "bench", "Studio", "--display", "Virtual 1"]);
         assert!(matches!(
             cli.command,
             Command::Bench {
@@ -241,9 +241,9 @@ mod tests {
                 ..
             } if name == "Virtual 1"
         ));
-        let cli = Cli::parse_from(["macstream", "displays", "Studio"]);
+        let cli = Cli::parse_from(["deskstream", "displays", "Studio"]);
         assert!(matches!(cli.command, Command::Displays { host } if host == "Studio"));
-        let cli = Cli::parse_from(["macstream", "bench", "Studio", "--format", "hevc-444"]);
+        let cli = Cli::parse_from(["deskstream", "bench", "Studio", "--format", "hevc-444"]);
         assert!(matches!(
             cli.command,
             Command::Bench {
@@ -252,9 +252,9 @@ mod tests {
             }
         ));
         assert!(
-            Cli::try_parse_from(["macstream", "connect", "Studio", "--format", "av1"]).is_err()
+            Cli::try_parse_from(["deskstream", "connect", "Studio", "--format", "av1"]).is_err()
         );
-        let cli = Cli::parse_from(["macstream", "decode-test", "a.bin", "--codec", "h264"]);
+        let cli = Cli::parse_from(["deskstream", "decode-test", "a.bin", "--codec", "h264"]);
         assert!(matches!(
             cli.command,
             Command::DecodeTest {
@@ -262,7 +262,13 @@ mod tests {
                 ..
             }
         ));
-        let cli = Cli::parse_from(["macstream", "decode-test", "a.bin", "--reference", "a.rgba"]);
+        let cli = Cli::parse_from([
+            "deskstream",
+            "decode-test",
+            "a.bin",
+            "--reference",
+            "a.rgba",
+        ]);
         assert!(matches!(
             cli.command,
             Command::DecodeTest {
@@ -278,25 +284,25 @@ mod tests {
             })
         );
         assert!("0x5".parse::<Size>().is_err());
-        let cli = Cli::parse_from(["macstream", "sound", "off"]);
+        let cli = Cli::parse_from(["deskstream", "sound", "off"]);
         assert!(matches!(
             cli.command,
             Command::Sound {
                 state: Some(OnOff::Off)
             }
         ));
-        let cli = Cli::parse_from(["macstream", "sound"]);
+        let cli = Cli::parse_from(["deskstream", "sound"]);
         assert!(matches!(cli.command, Command::Sound { state: None }));
-        let cli = Cli::parse_from(["macstream", "clipboard", "off"]);
+        let cli = Cli::parse_from(["deskstream", "clipboard", "off"]);
         assert!(matches!(
             cli.command,
             Command::Clipboard {
                 state: Some(OnOff::Off)
             }
         ));
-        let cli = Cli::parse_from(["macstream", "settings"]);
+        let cli = Cli::parse_from(["deskstream", "settings"]);
         assert!(matches!(cli.command, Command::Settings));
-        let cli = Cli::parse_from(["macstream", "microphone", "on"]);
+        let cli = Cli::parse_from(["deskstream", "microphone", "on"]);
         assert!(matches!(
             cli.command,
             Command::Microphone {

@@ -1,7 +1,7 @@
 //! Sizing the host's pointer for the window, so it matches the pointer's size in the video at
 //! whatever size the video is shown.
 
-use macstream_proto::control::CursorImage;
+use deskstream_proto::control::CursorImage;
 
 /// A pointer ready for Windows: blue, green, red and straight alpha per pixel, rows from the top.
 #[derive(Debug, PartialEq, Eq)]
@@ -14,7 +14,7 @@ pub struct Scaled {
 }
 
 /// Scales `image` by `factor`, the window's pixels per video pixel, at most
-/// [`macstream_proto::control::MAX_CURSOR_SIDE`] a side, the largest Windows draws reliably.
+/// [`deskstream_proto::control::MAX_CURSOR_SIDE`] a side, the largest Windows draws reliably.
 pub fn scale(image: &CursorImage, factor: f64) -> Scaled {
     let scaled = image.scaled(factor);
     let mut bgra = scaled.rgba;

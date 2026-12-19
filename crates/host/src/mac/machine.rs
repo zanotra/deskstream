@@ -2,7 +2,7 @@
 
 use std::ffi::{CStr, c_char};
 
-use macstream_proto::control::Machine;
+use deskstream_proto::control::Machine;
 use objc2_core_foundation::{CFData, CFString};
 use objc2_io_kit::{IOObjectRelease, IORegistryEntryCreateCFProperty, IORegistryEntryFromPath};
 

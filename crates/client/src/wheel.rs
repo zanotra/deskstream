@@ -2,7 +2,7 @@
 //! scrolls in points and a wheel in lines, both in fractions; what is left of a notch carries to
 //! the next event, so slow scrolling still arrives.
 
-use macstream_proto::input::{POINTS_PER_NOTCH, SCROLL_NOTCH};
+use deskstream_proto::input::{POINTS_PER_NOTCH, SCROLL_NOTCH};
 
 /// The fractions of a notch not sent yet, on each axis.
 #[derive(Debug, Default)]

@@ -65,7 +65,7 @@ pub fn windows(binary: &str, name: &str) -> Result<()> {
     winresource::WindowsResource::new()
         .set_icon(path.to_str().context("non-Unicode icon path")?)
         .set("FileDescription", name)
-        .set("ProductName", "macstream")
+        .set("ProductName", "deskstream")
         .compile_for(binary)?;
     Ok(())
 }

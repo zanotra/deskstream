@@ -1,15 +1,15 @@
 #!/bin/sh
-# Builds macstream Host.app, signs it and installs it in ~/Applications. Run it on the Mac.
+# Builds deskstream Host.app, signs it and installs it in ~/Applications. Run it on the Mac.
 # tools/mac-app.sh explains the signing and the environment it reads.
 #
 # Usage: tools/install-host.sh [install-dir]   (default ~/Applications)
 set -eu
 
 tool=install-host
-app_name="macstream Host"
-bundle_id=com.zanotra.macstream.host
-executable=macstream-host
-package=macstream-host
+app_name="deskstream Host"
+bundle_id=com.zanotra.deskstream.host
+executable=deskstream-host
+package=deskstream-host
 . "$(dirname "$0")/mac-app.sh"
 
 build_app
@@ -23,9 +23,9 @@ cat >"$app/Contents/Info.plist" <<PLIST
 	<key>CFBundleDisplayName</key>
 	<string>$app_name</string>
 	<key>CFBundleExecutable</key>
-	<string>macstream-host</string>
+	<string>deskstream-host</string>
 	<key>CFBundleIconFile</key>
-	<string>macstream.icns</string>
+	<string>deskstream.icns</string>
 	<key>CFBundleIdentifier</key>
 	<string>$bundle_id</string>
 	<key>CFBundleInfoDictionaryVersion</key>
@@ -43,7 +43,7 @@ cat >"$app/Contents/Info.plist" <<PLIST
 	<key>LSUIElement</key>
 	<true/>
 	<key>NSAudioCaptureUsageDescription</key>
-	<string>macstream Host sends the Mac's sound to the PC you are connected from.</string>
+	<string>deskstream Host sends the Mac's sound to the PC you are connected from.</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
 </dict>

@@ -7,15 +7,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use macstream_proto::audio::{AudioPacket, ClientAudio, HostAudio, MAX_PACKET_BYTES};
-use macstream_proto::control::{
+use deskstream_proto::audio::{AudioPacket, ClientAudio, HostAudio, MAX_PACKET_BYTES};
+use deskstream_proto::control::{
     ClientHello, ClientMessage, ClientOpening, CursorImage, Datagram, Display, DisplayId, Fit,
     HostHello, HostMessage, Machine, Os, PairRefusal, Presence, Slot, StreamInfo, Streaming,
     Target, VideoFormat, VirtualMode,
 };
-use macstream_proto::input::InputEvent;
-use macstream_proto::share::{MAX_TRANSFERS, Sharing};
-use macstream_proto::{CloseCode, PROTOCOL_VERSION};
+use deskstream_proto::input::InputEvent;
+use deskstream_proto::share::{MAX_TRANSFERS, Sharing};
+use deskstream_proto::{CloseCode, PROTOCOL_VERSION};
 use tokio::runtime::Handle;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tracing::{debug, info, warn};
@@ -1265,7 +1265,7 @@ async fn read_datagrams(
     microphone: Option<std::time::Instant>,
 ) {
     while let Ok(bytes) = connection.read_datagram().await {
-        match macstream_proto::control::decode_datagram(&bytes) {
+        match deskstream_proto::control::decode_datagram(&bytes) {
             Ok(Datagram::PointerMove { seq, slot, x, y }) => {
                 activity.saw_input();
                 order.apply_move(seq, || {
@@ -1455,7 +1455,7 @@ mod tests {
             applied
         };
         let click = InputEvent::Button {
-            button: macstream_proto::input::MouseButton::Left,
+            button: deskstream_proto::input::MouseButton::Left,
             down: true,
             x: 0,
             y: 0,

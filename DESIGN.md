@@ -1,6 +1,6 @@
 ---
-name: macstream
-description: The Windows launcher for macstream, a graphite and chalk instrument panel in a small tray window.
+name: deskstream
+description: The Windows launcher for deskstream, a graphite and chalk instrument panel in a small tray window.
 colors:
   bg: "#0a0a0a"
   field-surface: "#121212"
@@ -177,7 +177,7 @@ components:
     height: "20px"
 ---
 
-# Design System: macstream
+# Design System: deskstream
 
 This system describes the Windows launcher as built: the window in `crates/launcher/ui/launcher.slint` with its plain controls in `controls.slint`, the settings rows in `settings.slint` and the title bar in `titlebar.slint`, the tray icon and menu in `crates/launcher/ui/windows.slint`, the card copy and states produced by `crates/launcher/src/rows.rs`, and the settings pages' rows and copy produced by `crates/launcher/src/pages.rs`. It is a native Windows app written in Slint and drawn by Slint's software renderer, not a web page. Color tokens live in the Slint `Theme` global; values listed here that are not in `Theme` are written inline in their component and are recorded because they render.
 
@@ -221,12 +221,12 @@ A monochrome graphite ramp carries the whole interface; color appears only as a 
 - **Graphite Card** (`card`): every host card.
 - **Chip Slate** (`chip-neutral-surface`, `chip-neutral-border`, `chip-neutral-text`): the neutral chip for CHECKING, CONNECTING and OFFLINE. The text is dimmer than secondary text on purpose: a neutral status is information, not a call to act.
 - **Muted Graphite** (`muted`): hover fill for secondary and icon buttons, the disabled button fill, the off toggle track, a choice's pill and an option's hover in an open select.
-- **Hairline** (`border`): card borders at rest, the rule above the footer, the rule inside a selected card, the rule between settings.
+- **Hairline** (`border`): card borders at rest, the rule above the list's footer, the rule inside a selected card, the rule between settings.
 - **Inset Well** also fills a choice's track, a select's box and a number field.
 - **Strong Hairline** (`border-strong`): secondary button outlines, field outlines at rest, card borders on hover, the scroll thumb, and the app icon's tile edge.
 - **Selected Hairline** (`selected-border`): the border of the selected card.
 - **Placeholder Gray** (`placeholder`): example text in an empty field.
-- **Chalk Dust** (`muted-fg`): secondary text: addresses, detail lines, the "ms" unit, footnotes, the last stream line, explanations, the footer count, icon strokes, and a card's machine icon until the card is selected.
+- **Chalk Dust** (`muted-fg`): secondary text: addresses, detail lines, the "ms" unit, footnotes, the last stream line, explanations, the version, icon strokes, and a card's machine icon until the card is selected.
 - **Focus Gray** (`focus`): every keyboard focus indicator. It shares Chalk Dust's value but is its own token.
 - **Chalk White** (`fg`): names, headings, labels, the selected card's machine icon, and the primary button's hover fill.
 
@@ -254,7 +254,7 @@ The light theme inverts the ramp rather than adding hues: a paper ground (`bg` #
 - **Title** (Inter 600, 14px): a device's name on its card (its nickname when it has one), elided when long.
 - **Body** (Inter 400, 14px): the window default. Instructions, notices, empty-state text, wrapped to the window width.
 - **Label** (Inter 500, 14px): button text, field labels, setting labels, section titles on the settings index.
-- **Caption** (Inter 400, 12px): detail lines under a name, the selected card's "Last used" footnote and its own-settings line, the Forget confirmation, setting explanations, a section's summary on the index, the footer count, the version line, a number field's unit, and the "ms" unit beside a reading.
+- **Caption** (Inter 400, 12px): detail lines under a name, the selected card's "Last used" footnote and its own-settings line, the Forget confirmation, setting explanations, a section's summary on the index, the version line, a number field's unit, and the "ms" unit beside a reading.
 - **Status** (Inter 600, 11px, 0.5px tracking, upper case): chip text only. The upper case comes from the copy (`to_uppercase` in `rows.rs`), not from a text transform.
 - **Reading** (JetBrains Mono 600, 18px): the round trip, right-aligned in a 46px minimum column so every card's sparkline starts at the same x. Fixed-width figures keep its width steady while it rolls.
 - **Address** (JetBrains Mono 400, 12px): a device's address when it is the detail line, and the last stream line ("HEVC 4:4:4 10-bit · 2560×1440 · 60 Hz") under "Last used".
@@ -267,13 +267,13 @@ The light theme inverts the ramp rather than adding hues: a paper ground (`bg` #
 
 ## Layout
 
-A single column in a resizable native window: preferred 540 by 600, wide enough that a selected card's buttons sit beside its footnote and stream line, minimum 360 by 440. Widened, the pages keep to a centred column at most 640px wide, so cards never stretch across the screen. The window title, for the taskbar and Alt+Tab, is "macstream".
+A single column in a resizable native window: preferred 540 by 600, wide enough that a selected card's buttons sit beside its footnote and stream line, minimum 360 by 440. Widened, the pages keep to a centred column at most 640px wide, so cards never stretch across the screen. The window title, for the taskbar and Alt+Tab, is "deskstream".
 
 - **Title bar** (40px, on `bg`, in place of Windows' own): the page's way back and title at left, the page's actions as 32px icon buttons at right, then minimise and close, each 46px wide and the bar's full height. The list page leads its title with the 20px app mark at 12px from the edge; other pages lead with the back chevron at 4px. Pages start 6px below the bar.
 - **Host list**: a scrolling column with 12px side and bottom gutters and 8px between cards. When the list is taller than the window, a 3px thumb in `border-strong` appears 6px from the right edge; there is no track and no native scrollbar.
-- **Footer** (56px, list page only, while any device is paired): a full-width hairline rule, then the device count at 16px from the left.
+- **Footer** (56px, list page only): the version ("v0.1.0") at 16px from the left, under a full-width hairline rule while any device is paired. Each card shows its own status, so the footer does not count them.
 - **Pages** (Pair a device, a settings section, a device's settings): 16px padding with no extra at the top, content aligned to the top, a purpose line in Chalk Dust first. Pair stacks with 16px gaps. Settings pages separate rows with 16px gaps and a hairline rule; a control sits in a 200px column at the right (a select fills it; a number field is a 76px box and its 32px unit), and a choice spans the row below its label. A page longer than the window scrolls with the same thumb as the list.
-- **Settings index**: one line per section (title over its current values in a few words, a forward chevron at right) with 8px side padding, then at the bottom a 56px band with the version at left and Open settings file at right.
+- **Settings index**: one line per section (title over its current values in a few words, a forward chevron at right) with 8px side padding, then at the bottom a 56px band with the version ("v0.1.0") at left and Open settings file at right.
 - **Empty state**: centered vertically with 32px padding and 12px gaps: a 152 by 76 hairline tile on Graphite Card holding a laptop and a monitor (32px, 1.5px stroke, Chalk Dust) joined by five dashes in Selected Hairline, then the title and text, and the primary Pair a device button 8px further below.
 
 Spacing is a tight set of small steps (2, 4, 6, 8, 10, 12, 14, 16, 20, 32px) chosen per relationship rather than a strict multiple: 8px between siblings of a kind, 10px between a setting's label and its choice, 12px for gutters and card internals, 16px for page margins and between settings.
@@ -318,7 +318,7 @@ Every transition is short, eases out, and explains a change; none loops except t
 ### Buttons
 Restrained and solid; a label, led by a 16px icon in the label's color when the action has one.
 - **Shape:** gently rounded (10px), 32px tall, sized to their label with 14px side padding (10px on the left when an icon leads, with 6px between icon and text).
-- **Icons:** Connect a play arrow, Take over a swap arrow, Pair again and Pair a link (a turning loader while pairing runs), Pair a device a plus. Cancel, the confirming Forget and Open settings file have none.
+- **Icons:** Connect a play arrow, Take over a swap arrow, Pair again and Pair a link (a turning loader while pairing runs), Pair a device a plus, Open settings file Lucide's external link, as it opens the file in another app. Cancel and the confirming Forget have none.
 - **Primary:** Chalk Key fill, Graphite Ink label, no border. Used for Connect, Take over, Pair again, Pair and the empty state's Pair a device.
 - **Secondary:** transparent with a 1px `border-strong` outline and Chalk White label. Used for Cancel and Open settings file.
 - **Destructive:** the secondary shape with a coral outline (`error-border`) and coral label. Used only for confirming Forget.
@@ -373,10 +373,10 @@ A Label over an optional Caption explanation at left, and one control. Each row 
 
 ### Navigation
 - **Title bar:** the app mark and the wordmark on the list page; the back chevron and the page title on every other page. The list page's bar carries Pair a device (plus, once at least one device exists; with none, the empty state's primary button is the only way in) and Settings (gear). It behaves as Windows' own: the stretch between the title and the actions moves the window, a right-click or Alt+Space opens the system menu, and the edges resize. There is no maximise button and the window cannot be maximised, so a double-click on the bar does nothing. Minimise and close are drawn in thin 1px strokes in a 10px square; under the pointer minimise takes `muted`, pressed `border-strong`, and close turns Windows' red #c42b1c with a white cross. While the window is inactive the title and caption glyphs fade to `placeholder`. Every button has a screen reader name (Back, Pair a device, Settings, Minimise, Close) and takes keyboard focus with the focus ring.
-- **Footer:** the count ("4 devices, 2 online", "1 device, online").
+- **Footer:** the version, "v" and the number ("v0.1.0"), without the name the title bar already shows.
 
 ### Tray Icon and Menu
-A native Windows system tray icon with the app icon and the tooltip "macstream". A left click opens the window. The menu is the operating system's own: Open macstream, a separator, one entry per device by its name or nickname ("Connect to Mac Studio" when it answers or is still being checked, "Mac Studio (connected)" when streaming here, "Mac Studio (offline)" greyed out otherwise), a separator, Quit. The menu is not themed; it follows Windows.
+A native Windows system tray icon with the app icon and the tooltip "deskstream". A left click opens the window. The menu is the operating system's own: Open deskstream, a separator, one entry per device by its name or nickname ("Connect to Mac Studio" when it answers or is still being checked, "Mac Studio (connected)" when streaming here, "Mac Studio (offline)" greyed out otherwise), a separator, Quit. The menu is not themed; it follows Windows.
 
 ### Session Overlay
 Cards over the picture in the corner Settings name, always dark whatever the theme, since they sit on someone's screen. Each is an opaque Graphite Card with a 1px `border-strong` hairline, 10px radius, 8px from the window's edges and 6px apart; sizes are in points on the Mac and DIPs on Windows, so both clients draw them the same size to the eye. Words are Inter at 12px, measurements JetBrains Mono, with the round trip in its health hue.
@@ -398,8 +398,8 @@ The session's controls over the picture, always dark like the overlay and drawn 
 - **Do** keep one primary (Chalk Key) button per view, and keep a disabled primary visible when it explains what the card would do.
 - **Do** show keyboard focus as a 2px Focus Gray ring (or border swap on cards and fields) and only after Tab, except in text fields, which show focus on any focus.
 - **Do** give every interactive element an accessible role and label, and Enter or Space activation.
-- **Do** write statuses as one or two upper-case words and every other label in sentence case; write "macstream" in lower case everywhere.
-- **Do** make every refusal say what to do next: "Pair it again", "Update macstream on the device", "Check the six digits the device shows and try again".
+- **Do** write statuses as one or two upper-case words and every other label in sentence case; write "deskstream" in lower case everywhere.
+- **Do** make every refusal say what to do next: "Pair it again", "Update deskstream on the device", "Check the six digits the device shows and try again".
 - **Do** end full-sentence notices and failure reasons with a period, capitalizing a lower-case reason from the network layer when it stands alone.
 - **Do** say time as plain phrases ("just now", "3 min ago", "2 h ago", "yesterday", "4 days ago") and readings to a tenth of a millisecond below 100 ms.
 - **Do** call the machines "the device" and "this PC", and name a platform only where the text is about that platform ("On a Mac, apps hear it as BlackHole 2ch").

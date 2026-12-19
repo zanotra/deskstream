@@ -2,7 +2,7 @@
 //! same rows the app builds. The devices are made up. The clock is the example's own, so it also
 //! draws frames in the middle of a transition.
 //!
-//! cargo run -p macstream-launcher --example snapshots -- <dir> [scale] [width]
+//! cargo run -p deskstream-launcher --example snapshots -- <dir> [scale] [width]
 
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
@@ -10,17 +10,17 @@ use std::rc::Rc;
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result};
-use macstream_client::settings::Settings;
-use macstream_launcher::pages::{self, Change, Section, System, Target};
-use macstream_launcher::rows::{HostEntry, Observation};
-use macstream_launcher::state::{Format, Notes};
-use macstream_launcher::ui::{Chrome, HostRow, Launcher, Page, SettingRow, Theme};
-use macstream_launcher::update;
-use macstream_net::NetError;
-use macstream_net::identity::Fingerprint;
-use macstream_net::store::KnownHost;
-use macstream_proto::PROTOCOL_VERSION;
-use macstream_proto::control::{Machine, Os, Presence, Streaming, VideoFormat};
+use deskstream_client::settings::Settings;
+use deskstream_launcher::pages::{self, Change, Section, System, Target};
+use deskstream_launcher::rows::{HostEntry, Observation};
+use deskstream_launcher::state::{Format, Notes};
+use deskstream_launcher::ui::{Chrome, HostRow, Launcher, Page, SettingRow, Theme};
+use deskstream_launcher::update;
+use deskstream_net::NetError;
+use deskstream_net::identity::Fingerprint;
+use deskstream_net::store::KnownHost;
+use deskstream_proto::PROTOCOL_VERSION;
+use deskstream_proto::control::{Machine, Os, Presence, Streaming, VideoFormat};
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
 use slint::platform::{Platform, WindowAdapter, WindowEvent};
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
@@ -149,7 +149,6 @@ fn main() -> Result<()> {
     ];
     let hosts = rows(&list);
     ui.set_hosts(ModelRc::from(Rc::clone(&hosts)));
-    ui.set_online(4);
     ui.set_selected(1);
     camera.settled("hosts")?;
 
@@ -165,7 +164,7 @@ fn main() -> Result<()> {
     // A reading rolling from healthy towards slow.
     let mut row = hosts.row_data(1).context("the Mac Studio row")?;
     row.reading = 38.0;
-    row.tone = macstream_launcher::ui::Tone::Warn;
+    row.tone = deskstream_launcher::ui::Tone::Warn;
     hosts.set_row_data(1, row);
     camera.advance(Duration::from_millis(120));
     camera.save("rolling")?;
@@ -181,7 +180,7 @@ fn main() -> Result<()> {
         refused(
             "Office iMac",
             "192.168.1.52",
-            NetError::Closed(macstream_proto::CloseCode::NotPaired),
+            NetError::Closed(deskstream_proto::CloseCode::NotPaired),
         ),
         refused(
             "Old MacBook",
@@ -197,7 +196,6 @@ fn main() -> Result<()> {
         ),
     ];
     ui.set_hosts(ModelRc::from(rows(&trouble)));
-    ui.set_online(2);
     ui.set_selected(3);
     ui.set_confirming_forget(true);
     ui.set_notice(
@@ -232,7 +230,6 @@ fn main() -> Result<()> {
     ];
     ui.set_notice("".into());
     ui.set_hosts(ModelRc::from(rows(&pending)));
-    ui.set_online(2);
     ui.set_selected(-1);
     camera.settled("pending")?;
     // A device still being checked takes a connection before it first answers.
@@ -242,7 +239,6 @@ fn main() -> Result<()> {
     camera.settled("checking")?;
 
     ui.set_hosts(ModelRc::from(rows(&[])));
-    ui.set_online(0);
     camera.settled("empty")?;
 
     ui.set_page(Page::Pair);
@@ -269,7 +265,6 @@ fn title_bar(camera: &Camera, hosts: Rc<VecModel<HostRow>>) -> Result<()> {
     let chrome = ui.global::<Chrome>();
     ui.set_page(Page::Hosts);
     ui.set_hosts(ModelRc::from(hosts));
-    ui.set_online(4);
     ui.set_selected(-1);
     for (theme, light) in [("dark", false), ("light", true)] {
         ui.global::<Theme>().set_light(light);
@@ -333,7 +328,7 @@ fn settings_pages(camera: &Camera, list: &[HostEntry], now: SystemTime) -> Resul
         camera.settled(&format!("{theme}-settings"))?;
         if !light {
             ui.set_page_notice(
-                "Could not open C:\\Users\\Sam\\AppData\\Roaming\\macstream\\settings.json: \
+                "Could not open C:\\Users\\Sam\\AppData\\Roaming\\deskstream\\settings.json: \
                  there is no app to open it with"
                     .into(),
             );
@@ -415,7 +410,6 @@ fn settings_pages(camera: &Camera, list: &[HostEntry], now: SystemTime) -> Resul
             })
             .collect();
         ui.set_hosts(ModelRc::from(Rc::new(VecModel::from(rows))));
-        ui.set_online(4);
         ui.set_notice("".into());
         ui.set_page(Page::Hosts);
         ui.set_selected(1);
@@ -425,7 +419,7 @@ fn settings_pages(camera: &Camera, list: &[HostEntry], now: SystemTime) -> Resul
         let mut widest: Vec<HostRow> = list.iter().map(|entry| entry.row(now)).collect();
         widest[1].format = "HEVC 4:4:4 10-bit · 5120×2880 · 120 Hz".into();
         widest[1].action = "Pair again".into();
-        widest[1].action_glyph = macstream_launcher::ui::Glyph::Link;
+        widest[1].action_glyph = deskstream_launcher::ui::Glyph::Link;
         widest[1].overrides = pages::overrides(&settings, studio).into();
         ui.set_hosts(ModelRc::from(Rc::new(VecModel::from(widest))));
         for width in [360.0, 420.0, 480.0, 540.0] {

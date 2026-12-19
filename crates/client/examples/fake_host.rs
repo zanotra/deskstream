@@ -5,7 +5,7 @@
 //! It plays the client's microphone to a stand-in device read every 10 ms, and says when the
 //! session ends how late the microphone played and what pitch it heard.
 //!
-//! cargo run -p macstream-client --example fake_host -- <file> <width>x<height> [listen address] [format]
+//! cargo run -p deskstream-client --example fake_host -- <file> <width>x<height> [listen address] [format]
 //!
 //! The format, such as hevc-444-10, is what the file holds; HEVC 4:2:0 or H.264 when left out.
 
@@ -17,26 +17,26 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use bytes::Bytes;
-use macstream_audio::{
+use deskstream_audio::{
     Encoder, FRAME_SAMPLES, MICROPHONE_CHANNELS, Playout, SAMPLE_RATE, SOUND_BITRATE,
     SOUND_CHANNELS,
 };
-use macstream_client::annexb;
-use macstream_client::cli::codec_from_extension;
-use macstream_net::host::{
+use deskstream_client::annexb;
+use deskstream_client::cli::codec_from_extension;
+use deskstream_net::host::{
     Host, HostPlatform, PlatformSession, PlatformStream, SessionRequest, View,
 };
-use macstream_net::identity::Identity;
-use macstream_net::store::PairedClients;
-use macstream_net::{
+use deskstream_net::identity::Identity;
+use deskstream_net::store::PairedClients;
+use deskstream_net::{
     AudioSink, CursorSink, EncodedAudio, EncodedFrame, FrameSink, MicrophonePacket, transport,
 };
-use macstream_proto::audio::HostAudio;
-use macstream_proto::control::{
+use deskstream_proto::audio::HostAudio;
+use deskstream_proto::control::{
     Codec, Display, DisplayBounds, DisplayId, Fit, Machine, Os, Slot, StreamInfo, Target,
     VideoFormat,
 };
-use macstream_proto::input::InputEvent;
+use deskstream_proto::input::InputEvent;
 
 const FPS: u32 = 60;
 const BITRATE: u32 = 20_000_000;
@@ -328,7 +328,7 @@ impl HostPlatform for FilePlatform {
     }
 
     // A file has no clipboard to share.
-    fn clipboard(&self) -> Option<Arc<dyn macstream_net::Clipboard>> {
+    fn clipboard(&self) -> Option<Arc<dyn deskstream_net::Clipboard>> {
         None
     }
 
@@ -341,7 +341,7 @@ impl HostPlatform for FilePlatform {
         true
     }
 
-    fn received_files(&self) -> Option<macstream_net::ReceivedFiles> {
+    fn received_files(&self) -> Option<deskstream_net::ReceivedFiles> {
         None
     }
 
@@ -425,7 +425,7 @@ async fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let usage = "usage: fake_host <file> <width>x<height> [listen address] [format]";
     let file = PathBuf::from(args.next().context(usage)?);
-    let size: macstream_client::cli::Size = args
+    let size: deskstream_client::cli::Size = args
         .next()
         .context(usage)?
         .parse()
@@ -492,7 +492,7 @@ async fn main() -> Result<()> {
 
 /// The fake host keeps its identity and paired clients for its own lifetime only.
 fn tempfile_dir() -> Result<PathBuf> {
-    let dir = std::env::temp_dir().join(format!("macstream-fake-host-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("deskstream-fake-host-{}", std::process::id()));
     std::fs::create_dir_all(&dir)?;
     Ok(dir)
 }

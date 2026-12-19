@@ -7,8 +7,8 @@ use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use macstream_net::{Clipboard, ClipboardChanges, Copied, LocalClipboard, RemoteFiles};
-use macstream_proto::share::{ClipboardItem, MAX_CLIPBOARD_BYTES};
+use deskstream_net::{Clipboard, ClipboardChanges, Copied, LocalClipboard, RemoteFiles};
+use deskstream_proto::share::{ClipboardItem, MAX_CLIPBOARD_BYTES};
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::ProtocolObject;
 use objc2_app_kit::{
@@ -29,8 +29,8 @@ const POLL: Duration = Duration::from_millis(250);
 /// The most a TIFF may take to be read: the largest image converted, uncompressed, with room for
 /// its tags.
 const MAX_TIFF_BYTES: usize = image::MAX_PIXELS as usize * 4 + (1 << 20);
-/// Marks what macstream wrote, so the watcher does not report it back.
-const MARKER: &str = "com.zanotra.macstream.remote";
+/// Marks what deskstream wrote, so the watcher does not report it back.
+const MARKER: &str = "com.zanotra.deskstream.remote";
 /// What password managers and similar apps mark a copy with to keep it out of clipboard
 /// histories and syncing (nspasteboard.org).
 const PRIVATE: [&str; 2] = [
@@ -70,7 +70,7 @@ impl Clipboard for Pasteboard {
         // Counted before returning, so a copy made as soon as this returns is reported.
         let seen = autoreleasepool(|_| Pasteboard::board(name.as_deref()).changeCount());
         let thread = std::thread::Builder::new()
-            .name("macstream-pasteboard".into())
+            .name("deskstream-pasteboard".into())
             .spawn(move || watch(watching.as_deref(), seen, &changes, &stopped))
             .map_err(|error| format!("could not start watching the pasteboard: {error}"))?;
         Ok(Box::new(Watching {
@@ -463,7 +463,7 @@ mod tests {
         let scratch = Scratch::new();
         let (changes, _rx) = ClipboardChanges::new();
         let local = Pasteboard::named(scratch.0.clone()).open(changes).unwrap();
-        let dir = std::env::temp_dir().join(format!("macstream-files-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("deskstream-files-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("Trip")).unwrap();
         std::fs::write(dir.join("notes.txt"), "hi").unwrap();
         let paths = [dir.join("Trip"), dir.join("notes.txt")];
@@ -492,7 +492,7 @@ mod tests {
 
     #[test]
     fn received_files_are_quarantined_and_put_on_the_pasteboard_as_finder_would() {
-        let dir = std::env::temp_dir().join(format!("macstream-received-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("deskstream-received-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("Trip")).unwrap();
         std::fs::write(dir.join("notes.txt"), "hi").unwrap();
         let paths = [dir.join("Trip"), dir.join("notes.txt")];
@@ -520,7 +520,7 @@ mod tests {
         let (changes, rx) = ClipboardChanges::new();
         let local = pasteboard.open(changes).unwrap();
         local.write_files(&paths).unwrap();
-        assert_eq!(local.read(), None, "what macstream wrote reads as its own");
+        assert_eq!(local.read(), None, "what deskstream wrote reads as its own");
         std::thread::sleep(POLL * 3);
         assert!(!rx.has_changed().unwrap(), "our own copy was reported");
         let board = scratch.board();
@@ -561,7 +561,7 @@ mod tests {
         assert_eq!(reported.text.as_deref(), Some("from another app"));
 
         local.write(&item(), None).unwrap();
-        assert_eq!(local.read(), None, "what macstream wrote reads as its own");
+        assert_eq!(local.read(), None, "what deskstream wrote reads as its own");
         std::thread::sleep(POLL * 3);
         assert!(!rx.has_changed().unwrap(), "our own copy was reported");
 

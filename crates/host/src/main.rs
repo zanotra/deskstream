@@ -2,15 +2,15 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 
-/// The macstream host: shares this computer's screen with a paired client and takes its keyboard
+/// The deskstream host: shares this computer's screen with a paired client and takes its keyboard
 /// and mouse.
 #[derive(Parser)]
-#[command(name = "macstream-host", version)]
+#[command(name = "deskstream-host", version)]
 struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
     /// UDP port to listen on.
-    #[arg(long, default_value_t = macstream_proto::DEFAULT_PORT)]
+    #[arg(long, default_value_t = deskstream_proto::DEFAULT_PORT)]
     port: u16,
     /// Name shown to clients. Defaults to the computer's name.
     #[arg(long)]
@@ -48,7 +48,7 @@ enum Command {
     #[command(hide = true)]
     MakeDisplay {
         /// <width>x<height>@<hz>, in points, with ",hidpi" for two pixels per point.
-        mode: macstream_proto::control::VirtualMode,
+        mode: deskstream_proto::control::VirtualMode,
         #[arg(long)]
         serial: u32,
         #[arg(long)]
@@ -60,10 +60,10 @@ enum Command {
     #[command(hide = true)]
     EncodeTest {
         /// hevc-444-10, hevc-444, hevc or h264.
-        format: macstream_proto::control::VideoFormat,
+        format: deskstream_proto::control::VideoFormat,
         /// The stream, Annex B.
         out: std::path::PathBuf,
-        /// The source pictures, raw RGBA one after another, for `macstream decode-test --reference`.
+        /// The source pictures, raw RGBA one after another, for `deskstream decode-test --reference`.
         #[arg(long)]
         reference: Option<std::path::PathBuf>,
         #[arg(long, default_value_t = 1920)]
@@ -76,8 +76,8 @@ enum Command {
         /// differs. Defaults to the stream's.
         #[arg(long, value_parser = parse_size)]
         source: Option<(u32, u32)>,
-        #[arg(long, value_enum, default_value_t = macstream_host::win::Pattern::Desktop)]
-        pattern: macstream_host::win::Pattern,
+        #[arg(long, value_enum, default_value_t = deskstream_host::win::Pattern::Desktop)]
+        pattern: deskstream_host::win::Pattern,
     },
 }
 
@@ -95,7 +95,7 @@ fn main() -> ExitCode {
     match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("macstream-host: {error:#}");
+            eprintln!("deskstream-host: {error:#}");
             ExitCode::FAILURE
         }
     }
@@ -103,16 +103,16 @@ fn main() -> ExitCode {
 
 #[cfg(not(any(target_os = "macos", windows)))]
 fn run(_cli: Cli) -> anyhow::Result<()> {
-    anyhow::bail!("macstream-host runs on macOS and Windows only")
+    anyhow::bail!("deskstream-host runs on macOS and Windows only")
 }
 
 #[cfg(any(target_os = "macos", windows))]
 fn run(cli: Cli) -> anyhow::Result<()> {
-    use macstream_host::control::{self, Reply, Request};
+    use deskstream_host::control::{self, Reply, Request};
 
     #[cfg(target_os = "macos")]
     if let Some(Command::MakeDisplay { mode, serial, name }) = &cli.command {
-        let Err(error) = macstream_host::mac::serve_made_display(*mode, *serial, name);
+        let Err(error) = deskstream_host::mac::serve_made_display(*mode, *serial, name);
         anyhow::bail!(error);
     }
     let paths = host::paths()?;
@@ -141,7 +141,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             source,
             pattern,
         }) => {
-            return macstream_host::win::encode_test(
+            return deskstream_host::win::encode_test(
                 format,
                 pattern,
                 source.unwrap_or((width, height)),
@@ -263,7 +263,7 @@ fn init_logging(path: &std::path::Path) -> anyhow::Result<()> {
 #[cfg(any(target_os = "macos", windows))]
 struct Paths {
     data: std::path::PathBuf,
-    control: macstream_host::control::Address,
+    control: deskstream_host::control::Address,
     log: std::path::PathBuf,
 }
 
@@ -275,31 +275,31 @@ fn start(
     paths: &Paths,
     port: u16,
     name: String,
-    os: macstream_proto::control::Os,
-    machine: Option<macstream_proto::control::Machine>,
-    platform: std::sync::Arc<dyn macstream_net::host::HostPlatform>,
-    keep_made: Option<std::sync::Arc<dyn macstream_host::control::KeepMadeDisplays>>,
+    os: deskstream_proto::control::Os,
+    machine: Option<deskstream_proto::control::Machine>,
+    platform: std::sync::Arc<dyn deskstream_net::host::HostPlatform>,
+    keep_made: Option<std::sync::Arc<dyn deskstream_host::control::KeepMadeDisplays>>,
 ) -> anyhow::Result<(
     tokio::runtime::Runtime,
-    macstream_net::host::Host,
+    deskstream_net::host::Host,
     impl std::future::Future<Output = ()> + Send + 'static,
 )> {
     use std::net::{Ipv6Addr, SocketAddr};
 
     use anyhow::Context;
-    use macstream_host::control::{self, HostInfo};
-    use macstream_net::host::Host;
-    use macstream_net::identity::Identity;
-    use macstream_net::store::PairedClients;
-    use macstream_net::transport;
+    use deskstream_host::control::{self, HostInfo};
+    use deskstream_net::host::Host;
+    use deskstream_net::identity::Identity;
+    use deskstream_net::store::PairedClients;
+    use deskstream_net::transport;
     use tracing::info;
 
     let identity = Identity::load_or_create(&paths.data)?;
     let clients = PairedClients::load(paths.data.join("paired-clients.json"))?;
     let mut builder = tokio::runtime::Builder::new_multi_thread();
-    builder.enable_all().thread_name("macstream-net");
+    builder.enable_all().thread_name("deskstream-net");
     #[cfg(target_os = "macos")]
-    builder.on_thread_start(macstream_host::mac::raise_thread_qos);
+    builder.on_thread_start(deskstream_host::mac::raise_thread_qos);
     let runtime = builder
         .build()
         .context("cannot start the network runtime")?;
@@ -337,20 +337,19 @@ mod host {
     use std::sync::Arc;
 
     use anyhow::Context;
-    use macstream_host::mac::{self, MacPlatform, permissions};
-    use macstream_proto::control::Os;
+    use deskstream_host::mac::{self, MacPlatform, permissions};
+    use deskstream_proto::control::Os;
     use objc2::MainThreadMarker;
 
     use super::{Paths, init_logging, start};
 
     pub fn paths() -> anyhow::Result<Paths> {
-        let dirs = directories::ProjectDirs::from("com", "zanotra", "macstream")
-            .context("cannot find the home directory")?;
+        let dirs = deskstream_net::store::app_dirs()?;
         let base = directories::BaseDirs::new().context("cannot find the home directory")?;
         let data = dirs.data_dir().to_owned();
         Ok(Paths {
             control: data.join("control.sock"),
-            log: base.home_dir().join("Library/Logs/macstream/host.log"),
+            log: base.home_dir().join("Library/Logs/deskstream/host.log"),
             data,
         })
     }
@@ -399,16 +398,14 @@ mod host {
 mod host {
     use std::sync::Arc;
 
-    use anyhow::Context;
-    use macstream_host::control;
-    use macstream_host::win::{self, WinPlatform};
-    use macstream_proto::control::Os;
+    use deskstream_host::control;
+    use deskstream_host::win::{self, WinPlatform};
+    use deskstream_proto::control::Os;
 
     use super::{Paths, init_logging, start};
 
     pub fn paths() -> anyhow::Result<Paths> {
-        let dirs = directories::ProjectDirs::from("com", "zanotra", "macstream")
-            .context("cannot find the per-user app data directory")?;
+        let dirs = deskstream_net::store::app_dirs()?;
         Ok(Paths {
             // Apart from the client's data on the same PC, so each role has an identity of its
             // own.

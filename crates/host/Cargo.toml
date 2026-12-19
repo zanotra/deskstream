@@ -1,6 +1,6 @@
 [package]
-name = "macstream-host"
-description = "The macstream host: captures a Mac's or a Windows PC's screen and sound and injects the client's input"
+name = "deskstream-host"
+description = "The deskstream host: captures a Mac's or a Windows PC's screen and sound and injects the client's input"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,8 +10,8 @@ publish.workspace = true
 anyhow.workspace = true
 bytes.workspace = true
 clap.workspace = true
-macstream-net.workspace = true
-macstream-proto.workspace = true
+deskstream-net.workspace = true
+deskstream-proto.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -22,9 +22,9 @@ tracing.workspace = true
 block2 = "0.6.2"
 directories.workspace = true
 dispatch2 = "0.3.1"
-macstream-clipboard.workspace = true
+deskstream-clipboard.workspace = true
 cpal.workspace = true
-macstream-audio = { workspace = true, features = ["cpal"] }
+deskstream-audio = { workspace = true, features = ["cpal"] }
 objc2 = "0.6.5"
 objc2-app-kit = "0.3.2"
 objc2-core-audio = "0.3.2"
@@ -41,9 +41,8 @@ objc2-video-toolbox = "0.3.2"
 tracing-subscriber.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-directories.workspace = true
-macstream-clipboard.workspace = true
-macstream-ffmpeg.workspace = true
+deskstream-clipboard.workspace = true
+deskstream-ffmpeg.workspace = true
 tracing-subscriber.workspace = true
 windows = { version = "0.101", features = [
     "Win32_Devices_Display",
@@ -67,7 +66,7 @@ windows = { version = "0.101", features = [
 windows-core = "0.101"
 
 [build-dependencies]
-macstream-app-icon.workspace = true
+deskstream-app-icon.workspace = true
 
 [dev-dependencies]
 tempfile = "3"

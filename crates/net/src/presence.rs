@@ -2,8 +2,8 @@
 
 use std::time::Duration;
 
-use macstream_proto::control::{ClientOpening, Presence, Streaming, decode_body};
-use macstream_proto::{CloseCode, PROTOCOL_VERSION};
+use deskstream_proto::control::{ClientOpening, Presence, Streaming, decode_body};
+use deskstream_proto::{CloseCode, PROTOCOL_VERSION};
 
 use crate::error::{NetError, Result};
 use crate::framing;
@@ -121,7 +121,7 @@ fn close(connection: &quinn::Connection) {
 mod tests {
     #![allow(clippy::unwrap_used)]
 
-    use macstream_proto::control::{Os, encode_frame};
+    use deskstream_proto::control::{Os, encode_frame};
     use serde::Serialize;
 
     use super::*;

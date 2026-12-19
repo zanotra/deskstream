@@ -6,10 +6,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Barrier, Mutex, MutexGuard, Weak};
 
-use macstream_net::FrameSink;
-use macstream_net::host::{Host, SessionClient};
-use macstream_net::identity::Fingerprint;
-use macstream_proto::control::{DisplayId, MAX_MADE_DISPLAYS, Slot, Target, VirtualMode};
+use deskstream_net::FrameSink;
+use deskstream_net::host::{Host, SessionClient};
+use deskstream_net::identity::Fingerprint;
+use deskstream_proto::control::{DisplayId, MAX_MADE_DISPLAYS, Slot, Target, VirtualMode};
 use objc2_core_graphics::CGDirectDisplayID;
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
@@ -109,7 +109,7 @@ impl MadeDisplays {
     /// host's data directory.
     pub fn load(data: &Path) -> Self {
         let path = data.join("made-displays.json");
-        let saved: Saved = macstream_net::store::load(&path).unwrap_or_else(|error| {
+        let saved: Saved = deskstream_net::store::load(&path).unwrap_or_else(|error| {
             warn!(%error, "not keeping the displays made before");
             Saved::default()
         });
@@ -148,7 +148,7 @@ impl MadeDisplays {
         let holding = Arc::new(Barrier::new(2));
         let held = Arc::clone(&holding);
         let spawned = std::thread::Builder::new()
-            .name("macstream-kept-displays".to_owned())
+            .name("deskstream-kept-displays".to_owned())
             .spawn(move || {
                 let _making = shared.making();
                 held.wait();
@@ -290,7 +290,7 @@ impl Shared {
         }
     }
 
-    fn write(&self, state: &State) -> Result<(), macstream_net::store::StoreError> {
+    fn write(&self, state: &State) -> Result<(), deskstream_net::store::StoreError> {
         let displays = if state.keep {
             let made = state.displays.iter().filter(|entry| entry.is_there());
             made.map(|entry| SavedDisplay {
@@ -308,7 +308,7 @@ impl Shared {
             keep: state.keep,
             displays,
         };
-        macstream_net::store::save(&self.path, &saved)
+        deskstream_net::store::save(&self.path, &saved)
     }
 
     /// Makes the saved displays again. The caller holds `making`.
@@ -387,8 +387,8 @@ impl Shared {
                 place += 1;
             }
             let name = match place {
-                0 => format!("macstream for {}", client.name),
-                _ => format!("macstream {} for {}", place + 1, client.name),
+                0 => format!("deskstream for {}", client.name),
+                _ => format!("deskstream {} for {}", place + 1, client.name),
             };
             let serial = first.wrapping_add(place);
             state.coming = Some((serial, Some(client.fingerprint)));
@@ -586,6 +586,6 @@ fn drop_later(displays: Vec<MadeDisplay>) {
     }
     // A thread that cannot start drops them here instead, along with the closure.
     let _ = std::thread::Builder::new()
-        .name("macstream-remove-displays".to_owned())
+        .name("deskstream-remove-displays".to_owned())
         .spawn(move || drop(displays));
 }

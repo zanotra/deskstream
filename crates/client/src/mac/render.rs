@@ -8,9 +8,9 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 use block2::RcBlock;
+use deskstream_net::SessionClock;
+use deskstream_proto::control::Codec;
 use dispatch2::{DispatchQueue, MainThreadBound};
-use macstream_net::SessionClock;
-use macstream_proto::control::Codec;
 use objc2::MainThreadMarker;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::ProtocolObject;

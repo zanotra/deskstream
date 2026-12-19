@@ -3,10 +3,10 @@
 
 use std::cell::RefCell;
 
-use macstream_net::host::Host;
-use macstream_net::identity::Fingerprint;
-use macstream_proto::control::VirtualMode;
-use macstream_proto::share::Sharing;
+use deskstream_net::host::Host;
+use deskstream_net::identity::Fingerprint;
+use deskstream_proto::control::VirtualMode;
+use deskstream_proto::share::Sharing;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject, Sel};
 use objc2::{
@@ -37,7 +37,7 @@ define_class!(
     // SAFETY: NSObject has no subclassing requirements and the class adds no Drop.
     #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]
-    #[name = "MacstreamMenuController"]
+    #[name = "DeskstreamMenuController"]
     #[ivars = MenuIvars]
     struct MenuController;
 
@@ -54,7 +54,7 @@ define_class!(
         #[unsafe(method(pairDevice:))]
         fn pair_device(&self, _sender: Option<&AnyObject>) {
             let pin = self.ivars().host.open_pairing();
-            let minutes = macstream_net::PAIRING_WINDOW.as_secs() / 60;
+            let minutes = deskstream_net::PAIRING_WINDOW.as_secs() / 60;
             alert(
                 self.mtm(),
                 &format!("Pairing PIN: {pin}"),
@@ -212,7 +212,7 @@ impl MenuController {
             .map(|client| (client.fingerprint, client.share_clipboard))
             .collect();
         menu.addItem(&NSMenuItem::separatorItem(mtm));
-        menu.addItem(&self.item("Quit macstream Host", Some(sel!(quit:))));
+        menu.addItem(&self.item("Quit deskstream Host", Some(sel!(quit:))));
     }
 
     /// The keep setting, and a submenu removing each made display there is.
@@ -297,11 +297,11 @@ pub fn run(mtm: MainThreadMarker, host: Host, made: MadeDisplays) {
         if let Some(image) = NSImage::initWithData(NSImage::alloc(), &data) {
             image.setSize(NSSize::new(18.0, 18.0));
             image.setTemplate(true);
-            image.setAccessibilityDescription(Some(ns_string!("macstream Host")));
+            image.setAccessibilityDescription(Some(ns_string!("deskstream Host")));
             button.setImage(Some(&image));
         } else {
             tracing::warn!("could not decode the embedded menu.png, using the app name");
-            button.setTitle(ns_string!("macstream"));
+            button.setTitle(ns_string!("deskstream"));
         }
     }
     item.setMenu(Some(&menu));

@@ -1,5 +1,5 @@
 [package]
-name = "macstream-app-icon"
+name = "deskstream-app-icon"
 description = "Builds the Windows and Mac app icons from the launcher's artwork"
 version.workspace = true
 edition.workspace = true

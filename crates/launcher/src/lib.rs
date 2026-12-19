@@ -1,6 +1,6 @@
-//! The macstream launcher: a tray icon and a small window listing the devices this PC paired
+//! The deskstream launcher: a tray icon and a small window listing the devices this PC paired
 //! with, whether each answers, and its round trip, and the settings sessions follow. Each session
-//! runs as its own `macstream.exe`.
+//! runs as its own `deskstream.exe`.
 
 pub mod chrome;
 pub mod pages;

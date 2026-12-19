@@ -134,7 +134,7 @@ pub(crate) fn server_config(identity: &Identity) -> Result<rustls::ServerConfig,
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_client_cert_verifier(verifier)
         .with_single_cert(identity.chain(), identity.key())?;
-    config.alpn_protocols = vec![macstream_proto::ALPN.to_vec()];
+    config.alpn_protocols = vec![deskstream_proto::ALPN.to_vec()];
     Ok(config)
 }
 
@@ -152,7 +152,7 @@ pub(crate) fn client_config(
         .dangerous()
         .with_custom_certificate_verifier(verifier)
         .with_client_auth_cert(identity.chain(), identity.key())?;
-    config.alpn_protocols = vec![macstream_proto::ALPN.to_vec()];
+    config.alpn_protocols = vec![deskstream_proto::ALPN.to_vec()];
     Ok(config)
 }
 

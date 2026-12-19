@@ -4,12 +4,12 @@
 
 use std::rc::Rc;
 
-use macstream_client::settings::{
+use deskstream_client::settings::{
     self, AudioDevice, Bitrate, Close, Corner, Detail, DeviceList, DeviceSettings, Format,
     FrameRate, Made, MadeWindows, Mode, OnOpen, Settings, SoundDelay, Theme,
 };
-use macstream_net::identity::Fingerprint;
-use macstream_proto::control::VideoFormat;
+use deskstream_net::identity::Fingerprint;
+use deskstream_proto::control::VideoFormat;
 use slint::{ModelRc, SharedString, VecModel};
 
 use crate::ui::{Control, SectionLink, SettingRow};
@@ -53,7 +53,7 @@ impl Section {
 
     pub fn purpose(self) -> &'static str {
         match self {
-            Self::General => "How macstream starts, where it waits and how it looks.",
+            Self::General => "How deskstream starts, where it waits and how it looks.",
             Self::Video => "What the device sends. Changes apply from the next session.",
             Self::Sound => {
                 "The device's sound on this PC, and this PC's microphone on the device. Changes \
@@ -115,7 +115,7 @@ const EVERY: &str = "Same as every device";
 const FRAME_RATES: [u32; 3] = [60, 120, 240];
 const CLOSE: Options<Close> = &[
     (Close::Tray, "Keeps it in the tray"),
-    (Close::Quit, "Quits macstream"),
+    (Close::Quit, "Quits deskstream"),
 ];
 const THEMES: Options<Theme> = &[
     (Theme::System, "Follow Windows"),
@@ -306,7 +306,7 @@ pub fn rows(section: Section, settings: &Settings, system: &System) -> Vec<Setti
             toggle(
                 "start-at-sign-in",
                 "Start when you sign in",
-                "Keep macstream in the tray so your devices are a click away.",
+                "Keep deskstream in the tray so your devices are a click away.",
                 system.start_at_sign_in,
             ),
             choose(
@@ -319,7 +319,7 @@ pub fn rows(section: Section, settings: &Settings, system: &System) -> Vec<Setti
             choose("theme", "Theme", "", THEMES, settings.general.theme),
             choose(
                 "on-open",
-                "When macstream opens",
+                "When deskstream opens",
                 "Connecting waits until the last device answers.",
                 ON_OPEN,
                 settings.general.on_open,

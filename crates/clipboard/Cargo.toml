@@ -1,6 +1,6 @@
 [package]
-name = "macstream-clipboard"
-description = "The clipboard of the machine macstream runs on, shared with the other one: the Mac pasteboard and the Windows clipboard"
+name = "deskstream-clipboard"
+description = "The clipboard of the machine deskstream runs on, shared with the other one: the Mac pasteboard and the Windows clipboard"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,8 +8,8 @@ publish.workspace = true
 
 [dependencies]
 directories.workspace = true
-macstream-net.workspace = true
-macstream-proto.workspace = true
+deskstream-net.workspace = true
+deskstream-proto.workspace = true
 png = "0.18"
 tracing.workspace = true
 

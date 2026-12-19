@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use macstream_proto::control::{DisplayId, MAX_STREAMS, Slot, StreamInfo};
+use deskstream_proto::control::{DisplayId, MAX_STREAMS, Slot, StreamInfo};
 use tokio::sync::watch;
 
 pub struct Windows {
@@ -81,7 +81,7 @@ impl Windows {
 
 #[cfg(test)]
 mod tests {
-    use macstream_proto::control::VideoFormat;
+    use deskstream_proto::control::VideoFormat;
 
     use super::*;
 

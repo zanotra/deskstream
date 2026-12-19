@@ -1,7 +1,7 @@
 //! The host's pointer image on its way to the client. Only the latest shape matters, so a
 //! change overwrites one the session has not sent yet.
 
-use macstream_proto::control::CursorImage;
+use deskstream_proto::control::CursorImage;
 use tokio::sync::watch;
 
 /// Where the host platform reports the pointer's shape. Cheap to clone and callable from any

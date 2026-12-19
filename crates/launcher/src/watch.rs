@@ -3,9 +3,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use macstream_net::identity::Identity;
-use macstream_net::presence::PresenceWatch;
-use macstream_net::store::KnownHost;
+use deskstream_net::identity::Identity;
+use deskstream_net::presence::PresenceWatch;
+use deskstream_net::store::KnownHost;
 
 use crate::rows::Observation;
 

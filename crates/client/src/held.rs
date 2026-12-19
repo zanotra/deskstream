@@ -3,8 +3,8 @@
 
 use std::collections::{BTreeSet, HashSet};
 
-use macstream_proto::input::MouseButton;
-use macstream_proto::keys::{Modifier, modifier};
+use deskstream_proto::input::MouseButton;
+use deskstream_proto::keys::{Modifier, modifier};
 
 const C: u16 = 0x06;
 const ENTER: u16 = 0x28;
@@ -158,7 +158,7 @@ impl Held {
 
 #[cfg(test)]
 mod tests {
-    use macstream_proto::keys::{ALT_LEFT, CONTROL_LEFT, SHIFT_LEFT, SHIFT_RIGHT};
+    use deskstream_proto::keys::{ALT_LEFT, CONTROL_LEFT, SHIFT_LEFT, SHIFT_RIGHT};
 
     use super::*;
 

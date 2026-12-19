@@ -18,7 +18,7 @@ pub enum Pattern {
 /// stream to `out` and the pictures, as RGBA, to `reference`. Prints what it made and how long
 /// NVENC took.
 pub fn encode_test(
-    format: macstream_proto::control::VideoFormat,
+    format: deskstream_proto::control::VideoFormat,
     pattern: Pattern,
     source_size: (u32, u32),
     size: (u32, u32),

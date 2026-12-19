@@ -4,13 +4,13 @@
 # runners, and so can a developer.
 #
 # Usage: cross.sh <macos|windows> <cargo command> [arguments…]
-#   cross.sh macos clippy -p macstream-host --all-targets -- -D warnings
-#   cross.sh windows build --release -p macstream-client
+#   cross.sh macos clippy -p deskstream-host --all-targets -- -D warnings
+#   cross.sh windows build --release -p deskstream-client
 #
 # The target is added for you: aarch64-apple-darwin or x86_64-pc-windows-msvc.
 #
 # Environment:
-#   MACSTREAM_TOOLCHAIN_DIR  where the toolchain lives. Defaults to the runner's tool cache in CI
+#   DESKSTREAM_TOOLCHAIN_DIR  where the toolchain lives. Defaults to the runner's tool cache in CI
 #                            and ~/.cache/logicly-toolchain elsewhere; see toolchain.env on sharing.
 set -euo pipefail
 
@@ -32,8 +32,8 @@ platform="$1"
 command="$2"
 shift 2
 
-if [ -n "${MACSTREAM_TOOLCHAIN_DIR:-}" ]; then
-	toolchain="$MACSTREAM_TOOLCHAIN_DIR"
+if [ -n "${DESKSTREAM_TOOLCHAIN_DIR:-}" ]; then
+	toolchain="$DESKSTREAM_TOOLCHAIN_DIR"
 elif [ -n "${RUNNER_TOOL_CACHE:-}" ]; then
 	toolchain="$RUNNER_TOOL_CACHE/logicly-toolchain"
 else

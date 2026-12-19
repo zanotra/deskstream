@@ -1,4 +1,4 @@
-# Builds, signs and installs one of macstream's Mac apps. install-host.sh and install-client.sh
+# Builds, signs and installs one of deskstream's Mac apps. install-host.sh and install-client.sh
 # source it after setting:
 #   tool        the name messages start with
 #   app_name    the bundle's name, without .app
@@ -21,14 +21,15 @@
 #
 # Usage: tools/install-<app>.sh [install-dir]   (default ~/Applications)
 # Environment:
-#   MACSTREAM_SIGNING_PASSWORD  the keychain's password, instead of asking. It is visible to
+#   DESKSTREAM_SIGNING_PASSWORD  the keychain's password, instead of asking. It is visible to
 #                               other processes while the script runs.
-#   MACSTREAM_SIGNING_KEYCHAIN  the signing keychain (default under
-#                               ~/Library/Application Support/com.zanotra.macstream/signing)
+#   DESKSTREAM_SIGNING_KEYCHAIN  the signing keychain (default
+#                               ~/Library/Keychains/deskstream-signing.keychain-db)
 
 repo=$(cd "$(dirname "$0")/.." && pwd)
-identity_name="macstream local signing"
-keychain=${MACSTREAM_SIGNING_KEYCHAIN:-$HOME/Library/Application Support/com.zanotra.macstream/signing/signing.keychain-db}
+identity_name="deskstream local signing"
+# Kept out of the apps' data folder, which the apps create and move on their first start.
+keychain=${DESKSTREAM_SIGNING_KEYCHAIN:-$HOME/Library/Keychains/deskstream-signing.keychain-db}
 dest=${1:-$HOME/Applications}
 target_dir=${CARGO_TARGET_DIR:-$repo/target}
 # The system LibreSSL writes PKCS#12 files the security tool imports; OpenSSL 3's defaults it cannot.
@@ -43,11 +44,11 @@ fail() {
 version=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$repo/Cargo.toml" | head -n 1)
 [ -n "$version" ] || fail "cannot read the version from $repo/Cargo.toml"
 
-if [ -z "${MACSTREAM_SIGNING_PASSWORD:-}" ] && ! (exec </dev/tty) 2>/dev/null; then
-	fail "run this in a terminal, which asks for the signing keychain's password, or set MACSTREAM_SIGNING_PASSWORD"
+if [ -z "${DESKSTREAM_SIGNING_PASSWORD:-}" ] && ! (exec </dev/tty) 2>/dev/null; then
+	fail "run this in a terminal, which asks for the signing keychain's password, or set DESKSTREAM_SIGNING_PASSWORD"
 fi
 
-stage=$(mktemp -d -t macstream-install)
+stage=$(mktemp -d -t deskstream-install)
 trap 'rm -rf "$stage"' EXIT
 app="$stage/$app_name.app"
 
@@ -56,17 +57,17 @@ build_app() {
 	echo "$tool: building $package $version"
 	(cd "$repo" && cargo build --release --locked -p "$package")
 	mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-	(cd "$repo" && cargo run --locked --release -p macstream-app-icon -- "$app/Contents/Resources/macstream.icns")
+	(cd "$repo" && cargo run --locked --release -p deskstream-app-icon -- "$app/Contents/Resources/deskstream.icns")
 	cp "$target_dir/release/$executable" "$app/Contents/MacOS/$executable"
 }
 
-# Without MACSTREAM_SIGNING_PASSWORD, security asks on the terminal itself, which keeps the
+# Without DESKSTREAM_SIGNING_PASSWORD, security asks on the terminal itself, which keeps the
 # password out of the process list.
 keychain_security() {
 	action=$1
 	shift
-	if [ -n "${MACSTREAM_SIGNING_PASSWORD:-}" ]; then
-		security "$action" -p "$MACSTREAM_SIGNING_PASSWORD" "$@"
+	if [ -n "${DESKSTREAM_SIGNING_PASSWORD:-}" ]; then
+		security "$action" -p "$DESKSTREAM_SIGNING_PASSWORD" "$@"
 	else
 		security "$action" "$@"
 	fi
@@ -74,8 +75,10 @@ keychain_security() {
 
 create_identity() {
 	echo "$tool: creating the signing identity in $keychain; choose a password for it"
-	mkdir -p "$(dirname "$keychain")"
-	chmod 700 "$(dirname "$keychain")"
+	if [ ! -d "$(dirname "$keychain")" ]; then
+		mkdir -p "$(dirname "$keychain")"
+		chmod 700 "$(dirname "$keychain")"
+	fi
 	export_password=$("$openssl" rand -hex 16)
 	"$openssl" req -x509 -newkey rsa:2048 -nodes -days 7300 -sha256 \
 		-subj "/CN=$identity_name" \
@@ -89,9 +92,9 @@ create_identity() {
 	keychain_security create-keychain "$keychain" || fail "could not create $keychain"
 	security import "$stage/identity.p12" -k "$keychain" -P "$export_password" -T /usr/bin/codesign >/dev/null
 	# Lets codesign use the key without a GUI prompt, which SSH sessions cannot answer.
-	if [ -n "${MACSTREAM_SIGNING_PASSWORD:-}" ]; then
+	if [ -n "${DESKSTREAM_SIGNING_PASSWORD:-}" ]; then
 		security set-key-partition-list -S apple-tool:,apple:,codesign: -s \
-			-k "$MACSTREAM_SIGNING_PASSWORD" "$keychain" >/dev/null
+			-k "$DESKSTREAM_SIGNING_PASSWORD" "$keychain" >/dev/null
 	else
 		echo "$tool: enter the password again to let codesign use the key"
 		security set-key-partition-list -S apple-tool:,apple:,codesign: -s "$keychain" >/dev/null

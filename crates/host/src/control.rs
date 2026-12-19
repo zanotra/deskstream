@@ -1,4 +1,4 @@
-//! The local control channel: lets `macstream-host pair`, `status`, `unpair`, `clipboard` and
+//! The local control channel: lets `deskstream-host pair`, `status`, `unpair`, `clipboard` and
 //! `keep-displays`, run
 //! in a terminal or over SSH, talk to the host already running in the login session. One JSON request
 //! line, one JSON reply line. Only the user running the host can reach it: on macOS it is a Unix
@@ -9,9 +9,9 @@ use std::fmt::Display;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::sync::Arc;
 
-use macstream_net::Pin;
-use macstream_net::host::Host;
-use macstream_net::store::PairedClient;
+use deskstream_net::Pin;
+use deskstream_net::host::Host;
+use deskstream_net::store::PairedClient;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt};
 
@@ -88,9 +88,9 @@ pub trait KeepMadeDisplays: Send + Sync {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ControlError {
-    #[error("macstream Host is already running")]
+    #[error("deskstream Host is already running")]
     AlreadyRunning,
-    #[error("macstream Host is not running")]
+    #[error("deskstream Host is not running")]
     NotRunning,
     /// Another account made the channel first, so neither requests nor a host may use it.
     #[error("another account holds the control channel {0}; it is not this user's host")]
@@ -119,7 +119,7 @@ async fn answer(
     let reply = match serde_json::from_str::<Request>(&line) {
         Ok(Request::Pair) => Reply::Pairing {
             pin: host.open_pairing(),
-            valid_for_secs: macstream_net::PAIRING_WINDOW.as_secs(),
+            valid_for_secs: deskstream_net::PAIRING_WINDOW.as_secs(),
         },
         Ok(Request::Status) => {
             let status = host.status().borrow().clone();
@@ -155,7 +155,7 @@ fn clipboard(host: &Host, query: &str, share: Option<bool>) -> Reply {
         Err(message) => return Reply::Error(message),
     };
     if let Some(share) = share {
-        let sharing = macstream_proto::share::Sharing { clipboard: share };
+        let sharing = deskstream_proto::share::Sharing { clipboard: share };
         match host.set_sharing(client.fingerprint, sharing) {
             Ok(true) => client.share_clipboard = share,
             Ok(false) => return Reply::Error(format!("{} is no longer paired", client.name)),
@@ -239,11 +239,11 @@ fn exchange(
 mod testing {
     use std::sync::Arc;
 
-    use macstream_net::host::{HostPlatform, PlatformSession, SessionRequest};
-    use macstream_net::identity::Fingerprint;
-    use macstream_net::store::PairedClients;
-    use macstream_net::{AudioSink, CursorSink};
-    use macstream_proto::control::VideoFormat;
+    use deskstream_net::host::{HostPlatform, PlatformSession, SessionRequest};
+    use deskstream_net::identity::Fingerprint;
+    use deskstream_net::store::PairedClients;
+    use deskstream_net::{AudioSink, CursorSink};
+    use deskstream_proto::control::VideoFormat;
 
     use super::*;
 
@@ -267,7 +267,7 @@ mod testing {
             Err("no capture in tests".into())
         }
 
-        fn clipboard(&self) -> Option<Arc<dyn macstream_net::Clipboard>> {
+        fn clipboard(&self) -> Option<Arc<dyn deskstream_net::Clipboard>> {
             None
         }
 
@@ -275,7 +275,7 @@ mod testing {
             Err("no screen in tests".into())
         }
 
-        fn received_files(&self) -> Option<macstream_net::ReceivedFiles> {
+        fn received_files(&self) -> Option<deskstream_net::ReceivedFiles> {
             None
         }
     }
@@ -302,7 +302,7 @@ mod testing {
         clients.add("PC".into(), CLIENT).unwrap();
         let host = Host::new(
             "Test host".into(),
-            macstream_proto::control::Os::MacOs,
+            deskstream_proto::control::Os::MacOs,
             None,
             clients,
             Arc::new(NoPlatform),
@@ -385,7 +385,7 @@ mod tests {
     fn clients_are_picked_by_name_or_fingerprint() {
         let client = |name: &str, first: u8| PairedClient {
             name: name.into(),
-            fingerprint: macstream_net::identity::Fingerprint([first; 32]),
+            fingerprint: deskstream_net::identity::Fingerprint([first; 32]),
             paired_at: 0,
             share_clipboard: true,
         };

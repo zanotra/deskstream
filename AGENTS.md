@@ -1,4 +1,4 @@
-# macstream
+# deskstream
 
 Remote desktop from a Windows PC to a Mac. Read [the architecture](docs/architecture.md) before
 changing the protocol, pairing, or how frames and input flow.

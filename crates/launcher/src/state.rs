@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result};
-use macstream_proto::control::{Machine, StreamInfo, VideoFormat};
+use deskstream_proto::control::{Machine, StreamInfo, VideoFormat};
 use serde::{Deserialize, Deserializer, Serialize};
 
 #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]

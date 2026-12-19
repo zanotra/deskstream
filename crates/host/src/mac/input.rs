@@ -3,8 +3,8 @@
 use std::sync::Mutex;
 use std::time::Instant;
 
-use macstream_proto::control::{MAX_STREAMS, Slot};
-use macstream_proto::input::{InputEvent, MouseButton, POINTER_MAX};
+use deskstream_proto::control::{MAX_STREAMS, Slot};
+use deskstream_proto::input::{InputEvent, MouseButton, POINTER_MAX};
 use objc2_core_foundation::{CFRetained, CGPoint};
 use objc2_core_graphics::{
     CGDirectDisplayID, CGDisplayBounds, CGEvent, CGEventField, CGEventFlags, CGEventSource,

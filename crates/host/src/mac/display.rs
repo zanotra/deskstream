@@ -4,9 +4,9 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 
+use deskstream_net::host::Host;
+use deskstream_proto::control::{self, DisplayBounds, DisplayId};
 use dispatch2::DispatchQueue;
-use macstream_net::host::Host;
-use macstream_proto::control::{self, DisplayBounds, DisplayId};
 use objc2::MainThreadMarker;
 use objc2_app_kit::NSScreen;
 use objc2_core_graphics::{

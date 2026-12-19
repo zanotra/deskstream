@@ -1,4 +1,4 @@
-//! Each session runs as its own `macstream.exe`, the program beside the launcher that a terminal
+//! Each session runs as its own `deskstream.exe`, the program beside the launcher that a terminal
 //! runs too. Inside the launcher's process a session's keyboard hook was never called once its
 //! window was in front, so no key reached the device; the same session in a process of its own gets
 //! every key.
@@ -11,7 +11,7 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::OnceLock;
 
 use anyhow::{Context, Result, bail};
-use macstream_client::Report;
+use deskstream_client::Report;
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
@@ -21,7 +21,7 @@ use windows::Win32::System::JobObjects::{
 use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 use windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
 
-/// A session's `macstream.exe`, started and not yet ended.
+/// A session's `deskstream.exe`, started and not yet ended.
 pub struct Running {
     child: Child,
 }
@@ -40,9 +40,9 @@ impl Disconnect {
 pub fn start(data_dir: &Path, host: &str) -> Result<(Running, Disconnect)> {
     let program = std::env::current_exe()
         .context("could not find the launcher's executable")?
-        .with_file_name("macstream.exe");
+        .with_file_name("deskstream.exe");
     let mut child = Command::new(&program)
-        .args(macstream_client::cli::launcher_session(data_dir, host))
+        .args(deskstream_client::cli::launcher_session(data_dir, host))
         // A console program; the session's own window is all that should show.
         .creation_flags(CREATE_NO_WINDOW.0)
         .stdin(Stdio::piped())
@@ -73,7 +73,7 @@ pub fn start(data_dir: &Path, host: &str) -> Result<(Running, Disconnect)> {
 }
 
 impl Running {
-    /// Waits for the session to end, logging what `macstream.exe` logs.
+    /// Waits for the session to end, logging what `deskstream.exe` logs.
     pub fn wait(mut self) -> Result<Report> {
         let child = &mut self.child;
         let stderr = child
@@ -82,7 +82,7 @@ impl Running {
             .context("the session's log was not captured")?;
         // Drained as it comes: a full pipe would stall the session, keyboard hook and all.
         let log = std::thread::Builder::new()
-            .name("macstream-session-log".into())
+            .name("deskstream-session-log".into())
             .spawn(move || {
                 for line in BufReader::new(stderr).lines().map_while(Result::ok) {
                     tracing::info!(target: "session", "{line}");
@@ -102,11 +102,11 @@ impl Running {
         let report = report.trim();
         if report.is_empty() {
             bail!(
-                "macstream.exe ended ({status}) without saying how; the launcher's log has its output"
+                "deskstream.exe ended ({status}) without saying how; the launcher's log has its output"
             );
         }
         serde_json::from_str::<Result<Report, String>>(report)
-            .with_context(|| format!("macstream.exe ended ({status}) with an unreadable report"))?
+            .with_context(|| format!("deskstream.exe ended ({status}) with an unreadable report"))?
             .map_err(anyhow::Error::msg)
     }
 }

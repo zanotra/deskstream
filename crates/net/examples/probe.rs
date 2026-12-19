@@ -1,8 +1,8 @@
 //! A headless client for checking a host by hand: pair with it, then record what it streams.
 //!
-//!     cargo run -p macstream-net --example probe -- --dir <dir> pair <address> <pin>
-//!     cargo run -p macstream-net --example probe -- --dir <dir> displays <address>
-//!     cargo run -p macstream-net --example probe -- --dir <dir> record <address> <frames> <out> [--format <id>] [--fit <width>x<height>@<fps>] [--display <id or shape>] [--show <id or shape>] [--make <shape>]... [--open <id, shape or made>]... [--sound <wav>] [--microphone] [--seconds <n>]
+//!     cargo run -p deskstream-net --example probe -- --dir <dir> pair <address> <pin>
+//!     cargo run -p deskstream-net --example probe -- --dir <dir> displays <address>
+//!     cargo run -p deskstream-net --example probe -- --dir <dir> record <address> <frames> <out> [--format <id>] [--fit <width>x<height>@<fps>] [--display <id or shape>] [--show <id or shape>] [--make <shape>]... [--open <id, shape or made>]... [--sound <wav>] [--microphone] [--seconds <n>]
 //!
 //! `displays` lists the host's displays by id. `record --display` streams that display instead of
 //! the main one, and `--show` switches to another halfway through the frames, reporting how long
@@ -25,19 +25,19 @@ use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use macstream_audio::{
+use deskstream_audio::{
     Capture, MICROPHONE_BITRATE, MICROPHONE_CHANNELS, Playout, SAMPLE_RATE, SOUND_CHANNELS,
 };
-use macstream_net::client::{self, SessionOptions};
-use macstream_net::identity::Identity;
-use macstream_net::presence::PresenceWatch;
-use macstream_net::store::KnownHosts;
-use macstream_proto::audio::ClientAudio;
-use macstream_proto::control::{
+use deskstream_net::client::{self, SessionOptions};
+use deskstream_net::identity::Identity;
+use deskstream_net::presence::PresenceWatch;
+use deskstream_net::store::KnownHosts;
+use deskstream_proto::audio::ClientAudio;
+use deskstream_proto::control::{
     DisplayId, Fit, MAX_STREAMS, SessionRequests, Slot, StreamInfo, Target, VideoFormat,
     VirtualMode,
 };
-use macstream_proto::share::Sharing;
+use deskstream_proto::share::Sharing;
 
 const USAGE: &str = "usage: probe --dir <dir> pair <address> <pin>\n       probe --dir <dir> displays <address>\n       probe --dir <dir> record <address> <frames> <out> [--format <id>] [--fit <width>x<height>@<fps>] [--display <id or shape>] [--show <id or shape>] [--make <shape>]... [--open <id, shape or made>]... [--sound <wav>] [--microphone] [--seconds <n>]";
 
@@ -108,8 +108,8 @@ async fn run(mut args: Vec<String>) -> Result<(), String> {
         KnownHosts::load(dir.join("known-hosts.json")).map_err(|error| error.to_string())?;
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["pair", address, pin] => {
-            let pin: macstream_net::Pin = pin.parse().map_err(|error| format!("{error}"))?;
-            let host = macstream_net::pair(&identity, address, "macstream probe", &pin)
+            let pin: deskstream_net::Pin = pin.parse().map_err(|error| format!("{error}"))?;
+            let host = deskstream_net::pair(&identity, address, "deskstream probe", &pin)
                 .await
                 .map_err(|error| error.to_string())?;
             println!("paired with {} ({})", host.name, host.fingerprint.short());
@@ -196,7 +196,7 @@ fn take_option(args: &mut Vec<String>, name: &str) -> Option<String> {
 
 async fn record(
     identity: &Identity,
-    host: &macstream_net::store::KnownHost,
+    host: &deskstream_net::store::KnownHost,
     until: Until,
     out: &Path,
     (formats, fit): (Vec<VideoFormat>, Fit),
@@ -400,7 +400,7 @@ fn print_stream(slot: Slot, stream: &StreamInfo) {
 
 /// Records a stream other than 0 until `stop`.
 async fn record_alongside(
-    mut frames: macstream_net::Frames,
+    mut frames: deskstream_net::Frames,
     mut stop: tokio::sync::watch::Receiver<bool>,
     started: Instant,
 ) -> Result<Recording, String> {
@@ -429,7 +429,7 @@ struct Recording {
 }
 
 impl Recording {
-    fn add(&mut self, frame: &macstream_net::VideoFrame, started: Instant) -> Result<(), String> {
+    fn add(&mut self, frame: &deskstream_net::VideoFrame, started: Instant) -> Result<(), String> {
         if self.sends.is_empty() && !frame.keyframe {
             return Err("the first frame is not a keyframe".to_owned());
         }
@@ -521,7 +521,7 @@ struct Audio {
 const MICROPHONE_RATE: u32 = 44_100;
 
 /// Sends a 660 Hz tone as the microphone, 10 ms at a time as a device would capture it.
-fn speak(sender: macstream_net::MicrophoneSender) -> tokio::task::JoinHandle<()> {
+fn speak(sender: deskstream_net::MicrophoneSender) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut capture = Capture::new(MICROPHONE_RATE, 2, MICROPHONE_CHANNELS, MICROPHONE_BITRATE)
             .unwrap_or_else(|error| panic!("a capture at a common rate: {error}"));
@@ -567,8 +567,8 @@ const DEVICE_PERIOD: Duration = Duration::from_millis(10);
 /// Feeds the host's sound to a playout as it arrives, and reads it out every 10 ms as a device
 /// would.
 fn listen(
-    mut sound: tokio::sync::mpsc::Receiver<macstream_net::SoundPacket>,
-    clock: Arc<macstream_net::SessionClock>,
+    mut sound: tokio::sync::mpsc::Receiver<deskstream_net::SoundPacket>,
+    clock: Arc<deskstream_net::SessionClock>,
 ) -> (tokio::task::JoinHandle<()>, Arc<Mutex<Played>>) {
     let playout = Playout::new(SOUND_CHANNELS, SAMPLE_RATE, SOUND_CHANNELS)
         .unwrap_or_else(|error| panic!("a playout at the stream's own rate: {error}"));

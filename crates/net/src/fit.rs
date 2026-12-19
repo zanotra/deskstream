@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use macstream_proto::control::{Fit, HostMessage, StreamInfo, VideoFormat};
+use deskstream_proto::control::{Fit, HostMessage, StreamInfo, VideoFormat};
 use tokio::sync::watch;
 use tracing::{info, warn};
 

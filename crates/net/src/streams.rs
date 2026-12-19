@@ -6,12 +6,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use macstream_proto::CloseCode;
-use macstream_proto::control::{
+use deskstream_proto::CloseCode;
+use deskstream_proto::control::{
     Display, DisplayId, Fit, HostMessage, MAX_SESSION_BITRATE, MAX_STREAMS, MIN_STREAM_BITRATE,
     Slot, StreamInfo, Target, VideoFormat,
 };
-use macstream_proto::video::{FrameHeader, first_frame};
+use deskstream_proto::video::{FrameHeader, first_frame};
 use tokio::sync::{Mutex, mpsc, watch};
 use tokio::task::{JoinHandle, JoinSet};
 use tracing::{info, warn};

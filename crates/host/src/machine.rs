@@ -1,6 +1,6 @@
 //! What kind of computer the host is, for the icon clients show beside its name.
 
-use macstream_proto::control::Machine;
+use deskstream_proto::control::Machine;
 
 /// Reads a Mac's model, either its marketing name ("MacBook Pro (16-inch, M5 Pro)") or its model
 /// identifier ("MacBookPro16,1"). Apple silicon identifiers ("Mac14,3") name no family, so they

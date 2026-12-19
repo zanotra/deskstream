@@ -2,7 +2,7 @@
 //! session delivers it: one picture at a time, and into NAL units for decoders that take them
 //! length-prefixed, as in MP4.
 
-use macstream_proto::control::Codec;
+use deskstream_proto::control::Codec;
 
 /// One picture's NAL units, start codes included.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

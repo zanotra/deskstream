@@ -1,4 +1,4 @@
-# macstream
+# deskstream
 
 Low-latency remote desktop from a Windows PC to a Mac, over a LAN or a VPN, written in Rust,
 with the other direction under way.
@@ -14,31 +14,33 @@ Needs macOS 14.2 or later, Rust (`rustup`), the Xcode command line tools and CMa
 
 ```sh
 tools/install-host.sh
-open ~/Applications/"macstream Host.app"
+open ~/Applications/"deskstream Host.app"
 ```
 
 The script builds the app, signs it with a certificate kept in a keychain of its own and installs
 it in `~/Applications`. It asks for that keychain's password on every install and never stores
 it. Signing with the same certificate each time keeps macOS's permissions across rebuilds.
+An install from before deskstream was renamed from macstream keeps its pairings: each app's first
+start moves the old data folder to the new name's.
 
-Then in System Settings > Privacy & Security, switch on "macstream Host" under Screen & System
+Then in System Settings > Privacy & Security, switch on "deskstream Host" under Screen & System
 Audio Recording and under Accessibility, and reopen the app. If an entry from an earlier install
 is already there, remove it with the minus button and add the app again.
 
 ## Get the client on the PC
 
-Download the `macstream-windows` artifact from the latest CI run, or cross-build on Linux:
+Download the `deskstream-windows` artifact from the latest CI run, or cross-build on Linux:
 
 ```sh
-tools/cross.sh windows build --release -p macstream-client -p macstream-launcher
+tools/cross.sh windows build --release -p deskstream-client -p deskstream-launcher
 ```
 
 Keep its files together in one folder; there is no installer:
 
-- `macstream-launcher.exe`, the app: a tray icon and a small window listing your devices.
-- `macstream.exe`, which runs each session the launcher starts, and the same sessions from a
+- `deskstream-launcher.exe`, the app: a tray icon and a small window listing your devices.
+- `deskstream.exe`, which runs each session the launcher starts, and the same sessions from a
   terminal, for scripts and benchmarks.
-- `avcodec-63.dll` and `avutil-61.dll`, FFmpeg's video decoders, which `macstream.exe` loads from
+- `avcodec-63.dll` and `avutil-61.dll`, FFmpeg's video decoders, which `deskstream.exe` loads from
   its own folder, and `FFmpeg-COPYING.LGPLv2.1.txt`, their license.
 
 The cross build puts them all in `target/x86_64-pc-windows-msvc/release/`. It builds FFmpeg from
@@ -50,7 +52,7 @@ With the launcher:
 
 1. On the Mac, choose Pair a Device… in the menu bar item. It shows a six-digit PIN for two
    minutes.
-2. On the PC, open `macstream-launcher.exe`, choose Pair a device, and enter the device's address
+2. On the PC, open `deskstream-launcher.exe`, choose Pair a device, and enter the device's address
    and the PIN.
 3. The device appears in the list, with its round trip once it answers. Select it and choose
    Connect; that works while the launcher is still checking it too.
@@ -61,10 +63,10 @@ connects to any device that answers. Settings can make closing quit instead.
 From a terminal:
 
 1. On the Mac, choose Pair a Device…, or run
-   `~/Applications/"macstream Host.app"/Contents/MacOS/macstream-host pair`.
-2. On the PC, within two minutes: `macstream pair <mac address> <PIN>`, for example
-   `macstream pair 192.168.1.20 740 938`.
-3. Then `macstream connect <mac address>`, or the Mac's name.
+   `~/Applications/"deskstream Host.app"/Contents/MacOS/deskstream-host pair`.
+2. On the PC, within two minutes: `deskstream pair <mac address> <PIN>`, for example
+   `deskstream pair 192.168.1.20 740 938`.
+3. Then `deskstream connect <mac address>`, or the Mac's name.
 
 Pairing pins each side's certificate, so a later connection to anything else fails. Three wrong
 PINs close the pairing window.
@@ -108,8 +110,8 @@ from then on.
 
 ## Displays
 
-Sessions show the Mac's main display. `macstream displays <mac>` lists them all, numbered from 1
-left to right as the Mac arranges them, and `macstream connect <mac> --display <number or name>`
+Sessions show the Mac's main display. `deskstream displays <mac>` lists them all, numbered from 1
+left to right as the Mac arranges them, and `deskstream connect <mac> --display <number or name>`
 starts on another one (`bench` takes `--display` too). Within a session, Ctrl+Alt+Shift+D moves to the next display and
 Ctrl+Alt+Shift+1 to 9 to the one with that number; the stats overlay names the display shown.
 A window never moves to a display another window shows: Ctrl+Alt+Shift+D skips those, and a
@@ -127,8 +129,8 @@ to 8 of one size; the session opens on the one for the monitor its window opens 
 cannot make displays; the session then shows its own and says so once.
 
 With Keep Displays Made for Sessions on in the Mac's menu bar item (or
-`macstream-host keep-displays on`), made displays stay when a session ends, until removed under
-Displays Made for Sessions in the same menu or macstream Host quits, and the host makes them again
+`deskstream-host keep-displays on`), made displays stay when a session ends, until removed under
+Displays Made for Sessions in the same menu or deskstream Host quits, and the host makes them again
 when it next starts. A session that asks for displays as it starts takes kept ones of the same
 shape first. Removing the display a session shows moves the session to the Mac's main display.
 
@@ -185,28 +187,28 @@ a frame faster.
 Highest quality at 3840×2160 and 60 fps sends about 200 Mbps, which the Mac's encoder needs to
 keep busy pictures whole rather than drop frames. A USB 2.0 Ethernet adapter on the Mac carries
 well under a gigabit, and busy frames queue behind it: there the adapter is the limit, not
-macstream, so set a maximum bitrate or use Lowest latency.
+deskstream, so set a maximum bitrate or use Lowest latency.
 
 Everything lives in one `settings.json` beside the client's identity, which Open settings file
-opens. `macstream settings` prints where it is and every value, defaults included.
+opens. `deskstream settings` prints where it is and every value, defaults included.
 
 ## Sound
 
 Sessions play the device's sound on the output chosen in Settings, or by default on the PC's
 default output device, following Windows when it switches devices. The Mac's own sound keeps playing too; turn the Mac's volume down if it is in
-the same room. The first session with sound asks to let macstream Host record the system's audio;
+the same room. The first session with sound asks to let deskstream Host record the system's audio;
 allow it once. Refused, sessions get silence, and the host's log says so when the session ends.
 To change it later, see "System Audio Recording Only" under Screen & System Audio Recording.
 
-`macstream sound off` turns sound off for the sessions after it, as Settings does, and
-`macstream sound on` turns it back on; `macstream sound` says which it is. Ctrl+Alt+Shift+M mutes only the open session, and
+`deskstream sound off` turns sound off for the sessions after it, as Settings does, and
+`deskstream sound on` turns it back on; `deskstream sound` says which it is. Ctrl+Alt+Shift+M mutes only the open session, and
 the Mac stops sending while it is muted.
 
 ## Microphone
 
 Sessions can send the PC's microphone to the Mac, where any app can record it by choosing
 BlackHole 2ch as its microphone. It is off until turned on in Settings or with
-`macstream microphone on`; `macstream microphone off` turns it off again and `macstream
+`deskstream microphone on`; `deskstream microphone off` turns it off again and `deskstream
 microphone` says which it is. Ctrl+Alt+Shift+N mutes it
 in the open session.
 
@@ -224,7 +226,7 @@ paste reads them, while the session lasts. Files pasted this way carry no Mark o
 Windows does not warn before opening them as it does for downloads.
 
 To send files and folders from the PC to the Mac, drop them on the session window, or copy them
-in Explorer and press Ctrl+Alt+Shift+V. They land in `Downloads/macstream` on the Mac, marked as
+in Explorer and press Ctrl+Alt+Shift+V. They land in `Downloads/deskstream` on the Mac, marked as
 downloaded, and go on the Mac's clipboard, so Cmd+V in Finder puts them where you want. The
 session window shows how far they got; Ctrl+Alt+Shift+X cancels, as does Cancel Receiving Files
 in the Mac's menu bar item. A send cut off by a lost connection continues where it stopped when
@@ -236,29 +238,29 @@ password manager marks private never leave the machine.
 Sharing, files included, is on until you turn it off, on either side:
 
 - On the PC, for every device in the launcher's Settings, under Clipboard and files (from the next
-  session), or with `macstream clipboard off`; `macstream clipboard` says which it is.
+  session), or with `deskstream clipboard off`; `deskstream clipboard` says which it is.
   Ctrl+Alt+Shift+C turns it off or on for the open session.
 - On the Mac, with Share Clipboard with <PC> in the menu bar item, or
-  `macstream-host clipboard <PC> off`. This applies to a session already running.
+  `deskstream-host clipboard <PC> off`. This applies to a session already running.
 
-macOS 26 lets macstream Host read copies without asking. If a macOS version asks whether it may
+macOS 26 lets deskstream Host read copies without asking. If a macOS version asks whether it may
 paste from other apps, allow it, or copies made on the Mac stay there.
 
 ## Measure latency
 
 The stats overlay shows the frame rate, bitrate, round trip and the median time each frame spends
 in every stage over the last second, from the Mac's screen showing a frame to the PC's screen.
-`macstream connect <mac> --stats` starts with it showing, whatever Settings say. Its last lines are the sound: how long it
+`deskstream connect <mac> --stats` starts with it showing, whatever Settings say. Its last lines are the sound: how long it
 takes from the Mac capturing it to the PC's speaker, how much is queued at the lowest point, how
 many packets were lost and how often the speaker ran dry, then whether the microphone is on. When a session ends, the client prints the same stages for
 the whole session with their 95th and 99th percentiles, sound included.
 
 For numbers that compare between runs, play the same video full screen on the Mac, such as
-Big Buck Bunny at 60 fps, and run `macstream bench <mac> --seconds 30 --json report.json`. It opens
+Big Buck Bunny at 60 fps, and run `deskstream bench <mac> --seconds 30 --json report.json`. It opens
 the session, closes it after the time given, and prints and saves the report: the stages, the time
 from the PC presenting a frame to its display showing it, the display's refresh rate, and how long
 each step of connecting took. A run that ends early, because the window was closed, the host went
-away or macstream was stopped with Ctrl+C or SIGTERM, still prints and saves what it measured, says
+away or deskstream was stopped with Ctrl+C or SIGTERM, still prints and saves what it measured, says
 why in the report's `ended_early`, and exits with an error.
 A benchmark runs with the default settings, whatever Settings say, so runs on different PCs
 compare.
@@ -269,47 +271,47 @@ else HEVC or H.264 at 4:2:0, unless Settings choose one. `--format hevc-444-10`,
 
 ## Manage pairings
 
-On the Mac, `macstream-host status` lists paired PCs and the current session, and
-`macstream-host unpair <name or fingerprint start>` forgets a PC and ends its session. The command
-is inside the app, at `~/Applications/macstream Host.app/Contents/MacOS/macstream-host`. On the PC,
-the launcher lists paired devices and forgets one from its card, and `macstream hosts` lists them
+On the Mac, `deskstream-host status` lists paired PCs and the current session, and
+`deskstream-host unpair <name or fingerprint start>` forgets a PC and ends its session. The command
+is inside the app, at `~/Applications/deskstream Host.app/Contents/MacOS/deskstream-host`. On the PC,
+the launcher lists paired devices and forgets one from its card, and `deskstream hosts` lists them
 too.
 
 The host listens on UDP 7420. To use another port, start it with
-`open ~/Applications/"macstream Host.app" --args --port <port>` and pair with `<mac address>:<port>`.
+`open ~/Applications/"deskstream Host.app" --args --port <port>` and pair with `<mac address>:<port>`.
 Allow the port through any firewall between the two machines.
 
 ## Run the host on a PC
 
-The other direction is under way: `macstream-host.exe` streams a Windows PC's screen and takes
-keyboard and mouse, and `macstream.app` shows it on a Mac, without sound so far. The host needs
+The other direction is under way: `deskstream-host.exe` streams a Windows PC's screen and takes
+keyboard and mouse, and `deskstream.app` shows it on a Mac, without sound so far. The host needs
 an NVIDIA GPU with driver 570 or later, and runs in your session with FFmpeg's DLLs beside it (the
 CI artifact holds them all):
 
 ```powershell
-macstream-host.exe            # runs until stopped, listening on UDP 7420
-macstream-host.exe pair       # in another terminal: shows a PIN for two minutes
-macstream-host.exe status     # paired clients and the current session
-macstream-host.exe clipboard <client> off   # stop sharing the clipboard with a client
+deskstream-host.exe            # runs until stopped, listening on UDP 7420
+deskstream-host.exe pair       # in another terminal: shows a PIN for two minutes
+deskstream-host.exe status     # paired clients and the current session
+deskstream-host.exe clipboard <client> off   # stop sharing the clipboard with a client
 ```
 
 Allow inbound UDP 7420 in Windows Firewall for the network the PC is on. If no rule names the
 host's program, Windows asks the first time it starts whether it may use the network: allow it
 as an administrator, or the rules Windows adds for it block the host even where the port is
-open. An allow rule for `macstream-host.exe` itself avoids the prompt. Its log is in
-`%LOCALAPPDATA%\zanotra\macstream\data\host\host.log`.
+open. An allow rule for `deskstream-host.exe` itself avoids the prompt. Its log is in
+`%LOCALAPPDATA%\zanotra\deskstream\data\host\host.log`.
 
 On the Mac, install the client from a checkout, with the same tools as the host and the same
 signing keychain's password:
 
 ```sh
 tools/install-client.sh
-~/Applications/macstream.app/Contents/MacOS/macstream pair <pc address> <PIN>
-open -a ~/Applications/macstream.app --args connect <pc address>
+~/Applications/deskstream.app/Contents/MacOS/deskstream pair <pc address> <PIN>
+open -a ~/Applications/deskstream.app --args connect <pc address>
 ```
 
-The first session asks whether macstream may find devices on the local network; allow it. With
-macstream switched on under Accessibility in System Settings > Privacy & Security, the window
+The first session asks whether deskstream may find devices on the local network; allow it. With
+deskstream switched on under Accessibility in System Settings > Privacy & Security, the window
 also takes system shortcuts such as Command+Tab while it is in front. Command acts as Ctrl on the
 PC, so Command+C copies there, Control as the Windows key and Option as Alt. That is the Mac's
 `swap_command_control` setting under `input` in its `settings.json`, on unless you turn it off;

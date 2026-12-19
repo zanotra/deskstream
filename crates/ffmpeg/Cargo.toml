@@ -1,6 +1,6 @@
 [package]
-name = "macstream-ffmpeg"
-description = "FFmpeg for macstream on Windows, loaded from the DLLs beside the executable: the client's decoders and the host's encoders"
+name = "deskstream-ffmpeg"
+description = "FFmpeg for deskstream on Windows, loaded from the DLLs beside the executable: the client's decoders and the host's encoders"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

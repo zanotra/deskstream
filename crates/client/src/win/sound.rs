@@ -6,9 +6,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result};
-use macstream_audio::{DevicePlayout, KeepOpen, SOUND_CHANNELS};
-use macstream_net::client::InputSender;
-use macstream_net::{SessionClock, SoundPacket};
+use deskstream_audio::{DevicePlayout, KeepOpen, SOUND_CHANNELS};
+use deskstream_net::client::InputSender;
+use deskstream_net::{SessionClock, SoundPacket};
 use tokio::sync::mpsc;
 
 use super::wasapi;
@@ -117,7 +117,7 @@ impl Speaker {
         let device = {
             let (playout, opened) = (Arc::clone(&sound.0.playout), Arc::clone(&sound.0));
             KeepOpen::start(
-                "macstream-sound",
+                "deskstream-sound",
                 "sound",
                 move |failed| {
                     wasapi::render(

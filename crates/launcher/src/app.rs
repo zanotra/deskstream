@@ -8,18 +8,18 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result};
-use macstream_client::Report;
-use macstream_client::data::{self, Data};
-use macstream_client::settings::{Close, OnOpen, Settings, Theme};
-use macstream_launcher::pages::{self, Change, Outcome, Section, Target};
-use macstream_launcher::rows::{self, Action, HostEntry};
-use macstream_launcher::state::{Format, Remembered, Store};
-use macstream_launcher::ui::{self, HostRow, Launcher, Motion, Page, SettingRow, Tray, TrayHost};
-use macstream_launcher::update;
-use macstream_launcher::watch::watch;
-use macstream_net::identity::{Fingerprint, Identity};
-use macstream_net::store::KnownHost;
-use macstream_net::{NetError, Pin};
+use deskstream_client::Report;
+use deskstream_client::data::{self, Data};
+use deskstream_client::settings::{Close, OnOpen, Settings, Theme};
+use deskstream_launcher::pages::{self, Change, Outcome, Section, Target};
+use deskstream_launcher::rows::{self, Action, HostEntry};
+use deskstream_launcher::state::{Format, Remembered, Store};
+use deskstream_launcher::ui::{self, HostRow, Launcher, Motion, Page, SettingRow, Tray, TrayHost};
+use deskstream_launcher::update;
+use deskstream_launcher::watch::watch;
+use deskstream_net::identity::{Fingerprint, Identity};
+use deskstream_net::store::KnownHost;
+use deskstream_net::{NetError, Pin};
 use slint::winit_030::{WinitWindowAccessor, winit};
 use slint::{ComponentHandle, ModelRc, VecModel};
 
@@ -38,7 +38,7 @@ thread_local! {
 /// The launcher's command line.
 #[derive(clap::Parser)]
 #[command(
-    name = "macstream-launcher",
+    name = "deskstream-launcher",
     version,
     about = "Lists your devices and connects to them"
 )]
@@ -65,10 +65,13 @@ pub fn run(mut options: Options) -> Result<()> {
     let data = Data::open(options.data_dir.clone())?;
     log_to(&data)?;
     tracing::info!(
-        "macstream-launcher {} keeps its data in {}",
+        "deskstream-launcher {} keeps its data in {}",
         env!("CARGO_PKG_VERSION"),
         data.dir().display()
     );
+    if let Err(error) = system::carry_over_sign_in(options.data_dir.as_deref()) {
+        tracing::warn!("{error:#}");
+    }
     // Read before the launcher writes its own file, from which it carries a setting over.
     let settings = data.settings();
     let theme = settings
@@ -94,7 +97,7 @@ pub fn run(mut options: Options) -> Result<()> {
     wire(&window, &tray);
     with_app(App::retell);
 
-    // Starting macstream again while it waits in the tray opens it as a start would.
+    // Starting deskstream again while it waits in the tray opens it as a start would.
     instance.listen(|| {
         post(|app| {
             app.open();
@@ -304,7 +307,7 @@ impl App {
         });
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
-            .thread_name("macstream-watch")
+            .thread_name("deskstream-watch")
             .enable_all()
             .build()
             .context("could not start the network runtime")?;
@@ -448,13 +451,6 @@ impl App {
             .collect();
         update(&self.tray_hosts, tray_hosts);
         self.tray.set_busy(busy);
-        let online = self
-            .hosts
-            .iter()
-            .filter(|watched| watched.entry.is_online())
-            .count();
-        self.window
-            .set_online(i32::try_from(online).unwrap_or(i32::MAX));
     }
 
     fn open(&mut self) {
@@ -570,7 +566,7 @@ impl App {
     }
 
     fn list_sound_devices(&mut self) {
-        match macstream_client::sound_devices() {
+        match deskstream_client::sound_devices() {
             Ok((speakers, microphones)) => {
                 self.system.speakers = speakers;
                 self.system.microphones = microphones;
@@ -818,7 +814,7 @@ impl App {
             disconnect: Some(disconnect),
         });
         let waiting = std::thread::Builder::new()
-            .name("macstream-session".into())
+            .name("deskstream-session".into())
             .spawn({
                 let name = name.clone();
                 move || {
@@ -896,7 +892,8 @@ impl App {
         self.window.set_pairing(true);
         let identity = Arc::clone(&self.identity);
         self.runtime.spawn(async move {
-            let paired = macstream_net::pair(&identity, &address, &data::client_name(), &pin).await;
+            let paired =
+                deskstream_net::pair(&identity, &address, &data::client_name(), &pin).await;
             post(move |app| app.paired(&address, paired));
         });
     }

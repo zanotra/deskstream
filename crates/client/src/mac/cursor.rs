@@ -2,7 +2,7 @@
 
 use std::ptr::{self, NonNull};
 
-use macstream_proto::control::CursorImage;
+use deskstream_proto::control::CursorImage;
 use objc2::AllocAnyThread;
 use objc2::rc::Retained;
 use objc2_app_kit::{NSBitmapFormat, NSBitmapImageRep, NSCursor, NSDeviceRGBColorSpace, NSImage};

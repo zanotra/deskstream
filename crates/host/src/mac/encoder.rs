@@ -8,8 +8,8 @@ use std::ptr::{self, NonNull};
 use std::sync::Arc;
 
 use bytes::Bytes;
-use macstream_net::{EncodedFrame, FrameSink};
-use macstream_proto::control::{Codec, VideoFormat};
+use deskstream_net::{EncodedFrame, FrameSink};
+use deskstream_proto::control::{Codec, VideoFormat};
 use objc2_core_foundation::{
     CFArray, CFBoolean, CFData, CFDictionary, CFNumber, CFRetained, CFString, CFType,
 };
@@ -727,7 +727,7 @@ mod tests {
     }
 
     /// Encodes a short clip of the pattern on the hardware encoder at a session's bitrate. Set
-    /// MACSTREAM_ENCODER_OUT to a directory to keep the Annex B stream and the pattern's frames as
+    /// DESKSTREAM_ENCODER_OUT to a directory to keep the Annex B stream and the pattern's frames as
     /// raw RGBA, for the decoder test on the PC.
     fn encode_clip(format: VideoFormat, size: (usize, usize)) -> Option<StreamShape> {
         let codec = format.codec();
@@ -767,7 +767,7 @@ mod tests {
                 assert!(types.iter().any(|kind| idr.contains(kind)), "{types:?}");
             }
         }
-        if let Some(dir) = std::env::var_os("MACSTREAM_ENCODER_OUT") {
+        if let Some(dir) = std::env::var_os("DESKSTREAM_ENCODER_OUT") {
             let dir = std::path::Path::new(&dir);
             let stream: Vec<u8> = frames
                 .iter()

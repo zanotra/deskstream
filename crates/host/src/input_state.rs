@@ -5,8 +5,8 @@
 
 use std::time::{Duration, Instant};
 
-use macstream_proto::input::{InputEvent, MouseButton, POINTS_PER_NOTCH, SCROLL_NOTCH};
-use macstream_proto::keys::{self, Modifier};
+use deskstream_proto::input::{InputEvent, MouseButton, POINTS_PER_NOTCH, SCROLL_NOTCH};
+use deskstream_proto::keys::{self, Modifier};
 
 /// A second press within this time and distance counts as a double click. 500 ms is the macOS
 /// default; the distance is in normalized pointer units, about four points on a 1440p display.
@@ -304,7 +304,7 @@ impl InputState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use macstream_proto::keys::{META_LEFT, SHIFT_LEFT};
+    use deskstream_proto::keys::{META_LEFT, SHIFT_LEFT};
 
     const KEY_C: u16 = 0x06;
 

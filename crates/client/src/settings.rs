@@ -6,11 +6,11 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use macstream_audio::MARGIN_US;
-use macstream_net::identity::Fingerprint;
-use macstream_net::store;
-use macstream_proto::control::{SessionRequests, VideoFormat};
-use macstream_proto::share;
+use deskstream_audio::MARGIN_US;
+use deskstream_net::identity::Fingerprint;
+use deskstream_net::store;
+use deskstream_proto::control::{SessionRequests, VideoFormat};
+use deskstream_proto::share;
 use serde::{Deserialize, Serialize};
 
 pub const FILE: &str = "settings.json";

@@ -1,7 +1,7 @@
 //! Choosing among a host's displays: by the number the host's order gives them, from 1, or by
 //! name, and stepping from one to the next; or a display the host makes for the session.
 
-use macstream_proto::control::{
+use deskstream_proto::control::{
     Display, DisplayId, MAX_MADE_DISPLAYS, Target, VIRTUAL_PIXELS_MAX, VIRTUAL_REFRESH_HZ,
     VirtualMode,
 };
@@ -222,7 +222,7 @@ pub fn numbered(displays: &[Display]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use macstream_proto::control::DisplayBounds;
+    use deskstream_proto::control::DisplayBounds;
 
     use super::*;
 

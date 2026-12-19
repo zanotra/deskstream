@@ -6,7 +6,7 @@ use std::ptr::{self, NonNull};
 use std::sync::Mutex;
 
 use anyhow::{Context, Result};
-use macstream_proto::control::Codec;
+use deskstream_proto::control::Codec;
 use objc2_core_foundation::{
     CFBoolean, CFData, CFDictionary, CFNumber, CFRetained, CFString, CFType,
 };

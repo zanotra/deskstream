@@ -14,9 +14,12 @@ pub fn on_request(runtime: &Handle, end: impl FnOnce(String) + Send + 'static) -
     let requested = requests();
     runtime.spawn(async move {
         match requested {
-            Ok(requested) => end(format!("macstream was asked to stop ({})", requested.await)),
+            Ok(requested) => end(format!(
+                "deskstream was asked to stop ({})",
+                requested.await
+            )),
             Err(error) => {
-                warn!("stopping macstream would lose the session's report: {error}");
+                warn!("stopping deskstream would lose the session's report: {error}");
             }
         }
     })
@@ -34,7 +37,7 @@ fn when_closed(
     close: impl FnOnce() + Send + 'static,
 ) -> std::io::Result<()> {
     std::thread::Builder::new()
-        .name("macstream-stdin".into())
+        .name("deskstream-stdin".into())
         .spawn(move || {
             // A read error means the pipe broke, with the launcher gone: closing is right then too.
             if let Err(error) = std::io::copy(&mut input, &mut std::io::sink()) {
@@ -109,6 +112,6 @@ mod tests {
             .block_on(async { tokio::time::timeout(Duration::from_secs(5), watching).await })
             .expect("the signal was not seen")
             .unwrap();
-        assert_eq!(rx.recv().unwrap(), "macstream was asked to stop (SIGTERM)");
+        assert_eq!(rx.recv().unwrap(), "deskstream was asked to stop (SIGTERM)");
     }
 }

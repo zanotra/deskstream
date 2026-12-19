@@ -3,8 +3,8 @@
 
 use std::collections::HashMap;
 
-use macstream_net::host::Host;
-use macstream_proto::control::{self, DisplayBounds, DisplayId};
+use deskstream_net::host::Host;
+use deskstream_proto::control::{self, DisplayBounds, DisplayId};
 use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
     DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO,
@@ -173,7 +173,7 @@ const LIST_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
 pub fn publish(host: Host) {
     host.set_displays(list());
     let spawned = std::thread::Builder::new()
-        .name("macstream-displays".into())
+        .name("deskstream-displays".into())
         .spawn(move || {
             loop {
                 std::thread::sleep(LIST_INTERVAL);
