@@ -81,9 +81,8 @@ pub enum Command {
         host: String,
     },
     /// Show whether sessions play the device's sound, or turn it on or off for the sessions
-    /// after this. Ctrl+Alt+Shift+M mutes the session that is open.
-    // Hidden on a Mac, whose client plays no sound yet.
-    #[command(hide = cfg!(target_os = "macos"))]
+    /// after this. Ctrl+Alt+Shift+M (Control+Option+Shift+M on a Mac) mutes the session that is
+    /// open.
     Sound { state: Option<OnOff> },
     /// Show whether sessions send this computer's microphone to the device, or turn it on or off
     /// for the sessions after this. A Mac needs BlackHole to take it. Ctrl+Alt+Shift+N mutes it
@@ -91,9 +90,8 @@ pub enum Command {
     #[command(hide = cfg!(target_os = "macos"))]
     Microphone { state: Option<OnOff> },
     /// Show whether sessions share the clipboard, or turn it on or off for the sessions after
-    /// this. Ctrl+Alt+Shift+C turns it on or off in the session that is open.
-    // Hidden on a Mac, whose client shares no clipboard yet.
-    #[command(hide = cfg!(target_os = "macos"))]
+    /// this. Ctrl+Alt+Shift+C (Control+Option+Shift+C on a Mac) turns it on or off in the session
+    /// that is open.
     Clipboard { state: Option<OnOff> },
     /// Show where the settings file is and every setting in it, defaults included.
     Settings,
@@ -319,5 +317,18 @@ mod tests {
         );
         assert_eq!(codec_from_extension("clip.264".as_ref()), Some(Codec::H264));
         assert_eq!(codec_from_extension("clip.mp4".as_ref()), None);
+    }
+
+    #[test]
+    fn sound_and_clipboard_commands_are_visible() {
+        use clap::CommandFactory;
+
+        let command = Cli::command();
+        for name in ["sound", "clipboard"] {
+            let subcommand = command
+                .find_subcommand(name)
+                .unwrap_or_else(|| panic!("missing subcommand {name}"));
+            assert!(!subcommand.is_hide_set(), "{name} should not be hidden");
+        }
     }
 }

@@ -13,10 +13,11 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use block2::RcBlock;
-use deskstream_net::client::{ClientSession, InputSender};
+use deskstream_net::client::{ClientSession, InputSender, SharingControl};
 use deskstream_proto::control::{CursorImage, Display, DisplayId, Os, StreamInfo, Target};
 use deskstream_proto::input::{InputEvent, MouseButton};
 use deskstream_proto::keys::{CAPS_LOCK, usage_from_mac_keycode};
+use deskstream_proto::share::Sharing;
 use dispatch2::{DispatchQueue, MainThreadBound};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -41,6 +42,7 @@ use tracing::{debug, warn};
 
 use super::cursor::{around, cursor, invisible_cursor};
 use super::render::{Layers, MacPipeline, OVERLAY_LAYERS, Refreshed, overlay_layer};
+use super::sound::Sound;
 use super::tap::Tap;
 use crate::data::Data;
 use crate::displays;
@@ -113,6 +115,8 @@ struct State {
     /// The host's pointer at `pointer_scale` window pixels per video pixel.
     cursor: Retained<NSCursor>,
     pointer_scale: f64,
+    sound: Option<Sound>,
+    sharing: SharingControl,
     /// Where the session menu's button is kept when it is dragged.
     data: Data,
     /// The host's displays and the stream, for switching between them.
@@ -583,7 +587,11 @@ impl SessionView {
                     None => debug!("this session has no choice of video"),
                 });
             }
-            Item::Toggle(toggle) => self.perform(toggle.shortcut()),
+            Item::Toggle(toggle) => {
+                self.perform(toggle.shortcut());
+                // The open panel shows the new state; muting sound wakes nothing else.
+                self.with_state(|state| state.shared.wake.notify_one());
+            }
             Item::Disconnect => self.perform(Shortcut::Disconnect),
         }
     }
@@ -599,11 +607,37 @@ impl SessionView {
             Shortcut::ToggleStats => {
                 self.with_state(|state| state.shared.toggle_stats());
             }
-            Shortcut::ToggleMute | Shortcut::ToggleMicrophone => {
-                debug!("a Mac session has no sound to mute");
+            Shortcut::ToggleMute => {
+                self.with_state(|state| match &state.sound {
+                    Some(sound) => {
+                        let muted = sound.toggle_mute();
+                        debug!(muted, "sound toggled");
+                        state.shared.wake.notify_one();
+                    }
+                    None => debug!("no sound to mute"),
+                });
             }
-            Shortcut::ToggleClipboard | Shortcut::SendFiles | Shortcut::CancelFiles => {
-                debug!("a Mac session shares no clipboard");
+            Shortcut::ToggleMicrophone => {
+                debug!("a Mac session sends no microphone");
+            }
+            Shortcut::ToggleClipboard => {
+                // The render thread hears the change and says what it did.
+                self.with_state(|state| {
+                    let shared = state.sharing.status().mine.clipboard;
+                    state.sharing.set(Sharing { clipboard: !shared });
+                });
+            }
+            Shortcut::SendFiles => {
+                self.with_state(|state| {
+                    let sharing = state.sharing.clone();
+                    // Reading the pasteboard on a thread of its own keeps the window responsive.
+                    std::thread::spawn(move || {
+                        sharing.send_files(deskstream_clipboard::copied_files());
+                    });
+                });
+            }
+            Shortcut::CancelFiles => {
+                self.with_state(|state| state.sharing.cancel_files());
             }
             Shortcut::MadeDisplay | Shortcut::NewWindow => {
                 debug!("a Mac session asks for no made display or other window");
@@ -743,6 +777,7 @@ pub fn run(
     feed: Feed,
     view: View,
     screen: SessionScreen,
+    sound: Option<Sound>,
     videos: Videos,
     data: &Data,
 ) -> Result<Ended> {
@@ -832,6 +867,8 @@ pub fn run(
         host_pointer: session.cursor.clone(),
         cursor: invisible_cursor(),
         pointer_scale: 0.0,
+        sound: sound.clone(),
+        sharing: session.sharing.clone(),
         data: data.clone(),
         displays: session.displays.clone(),
         stream: session.stream.clone(),
@@ -1004,7 +1041,16 @@ pub fn run(
         }
     });
     // A panicked render thread already lost its frame; the session is over either way.
-    let summary = crate::main_thread::join(mtm, renderer).ok();
+    let summary = crate::main_thread::join(mtm, renderer)
+        .ok()
+        .map(|mut summary| {
+            summary.sound = sound.as_ref().and_then(Sound::summary);
+            summary.startup.first_sound_ms = sound
+                .as_ref()
+                .and_then(Sound::first_heard)
+                .and_then(|heard| summary.startup.at(heard));
+            summary
+        });
     view_object.ivars().state.borrow_mut().take();
     window.setDelegate(None);
     let reason = ending.reason().take();

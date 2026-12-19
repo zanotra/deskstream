@@ -19,20 +19,39 @@ pub fn line(status: &ShareStatus, host: &str) -> String {
     }
 }
 
+/// The modifier chord for client shortcuts on this OS.
+fn chord() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "Control+Option+Shift"
+    } else {
+        "Ctrl+Alt+Shift"
+    }
+}
+
+/// The file manager people copy files in on this OS.
+fn file_manager() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "Finder"
+    } else {
+        "Explorer"
+    }
+}
+
 /// What to tell the user when the status changes from `before` to `now`, if anything; `host` is
 /// the device's name.
 pub fn notice(before: &ShareStatus, now: &ShareStatus, host: &str) -> Option<String> {
     if now.files_sent > before.files_sent {
         return now.last_sent.map(|outcome| ended(outcome, host));
     }
+    let chord = chord();
     if let Some(sending) = now.sending
         && before.sending.map(|before| before.percent()) != Some(sending.percent())
     {
         return Some(match sending.files {
             // Still listing them.
-            0 => format!("Sending files to {host} (Ctrl+Alt+Shift+X cancels)"),
+            0 => format!("Sending files to {host} ({chord}+X cancels)"),
             files => format!(
-                "Sending {} to {host}: {}% (Ctrl+Alt+Shift+X cancels)",
+                "Sending {} to {host}: {}% ({chord}+X cancels)",
                 count(files),
                 sending.percent()
             ),
@@ -51,7 +70,7 @@ pub fn notice(before: &ShareStatus, now: &ShareStatus, host: &str) -> Option<Str
     } else if now.unavailable {
         format!("The clipboard could not be shared on {here}")
     } else if !now.mine.clipboard {
-        "Clipboard not shared (Ctrl+Alt+Shift+C shares it)".to_owned()
+        format!("Clipboard not shared ({chord}+C shares it)")
     } else {
         format!("{host} stopped sharing its clipboard")
     })
@@ -95,11 +114,19 @@ fn ended(outcome: FilesOutcome, host: &str) -> String {
         }
         FilesOutcome::Cancelled => "Sending files cancelled".to_owned(),
         FilesOutcome::NotShared => {
-            "Files go only while the clipboard is shared (Ctrl+Alt+Shift+C)".to_owned()
+            format!(
+                "Files go only while the clipboard is shared ({}+C)",
+                chord()
+            )
         }
-        FilesOutcome::Busy => "Files are already on the way (Ctrl+Alt+Shift+X cancels)".to_owned(),
-        FilesOutcome::NoFiles => "No files to send: copy some in Explorer first".to_owned(),
-        FilesOutcome::Unreadable => "Those files could not be read on this PC".to_owned(),
+        FilesOutcome::Busy => format!("Files are already on the way ({}+X cancels)", chord()),
+        FilesOutcome::NoFiles => format!("No files to send: copy some in {} first", file_manager()),
+        FilesOutcome::Unreadable => {
+            format!(
+                "Those files could not be read on {}",
+                crate::this_computer()
+            )
+        }
     }
 }
 
@@ -147,7 +174,7 @@ mod tests {
         assert_eq!(notice(&shared, &shared, HOST), None);
         assert_eq!(
             notice(&shared, &status(Sharing::NONE, ON), HOST).as_deref(),
-            Some("Clipboard not shared (Ctrl+Alt+Shift+C shares it)")
+            Some(format!("Clipboard not shared ({}+C shares it)", chord()).as_str())
         );
         assert_eq!(
             notice(&shared, &status(ON, Sharing::NONE), HOST).as_deref(),
@@ -192,7 +219,7 @@ mod tests {
         };
         assert_eq!(
             notice(&listing, &half, HOST).as_deref(),
-            Some("Sending 3 files to Mac Studio: 50% (Ctrl+Alt+Shift+X cancels)")
+            Some(format!("Sending 3 files to Mac Studio: 50% ({}+X cancels)", chord()).as_str())
         );
         // Bytes within the same percent are no news.
         let a_little_more = ShareStatus {
@@ -235,5 +262,29 @@ mod tests {
             ..delivered
         };
         assert!(notice(&partly, &refused, HOST).unwrap().contains("no room"));
+        let no_files = ShareStatus {
+            files_sent: 4,
+            last_sent: Some(FilesOutcome::NoFiles),
+            ..refused
+        };
+        assert_eq!(
+            notice(&refused, &no_files, HOST).as_deref(),
+            Some(format!("No files to send: copy some in {} first", file_manager()).as_str())
+        );
+        let unreadable = ShareStatus {
+            files_sent: 5,
+            last_sent: Some(FilesOutcome::Unreadable),
+            ..no_files
+        };
+        assert_eq!(
+            notice(&no_files, &unreadable, HOST).as_deref(),
+            Some(
+                format!(
+                    "Those files could not be read on {}",
+                    crate::this_computer()
+                )
+                .as_str()
+            )
+        );
     }
 }

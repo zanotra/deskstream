@@ -37,12 +37,12 @@ pub mod yuv;
 
 #[cfg(target_os = "macos")]
 use mac as platform;
+#[cfg(any(windows, target_os = "macos"))]
+pub use platform::sound_devices;
 #[cfg(windows)]
 use win as platform;
-#[cfg(windows)]
-pub use win::sound_devices;
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn sound_devices() -> Result<(settings::DeviceList, settings::DeviceList)> {
     Ok((Vec::new(), Vec::new()))
 }
@@ -156,9 +156,6 @@ pub fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Command::Clipboard { state } => {
-            if cfg!(target_os = "macos") {
-                anyhow::bail!("sessions on {} share no clipboard yet", this_computer());
-            }
             let settings = change(&data, state, |settings, on| settings.sharing.clipboard = on)?;
             println!(
                 "Sessions {} the clipboard.",

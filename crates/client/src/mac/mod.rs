@@ -1,5 +1,5 @@
-//! Everything that needs macOS: decoding with VideoToolbox, presenting with Metal, the AppKit
-//! window and input capture. Sessions have no sound on a Mac yet.
+//! Everything that needs macOS: decoding with VideoToolbox, presenting with Metal, playing
+//! sound, the AppKit window and input capture.
 
 mod cf;
 mod convert;
@@ -7,12 +7,14 @@ mod cursor;
 mod decoder;
 mod probe;
 mod render;
+mod sound;
 mod tap;
 mod window;
 
 use std::ffi::c_void;
 use std::path::Path;
 use std::ptr::{self, NonNull};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -34,9 +36,10 @@ use crate::annexb::AccessUnit;
 use crate::data::Data;
 use crate::decode_test::TestDecoder;
 use crate::decoding::Decoding;
-use crate::render::{Feed, Silent};
+use crate::render::{Audio, Feed};
 use crate::session::{self, Gpu};
-use crate::stats::Startup;
+use crate::settings::DeviceList;
+use crate::stats::{MicrophoneState, SoundState, Startup};
 use crate::{Ended, View};
 
 /// The GPU through Metal, and VideoToolbox's hardware decoders.
@@ -73,6 +76,34 @@ impl Gpu for Metal {
     }
 }
 
+/// The session's sound, for the window's render thread.
+struct MacAudio {
+    sound: Option<sound::Sound>,
+}
+
+impl Audio for MacAudio {
+    fn sound(&self) -> SoundState {
+        self.sound
+            .as_ref()
+            .map_or(SoundState::Off, sound::Sound::state)
+    }
+
+    fn microphone(&self) -> MicrophoneState {
+        MicrophoneState::Off
+    }
+
+    fn sync_to(&self, total_us: u64) {
+        if let Some(sound) = &self.sound {
+            sound.sync_to(total_us);
+        }
+    }
+}
+
+/// The outputs macOS has, by id and name, for Settings to choose from.
+pub fn sound_devices() -> Result<(DeviceList, DeviceList)> {
+    Ok((sound::outputs()?, Vec::new()))
+}
+
 pub fn connect(
     data: &Data,
     host: KnownHost,
@@ -82,6 +113,7 @@ pub fn connect(
     let mtm = MainThreadMarker::new().context("a session runs on the main thread")?;
     let startup = Startup::new(Instant::now());
     let screen = window::pointer_screen(mtm)?;
+    let settings = &view.settings;
     let opened = session::open::<Metal>(
         data,
         &host,
@@ -91,23 +123,52 @@ pub fn connect(
         // Only the Windows client asks for made displays so far.
         Vec::new(),
         startup,
-        ClientAudio::default,
-        // Not shared from a Mac client yet, so the host keeps its clipboard to itself.
-        None,
+        || {
+            let offered = ClientAudio {
+                sound: settings.sound.play && sound::has_output(),
+                microphone: false,
+            };
+            if settings.sound.play && !offered.sound {
+                eprintln!("macOS has no sound output device, so this session has no sound.");
+            }
+            offered
+        },
+        deskstream_clipboard::system(),
     )?;
+    if opened.offered.sound && !opened.session.audio.sound {
+        eprintln!("{} sends no sound.", opened.session.host_name);
+    }
+    let speaker = opened
+        .session
+        .audio
+        .sound
+        .then(|| {
+            sound::Speaker::start(
+                runtime.handle(),
+                opened.incoming.sound,
+                Arc::clone(&opened.session.clock),
+                opened.session.input.clone(),
+                settings.sound.speaker.clone(),
+                settings.sound.delay,
+            )
+        })
+        .transpose()?;
+    let sound = speaker.as_ref().map(|speaker| speaker.sound().clone());
     let feed = Feed {
         host_name: opened.session.host_name.clone(),
         frames: opened.incoming.frames,
         input: opened.session.input.clone(),
-        clock: std::sync::Arc::clone(&opened.session.clock),
-        video_bytes: std::sync::Arc::clone(&opened.session.video_bytes),
+        clock: Arc::clone(&opened.session.clock),
+        video_bytes: Arc::clone(&opened.session.video_bytes),
         stream: opened.session.stream.clone(),
         displays: opened.session.displays.clone(),
         startup: opened.startup,
-        audio: Box::new(Silent),
-        sharing: None,
-        tells_sharing: false,
-        overlay: view.settings.overlay,
+        audio: Box::new(MacAudio {
+            sound: sound.clone(),
+        }),
+        sharing: Some(opened.session.sharing.watch()),
+        tells_sharing: true,
+        overlay: settings.overlay,
         notice: None,
         offers: crate::menu::Offers {
             displays: true,
@@ -118,7 +179,7 @@ pub fn connect(
         },
         refused: opened.session.refused.clone(),
         moved: opened.session.moved.clone(),
-        windows: std::sync::Arc::new(crate::windows::Windows::new(opened.session.stream.clone())),
+        windows: Arc::new(crate::windows::Windows::new(opened.session.stream.clone())),
     };
     let outcome = window::run(
         mtm,
@@ -128,9 +189,11 @@ pub fn connect(
         feed,
         view,
         screen,
+        sound,
         opened.videos,
         data,
     );
+    drop(speaker);
     opened.session.close();
     runtime.shutdown_timeout(Duration::from_secs(1));
     outcome

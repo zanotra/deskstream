@@ -1394,6 +1394,7 @@ dependencies = [
  "block2 0.6.2",
  "bytes",
  "clap",
+ "cpal",
  "deskstream-audio",
  "deskstream-clipboard",
  "deskstream-ffmpeg",
