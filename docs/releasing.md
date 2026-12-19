@@ -1,0 +1,126 @@
+# Releasing deskstream
+
+GitHub Actions builds, verifies and publishes release assets through
+[`.github/workflows/release.yml`](../.github/workflows/release.yml).
+
+## Release assets
+
+Each release publishes three files:
+
+- `deskstream-<version>-macos-arm64.dmg`: Apple Silicon macOS drag-to-Applications disk image
+  containing `deskstream.app`.
+- `deskstream-<version>-windows-x86_64.exe`: single-file portable Windows binary with a statically
+  linked CRT and embedded FFmpeg DLLs and license texts, smoke-tested on `windows-latest`.
+- `SHA256SUMS.txt`: SHA-256 checksums for both release binaries.
+
+## Cut a release
+
+1. Bump `version` under `[workspace.package]` in [`Cargo.toml`](../Cargo.toml), then refresh
+   `Cargo.lock` so `--locked` builds pass:
+
+   ```sh
+   cargo update --workspace
+   ```
+
+2. Commit the version bump, push a pull request, and merge it to `main` after `CI result` passes.
+3. Pull `main`, create an annotated tag matching `Cargo.toml` (with a leading `v`), and push it:
+
+   ```sh
+   git switch main
+   git pull --ff-only
+   git tag -a v0.2.0 -m "deskstream v0.2.0"
+   git push origin v0.2.0
+   ```
+
+   Tags containing a hyphen (for example, `v0.2.0-rc.1`) are automatically marked as prereleases.
+   If the tag does not match `Cargo.toml`'s workspace version, the `Verify version` job fails
+   immediately before building.
+4. Watch the **Release** workflow in GitHub Actions. Once the Windows cross-build, Windows smoke
+   test, and macOS build finish, the `Publish release` job generates `SHA256SUMS.txt` and creates
+   the GitHub Release with auto-generated release notes.
+5. Verify the published GitHub Release page lists `deskstream-<version>-macos-arm64.dmg`,
+   `deskstream-<version>-windows-x86_64.exe`, and `SHA256SUMS.txt`.
+
+## Test and draft builds (`workflow_dispatch`)
+
+You can run the **Release** workflow manually from the Actions tab or with `gh workflow run`:
+
+- **Artifact-only test run** (default: leave `tag` empty and `publish` unchecked): builds both
+  platforms, runs the smoke tests and signature checks, generates `SHA256SUMS.txt`, and uploads
+  `deskstream-release-<version>` as a workflow artifact without creating a GitHub Release.
+- **Draft release** (set `tag` matching `Cargo.toml`, e.g. `v0.1.0`, leave `publish` unchecked):
+  creates or updates a draft GitHub Release with all three assets.
+- **Published release** (set `tag` matching `Cargo.toml` and check `publish`): creates or updates
+  a published GitHub Release for that tag.
+
+## macOS signing in CI
+
+`tools/mac-bundle.sh` and `tools/package-mac.sh` preserve the interactive local keychain workflow
+on a developer Mac while supporting headless CI signing through environment variables
+(`DESKSTREAM_SIGN_KEYCHAIN`, `DESKSTREAM_SIGN_IDENTITY`, `DESKSTREAM_ADHOC_SIGN`,
+`DESKSTREAM_HARDENED_RUNTIME`).
+
+The release workflow selects one of three macOS signing modes from repository secrets:
+
+| Mode | Required secrets | Behavior |
+| --- | --- | --- |
+| Ad-hoc | None | Sets `DESKSTREAM_ADHOC_SIGN=1`. Builds succeed without secrets, but macOS resets Screen Recording, Accessibility and Local Network permissions on every update because the code hash changes. |
+| Shared certificate | `MACOS_CERT_P12`, `MACOS_CERT_PASSWORD` (optional `MACOS_SIGN_IDENTITY`) | Imports the `.p12` into a temporary CI keychain and signs `deskstream.app` with that certificate. Using the same `deskstream local signing` certificate keeps macOS privacy grants across updates. |
+| Developer ID + notarization | Above plus `APPLE_ID`, `APPLE_APP_PASSWORD`, `APPLE_TEAM_ID` | Adds `--options runtime --timestamp`, signs the `.dmg`, submits it to `xcrun notarytool submit --wait`, and staples the ticket with `xcrun stapler staple` so Gatekeeper opens it without warnings. |
+
+The temporary keychain and decoded `.p12` file are always deleted in an `if: always()` cleanup
+step.
+
+### Export `deskstream local signing` into GitHub Secrets
+
+On the Mac where `tools/install-mac.sh` or `tools/package-mac.sh` created the signing keychain
+(`~/Library/Keychains/deskstream-signing.keychain-db`):
+
+```sh
+# 1. Unlock the local signing keychain (prompts for its password).
+security unlock-keychain ~/Library/Keychains/deskstream-signing.keychain-db
+
+# 2. Export the certificate and private key as a password-protected PKCS#12 bundle.
+security export \
+  -k ~/Library/Keychains/deskstream-signing.keychain-db \
+  -t identities \
+  -f pkcs12 \
+  -P "<choose-a-strong-export-password>" \
+  -o /tmp/deskstream-signing.p12
+
+# 3. Base64-encode the bundle and copy it to the clipboard for MACOS_CERT_P12.
+base64 -i /tmp/deskstream-signing.p12 | pbcopy
+
+# 4. Delete the temporary file and lock the keychain again.
+rm -f /tmp/deskstream-signing.p12
+security lock-keychain ~/Library/Keychains/deskstream-signing.keychain-db
+```
+
+Add the secrets under **Settings > Secrets and variables > Actions** in GitHub:
+
+- `MACOS_CERT_P12`: the base64 output copied in step 3.
+- `MACOS_CERT_PASSWORD`: the `<choose-a-strong-export-password>` passed to `-P` in step 2.
+- `MACOS_SIGN_IDENTITY` (optional): exact certificate common name, such as
+  `deskstream local signing` or `Developer ID Application: Your Name (TEAMID)`. When omitted, the
+  workflow auto-detects the identity from the imported `.p12`.
+
+Treat `MACOS_CERT_P12` and `MACOS_CERT_PASSWORD` as sensitive credentials: anything signed with
+that certificate inherits deskstream's granted macOS privacy permissions on Macs that already
+trust it.
+
+### Enable Apple Developer ID notarization (optional)
+
+To distribute `.dmg` releases that pass Gatekeeper on any Mac:
+
+1. Export your **Developer ID Application** certificate and private key as a `.p12` (via Keychain
+   Access or `security export`) and store it in `MACOS_CERT_P12` and `MACOS_CERT_PASSWORD`
+   (optionally setting `MACOS_SIGN_IDENTITY` to its full `Developer ID Application: ...` name).
+2. Add the three Apple notarization secrets under **Settings > Secrets and variables > Actions**:
+   - `APPLE_ID`: your Apple Account email.
+   - `APPLE_APP_PASSWORD`: an app-specific password created at
+     [appleid.apple.com](https://appleid.apple.com).
+   - `APPLE_TEAM_ID`: your 10-character Apple Developer Team ID.
+
+When all three notarization secrets are present alongside `MACOS_CERT_P12` and
+`MACOS_CERT_PASSWORD`, the workflow automatically enables hardened runtime, notarizes the `.dmg`,
+and staples the notarization ticket.

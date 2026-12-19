@@ -9,8 +9,13 @@
 # Environment:
 #   DESKSTREAM_SIGNING_PASSWORD  the keychain's password, instead of asking. It is visible to
 #                               other processes while the script runs.
-#   DESKSTREAM_SIGNING_KEYCHAIN  the signing keychain (default
+#   DESKSTREAM_SIGNING_KEYCHAIN  the local signing keychain (default
 #                               ~/Library/Keychains/deskstream-signing.keychain-db)
+#   DESKSTREAM_SIGN_KEYCHAIN     an existing signing keychain (such as a temporary CI keychain)
+#   DESKSTREAM_SIGN_IDENTITY     signing certificate identity (default "deskstream local signing",
+#                               or "-" when DESKSTREAM_ADHOC_SIGN=1)
+#   DESKSTREAM_ADHOC_SIGN        set to 1 for ad-hoc signing without a keychain
+#   DESKSTREAM_HARDENED_RUNTIME  set to 1 to pass --options runtime --timestamp for notarization
 set -eu
 
 case "${1:-}" in

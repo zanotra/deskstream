@@ -1,0 +1,569 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Optional tag override matching Cargo.toml (e.g. v0.1.0). Leave empty for an artifact-only test build.'
+        required: false
+        type: string
+      publish:
+        description: 'Publish the GitHub Release (requires tag). When false, creates a draft release if tag is set or uploads workflow artifacts only.'
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: 'Verify version'
+    runs-on: &linux >-
+      ${{ github.event.repository.private
+      && fromJSON('["self-hosted","Linux","X64"]') || 'ubuntu-24.04' }}
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
+      should_release: ${{ steps.version.outputs.should_release }}
+      draft: ${{ steps.version.outputs.draft }}
+    steps:
+      - name: Empty the workspace
+        uses: zanotra/ci/actions/clean-up@d3d9726467c1c3551d2f923ead07046b071f4efc # main
+      - name: Check out
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Check tag against workspace version
+        id: version
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag || '' }}
+          INPUT_PUBLISH: ${{ inputs.publish || 'false' }}
+        run: |
+          set -euo pipefail
+          cargo_version=$(awk '
+            /^\[workspace\.package\]/ { in_section=1; next }
+            /^\[/ { in_section=0 }
+            in_section && /^version = "/ {
+              sub(/^version = "/, "")
+              sub(/"$/, "")
+              print
+              exit
+            }
+          ' Cargo.toml)
+
+          if [ -z "$cargo_version" ]; then
+            echo "::error::Could not read [workspace.package] version from Cargo.toml"
+            exit 1
+          fi
+
+          if [ "$EVENT_NAME" = "push" ]; then
+            tag="$REF_NAME"
+            tag_version="${tag#v}"
+            if [ "$tag" = "$tag_version" ]; then
+              echo "::error::Tag '$tag' must start with 'v'"
+              exit 1
+            fi
+            if [ "$tag_version" != "$cargo_version" ]; then
+              echo "::error::Tag '$tag' does not match Cargo.toml workspace version '$cargo_version'. Bump Cargo.toml before tagging."
+              exit 1
+            fi
+            should_release="true"
+            draft="false"
+          else
+            tag="$INPUT_TAG"
+            if [ "$INPUT_PUBLISH" = "true" ] && [ -z "$tag" ]; then
+              echo "::error::publish=true requires a tag input (for example, v$cargo_version)"
+              exit 1
+            fi
+            if [ -n "$tag" ]; then
+              tag_version="${tag#v}"
+              if [ "$tag" = "$tag_version" ]; then
+                echo "::error::Tag input '$tag' must start with 'v'"
+                exit 1
+              fi
+              if [ "$tag_version" != "$cargo_version" ]; then
+                echo "::error::Tag input '$tag' does not match Cargo.toml workspace version '$cargo_version'"
+                exit 1
+              fi
+              should_release="true"
+              if [ "$INPUT_PUBLISH" = "true" ]; then
+                draft="false"
+              else
+                draft="true"
+              fi
+            else
+              should_release="false"
+              draft="true"
+            fi
+          fi
+
+          prerelease="false"
+          case "$tag" in
+            *-*) prerelease="true" ;;
+          esac
+
+          {
+            echo "version=$cargo_version"
+            echo "tag=$tag"
+            echo "prerelease=$prerelease"
+            echo "should_release=$should_release"
+            echo "draft=$draft"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Workspace version: $cargo_version"
+          echo "Release tag: ${tag:-<none>}"
+          echo "Should release: $should_release (draft=$draft, prerelease=$prerelease)"
+
+  # Cross-builds the single-file portable Windows binary with statically linked CRT and embedded
+  # FFmpeg DLLs and licenses, matching ci.yml's proven cross toolchain.
+  windows-build:
+    name: 'Build: Windows x86_64'
+    needs: [check]
+    runs-on: *linux
+    timeout-minutes: 45
+    env:
+      CARGO_TERM_COLOR: always
+      VERSION: ${{ needs.check.outputs.version }}
+    steps:
+      - name: Empty the workspace
+        uses: zanotra/ci/actions/clean-up@d3d9726467c1c3551d2f923ead07046b071f4efc # main
+      - name: Check out
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Give the job its own home and temp directory
+        uses: zanotra/ci/actions/isolate-job@d3d9726467c1c3551d2f923ead07046b071f4efc # main
+      - name: Install the Rust toolchain
+        uses: zanotra/ci/actions/rust-toolchain@d3d9726467c1c3551d2f923ead07046b071f4efc # main
+        with:
+          targets: x86_64-pc-windows-msvc
+      - name: Keep a compile cache
+        uses: zanotra/ci/actions/compile-cache@d3d9726467c1c3551d2f923ead07046b071f4efc # main
+      - name: Build single-file portable deskstream.exe
+        run: >-
+          $CI_SLOT_VIEW bash tools/cross.sh windows build --locked --release
+          -p deskstream-launcher -p deskstream-client -p deskstream-host -p deskstream-ffmpeg
+      - name: Stage Windows release binary
+        run: |
+          set -euo pipefail
+          exe="target/x86_64-pc-windows-msvc/release/deskstream.exe"
+          avcodec="target/x86_64-pc-windows-msvc/ffmpeg/bin/avcodec-63.dll"
+          avutil="target/x86_64-pc-windows-msvc/ffmpeg/bin/avutil-61.dll"
+          for required in "$exe" "$avcodec" "$avutil"; do
+            if [ ! -s "$required" ]; then
+              echo "::error::Expected build output missing or empty: $required"
+              exit 1
+            fi
+          done
+          mkdir -p dist
+          asset="dist/deskstream-${VERSION}-windows-x86_64.exe"
+          cp "$exe" "$asset"
+          ls -lh "$asset"
+      - name: Upload Windows release artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: deskstream-windows
+          path: dist/deskstream-${{ needs.check.outputs.version }}-windows-x86_64.exe
+          if-no-files-found: error
+          retention-days: 14
+
+  windows-smoke:
+    name: 'Smoke test: Windows x86_64'
+    needs: [check, windows-build]
+    runs-on: windows-latest
+    timeout-minutes: 15
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+    steps:
+      - name: Download Windows release artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: deskstream-windows
+          path: dist
+      - name: Verify --version and --help on Windows
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = Join-Path 'dist' "deskstream-$env:VERSION-windows-x86_64.exe"
+          if (-not (Test-Path $exe)) {
+            throw "Missing release binary: $exe"
+          }
+          $size = (Get-Item $exe).Length
+          if ($size -le 0) {
+            throw "Release binary is empty: $exe"
+          }
+          Write-Host "Binary size: $size bytes"
+
+          # Pipe through Out-String so PowerShell waits for the GUI-subsystem binary to finish.
+          $versionOut = (& $exe --version 2>&1 | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0) {
+            throw "deskstream --version exited with $LASTEXITCODE: $versionOut"
+          }
+          Write-Host "Version output: $versionOut"
+          if ($versionOut -notmatch [regex]::Escape($env:VERSION)) {
+            throw "Expected version '$env:VERSION' in output, got '$versionOut'"
+          }
+
+          $helpOut = (& $exe --help 2>&1 | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0) {
+            throw "deskstream --help exited with $LASTEXITCODE: $helpOut"
+          }
+          if ($helpOut -notmatch 'deskstream') {
+            throw "Unexpected --help output: $helpOut"
+          }
+          Write-Host "Windows smoke test passed."
+
+  macos-build:
+    name: 'Build: macOS arm64'
+    needs: [check]
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      CARGO_TERM_COLOR: always
+      VERSION: ${{ needs.check.outputs.version }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Read Rust toolchain channel
+        id: rust-version
+        run: |
+          set -euo pipefail
+          channel=$(awk -F'"' '/^channel = "/ { print $2; exit }' rust-toolchain.toml)
+          if [ -z "$channel" ]; then
+            echo "::error::Could not read channel from rust-toolchain.toml"
+            exit 1
+          fi
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.rust-version.outputs.channel }}
+      - name: Cache Cargo dependencies and build artifacts
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-arm64-release-cargo-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-arm64-release-cargo-
+      - name: Ensure build tools are available
+        run: |
+          set -euo pipefail
+          if ! command -v cmake >/dev/null 2>&1; then
+            brew install cmake
+          fi
+          for tool in cmake codesign hdiutil clang; do
+            command -v "$tool" >/dev/null 2>&1 || { echo "::error::Missing required tool: $tool"; exit 1; }
+          done
+      - name: Configure macOS code signing
+        id: signing
+        env:
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          has_p12=0
+          has_pw=0
+          [ -n "$MACOS_CERT_P12" ] && has_p12=1
+          [ -n "$MACOS_CERT_PASSWORD" ] && has_pw=1
+
+          if [ "$has_p12" != "$has_pw" ]; then
+            echo "::error::Both MACOS_CERT_P12 and MACOS_CERT_PASSWORD must be set together."
+            exit 1
+          fi
+
+          notary_count=0
+          [ -n "$APPLE_ID" ] && notary_count=$((notary_count + 1))
+          [ -n "$APPLE_APP_PASSWORD" ] && notary_count=$((notary_count + 1))
+          [ -n "$APPLE_TEAM_ID" ] && notary_count=$((notary_count + 1))
+          if [ "$notary_count" -ne 0 ] && [ "$notary_count" -ne 3 ]; then
+            echo "::error::Notarization requires all three secrets: APPLE_ID, APPLE_APP_PASSWORD, and APPLE_TEAM_ID."
+            exit 1
+          fi
+          if [ "$notary_count" -eq 3 ] && [ "$has_p12" -eq 0 ]; then
+            echo "::error::Notarization secrets are set, but MACOS_CERT_P12 and MACOS_CERT_PASSWORD are missing."
+            exit 1
+          fi
+
+          if [ "$has_p12" -eq 1 ]; then
+            signing_dir="$RUNNER_TEMP/macos-signing"
+            p12_path="$signing_dir/cert.p12"
+            keychain_path="$signing_dir/deskstream-ci.keychain-db"
+            keychain_password=$(openssl rand -hex 24)
+            echo "::add-mask::$keychain_password"
+
+            mkdir -p "$signing_dir"
+            chmod 700 "$signing_dir"
+            printf '%s' "$MACOS_CERT_P12" | tr -d '\r\n ' | base64 -D > "$p12_path"
+            chmod 600 "$p12_path"
+
+            security create-keychain -p "$keychain_password" "$keychain_path"
+            security set-keychain-settings -lut 21600 "$keychain_path"
+            security unlock-keychain -p "$keychain_password" "$keychain_path"
+            security import "$p12_path" \
+              -k "$keychain_path" \
+              -P "$MACOS_CERT_PASSWORD" \
+              -f pkcs12 \
+              -T /usr/bin/codesign >/dev/null
+            rm -f "$p12_path"
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s \
+              -k "$keychain_password" "$keychain_path" >/dev/null
+
+            identity="$MACOS_SIGN_IDENTITY"
+            if [ -z "$identity" ]; then
+              # Prefer a trusted Developer ID identity, then fall back to self-signed identities
+              # (such as an exported "deskstream local signing" certificate).
+              identity=$(security find-identity -v -p codesigning "$keychain_path" \
+                | sed -n 's/^[[:space:]]*1) [0-9A-Fa-f]\{40\} "\([^"]*\)".*/\1/p')
+              if [ -z "$identity" ]; then
+                identity=$(security find-identity -p codesigning "$keychain_path" \
+                  | sed -n 's/^[[:space:]]*1) [0-9A-Fa-f]\{40\} "\([^"]*\)".*/\1/p')
+              fi
+            fi
+            if [ -z "$identity" ]; then
+              echo "::error::No code-signing identity found in the imported certificate."
+              exit 1
+            fi
+
+            {
+              echo "DESKSTREAM_SIGN_KEYCHAIN=$keychain_path"
+              echo "DESKSTREAM_SIGN_IDENTITY=$identity"
+              echo "DESKSTREAM_SIGNING_PASSWORD=$keychain_password"
+            } >> "$GITHUB_ENV"
+
+            if [ "$notary_count" -eq 3 ]; then
+              echo "DESKSTREAM_HARDENED_RUNTIME=1" >> "$GITHUB_ENV"
+              echo "notarize=true" >> "$GITHUB_OUTPUT"
+              echo "mode=developer-id-notarized" >> "$GITHUB_OUTPUT"
+              echo "Signing with certificate identity '$identity' (hardened runtime + Apple notarization)."
+            else
+              echo "DESKSTREAM_HARDENED_RUNTIME=0" >> "$GITHUB_ENV"
+              echo "notarize=false" >> "$GITHUB_OUTPUT"
+              echo "mode=certificate" >> "$GITHUB_OUTPUT"
+              echo "Signing with certificate identity '$identity' (no notarization)."
+            fi
+          else
+            echo "DESKSTREAM_ADHOC_SIGN=1" >> "$GITHUB_ENV"
+            echo "notarize=false" >> "$GITHUB_OUTPUT"
+            echo "mode=adhoc" >> "$GITHUB_OUTPUT"
+            cat >> "$GITHUB_STEP_SUMMARY" <<'SUMMARY'
+          > [!NOTE]
+          > **macOS build is ad-hoc signed** because `MACOS_CERT_P12` and `MACOS_CERT_PASSWORD` are not configured.
+          > macOS resets Screen Recording, Accessibility and Local Network permissions on every update for ad-hoc builds.
+          > Configure `MACOS_CERT_P12` and `MACOS_CERT_PASSWORD` (and optionally `MACOS_SIGN_IDENTITY` plus `APPLE_ID`, `APPLE_APP_PASSWORD`, `APPLE_TEAM_ID` for notarization) as described in `docs/releasing.md`.
+          SUMMARY
+          fi
+      - name: Build and package macOS .dmg
+        run: tools/package-mac.sh dist
+      - name: Verify .dmg and bundled .app signature
+        run: |
+          set -euo pipefail
+          dmg="dist/deskstream-${VERSION}-macos-arm64.dmg"
+          if [ ! -s "$dmg" ]; then
+            echo "::error::Expected .dmg missing or empty: $dmg"
+            exit 1
+          fi
+          ls -lh "$dmg"
+
+          mount_dir=$(mktemp -d "$RUNNER_TEMP/dmg-verify.XXXXXX")
+          cleanup() {
+            hdiutil detach "$mount_dir" -force >/dev/null 2>&1 || true
+            rmdir "$mount_dir" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+
+          hdiutil attach -nobrowse -readonly -mountpoint "$mount_dir" "$dmg" >/dev/null
+          app="$mount_dir/deskstream.app"
+          if [ ! -d "$app" ]; then
+            echo "::error::Mounted .dmg does not contain deskstream.app"
+            exit 1
+          fi
+          codesign --verify --deep --strict --verbose=2 "$app"
+          codesign -dvv "$app"
+          codesign -d -r - "$app"
+
+          version_out=$("$app/Contents/MacOS/deskstream" --version)
+          echo "Version output: $version_out"
+          case "$version_out" in
+            *"$VERSION"*) ;;
+            *)
+              echo "::error::Expected version '$VERSION' in output, got '$version_out'"
+              exit 1
+              ;;
+          esac
+          "$app/Contents/MacOS/deskstream" --help >/dev/null
+      - name: Sign, notarize and staple .dmg
+        if: steps.signing.outputs.notarize == 'true'
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          dmg="dist/deskstream-${VERSION}-macos-arm64.dmg"
+
+          search_list=$(security list-keychains -d user | tr '\n' ' ')
+          cleanup_keychain() {
+            eval "security list-keychains -d user -s $search_list" >/dev/null 2>&1 || true
+            security lock-keychain "$DESKSTREAM_SIGN_KEYCHAIN" >/dev/null 2>&1 || true
+          }
+          trap cleanup_keychain EXIT
+
+          security unlock-keychain -p "$DESKSTREAM_SIGNING_PASSWORD" "$DESKSTREAM_SIGN_KEYCHAIN"
+          eval "security list-keychains -d user -s $search_list \"\$DESKSTREAM_SIGN_KEYCHAIN\""
+          codesign --force --sign "$DESKSTREAM_SIGN_IDENTITY" \
+            --keychain "$DESKSTREAM_SIGN_KEYCHAIN" \
+            --timestamp "$dmg"
+          codesign --verify --verbose=2 "$dmg"
+          cleanup_keychain
+          trap - EXIT
+
+          xcrun notarytool submit "$dmg" \
+            --apple-id "$APPLE_ID" \
+            --password "$APPLE_APP_PASSWORD" \
+            --team-id "$APPLE_TEAM_ID" \
+            --wait
+          xcrun stapler staple "$dmg"
+          xcrun stapler validate "$dmg"
+      - name: Clean up signing keychain and temporary files
+        if: always()
+        run: |
+          set -euo pipefail
+          keychain="$RUNNER_TEMP/macos-signing/deskstream-ci.keychain-db"
+          if [ -f "$keychain" ]; then
+            security delete-keychain "$keychain" || true
+          fi
+          rm -rf "$RUNNER_TEMP/macos-signing"
+      - name: Upload macOS release artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: deskstream-macos
+          path: dist/deskstream-${{ needs.check.outputs.version }}-macos-arm64.dmg
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    name: 'Publish release'
+    needs: [check, windows-build, windows-smoke, macos-build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+      TAG: ${{ needs.check.outputs.tag }}
+      PRERELEASE: ${{ needs.check.outputs.prerelease }}
+      SHOULD_RELEASE: ${{ needs.check.outputs.should_release }}
+      DRAFT: ${{ needs.check.outputs.draft }}
+    steps:
+      - name: Download macOS artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: deskstream-macos
+          path: release-assets
+      - name: Download Windows artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: deskstream-windows
+          path: release-assets
+      - name: Generate SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          mac_asset="deskstream-${VERSION}-macos-arm64.dmg"
+          win_asset="deskstream-${VERSION}-windows-x86_64.exe"
+          for asset in "$mac_asset" "$win_asset"; do
+            if [ ! -s "release-assets/$asset" ]; then
+              echo "::error::Missing or empty release asset: release-assets/$asset"
+              exit 1
+            fi
+          done
+          (
+            cd release-assets
+            sha256sum "$mac_asset" "$win_asset" > SHA256SUMS.txt
+          )
+          cat release-assets/SHA256SUMS.txt
+      - name: Upload combined release bundle
+        uses: actions/upload-artifact@v7
+        with:
+          name: deskstream-release-${{ needs.check.outputs.version }}
+          path: release-assets/
+          if-no-files-found: error
+          retention-days: 14
+      - name: Write checksums to step summary
+        run: |
+          set -euo pipefail
+          {
+            echo "## Release assets (v${VERSION})"
+            echo ""
+            echo '```text'
+            cat release-assets/SHA256SUMS.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Create or update GitHub Release
+        if: needs.check.outputs.should_release == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          assets=(
+            "release-assets/deskstream-${VERSION}-macos-arm64.dmg"
+            "release-assets/deskstream-${VERSION}-windows-x86_64.exe"
+            "release-assets/SHA256SUMS.txt"
+          )
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" --clobber "${assets[@]}"
+            edit_args=()
+            if [ "$DRAFT" = "false" ]; then
+              edit_args+=(--draft=false)
+            fi
+            if [ "$PRERELEASE" = "true" ]; then
+              edit_args+=(--prerelease)
+            else
+              edit_args+=(--prerelease=false)
+            fi
+            if [ "${#edit_args[@]}" -gt 0 ]; then
+              gh release edit "$TAG" "${edit_args[@]}"
+            fi
+          else
+            create_args=(
+              "$TAG"
+              "${assets[@]}"
+              --title "deskstream $TAG"
+              --generate-notes
+              --target "$GITHUB_SHA"
+            )
+            if [ "$DRAFT" = "true" ]; then
+              create_args+=(--draft)
+            fi
+            if [ "$PRERELEASE" = "true" ]; then
+              create_args+=(--prerelease)
+            fi
+            gh release create "${create_args[@]}"
+          fi
+      - name: Record artifact-only test build
+        if: needs.check.outputs.should_release != 'true'
+        run: |
+          echo "Artifact-only test build completed; no GitHub Release was created." >> "$GITHUB_STEP_SUMMARY"

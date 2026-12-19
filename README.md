@@ -11,8 +11,8 @@ How it works, and where it is going: [architecture](docs/architecture.md).
 
 Needs macOS 14.2 or later.
 
-From a `.dmg` package: open `deskstream-<version>-macos-arm64.dmg` and drag `deskstream.app` to
-`Applications`.
+From GitHub Releases: download `deskstream-<version>-macos-arm64.dmg`, open it, and drag
+`deskstream.app` to `Applications`.
 
 To build from a checkout, install Rust (`rustup`), the Xcode command line tools and CMake
 (`brew install cmake`), which builds the Opus codec. In Terminal:
@@ -49,8 +49,8 @@ Windows ships as a single standalone portable `deskstream.exe` with no installer
 `deskstream.exe` anywhere and run it. It includes the tray icon, the device window, optional
 in-app hosting, and all CLI subcommands (`connect`, `pair`, `bench`, `host`).
 
-Download `deskstream.exe` from the `deskstream-windows` artifact of the latest CI run, or
-cross-build it on Linux:
+Download `deskstream-<version>-windows-x86_64.exe` from GitHub Releases (or the
+`deskstream-windows` artifact of the latest CI run), or cross-build it on Linux:
 
 ```sh
 tools/cross.sh windows build --release -p deskstream-launcher -p deskstream-ffmpeg
@@ -342,6 +342,13 @@ PC, so Command+C copies there, Control as the Windows key and Option as Alt. Tha
 off, each key sends the one in its place, Command the Windows key and Control Ctrl. A device's
 entry under `devices` can set it for that device alone. The window's own shortcuts are
 Control+Option+Shift with the keys in the table above, whichever way the keys go.
+
+## Releases
+
+Tagging `v*.*.*` runs [`.github/workflows/release.yml`](.github/workflows/release.yml) to build and
+verify `deskstream-<version>-macos-arm64.dmg`, `deskstream-<version>-windows-x86_64.exe`, and
+`SHA256SUMS.txt` and publish them to GitHub Releases. See [docs/releasing.md](docs/releasing.md)
+for the release procedure and macOS CI signing setup.
 
 ## Licenses
 

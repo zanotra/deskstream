@@ -16,14 +16,17 @@ app_name=deskstream
 bundle_id=com.zanotra.deskstream
 executable=deskstream
 package=deskstream-launcher
-identity_name="deskstream local signing"
+default_identity_name="deskstream local signing"
 # The system LibreSSL writes PKCS#12 files the security tool imports; OpenSSL 3's defaults it cannot.
 openssl=/usr/bin/openssl
 
 tool=${tool:-mac-bundle}
 repo=${repo:-}
 version=${version:-}
+identity_name=${identity_name:-}
 keychain=${keychain:-}
+ci_keychain=0
+keychain_locked_by_us=0
 target_dir=${target_dir:-}
 stage=${stage:-}
 app=${app:-}
@@ -58,12 +61,35 @@ mac_bundle_init() {
 	version=$(read_workspace_version)
 	[ -n "$version" ] || fail "cannot read the version from $repo/Cargo.toml"
 
-	if [ -z "${DESKSTREAM_SIGNING_PASSWORD:-}" ] && ! (exec </dev/tty) 2>/dev/null; then
-		fail "run this in a terminal, which asks for the signing keychain's password, or set DESKSTREAM_SIGNING_PASSWORD"
+	if [ "${DESKSTREAM_ADHOC_SIGN:-0}" = "1" ]; then
+		if [ -n "${DESKSTREAM_SIGN_IDENTITY:-}" ] && [ "$DESKSTREAM_SIGN_IDENTITY" != "-" ]; then
+			fail "DESKSTREAM_ADHOC_SIGN=1 cannot be combined with DESKSTREAM_SIGN_IDENTITY=$DESKSTREAM_SIGN_IDENTITY"
+		fi
+		identity_name="-"
+	else
+		identity_name=${DESKSTREAM_SIGN_IDENTITY:-$default_identity_name}
 	fi
 
-	# Kept out of the app's data folder, which the app creates and moves on its first start.
-	keychain=${DESKSTREAM_SIGNING_KEYCHAIN:-$HOME/Library/Keychains/deskstream-signing.keychain-db}
+	if [ "$identity_name" = "-" ] && [ "${DESKSTREAM_HARDENED_RUNTIME:-0}" = "1" ]; then
+		fail "DESKSTREAM_HARDENED_RUNTIME=1 requires a signing certificate, not ad-hoc signing"
+	fi
+
+	ci_keychain=0
+	keychain_locked_by_us=0
+	if [ "$identity_name" = "-" ]; then
+		keychain=
+	elif [ -n "${DESKSTREAM_SIGN_KEYCHAIN:-}" ]; then
+		ci_keychain=1
+		keychain=$DESKSTREAM_SIGN_KEYCHAIN
+		[ -f "$keychain" ] || fail "signing keychain does not exist: $keychain"
+	else
+		if [ -z "${DESKSTREAM_SIGNING_PASSWORD:-}" ] && ! (exec </dev/tty) 2>/dev/null; then
+			fail "run this in a terminal, which asks for the signing keychain's password, or set DESKSTREAM_SIGNING_PASSWORD"
+		fi
+		# Kept out of the app's data folder, which the app creates and moves on its first start.
+		keychain=${DESKSTREAM_SIGNING_KEYCHAIN:-$HOME/Library/Keychains/deskstream-signing.keychain-db}
+	fi
+
 	target_dir=${CARGO_TARGET_DIR:-$repo/target}
 	stage=$(mktemp -d -t "$stage_prefix")
 	trap 'rm -rf "$stage"' EXIT
@@ -171,7 +197,7 @@ close_keychain() {
 		echo "$tool: could not restore the keychain search list" >&2
 		closed=1
 	fi
-	if [ -f "$keychain" ] && ! security lock-keychain "$keychain"; then
+	if [ "$keychain_locked_by_us" = "1" ] && [ -f "$keychain" ] && ! security lock-keychain "$keychain"; then
 		echo "$tool: could not lock $keychain" >&2
 		closed=1
 	fi
@@ -179,23 +205,45 @@ close_keychain() {
 }
 
 sign_app() {
+	if [ "$identity_name" = "-" ]; then
+		echo "$tool: ad-hoc signing $app"
+		codesign --force --sign - --identifier "$bundle_id" --timestamp=none "$app" ||
+			fail "codesign could not ad-hoc sign $app"
+		codesign --verify --deep --strict "$app" || fail "the signature of $app does not verify"
+		requirement=$(codesign -d -r - "$app" 2>&1)
+		return 0
+	fi
+
 	# Checked before anything changes: restoring an empty list would drop the login keychain.
 	search_list=$(security list-keychains -d user) || fail "could not read the keychain search list"
 	[ -n "$search_list" ] || fail "the keychain search list is empty"
 	search_list=$(printf '%s\n' "$search_list" | tr '\n' ' ')
 	trap 'close_keychain || true; rm -rf "$stage"' EXIT
 	trap 'exit 130' INT TERM HUP
-	if [ -f "$keychain" ]; then
-		keychain_security unlock-keychain "$keychain" || fail "could not unlock $keychain"
+	if [ "$ci_keychain" = "1" ]; then
+		if [ -n "${DESKSTREAM_SIGNING_PASSWORD:-}" ]; then
+			keychain_locked_by_us=1
+			keychain_security unlock-keychain "$keychain" || fail "could not unlock $keychain"
+		fi
 	else
-		create_identity
+		keychain_locked_by_us=1
+		if [ -f "$keychain" ]; then
+			keychain_security unlock-keychain "$keychain" || fail "could not unlock $keychain"
+		else
+			create_identity
+		fi
 	fi
 	eval "security list-keychains -d user -s $search_list \"\$keychain\""
-	codesign --force --sign "$identity_name" --keychain "$keychain" --identifier "$bundle_id" \
-		--timestamp=none "$app" || fail "codesign could not sign $app"
+	if [ "${DESKSTREAM_HARDENED_RUNTIME:-0}" = "1" ]; then
+		codesign --force --sign "$identity_name" --keychain "$keychain" --identifier "$bundle_id" \
+			--options runtime --timestamp "$app" || fail "codesign could not sign $app"
+	else
+		codesign --force --sign "$identity_name" --keychain "$keychain" --identifier "$bundle_id" \
+			--timestamp=none "$app" || fail "codesign could not sign $app"
+	fi
 	close_keychain || fail "the signing keychain was left open; see above"
 	trap 'rm -rf "$stage"' EXIT
-	codesign --verify --strict "$app" || fail "the signature of $app does not verify"
+	codesign --verify --deep --strict "$app" || fail "the signature of $app does not verify"
 	requirement=$(codesign -d -r - "$app" 2>&1)
 	case $requirement in
 	*"certificate leaf"*) ;;
