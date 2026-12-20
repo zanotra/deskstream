@@ -2129,34 +2129,40 @@ async fn future_and_breaking_extensible_peers_negotiate_cleanly() {
         fingerprint: host_identity.fingerprint(),
     };
     let server = tokio::spawn(async move {
-        if let Some(incoming) = endpoint.accept().await {
-            let incoming = if !incoming.remote_address_validated() {
+        while let Some(incoming) = endpoint.accept().await {
+            if !incoming.remote_address_validated() {
                 let _ = incoming.retry();
-                endpoint.accept().await.unwrap()
-            } else {
-                incoming
-            };
-            let conn = incoming.await.unwrap();
-            let (mut send, mut recv) = conn.accept_bi().await.unwrap();
-            let mut prefix = [0u8; 4];
-            recv.read_exact(&mut prefix).await.unwrap();
-            let mut body = vec![0u8; frame_len(prefix).unwrap()];
-            recv.read_exact(&mut body).await.unwrap();
-            let refused = ExtensiblePresence {
-                protocol: 0,
-                min_protocol: 30,
-                max_protocol: 30,
-                host_name: "Future Mac".into(),
-                streaming: Streaming::Nobody,
-                os: Os::MacOs,
-                machine: None,
-                displays: Vec::new(),
-                makes_displays: false,
-                capabilities: Vec::new(),
-            };
-            let _ = send.write_all(&encode_json_frame(&refused).unwrap()).await;
-            let _ = send.finish();
-            conn.closed().await;
+                continue;
+            }
+            tokio::spawn(async move {
+                let Ok(conn) = incoming.await else { return };
+                let Ok((mut send, mut recv)) = conn.accept_bi().await else {
+                    return;
+                };
+                let mut prefix = [0u8; 4];
+                if recv.read_exact(&mut prefix).await.is_err() {
+                    return;
+                }
+                let mut body = vec![0u8; frame_len(prefix).unwrap()];
+                if recv.read_exact(&mut body).await.is_err() {
+                    return;
+                }
+                let refused = ExtensiblePresence {
+                    protocol: 0,
+                    min_protocol: 30,
+                    max_protocol: 30,
+                    host_name: "Future Mac".into(),
+                    streaming: Streaming::Nobody,
+                    os: Os::MacOs,
+                    machine: None,
+                    displays: Vec::new(),
+                    makes_displays: false,
+                    capabilities: Vec::new(),
+                };
+                let _ = send.write_all(&encode_json_frame(&refused).unwrap()).await;
+                let _ = send.finish();
+                conn.closed().await;
+            });
         }
     });
     let error = PresenceWatch::open(&client, &future_known)
