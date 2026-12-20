@@ -97,6 +97,8 @@ impl HostControl for HostController {
             port: settings.host.port,
             bitrate_mbps: settings.host.bitrate_mbps,
             keep_made_displays: Some(settings.host.keep_made_displays),
+            #[cfg(windows)]
+            service_worker: None,
         };
         match RunningHost::start(self.data_dir.as_deref(), config) {
             Ok(running) => {

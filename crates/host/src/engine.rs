@@ -1,4 +1,4 @@
-//! Embeddable host engine for the desktop app: starts and stops hosting cleanly in-process,
+//! Host engine for the launcher, foreground CLI and Windows service worker. It starts and stops hosting,
 //! keeps the local control channel answering while running, and exposes host status, paired
 //! clients and LAN address helpers.
 
@@ -49,6 +49,28 @@ pub struct HostConfig {
     pub bitrate_mbps: Option<u32>,
     /// On macOS, whether virtual displays made for sessions stay after the session ends.
     pub keep_made_displays: Option<bool>,
+    /// Only a supervised worker may start while the Windows service is active.
+    #[cfg(any(windows, test))]
+    pub service_worker: Option<ServiceWorker>,
+}
+
+#[cfg(any(windows, test))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServiceWorker {
+    pub owner_sid: Option<String>,
+    pub stop_event: String,
+}
+
+impl HostConfig {
+    #[cfg(any(target_os = "macos", windows, test))]
+    pub(crate) fn host_name(&self) -> String {
+        self.name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(default_host_name)
+    }
 }
 
 /// The default name shown to connecting devices for this computer.
@@ -251,6 +273,35 @@ pub fn set_sharing_offline(
     Ok(PairedClients::load(path)?.set_sharing(fingerprint, sharing)?)
 }
 
+#[cfg(any(target_os = "macos", all(unix, test)))]
+pub(crate) fn control_socket_path(data: &Path) -> PathBuf {
+    data.join("control.sock")
+}
+
+// Only a successful bind owns the path. Also unlink it if later startup steps fail.
+#[cfg(any(target_os = "macos", all(unix, test)))]
+struct ControlSocket(PathBuf);
+
+#[cfg(any(target_os = "macos", all(unix, test)))]
+impl ControlSocket {
+    fn bind(data: &Path) -> Result<(tokio::net::UnixListener, Self), crate::control::ControlError> {
+        let path = control_socket_path(data);
+        let listener = crate::control::bind(&path)?;
+        Ok((listener, Self(path)))
+    }
+}
+
+#[cfg(any(target_os = "macos", all(unix, test)))]
+impl Drop for ControlSocket {
+    fn drop(&mut self) {
+        if let Err(error) = std::fs::remove_file(&self.0)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(path = %self.0.display(), %error, "could not remove control socket");
+        }
+    }
+}
+
 #[cfg(any(target_os = "macos", windows))]
 pub use running::RunningHost;
 
@@ -271,7 +322,7 @@ mod running {
     use tokio::task::JoinHandle;
     use tracing::info;
 
-    use super::{HostConfig, build_runtime, default_host_name, host_data_dir};
+    use super::{HostConfig, build_runtime, host_data_dir};
     #[cfg(target_os = "macos")]
     use crate::control::KeepMadeDisplays;
     use crate::control::{self, HostInfo};
@@ -288,7 +339,11 @@ mod running {
         host_name: String,
         port: u16,
         #[cfg(target_os = "macos")]
-        control_sock: std::path::PathBuf,
+        control_socket: Option<super::ControlSocket>,
+        #[cfg(target_os = "macos")]
+        mtm: objc2::MainThreadMarker,
+        #[cfg(windows)]
+        stop_event: Option<String>,
         #[cfg(target_os = "macos")]
         made: crate::mac::MadeDisplays,
         #[cfg(target_os = "macos")]
@@ -300,15 +355,18 @@ mod running {
 
     impl RunningHost {
         pub fn start(data_dir_override: Option<&Path>, config: HostConfig) -> Result<Self> {
-            if let Some(conflict) = super::service_conflict_message() {
+            #[cfg(target_os = "macos")]
+            let mtm = objc2::MainThreadMarker::new()
+                .context("hosting on macOS must start on the main thread")?;
+            #[cfg(windows)]
+            if config.service_worker.is_none()
+                && let Some(conflict) = super::service_conflict_message()
+            {
                 anyhow::bail!("{conflict}");
             }
             let data = host_data_dir(data_dir_override)?;
             let identity_dir = deskstream_net::store::identity_dir(data_dir_override)?;
-            let name = config
-                .name
-                .filter(|name| !name.trim().is_empty())
-                .unwrap_or_else(default_host_name);
+            let name = config.host_name();
             let identity = Identity::load_or_create(&identity_dir)?;
             let fingerprint = identity.fingerprint();
             let clients =
@@ -316,42 +374,40 @@ mod running {
             let runtime = build_runtime()?;
             let handle = runtime.handle().clone();
 
+            // Claim the control channel before QUIC or restoring any virtual displays.
+            let guard = runtime.enter();
             #[cfg(target_os = "macos")]
-            let (os, machine, platform, made, keep_made, control_addr, control_sock) = {
-                let platform = Arc::new(crate::mac::MacPlatform::new(
-                    config.bitrate_mbps.map(|mbps| mbps * 1_000_000),
-                    &data,
-                ));
+            // Locals drop in reverse order on a UDP bind error. Unlink before closing the listener.
+            let (listener, control_socket) = super::ControlSocket::bind(&data)?;
+            #[cfg(windows)]
+            let listener = {
+                let owner = config
+                    .service_worker
+                    .as_ref()
+                    .and_then(|worker| worker.owner_sid.as_deref());
+                control::bind_for_user(&control::pipe_name_for_owner(owner)?, owner)?
+            };
+            let listen = SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), config.port);
+            let endpoint = transport::host_endpoint(&identity, listen)
+                .with_context(|| format!("cannot listen on UDP port {}", config.port))?;
+            drop(guard);
+
+            let bitrate = config.bitrate_mbps.map(|mbps| mbps * 1_000_000);
+            #[cfg(target_os = "macos")]
+            let (os, machine, platform, made, keep_made) = {
+                let platform = Arc::new(crate::mac::MacPlatform::new(bitrate, &data));
                 let made = platform.made_displays();
                 let keep_made = made
                     .available()
-                    .then(|| Arc::new(made.clone()) as Arc<dyn control::KeepMadeDisplays>);
-                let control_sock = data.join("control.sock");
-                (
-                    Os::MacOs,
-                    crate::mac::machine(),
-                    platform as Arc<dyn deskstream_net::host::HostPlatform>,
-                    made,
-                    keep_made,
-                    control_sock.clone(),
-                    control_sock,
-                )
+                    .then(|| Arc::new(made.clone()) as Arc<dyn KeepMadeDisplays>);
+                (Os::MacOs, crate::mac::machine(), platform, made, keep_made)
             };
 
             #[cfg(windows)]
-            let (os, machine, platform, keep_made, control_addr) = {
+            let (os, machine, platform, keep_made) = {
                 crate::win::enable_dpi_awareness();
-                let platform = Arc::new(crate::win::WinPlatform::new(
-                    config.bitrate_mbps.map(|mbps| mbps * 1_000_000),
-                ));
-                let control_addr = control::pipe_name()?;
-                (
-                    Os::Windows,
-                    crate::win::machine(),
-                    platform as Arc<dyn deskstream_net::host::HostPlatform>,
-                    None,
-                    control_addr,
-                )
+                let platform = Arc::new(crate::win::WinPlatform::new(bitrate));
+                (Os::Windows, crate::win::machine(), platform, None)
             };
 
             let host = Host::new(name.clone(), os, machine, clients, platform, handle.clone());
@@ -361,19 +417,9 @@ mod running {
                 port: config.port,
                 keep_made,
             };
-            let (listener, endpoint) = {
-                let _guard = runtime.enter();
-                let listener = control::bind(&control_addr)?;
-                let listen = SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), config.port);
-                let endpoint = transport::host_endpoint(&identity, listen)
-                    .with_context(|| format!("cannot listen on UDP port {}", config.port))?;
-                (listener, endpoint)
-            };
 
             #[cfg(target_os = "macos")]
             let _displays = {
-                let mtm = objc2::MainThreadMarker::new()
-                    .context("hosting on macOS must start on the main thread")?;
                 if let Some(keep) = config.keep_made_displays
                     && made.available()
                     && made.keeps() != keep
@@ -396,7 +442,7 @@ mod running {
                 %name,
                 port = config.port,
                 fingerprint = %fingerprint.short(),
-                "in-app host listening"
+                "host listening"
             );
 
             Ok(Self {
@@ -408,11 +454,46 @@ mod running {
                 host_name: name,
                 port: config.port,
                 #[cfg(target_os = "macos")]
-                control_sock,
+                control_socket: Some(control_socket),
+                #[cfg(target_os = "macos")]
+                mtm,
+                #[cfg(windows)]
+                stop_event: config.service_worker.map(|worker| worker.stop_event),
                 #[cfg(target_os = "macos")]
                 made,
                 _displays,
                 runtime: Some(runtime),
+            })
+        }
+
+        /// Keep the CLI host alive until Quit or a process stop request, then drop it.
+        #[cfg(target_os = "macos")]
+        pub(crate) fn wait(self) -> Result<()> {
+            let runtime = self
+                .runtime
+                .as_ref()
+                .expect("running host owns its runtime");
+            let signals = {
+                let _guard = runtime.enter();
+                watch_stop_signals().context("cannot watch host stop signals")?
+            };
+            runtime.spawn(signals);
+            crate::mac::app::run(self.mtm, self.host.clone(), self.made.clone());
+            Ok(())
+        }
+
+        #[cfg(windows)]
+        pub(crate) fn wait(mut self) -> Result<()> {
+            let runtime = self
+                .runtime
+                .as_ref()
+                .expect("running host owns its runtime");
+            let stop_event = self.stop_event.take();
+            runtime.block_on(async {
+                tokio::select! {
+                    result = windows_stop(stop_event) => result,
+                    result = &mut self.serve_task => result.context("host server failed"),
+                }
             })
         }
 
@@ -438,20 +519,62 @@ mod running {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    fn watch_stop_signals() -> std::io::Result<impl Future<Output = ()>> {
+        use tokio::signal::unix::{SignalKind, signal};
+
+        let mut interrupt = signal(SignalKind::interrupt())?;
+        let mut terminate = signal(SignalKind::terminate())?;
+        let mut hangup = signal(SignalKind::hangup())?;
+        Ok(async move {
+            // Tokio owns these signals for the rest of the process, even after a receiver drops.
+            loop {
+                tokio::select! {
+                    Some(()) = interrupt.recv() => (),
+                    Some(()) = terminate.recv() => (),
+                    Some(()) = hangup.recv() => (),
+                    else => break,
+                }
+                crate::mac::app::request_stop();
+            }
+        })
+    }
+
+    #[cfg(windows)]
+    async fn windows_stop(stop_event: Option<String>) -> Result<()> {
+        if let Some(name) = stop_event {
+            let (send, stopped) = tokio::sync::oneshot::channel();
+            crate::win::service::watch_stop_event(name, move || {
+                // A closed receiver means the host has already stopped.
+                let _ = send.send(());
+            })?;
+            stopped.await.context("lost the service stop watcher")?;
+        } else {
+            let mut interrupt = tokio::signal::windows::ctrl_c()?;
+            let mut close = tokio::signal::windows::ctrl_close()?;
+            tokio::select! {
+                _ = interrupt.recv() => (),
+                _ = close.recv() => (),
+            }
+        }
+        Ok(())
+    }
+
     impl Drop for RunningHost {
         fn drop(&mut self) {
-            info!(port = self.port, "stopping in-app host");
+            info!(port = self.port, "stopping host");
             self.host.close_pairing();
             self.host.disconnect();
             self.endpoint
                 .close((CloseCode::Normal as u32).into(), b"host stopped");
-            self.control_task.abort();
-            self.serve_task.abort();
             #[cfg(target_os = "macos")]
             {
                 self.made.shutdown();
-                let _ = std::fs::remove_file(&self.control_sock);
+                // Unlink while still listening so a replacement cannot lose its socket.
+                self.control_socket.take();
             }
+            self.control_task.abort();
+            self.serve_task.abort();
             if let Some(runtime) = self.runtime.take() {
                 if tokio::runtime::Handle::try_current().is_ok() {
                     runtime.shutdown_background();
@@ -469,6 +592,28 @@ mod tests {
     use deskstream_proto::share::Sharing;
 
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn only_the_host_that_bound_the_socket_removes_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("control.sock");
+        let (listener, owner) = ControlSocket::bind(dir.path()).unwrap();
+        assert!(matches!(
+            ControlSocket::bind(dir.path()),
+            Err(crate::control::ControlError::AlreadyRunning)
+        ));
+        assert!(path.exists());
+        drop(owner);
+        assert!(!path.exists());
+        drop(listener);
+        {
+            // A later startup failure drops both locals without constructing RunningHost.
+            let (_listener, _owner) = ControlSocket::bind(dir.path()).unwrap();
+            assert!(path.exists());
+        }
+        assert!(!path.exists());
+    }
 
     #[test]
     fn mac_permissions_require_screen_recording_and_accessibility_only() {

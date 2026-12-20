@@ -1,7 +1,8 @@
 //! The menu bar item. The menu is rebuilt each time it opens, from the host's live status, so no
 //! other thread ever touches AppKit.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use deskstream_net::host::Host;
 use deskstream_net::identity::Fingerprint;
@@ -14,15 +15,23 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSAlert, NSApplication, NSApplicationActivationPolicy, NSControlStateValueOff,
-    NSControlStateValueOn, NSImage, NSMenu, NSMenuDelegate, NSMenuItem, NSStatusBar, NSStatusItem,
-    NSVariableStatusItemLength, NSWorkspace,
+    NSControlStateValueOn, NSEvent, NSEventModifierFlags, NSEventType, NSImage, NSMenu,
+    NSMenuDelegate, NSMenuItem, NSStatusBar, NSStatusItem, NSVariableStatusItemLength,
 };
 use objc2_core_graphics::CGDirectDisplayID;
-use objc2_foundation::{NSData, NSObject, NSObjectProtocol, NSSize, NSString, NSURL, ns_string};
+use objc2_foundation::{NSData, NSObject, NSObjectProtocol, NSPoint, NSSize, NSString, ns_string};
 
 use super::made_displays::MadeDisplays;
-use super::{display, permissions};
+use super::permissions;
 use crate::control::KeepMadeDisplays;
+
+// The foreground host runs once per process. A signal can arrive before app.run()
+// or while AppKit is running a nested event loop.
+static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    static STATUS_MENU: Cell<Option<Retained<NSMenu>>> = const { Cell::new(None) };
+}
 
 pub struct MenuIvars {
     host: Host,
@@ -47,6 +56,13 @@ define_class!(
         #[unsafe(method(menuNeedsUpdate:))]
         fn menu_needs_update(&self, menu: &NSMenu) {
             self.rebuild(menu);
+        }
+
+        #[unsafe(method(menuDidClose:))]
+        fn menu_did_close(&self, _menu: &NSMenu) {
+            if STOP_REQUESTED.load(Ordering::Acquire) {
+                request_stop();
+            }
         }
     }
 
@@ -111,19 +127,17 @@ define_class!(
 
         #[unsafe(method(openScreenRecording:))]
         fn open_screen_recording(&self, _sender: Option<&AnyObject>) {
-            permissions::request_screen_recording();
-            open_url(permissions::SCREEN_RECORDING_SETTINGS);
+            crate::engine::open_screen_recording_settings();
         }
 
         #[unsafe(method(openAccessibility:))]
         fn open_accessibility(&self, _sender: Option<&AnyObject>) {
-            permissions::accessibility_allowed(true);
-            open_url(permissions::ACCESSIBILITY_SETTINGS);
+            crate::engine::open_accessibility_settings();
         }
 
         #[unsafe(method(quit:))]
         fn quit(&self, _sender: Option<&AnyObject>) {
-            NSApplication::sharedApplication(self.mtm()).terminate(None);
+            request_stop();
         }
     }
 );
@@ -269,20 +283,54 @@ fn alert(mtm: MainThreadMarker, message: &str, detail: &str) {
     alert.setMessageText(&NSString::from_str(message));
     alert.setInformativeText(&NSString::from_str(detail));
     alert.addButtonWithTitle(ns_string!("Done"));
-    alert.runModal();
-}
-
-fn open_url(url: &str) {
-    if let Some(url) = NSURL::URLWithString(&NSString::from_str(url)) {
-        NSWorkspace::sharedWorkspace().openURL(&url);
+    if !STOP_REQUESTED.load(Ordering::Acquire) {
+        alert.runModal();
+    }
+    if STOP_REQUESTED.load(Ordering::Acquire) {
+        // The first stop may have ended only the alert's modal loop.
+        request_stop();
     }
 }
 
+/// Return from AppKit's run loop so the host drops before the process exits.
+pub(crate) fn request_stop() {
+    STOP_REQUESTED.store(true, Ordering::Release);
+    dispatch2::DispatchQueue::main().exec_async(|| {
+        let mtm = MainThreadMarker::new().expect("the main queue runs on the main thread");
+        let app = NSApplication::sharedApplication(mtm);
+        if let Some(menu) = STATUS_MENU.take() {
+            menu.cancelTracking();
+        }
+        if app.modalWindow().is_some() {
+            app.abortModal();
+        }
+        app.stop(None);
+        // AppKit checks for stop only after processing an event.
+        let wake = NSEvent::otherEventWithType_location_modifierFlags_timestamp_windowNumber_context_subtype_data1_data2(
+            NSEventType::ApplicationDefined,
+            NSPoint::new(0.0, 0.0),
+            NSEventModifierFlags(0),
+            0.0,
+            0,
+            None,
+            0,
+            0,
+            0,
+        );
+        if let Some(wake) = wake {
+            app.postEvent_atStart(&wake, true);
+        }
+    });
+}
+
 /// Runs the menu bar app on the main thread until the user quits.
-pub fn run(mtm: MainThreadMarker, host: Host, made: MadeDisplays) {
+pub(crate) fn run(mtm: MainThreadMarker, host: Host, made: MadeDisplays) {
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
-    let _displays = display::publish(mtm, host.clone(), made.clone());
+    if !permissions::screen_recording_allowed() {
+        permissions::request_screen_recording();
+    }
+    permissions::accessibility_allowed(true);
 
     let controller = MenuController::new(mtm, host, made);
     let menu = NSMenu::new(mtm);
@@ -306,7 +354,11 @@ pub fn run(mtm: MainThreadMarker, host: Host, made: MadeDisplays) {
     }
     item.setMenu(Some(&menu));
 
-    app.run();
+    if !STOP_REQUESTED.load(Ordering::Acquire) {
+        STATUS_MENU.set(Some(menu));
+        app.run();
+        STATUS_MENU.take();
+    }
     // Keep the menu's target and the status item alive for the app's lifetime.
     drop((controller, item));
 }
