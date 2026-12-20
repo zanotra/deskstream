@@ -384,9 +384,8 @@ and always prefers `avcodec-63.dll` and `avutil-61.dll` placed beside `deskstrea
 bundled copies, so you can rebuild them, or build them with other options, and drop them next to
 `deskstream.exe`, as long as they keep the same major versions.
 
-The launcher's window is built with [Slint](https://slint.dev) under its royalty-free license,
-which asks for this badge where the app is downloaded. It embeds the Inter and JetBrains Mono
-fonts under the SIL Open Font License; their license texts are in `assets/fonts/`.
+The launcher embeds the Inter and JetBrains Mono fonts under the SIL Open Font License; their
+license texts are in `assets/fonts/`.
 
 Its icons are drawn from [Lucide](https://lucide.dev): Copyright (c) 2026 Lucide Icons and
 Contributors, under the ISC License, with the icons Lucide derived from Feather Copyright (c)
@@ -395,5 +394,3 @@ Contributors, under the ISC License, with the icons Lucide derived from Feather 
 
 Both apps include [libopus](https://opus-codec.org) for sound, under the BSD 3-Clause license in
 [`crates/audio/LICENSE-opus`](crates/audio/LICENSE-opus).
-
-[![Made with Slint](https://raw.githubusercontent.com/slint-ui/slint/master/logo/MadeWithSlint-logo-light-whitebg.svg)](https://slint.dev)

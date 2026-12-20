@@ -25,12 +25,14 @@ platform notes); the RTX 4090 decodes all of them through D3D11 (DXVA HEVC Main 
    other apps.
 3. Measurement: clock sync over the control stream, per-stage timings in the
    frame header and the client, a stats overlay, and a repeatable benchmark run.
-4. Launcher: a Slint window and tray icon on the PC for paired hosts, whether
-   each answers and its round trip, pairing and settings, so nothing needs a terminal. The session window stays raw Win32 and Direct3D, because a UI toolkit in the video path
-   costs a copy or a frame. Its overlay is painted in software by code both clients share, with the
-   launcher's fonts, only when what it says changes, and each client lays the bitmap over the
-   picture: Direct2D on Windows, a Core Animation layer on the Mac. The [session
-   menu](#session-menu) is painted and laid over the same way.
+4. Launcher: a native window and tray or menu bar icon for paired hosts, whether
+   each answers and its round trip, pairing and settings, so nothing needs a terminal. The launcher
+   paints its UI on demand in software (`tiny-skia` and `swash`) into a lazy native window that is
+   destroyed when closed to the tray or menu bar. The session window stays raw Win32 and Direct3D,
+   because a UI toolkit in the video path costs a copy or a frame. Its overlay is painted in
+   software by code both clients share, with the launcher's fonts, only when what it says changes,
+   and each client lays the bitmap over the picture: Direct2D on Windows, a Core Animation layer
+   on the Mac. The [session menu](#session-menu) is painted and laid over the same way.
 5. Browser client: WebTransport and WebCodecs, Chromium first, as the nothing-to-install option.
    It starts with a spike on how a browser can trust the host over HTTPS on a LAN, which decides
    how smooth this can be. The native client stays the fast path.
@@ -101,7 +103,7 @@ platform notes); the RTX 4090 decodes all of them through D3D11 (DXVA HEVC Main 
 | `deskstream-ffmpeg` | Windows | Loading FFmpeg's DLLs at run time, and bindings to the parts of avcodec and avutil the client decodes and the host encodes with. |
 | `deskstream-client` | Windows, macOS | Client library. Shared: connecting, the render loop over each platform's decoder and presenter, stats, shortcuts, settings and key mapping. On Windows: FFmpeg decoding on D3D11VA, presentation through DXGI, sound through WASAPI, keyboard and mouse capture. On a Mac: VideoToolbox decoding, Metal presentation, the AppKit window and its keyboard and mouse; no sound, shared clipboard or display switching yet. |
 | `deskstream-app-icon` | build hosts | Renders the Shared pixel artwork into the Windows icon resource, the Mac `.icns` and the menu bar template. |
-| `deskstream-launcher` | Windows, macOS | The unified `deskstream` binary: a tray or menu bar icon and Slint window listing paired devices, optional in-app hosting (`RunningHost`), guided first-run and macOS permissions setup, and CLI subcommands (`connect`, `pair`, `bench`, `host`). Outgoing sessions run one at a time, each as a child `deskstream connect` process of the same executable. |
+| `deskstream-launcher` | Windows, macOS | The unified `deskstream` binary: a native tray or menu bar icon and lazy native window listing paired devices, optional in-app hosting (`RunningHost`), guided first-run and macOS permissions setup, and CLI subcommands (`connect`, `pair`, `bench`, `host`). Outgoing sessions run one at a time, each as a child `deskstream connect` process of the same executable. |
 
 `deskstream-net` is where protocol behaviour lives and is tested, on loopback with a fake platform
 (`crates/net/tests/session.rs`). The apps hold only what needs the OS.

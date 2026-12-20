@@ -225,9 +225,8 @@ impl HostEntry {
             footnote: match self.last_used {
                 Some(used) => format!("Last used {}", ago(now, used)),
                 None => "Not used yet".to_owned(),
-            }
-            .into(),
-            format: self.last_stream.map(describe).unwrap_or_default().into(),
+            },
+            format: self.last_stream.map(describe).unwrap_or_default(),
             action: action.into(),
             action_glyph,
             // Ending a session is not what the card is for, so it asks less attention.
@@ -257,11 +256,11 @@ impl HostEntry {
                     } else {
                         "Update available on the device".to_owned()
                     };
-                    row.detail = format!("{address} · {hint}").into();
+                    row.detail = format!("{address} · {hint}");
                 }
                 if let Some(latest) = self.round_trips.back() {
                     row.reading = (latest.as_secs_f64() * 1e3) as f32;
-                    row.history = graph(&self.round_trips).into();
+                    row.history = graph(&self.round_trips);
                     ("", Glyph::None, health(*latest))
                 } else {
                     ("Online", Glyph::Wifi, Tone::Ok)
@@ -270,7 +269,7 @@ impl HostEntry {
             Reach::Answering {
                 streaming: Streaming::Other(client),
             } => {
-                row.detail = format!("Streaming to {client}").into();
+                row.detail = format!("Streaming to {client}");
                 row.action = "Take over".into();
                 row.action_glyph = Glyph::Swap;
                 ("In use", Glyph::Cast, Tone::Warn)
@@ -279,8 +278,7 @@ impl HostEntry {
                 row.detail = match seen {
                     Some(seen) => format!("Last seen {}", ago(now, *seen)),
                     None => "Not answering".to_owned(),
-                }
-                .into();
+                };
                 ("Offline", Glyph::WifiOff, Tone::Neutral)
             }
             Reach::NotPaired => {
@@ -296,11 +294,11 @@ impl HostEntry {
                 ("Update", Glyph::ArrowUp, Tone::Warn)
             }
             Reach::Failed(reason) => {
-                row.detail = capitalized(reason).into();
+                row.detail = capitalized(reason);
                 ("Problem", Glyph::Alert, Tone::Error)
             }
         };
-        row.status = status.to_uppercase().into();
+        row.status = status.to_uppercase();
         row.glyph = glyph;
         row.tone = tone;
         row

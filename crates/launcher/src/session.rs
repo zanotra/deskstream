@@ -3,7 +3,7 @@
 //! On Windows, a session's keyboard hook never fires inside the launcher's process once its
 //! window is in front, so running in a child process gives every key to the session. On macOS,
 //! running the session in its own process keeps AppKit's Metal window and event tap separate from
-//! Slint's event loop.
+//! the window event loop.
 
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;

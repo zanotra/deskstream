@@ -1,5 +1,5 @@
 //! The overlay's text: the launcher's fonts, shaped and rasterized here, so every client draws
-//! the same glyphs as the launcher, which Slint also draws with swash.
+//! the same glyphs as the launcher, which also draws with swash.
 
 use std::collections::HashMap;
 

@@ -2,15 +2,12 @@
 //! each change on them back into it. Windows supplies what the file does not keep: whether the
 //! launcher starts at sign-in, and the sound devices to choose from.
 
-use std::rc::Rc;
-
 use deskstream_client::settings::{
     self, AudioDevice, Bitrate, Close, Corner, Detail, DeviceList, DeviceSettings, Format,
     FrameRate, Made, MadeWindows, Mode, OnOpen, Settings, SoundDelay, Theme,
 };
 use deskstream_net::identity::Fingerprint;
 use deskstream_proto::control::VideoFormat;
-use slint::{ModelRc, SharedString, VecModel};
 
 use crate::ui::{Control, SectionLink, SettingRow};
 
@@ -198,7 +195,7 @@ pub fn links(settings: &Settings, system: &System) -> Vec<SectionLink> {
         .iter()
         .map(|section| SectionLink {
             title: section.title().into(),
-            summary: summary(*section, settings, system).into(),
+            summary: summary(*section, settings, system),
         })
         .collect()
 }
@@ -1064,13 +1061,8 @@ fn device_at(
     }
 }
 
-fn strings<S: AsRef<str>>(items: &[S]) -> ModelRc<SharedString> {
-    ModelRc::from(Rc::new(VecModel::from(
-        items
-            .iter()
-            .map(|item| item.as_ref().into())
-            .collect::<Vec<SharedString>>(),
-    )))
+fn strings<S: AsRef<str>>(items: &[S]) -> Vec<String> {
+    items.iter().map(|item| item.as_ref().to_owned()).collect()
 }
 
 fn toggle(id: &str, label: &str, explanation: &str, checked: bool) -> SettingRow {
@@ -1130,8 +1122,8 @@ fn select(
         control: Control::Select,
         label: label.into(),
         explanation: explanation.into(),
-        value: options.get(chosen).cloned().unwrap_or_default().into(),
-        options: strings(&options),
+        value: options.get(chosen).cloned().unwrap_or_default(),
+        options,
         chosen: i32::try_from(chosen).unwrap_or(0),
         ..SettingRow::default()
     }
@@ -1160,7 +1152,7 @@ fn number_with_unit(
         control: Control::Number,
         label: label.into(),
         explanation: explanation.into(),
-        value: value.into(),
+        value,
         unit: unit.into(),
         placeholder: placeholder.into(),
         ..SettingRow::default()
@@ -1170,8 +1162,6 @@ fn number_with_unit(
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
-
-    use slint::Model;
 
     use super::*;
 
@@ -1226,7 +1216,7 @@ mod tests {
                         assert_eq!(row(&again, &id).checked, !shown.checked, "{id}");
                     }
                     Control::Choice | Control::Select => {
-                        for index in 0..shown.options.row_count() {
+                        for index in 0..shown.options.len() {
                             let index = i32::try_from(index).unwrap();
                             apply(
                                 &mut settings,
@@ -1619,7 +1609,7 @@ mod tests {
         let rows = rows(Section::Displays, &settings, &system);
         let size = row(&rows, "made-size");
         assert_eq!(size.chosen, 5);
-        assert_eq!(size.options.row_data(5).unwrap(), "2000x1440");
+        assert_eq!(size.options[5], "2000x1440");
         apply(
             &mut settings,
             &system,

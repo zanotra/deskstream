@@ -1,35 +1,32 @@
 //! The launcher on Windows and macOS: the tray or menu bar icon, the window, a watch on each
 //! paired device, the settings pages and the sessions it starts.
 
-use std::cell::RefCell;
 use std::path::PathBuf;
-use std::rc::Rc;
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result};
 use deskstream_client::data::Data;
 use deskstream_client::settings::{DeviceList, Host, Settings, Theme};
 use deskstream_host::engine::{self, MacPermissions};
 use deskstream_launcher::core::{self, Connections, System};
-use deskstream_launcher::host_ui::paired_client_rows;
+
 use deskstream_launcher::pages::{self, Change, Section};
 use deskstream_launcher::rows::Action;
 use deskstream_launcher::ui::{
-    self, HostRow, Launcher, Motion, Page, PairedClientRow, SettingRow, Tray, TrayHost,
+    CursorKind, InputEvent, LauncherView, Page, TrayHost, UiAction, ViewState,
 };
-use deskstream_launcher::update;
 use deskstream_launcher::watch::{WatchMode, watch};
+use deskstream_launcher::{DEFAULT_HEIGHT, DEFAULT_WIDTH};
 use deskstream_net::Pin;
 use deskstream_net::identity::{Fingerprint, Identity};
 use deskstream_net::presence::PresenceEndpoint;
 use deskstream_net::store::KnownHost;
-use slint::winit_030::{WinitWindowAccessor, winit};
-use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use tokio::sync::watch;
 
-use crate::frame;
 use crate::host_control::HostController;
+use crate::platform::{self, PlatformControl, PlatformEvent, PlatformProxy, TimerKind, TrayState};
 use crate::session;
 use crate::system::{self, Instance};
 
@@ -37,11 +34,6 @@ use crate::system::{self, Instance};
 const RETELL: Duration = Duration::from_secs(30);
 /// How often macOS permission status polls while the Permissions checklist is open.
 const PERMS_POLL: Duration = Duration::from_millis(750);
-
-thread_local! {
-    // Lives on the event loop's thread; work from other threads reaches it through `post`.
-    static APP: RefCell<Option<App>> = const { RefCell::new(None) };
-}
 
 /// Options for the desktop app window and tray.
 pub struct Options {
@@ -77,55 +69,26 @@ pub fn run(mut options: Options) -> Result<()> {
     let theme = settings
         .as_ref()
         .map_or(Theme::System, |settings| settings.general.theme);
-    let selector = slint::BackendSelector::new().backend_name("winit".into());
-    #[cfg(target_os = "macos")]
-    let selector = {
-        use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
-        let mut builder = winit::event_loop::EventLoop::with_user_event();
-        // Start in menu-bar mode so `--background` never flashes a Dock icon; `open()` switches
-        // to Regular when showing the window.
-        builder.with_activation_policy(ActivationPolicy::Accessory);
-        selector.with_winit_event_loop_builder(builder)
+    let (sender, receiver) = mpsc::channel();
+    let post = Post {
+        sender,
+        proxy: platform::proxy(),
     };
-    selector
-        // In its theme from the first frame, so the title bar never flashes the other colour.
-        .with_winit_window_attributes_hook(move |attributes| {
-            let attributes = attributes.with_theme(title_bar(theme));
-            #[cfg(windows)]
-            let attributes = {
-                use winit::platform::windows::WindowAttributesExtWindows;
-                // Without Windows' frame the shadow and rounded corners would go too.
-                attributes.with_undecorated_shadow(true)
-            };
-            attributes
+    let mut app = App::new(data, options.data_dir, settings, post.clone(), receiver)?;
+    instance.listen(move || {
+        post.send(|core| {
+            core.open();
+            core.connect_on_reopen();
         })
-        .select()
-        .context("could not start the window system")?;
-
-    let app = App::new(data, options.data_dir, settings)?;
-    let show = app.core.show_on_start(options.background);
-    wire_tray(&app.tray);
-    APP.with(|cell| *cell.borrow_mut() = Some(app));
-
-    // Starting deskstream again while it waits in the tray opens it as a start would.
-    instance.listen(|| {
-        post(|app| {
-            app.core.open();
-            app.core.connect_on_reopen();
-        });
     })?;
-    if show {
-        with_app(|app| {
-            app.core.open();
-            app.core.connect_on_open();
-        });
+    if app.core.show_on_start(options.background) {
+        app.core.open();
+        app.core.connect_on_open();
     }
-    slint::run_event_loop_until_quit().context("the window system stopped")?;
-    // Stops the watches and their runtime before the process ends.
-    APP.with(|cell| cell.borrow_mut().take());
-    Ok(())
+    platform::run(theme == Theme::Light, move |event, shell| {
+        app.event(event, shell)
+    })
 }
-
 fn log_to(data: &Data) -> Result<()> {
     std::fs::create_dir_all(data.dir())
         .with_context(|| format!("could not create {}", data.dir().display()))?;
@@ -147,181 +110,21 @@ fn log_to(data: &Data) -> Result<()> {
 }
 
 type Core = core::Launcher<HostController, Network, Desktop>;
-type ClientKeys = Rc<RefCell<Vec<Fingerprint>>>;
+type Work = Box<dyn FnOnce(&mut Core) + Send>;
 
-fn dispatch(f: impl FnOnce(&mut Core) + 'static) {
-    with_app(move |app| f(&mut app.core));
+#[derive(Clone)]
+struct Post {
+    sender: mpsc::Sender<Work>,
+    proxy: PlatformProxy,
 }
-
-fn act(index: i32) {
-    if let Ok(index) = usize::try_from(index) {
-        dispatch(move |core| core.act(index));
+impl Post {
+    fn send(&self, work: impl FnOnce(&mut Core) + Send + 'static) {
+        // The receiver closes when the event loop exits.
+        if self.sender.send(Box::new(work)).is_ok() {
+            self.proxy.wake();
+        }
     }
 }
-
-fn wire(window: &Launcher, keys: ClientKeys) {
-    window.on_act(act);
-    window.on_forget(|index| {
-        if let Ok(index) = usize::try_from(index) {
-            dispatch(move |core| core.forget(index));
-        }
-    });
-    window.on_pair(|address, pin| dispatch(move |core| core.pair(&address, &pin)));
-    let ui = window.as_weak();
-    window.on_dismiss_notice(move || {
-        if let Some(ui) = ui.upgrade() {
-            ui.set_notice("".into());
-        }
-    });
-    window.on_open_section(|index| {
-        if let Ok(index) = usize::try_from(index)
-            && let Some(&section) = Section::ALL.get(index)
-        {
-            dispatch(move |core| core.open_section(section));
-        }
-    });
-    window.on_open_device_settings(|index| {
-        if let Ok(index) = usize::try_from(index) {
-            dispatch(move |core| core.open_device(index));
-        }
-    });
-    window.on_open_host(|| dispatch(Core::header_clicked));
-    window.on_open_permissions(|| dispatch(Core::open_permissions));
-    window.on_host_toggled(|on| dispatch(move |core| core.toggle_host(on)));
-    window.on_host_pair(|| dispatch(Core::host_pair));
-    window.on_host_cancel_pair(|| dispatch(Core::cancel_pairing));
-    window.on_host_disconnect(|| dispatch(|core| core.disconnect_client()));
-    window.on_host_copy_address(|| with_app(App::host_copy_address));
-    // Resolve the rendered row before dispatch, which can be deferred on reentry.
-    let key = move |index: i32| keys.borrow().get(usize::try_from(index).ok()?).copied();
-    let clipboard_key = key.clone();
-    window.on_host_client_clipboard(move |index, on| {
-        if let Some(fp) = clipboard_key(index) {
-            dispatch(move |core| core.clipboard(fp, on));
-        }
-    });
-    window.on_host_client_unpair(move |index| {
-        if let Some(fp) = key(index) {
-            dispatch(move |core| core.unpair(fp));
-        }
-    });
-    window.on_host_name_entered(|name| dispatch(move |core| core.host_rename(&name)));
-    window.on_setup_choose_role(|share| dispatch(move |core| core.choose_role(share)));
-    window.on_setup_open_screen_recording(|| dispatch(Core::open_screen_recording));
-    window.on_setup_open_accessibility(|| dispatch(Core::open_accessibility));
-    window.on_setup_permissions_continue(|| dispatch(Core::continue_permissions));
-    window.on_setup_permissions_back(|| dispatch(|core| core.leave_permissions(false)));
-    window.on_setup_skip_hosting(|| dispatch(|core| core.leave_permissions(true)));
-    window.on_setup_done(|| dispatch(Core::done));
-    window.on_setting_toggled(|id, on| dispatch(move |core| core.change(&id, Change::Toggled(on))));
-    window.on_setting_chosen(|id, index| {
-        dispatch(move |core| core.change(&id, Change::Chosen(index)))
-    });
-    window.on_setting_entered(|id, text| {
-        dispatch(move |core| core.change(&id, Change::Entered(text.into())))
-    });
-    window.on_setting_typed(|id, text| dispatch(move |core| core.typed(id.into(), text.into())));
-    window.on_left_page(|| dispatch(Core::left_page));
-    window.on_setting_reset(|id| dispatch(move |core| core.change(&id, Change::Reset)));
-    window.on_nickname_entered(|nickname| dispatch(move |core| core.rename(&nickname)));
-    window.on_open_settings(|| dispatch(Core::open_settings));
-    window.on_open_settings_file(|| {
-        dispatch(|core| {
-            if let Err(error) = system::open_file(&core.settings_path()) {
-                core.failed(error);
-            }
-        })
-    });
-    let ui = window.as_weak();
-    window.on_minimize(move || {
-        if let Some(ui) = ui.upgrade() {
-            ui.window().set_minimized(true);
-        }
-    });
-    // As Windows' own close button would: the window's close request decides tray or quit.
-    let ui = window.as_weak();
-    window.on_close_window(move || {
-        if let Some(ui) = ui.upgrade() {
-            ui.window()
-                .dispatch_event(slint::platform::WindowEvent::CloseRequested);
-        }
-    });
-    let ui = window.as_weak();
-    window.on_drag_window(move || {
-        if let Some(ui) = ui.upgrade() {
-            ui.window().with_winit_window(frame::start_drag);
-        }
-    });
-    let ui = window.as_weak();
-    window.on_bar_changed(move || {
-        if let Some(ui) = ui.upgrade() {
-            frame::remember_bar(&ui);
-        }
-    });
-    window.window().on_close_requested(|| {
-        with_app(|app| {
-            // Keep hosting alive in the tray/menu bar when the window closes; Tray -> Quit exits.
-            if app.core.close() {
-                // Only fails when the loop has already stopped.
-                let _ = slint::quit_event_loop();
-            } else {
-                // Slint releases its show() reference on HideWindow.
-                if let Some(window) = app.window.take() {
-                    app.selected = window.ui.get_selected();
-                    app.address = window.ui.get_pair_address();
-                }
-                app.occluded = false;
-                frame::hide_app();
-            }
-        });
-        slint::CloseRequestResponse::HideWindow
-    });
-}
-
-fn wire_tray(tray: &Tray) {
-    tray.on_open(|| dispatch(Core::open));
-    tray.on_open_host(|| {
-        with_app(|app| {
-            app.core.open();
-            app.core.open_host(Page::Hosts);
-        });
-    });
-    tray.on_pair_host(|| {
-        with_app(|app| {
-            app.core.open();
-            app.core.open_host(Page::Hosts);
-            app.core.host_pair();
-        });
-    });
-    tray.on_act(act);
-    tray.on_quit(|| {
-        // Only fails when the loop has already stopped, which is what quitting asks for.
-        let _ = slint::quit_event_loop();
-    });
-}
-
-fn with_app(f: impl FnOnce(&mut App) + 'static) {
-    APP.with(|cell| match cell.try_borrow_mut() {
-        Ok(mut app) => {
-            if let Some(app) = app.as_mut() {
-                if let Some(window) = &app.window {
-                    app.core.navigated(window.ui.get_page());
-                }
-                f(app);
-                app.apply();
-            }
-        }
-        // A window call made from inside `f` delivered an event straight away; it waits its turn.
-        Err(_) => slint::Timer::single_shot(Duration::ZERO, move || with_app(f)),
-    });
-}
-
-/// Runs `f` on the event loop's thread.
-fn post(f: impl FnOnce(&mut App) + Send + 'static) {
-    // Fails only once the event loop has stopped, when there is nothing left to tell.
-    let _ = slint::invoke_from_event_loop(move || with_app(f));
-}
-
 struct Desktop(Option<PathBuf>);
 
 impl System for Desktop {
@@ -349,6 +152,7 @@ impl System for Desktop {
 }
 
 struct Network {
+    post: Post,
     endpoint: Arc<PresenceEndpoint>,
     mode: watch::Receiver<WatchMode>,
     runtime: tokio::runtime::Handle,
@@ -368,242 +172,419 @@ impl Connections for Network {
     type Watch = Watch;
 
     fn watch(&self, id: u64, host: KnownHost) -> Watch {
+        let post = self.post.clone();
         Watch(self.runtime.spawn(watch(
             Arc::clone(&self.endpoint),
             Arc::clone(&self.identity),
             host,
             self.mode.clone(),
             move |observation| {
-                post(move |app| app.core.observe(id, observation));
+                post.send(move |core| core.observe(id, observation));
             },
         )))
     }
 
     fn pair(&self, address: String, host: Host, pin: Pin) {
         let identity = Arc::clone(&self.identity);
+        let post = self.post.clone();
         self.runtime.spawn(async move {
             let paired = deskstream_client::pair_device(&identity, &address, &host, &pin).await;
-            post(move |app| app.core.paired(&address, paired));
+            post.send(move |core| core.paired(&address, paired));
         });
     }
 
     fn start(&self, address: &str) -> Result<Box<dyn FnOnce()>> {
+        let post = self.post.clone();
         let (running, disconnect) = session::start(self.data_dir.as_deref(), address)?;
         std::thread::Builder::new()
             .name("deskstream-session".into())
             .spawn(move || {
                 let ended = running.wait();
-                post(move |app| app.core.ended(ended));
+                post.send(move |core| core.ended(ended));
             })
             .context("could not start the session's thread")?;
         Ok(Box::new(move || disconnect.send()))
     }
 }
 
-struct Window {
-    ui: Launcher,
-    keys: ClientKeys,
-    rows: Rc<VecModel<HostRow>>,
-    /// Updated in place, so a control that changes keeps its element and animates.
-    section_rows: Rc<VecModel<SettingRow>>,
-    device_rows: Rc<VecModel<SettingRow>>,
-    paired_clients: Rc<VecModel<PairedClientRow>>,
-    host_rows: Rc<VecModel<SettingRow>>,
-}
-
 struct App {
-    window: Option<Window>,
-    selected: i32,
-    address: slint::SharedString,
-    notice: Option<String>,
-    mode: watch::Sender<WatchMode>,
-    occluded: bool,
-    reduced: bool,
-    retell_timer: slint::Timer,
-    tray: Tray,
-    // The core owns RunningHost and the watches. Drop them before their runtime.
     core: Core,
+    // Drop the host and watches while their runtime is still live.
     _runtime: tokio::runtime::Runtime,
-    tray_hosts: Rc<VecModel<TrayHost>>,
-    /// Ticks once a second only while a pairing PIN is open so its countdown stays current.
-    pin_timer: slint::Timer,
-    /// Polls macOS permissions every 750 ms only while the Permissions checklist is open.
-    perms_timer: slint::Timer,
+    receiver: mpsc::Receiver<Work>,
+    mode: watch::Sender<WatchMode>,
+    window: Option<LauncherView>,
+    tray: Option<TrayState>,
+    keys: Vec<Fingerprint>,
+    size: (u32, u32, f32),
+    selected: i32,
+    address: String,
+    notice: Option<String>,
+    minimized: bool,
+    occluded: bool,
+    system_light: bool,
+    reduced: bool,
+    cursor: CursorKind,
+    timers: std::collections::HashSet<TimerKind>,
 }
-
 impl App {
-    fn new(data: Data, data_dir: Option<PathBuf>, settings: Result<Settings>) -> Result<Self> {
+    fn new(
+        data: Data,
+        data_dir: Option<PathBuf>,
+        settings: Result<Settings>,
+        post: Post,
+        receiver: mpsc::Receiver<Work>,
+    ) -> Result<Self> {
         let identity = Arc::new(data.identity()?);
-
-        let tray = Tray::new().context("could not create the tray icon")?;
         let runtime = engine::launcher_runtime()?;
-        let (mode, receiver) = watch::channel(WatchMode::Hidden);
-        let tray_hosts = Rc::new(VecModel::default());
-        tray.set_hosts(ModelRc::from(Rc::clone(&tray_hosts)));
-        let host = HostController::new(data_dir.clone(), runtime.handle().clone(), |paired| {
-            post(move |app| app.core.host_changed(paired));
-        });
+        let (mode, rx) = watch::channel(WatchMode::Hidden);
         let network = Network {
+            post: post.clone(),
             endpoint: Arc::default(),
-            mode: receiver,
+            mode: rx,
             runtime: runtime.handle().clone(),
             identity,
             data_dir: data_dir.clone(),
         };
+        let host = HostController::new(data_dir.clone(), runtime.handle().clone(), move |paired| {
+            post.send(move |core| core.host_changed(paired))
+        });
         let core = Core::new(data, settings, host, network, Desktop(data_dir))?;
-        let mut app = Self {
-            window: None,
-            mode,
-            occluded: false,
-            reduced: false,
-            retell_timer: slint::Timer::default(),
-            selected: -1,
-            address: slint::SharedString::default(),
-            notice: None,
-            tray,
+        Ok(Self {
             core,
             _runtime: runtime,
-            tray_hosts,
-            pin_timer: slint::Timer::default(),
-            perms_timer: slint::Timer::default(),
-        };
-        app.apply();
-        Ok(app)
+            receiver,
+            mode,
+            window: None,
+            tray: None,
+            keys: Vec::new(),
+            size: (0, 0, 1.),
+            selected: -1,
+            address: String::new(),
+            notice: None,
+            minimized: false,
+            occluded: false,
+            system_light: false,
+            reduced: false,
+            cursor: CursorKind::Default,
+            timers: Default::default(),
+        })
     }
 
-    fn create_window(&self) -> Result<Window> {
-        let view = Window {
-            ui: Launcher::new().context("could not create the window")?,
-            keys: ClientKeys::default(),
-            rows: Rc::default(),
-            section_rows: Rc::default(),
-            device_rows: Rc::default(),
-            paired_clients: Rc::default(),
-            host_rows: Rc::default(),
-        };
-        let window = &view.ui;
-        window.set_hosts(ModelRc::from(Rc::clone(&view.rows)));
-        window.set_section_rows(ModelRc::from(Rc::clone(&view.section_rows)));
-        window.set_device_rows(ModelRc::from(Rc::clone(&view.device_rows)));
-        window.set_paired_clients(ModelRc::from(Rc::clone(&view.paired_clients)));
-        window.set_host_rows(ModelRc::from(Rc::clone(&view.host_rows)));
-        window.set_version(env!("CARGO_PKG_VERSION").into());
-        // The title bar is the launcher's own: once the window exists, Windows asks it where
-        // the bar and edges are, and it follows focus.
-        let bar = window.as_weak();
-        let installed = std::cell::Cell::new(false);
-        window.window().on_winit_window_event(move |window, event| {
-            if let Some(ui) = bar.upgrade() {
-                if !installed.replace(true) {
-                    window.with_winit_window(|window| frame::install(window, &ui));
+    fn event(&mut self, event: PlatformEvent, shell: &mut dyn PlatformControl) {
+        use PlatformEvent::*;
+        match event {
+            Wake => {
+                while let Ok(work) = self.receiver.try_recv() {
+                    work(&mut self.core);
                 }
-                frame::window_event(&ui, event);
-                match event {
-                    winit::event::WindowEvent::Occluded(value) => {
-                        let value = *value;
-                        post(move |app| app.occluded = value);
+            }
+            TrayOpen => self.core.open(),
+            TrayOpenHost | TrayPairHost => {
+                self.core.open();
+                self.core.open_host(Page::Hosts);
+                if matches!(event, TrayPairHost) {
+                    self.core.host_pair();
+                }
+            }
+            TrayAct(i) => self.core.act(i),
+            TrayQuit => {
+                if !self.core.busy() {
+                    shell.quit();
+                }
+                return;
+            }
+            WindowCloseRequested => self.close(shell),
+            WindowResized {
+                width_px,
+                height_px,
+                scale,
+            } => {
+                self.size = (width_px, height_px, scale);
+                shell.request_redraw();
+                return;
+            }
+            WindowMinimized(value) => self.minimized = value,
+            WindowOccluded(value) => self.occluded = value,
+            SystemThemeChanged(light) => self.system_light = light,
+            WindowFocused(value) => {
+                self.input(InputEvent::FocusChanged(value), shell);
+            }
+            Input(event) => {
+                if !self.input(event, shell) {
+                    if self.visible() && self.window.as_ref().is_some_and(LauncherView::dirty) {
+                        shell.request_redraw();
                     }
-                    winit::event::WindowEvent::Resized(_)
-                    | winit::event::WindowEvent::Focused(_) => post(|_| {}),
-                    _ => (),
+                    return;
                 }
             }
-            if matches!(event, winit::event::WindowEvent::ThemeChanged(_)) {
-                post(|app| app.apply_theme());
+            Timer(TimerKind::Retell) => self.core.retell(),
+            Timer(TimerKind::Pin | TimerKind::Permissions) => self.core.refresh_host(),
+            Timer(TimerKind::HostCopied) => self.copied(false),
+            Timer(TimerKind::Animation) => {
+                if self.visible()
+                    && self
+                        .window
+                        .as_ref()
+                        .is_some_and(LauncherView::needs_animation)
+                {
+                    shell.request_redraw();
+                }
+                return;
             }
-            slint::winit_030::EventResult::Propagate
-        });
-        // The backend sizes a new window to its content, which is short while the list is empty.
-        window.window().set_size(slint::LogicalSize::new(
-            deskstream_launcher::DEFAULT_WIDTH,
-            deskstream_launcher::DEFAULT_HEIGHT,
-        ));
-        window.set_host_default_name(engine::default_host_name().into());
-        window.set_is_macos(cfg!(target_os = "macos"));
-        window.set_setup_device_noun(
-            if cfg!(target_os = "macos") {
-                "Mac"
-            } else {
-                "PC"
+            Redraw => {
+                if self.visible()
+                    && let Some(view) = &mut self.window
+                {
+                    let (w, h, scale) = self.size;
+                    if let Some(frame) = view.render(w, h, scale, Instant::now()) {
+                        shell.present(frame.data(), w, h);
+                        shell.set_bar(view.bar_regions());
+                    }
+                    self.sync_cursor(shell);
+                    self.timer(
+                        shell,
+                        TimerKind::Animation,
+                        self.window
+                            .as_ref()
+                            .is_some_and(LauncherView::needs_animation),
+                        Duration::from_millis(16),
+                    );
+                }
+                return;
             }
-            .into(),
-        );
-        window.set_selected(self.selected);
-        window.set_pair_address(self.address.clone());
-        wire(window, Rc::clone(&view.keys));
-        Ok(view)
+        }
+        self.apply(shell);
     }
 
-    fn sync_activity(&self, opening: bool) -> (bool, bool) {
-        let visible = !self.occluded
-            && self.window.as_ref().is_some_and(|view| {
-                opening
-                    || !view
-                        .ui
-                        .window()
-                        .with_winit_window(|w| w.is_minimized())
-                        .flatten()
-                        .unwrap_or(false)
-            });
+    fn sync_cursor(&mut self, shell: &mut dyn PlatformControl) {
+        let cursor = self
+            .window
+            .as_ref()
+            .map_or(CursorKind::Default, LauncherView::cursor);
+        if cursor != self.cursor {
+            self.cursor = cursor;
+            shell.set_cursor(cursor);
+        }
+    }
+
+    /// Local hover, scroll and editing do not require a fresh core snapshot.
+    fn input(&mut self, event: InputEvent, shell: &mut dyn PlatformControl) -> bool {
+        let Some(view) = &mut self.window else {
+            return false;
+        };
+        let actions = view.input(event);
+        let page = view.state().page;
+        self.sync_cursor(shell);
+        let changed = !actions.is_empty() || self.core.page() != page;
+        self.core.navigated(page);
+        for action in actions {
+            self.action(action, shell);
+        }
+        changed
+    }
+
+    fn action(&mut self, a: UiAction, shell: &mut dyn PlatformControl) {
+        use UiAction::*;
+        let core = &mut self.core;
+        match a {
+            Act(i) => core.act(i),
+            Forget(i) => core.forget(i),
+            Pair(address, pin) => core.pair(&address, &pin),
+            OpenSection(i) => {
+                if let Some(&section) = Section::ALL.get(i) {
+                    core.open_section(section);
+                }
+            }
+            OpenDeviceSettings(i) => core.open_device(i),
+            OpenHost => core.header_clicked(),
+            OpenPermissions => core.open_permissions(),
+            HostToggled(on) => core.toggle_host(on),
+            HostPair => core.host_pair(),
+            HostCancelPair => core.cancel_pairing(),
+            HostDisconnect => core.disconnect_client(),
+            HostCopyAddress => match system::copy_text(&core.snapshot().state.address) {
+                Ok(()) => {
+                    self.copied(true);
+                    shell.set_timer(TimerKind::HostCopied, Some(Duration::from_secs(2)));
+                }
+                Err(error) => core.failed(error),
+            },
+            HostClientClipboard(i, on) => {
+                if let Some(&key) = self.keys.get(i) {
+                    core.clipboard(key, on);
+                }
+            }
+            HostClientUnpair(i) => {
+                if let Some(&key) = self.keys.get(i) {
+                    core.unpair(key);
+                }
+            }
+            HostNameEntered(name) => core.host_rename(&name),
+            SetupChooseRole(share) => core.choose_role(share),
+            SetupOpenScreenRecording => core.open_screen_recording(),
+            SetupOpenAccessibility => core.open_accessibility(),
+            SetupPermissionsContinue => core.continue_permissions(),
+            SetupPermissionsBack => core.leave_permissions(false),
+            SetupSkipHosting => core.leave_permissions(true),
+            SetupDone => core.done(),
+            SettingToggled(id, on) => core.change(&id, Change::Toggled(on)),
+            SettingChosen(id, i) => core.change(&id, Change::Chosen(i)),
+            SettingEntered(id, text) => core.change(&id, Change::Entered(text)),
+            SettingTyped(id, text) => core.typed(id, text),
+            LeftPage => core.left_page(),
+            SettingReset(id) => core.change(&id, Change::Reset),
+            NicknameEntered(name) => core.rename(&name),
+            OpenSettings => core.open_settings(),
+            OpenSettingsFile => {
+                if let Err(error) = system::open_file(&core.settings_path()) {
+                    core.failed(error);
+                }
+            }
+            Minimize => shell.minimize_window(),
+            CloseWindow => self.close(shell),
+            DragWindow => shell.start_window_drag(),
+            CopyText(text) => {
+                if let Err(error) = system::copy_text(&text) {
+                    core.failed(error);
+                }
+            }
+            RequestPaste => shell.request_paste(),
+        }
+    }
+    fn copied(&mut self, value: bool) {
+        if let Some(view) = &mut self.window {
+            let mut s = view.state().clone();
+            s.host_copied = value;
+            view.set_state(s);
+        }
+    }
+    fn close(&mut self, shell: &mut dyn PlatformControl) {
+        self.input(InputEvent::FocusChanged(false), shell);
+        if self.core.close() {
+            shell.quit();
+        }
+        if let Some(view) = self.window.take() {
+            self.selected = view.state().selected;
+            self.address.clone_from(&view.state().pair_address);
+            self.keys.clear();
+            self.size = (0, 0, 1.);
+            self.cursor = CursorKind::Default;
+            shell.set_timer(TimerKind::HostCopied, None);
+            shell.close_window();
+        }
+    }
+    fn visible(&self) -> bool {
+        self.window.is_some() && !self.minimized && !self.occluded
+    }
+    fn timer(
+        &mut self,
+        shell: &mut dyn PlatformControl,
+        kind: TimerKind,
+        enabled: bool,
+        interval: Duration,
+    ) {
+        if enabled && self.timers.insert(kind) {
+            shell.set_timer(kind, Some(interval));
+        } else if !enabled && self.timers.remove(&kind) {
+            shell.set_timer(kind, None);
+        }
+    }
+    fn sync_activity(&mut self, shell: &mut dyn PlatformControl) -> bool {
+        let visible = self.visible();
         let watching = visible && !self.core.busy();
         let mode = if watching {
             WatchMode::Visible
         } else {
             WatchMode::Hidden
         };
-        if *self.mode.borrow() != mode {
+        let changed = *self.mode.borrow() != mode;
+        if changed {
             self.mode.send_replace(mode);
         }
-        if visible {
-            if !self.retell_timer.running() {
-                self.retell_timer
-                    .start(slint::TimerMode::Repeated, RETELL, || {
-                        dispatch(Core::retell)
-                    });
-            }
-        } else if self.retell_timer.running() {
-            self.retell_timer.stop();
-        }
-        poll(
-            &self.perms_timer,
-            visible && self.core.poll_permissions(),
-            PERMS_POLL,
-        );
-        poll(
-            &self.pin_timer,
+        self.timer(shell, TimerKind::Retell, visible, RETELL);
+        self.timer(
+            shell,
+            TimerKind::Pin,
             visible && self.core.snapshot().state.pairing_pin.is_some(),
             Duration::from_secs(1),
         );
-        (visible, watching)
+        self.timer(
+            shell,
+            TimerKind::Permissions,
+            visible && self.core.poll_permissions(),
+            PERMS_POLL,
+        );
+        if !visible {
+            self.timer(shell, TimerKind::Animation, false, Duration::ZERO);
+        }
+        changed && watching
     }
-
-    fn apply(&mut self) {
+    fn tray(&mut self, shell: &mut dyn PlatformControl) {
+        let state = &self.core.snapshot().state;
+        let tray = TrayState {
+            busy: self.core.busy(),
+            host_status: state.tray_status(),
+            host_running: state.running,
+            hosts: self
+                .core
+                .entries()
+                .map(|entry| {
+                    let action = entry.action();
+                    TrayHost {
+                        title: entry.tray_title(),
+                        enabled: matches!(action, Some(Action::Connect | Action::Disconnect))
+                            && self.core.may(action),
+                    }
+                })
+                .collect(),
+        };
+        if self.tray.as_ref() != Some(&tray) {
+            self.tray = Some(tray.clone());
+            shell.set_tray(tray);
+        }
+    }
+    fn apply(&mut self, shell: &mut dyn PlatformControl) {
         let mut updates = self.core.take_updates();
-        if updates.cards {
-            self.update_tray();
+        if updates.cards || updates.host || updates.settings {
+            self.tray(shell);
         }
-        if updates.host || updates.settings {
-            let state = &self.core.snapshot().state;
-            self.tray.set_host_status(state.tray_status().into());
-            self.tray.set_host_running(state.running);
-        }
+        let light = match self.core.settings().general.theme {
+            Theme::Light => true,
+            Theme::Dark => false,
+            Theme::System => self.system_light,
+        };
         if updates.show_window {
+            self.minimized = false;
             self.occluded = false;
             self.reduced = !system::animates();
             if self.window.is_none() {
-                match self.create_window() {
-                    Ok(window) => self.window = Some(window),
-                    Err(error) => tracing::error!("{error:#}"),
-                }
+                self.window = Some(LauncherView::new(ViewState {
+                    selected: self.selected,
+                    pair_address: self.address.clone(),
+                    version: env!("CARGO_PKG_VERSION").into(),
+                    host_default_name: engine::default_host_name(),
+                    is_macos: cfg!(target_os = "macos"),
+                    setup_device_noun: if cfg!(target_os = "macos") {
+                        "Mac"
+                    } else {
+                        "PC"
+                    }
+                    .into(),
+                    light_theme: light,
+                    ..Default::default()
+                }));
                 updates.settings = true;
+                self.cursor = CursorKind::Default;
+                shell.open_window((DEFAULT_WIDTH, DEFAULT_HEIGHT), (360., 440.), light);
             }
         }
-        let was_watching = *self.mode.borrow() == WatchMode::Visible;
-        let (visible, watching) = self.sync_activity(updates.show_window);
+        let resumed = self.sync_activity(shell);
+        let visible = self.visible();
         if updates.notice.is_some() || updates.clear_notices {
             self.notice = updates.notice;
         }
-        let Some(view) = &self.window else {
+        let Some(view) = &mut self.window else {
             if let Some(error) = updates.pair_error {
                 self.notice = Some(error);
             }
@@ -611,268 +592,119 @@ impl App {
                 self.selected = selected;
             }
             if let Some(address) = updates.pair_address {
-                self.address = address.into();
+                self.address = address;
             }
             return;
         };
-        let window = &view.ui;
-        window
-            .global::<Motion>()
-            .set_reduced(self.reduced || !visible);
-        let page = self.core.page();
-        if updates.clear_notices || page != window.get_page() {
-            window.set_page_notice("".into());
-            window.set_host_notice("".into());
+        let core = &self.core;
+        let page = core.page();
+        let old = view.state();
+        let reduced = self.reduced || !visible;
+        let mut s = old.clone();
+        if s.light_theme != light {
+            shell.set_window_theme(light);
+            s.light_theme = light;
         }
-        if page != window.get_page() {
-            window.set_open_select("".into());
-            window.set_confirming_forget(false);
-            window.set_confirming_unpair(-1);
+        s.reduced_motion = reduced;
+        if updates.clear_notices || page != s.page {
+            s.page_notice.clear();
+            s.host_notice.clear();
+        }
+        if page != s.page {
+            s.open_select.clear();
+            s.confirming_forget = false;
+            s.confirming_unpair = -1;
         }
         if updates.settings || updates.host {
-            window.set_sections(ModelRc::from(Rc::new(VecModel::from(pages::links(
-                self.core.settings(),
-                self.core.system(),
-            )))));
-            self.show_host(view);
+            s.sections = pages::links(core.settings(), core.system());
+            show_host(core, &mut self.keys, &mut s);
         }
         if updates.settings {
-            self.show_settings(view);
-            self.apply_theme();
+            show_settings(core, &mut s);
         }
-        if updates.cards
-            || (visible && updates.readings)
-            || (watching && !was_watching)
-            || updates.show_window
-        {
-            self.retell(view);
+        if updates.cards || (visible && updates.readings) || resumed || updates.show_window {
+            let now = SystemTime::now();
+            s.hosts = core
+                .entries()
+                .map(|entry| {
+                    let mut row = entry.row(now);
+                    row.can_act &= core.may(entry.action());
+                    row
+                })
+                .collect();
         }
         if let Some(index) = updates.selected {
-            window.set_confirming_forget(false);
-            window.set_selected(index);
+            s.confirming_forget = false;
+            s.selected = index;
         }
         if let Some(address) = updates.pair_address {
-            window.set_pair_address(address.into());
-            window.set_pair_pin("".into());
-            window.set_pair_error("".into());
+            s.pair_address = address;
+            s.pair_pin.clear();
+            s.pair_error.clear();
         }
         if let Some(error) = updates.pair_error {
-            window.set_pair_error(error.into());
+            s.pair_error = error;
         }
-        window.set_pairing(self.core.pairing());
-        let perms = self.core.permissions();
-        window.set_perm_screen_recording(perms.screen_recording);
-        window.set_perm_accessibility(perms.accessibility);
-        window.set_perm_blackhole(perms.blackhole);
-        window.set_setup_first_run(self.core.first_run());
-        window.set_setup_step(self.core.step());
-        window.set_host_return_page(self.core.host_return_page());
-        window.set_page(page);
+        s.pairing = core.pairing();
+        let perms = core.permissions();
+        s.perm_screen_recording = perms.screen_recording;
+        s.perm_accessibility = perms.accessibility;
+        s.perm_blackhole = perms.blackhole;
+        s.setup_first_run = core.first_run();
+        s.setup_step = core.step();
+        s.host_return_page = core.host_return_page();
+        s.page = page;
         if updates.show_window {
-            self.show_window(window);
+            s.double_click_ms = system::double_click_time() as u64;
+            shell.focus_window();
         }
         if let Some(text) = self.notice.take() {
             match page {
-                Page::Settings | Page::Section | Page::Device | Page::Setup => {
-                    window.set_page_notice(text.into())
-                }
-                Page::Host => window.set_host_notice(text.into()),
-                Page::Pair => window.set_pair_error(text.into()),
-                Page::Hosts => window.set_notice(text.into()),
+                Page::Settings | Page::Section | Page::Device | Page::Setup => s.page_notice = text,
+                Page::Host => s.host_notice = text,
+                Page::Pair => s.pair_error = text,
+                Page::Hosts => s.notice = text,
             }
         }
-    }
-
-    /// Brings the window and every device's card up to date.
-    fn retell(&self, view: &Window) {
-        let now = SystemTime::now();
-        let rows = self
-            .core
-            .entries()
-            .map(|entry| {
-                let mut row = entry.row(now);
-                row.can_act &= self.core.may(entry.action());
-                row
-            })
-            .collect();
-        update(&view.rows, rows);
-    }
-
-    fn update_tray(&self) {
-        let tray_hosts: Vec<_> = self
-            .core
-            .entries()
-            .map(|entry| {
-                let action = entry.action();
-                TrayHost {
-                    title: entry.tray_title().into(),
-                    enabled: matches!(action, Some(Action::Connect | Action::Disconnect))
-                        && self.core.may(action),
-                }
-            })
-            .collect();
-        if self.tray_hosts.iter().ne(tray_hosts.iter().cloned()) {
-            update(&self.tray_hosts, tray_hosts);
+        view.set_state(s);
+        if visible && view.dirty() {
+            shell.request_redraw();
         }
-        self.tray.set_busy(self.core.busy());
-    }
-
-    fn show_window(&self, window: &Launcher) {
-        // Read on each opening, so a change in Settings applies without a restart.
-        let motion = window.global::<Motion>();
-        motion.set_double_click(system::double_click_time());
-        frame::show_app();
-        if let Err(error) = window.show() {
-            tracing::error!("could not show the window: {error}");
-            return;
-        }
-        window.window().with_winit_window(|window| {
-            window.set_minimized(false);
-            window.focus_window();
-        });
-        self.apply_theme();
-    }
-
-    /// Light or dark as the settings say, or as Windows' apps are.
-    fn apply_theme(&self) {
-        let Some(view) = &self.window else {
-            return;
-        };
-        let window = &view.ui;
-        let theme = self.core.settings().general.theme;
-        // Before the window first shows there is none to ask, and it starts dark.
-        let shown = window
-            .window()
-            .with_winit_window(|window| {
-                window.set_theme(title_bar(theme));
-                window.theme()
-            })
-            .flatten();
-        let light = match theme {
-            Theme::Light => true,
-            Theme::Dark => false,
-            Theme::System => shown == Some(winit::window::Theme::Light),
-        };
-        window.global::<ui::Theme>().set_light(light);
-    }
-
-    fn host_copy_address(&mut self) {
-        let Some(view) = &self.window else {
-            return;
-        };
-        if let Err(error) = system::copy_text(&self.core.snapshot().state.address) {
-            self.core.failed(error);
-            return;
-        }
-        let window = &view.ui;
-        window.set_host_copied(true);
-        let ui = window.as_weak();
-        slint::Timer::single_shot(Duration::from_secs(2), move || {
-            if let Some(ui) = ui.upgrade() {
-                ui.set_host_copied(false);
-            }
-        });
-    }
-
-    fn show_host(&self, view: &Window) {
-        let window = &view.ui;
-        let snapshot = self.core.snapshot();
-        let state = &snapshot.state;
-        let keys: Vec<_> = snapshot
-            .clients()
-            .iter()
-            .map(|client| client.fingerprint)
-            .collect();
-        if keys != *view.keys.borrow() {
-            // A confirmation belongs to the original client, even if a pairing reorders rows.
-            window.set_confirming_unpair(-1);
-            view.keys.replace(keys);
-        }
-        let paired = paired_client_rows(snapshot.clients(), snapshot.active);
-        let (badge, badge_tone) = state.header_badge();
-        let (status, status_tone, detail) = state.status_card();
-        window.set_host_badge(badge.into());
-        window.set_host_badge_tone(badge_tone);
-        window.set_host_enabled(state.enabled);
-        window.set_host_running(state.running);
-        window.set_host_status(status.into());
-        window.set_host_status_tone(status_tone);
-        window.set_host_detail(detail.into());
-        window.set_host_address(state.address.clone().into());
-        window.set_host_session_client(state.session_client.as_deref().unwrap_or_default().into());
-        window.set_host_pin(state.pairing_pin.as_deref().unwrap_or_default().into());
-        window.set_host_pin_countdown(state.countdown_text().into());
-        window.set_host_name(
-            self.core
-                .settings()
-                .host
-                .name
-                .as_deref()
-                .unwrap_or_default()
-                .into(),
-        );
-        update(&view.paired_clients, paired);
-        update(
-            &view.host_rows,
-            pages::host_rows(self.core.settings(), self.core.system().mac_keep_displays),
-        );
-    }
-
-    fn show_settings(&self, view: &Window) {
-        let window = &view.ui;
-        let section = self.core.section();
-        window.set_section_title(section.title().into());
-        window.set_section_purpose(section.purpose().into());
-        let settings = self.core.settings();
-        update(
-            &view.section_rows,
-            pages::rows(section, settings, self.core.system()),
-        );
-        if let Some(fingerprint) = self.core.device()
-            && let Some(entry) = self
-                .core
-                .entries()
-                .find(|entry| entry.known.fingerprint == fingerprint)
-        {
-            window.set_device_name(entry.given_name().into());
-            window.set_device_purpose(
-                format!(
-                    "{} at {}. What you set here replaces Settings for this device only. The arrow \
-                 puts one back.",
-                    entry.given_name(),
-                    entry.known.address
-                )
-                .into(),
-            );
-            let title = settings.display_name(fingerprint, entry.given_name());
-            window.set_device_title(title.into());
-            window.set_device_nickname(
-                settings
-                    .device(fingerprint)
-                    .nickname
-                    .unwrap_or_default()
-                    .into(),
-            );
-            update(&view.device_rows, pages::device_rows(settings, fingerprint));
-        }
+        self.sync_cursor(shell);
     }
 }
 
-fn poll(timer: &slint::Timer, active: bool, interval: Duration) {
-    if active && !timer.running() {
-        timer.start(slint::TimerMode::Repeated, interval, || {
-            dispatch(Core::refresh_host)
-        });
-    } else if !active && timer.running() {
-        timer.stop();
+fn show_host(core: &Core, keys: &mut Vec<Fingerprint>, s: &mut ViewState) {
+    let snapshot = core.snapshot();
+    let state = &snapshot.state;
+    let current: Vec<_> = snapshot.clients().iter().map(|c| c.fingerprint).collect();
+    if current != *keys {
+        // Confirmation belongs to the original client, even if pairing reorders rows.
+        s.confirming_unpair = -1;
+        *keys = current;
     }
+    state.populate(s, snapshot.clients(), snapshot.active);
+    s.host_name = core.settings().host.name.clone().unwrap_or_default();
+    s.host_rows = pages::host_rows(core.settings(), core.system().mac_keep_displays);
 }
 
-/// The title bar's theme for `theme`: None follows Windows.
-fn title_bar(theme: Theme) -> Option<winit::window::Theme> {
-    match theme {
-        Theme::System => None,
-        Theme::Light => Some(winit::window::Theme::Light),
-        Theme::Dark => Some(winit::window::Theme::Dark),
+fn show_settings(core: &Core, s: &mut ViewState) {
+    let section = core.section();
+    s.section_title = section.title().into();
+    s.section_purpose = section.purpose().into();
+    let settings = core.settings();
+    s.section_rows = pages::rows(section, settings, core.system());
+    if let Some(fp) = core.device()
+        && let Some(entry) = core.entries().find(|entry| entry.known.fingerprint == fp)
+    {
+        s.device_name = entry.given_name().into();
+        s.device_purpose = format!(
+            "{} at {}. What you set here replaces Settings for this device only. The arrow puts one back.",
+            entry.given_name(),
+            entry.known.address
+        );
+        s.device_title = settings.display_name(fp, entry.given_name()).into();
+        s.device_nickname = settings.device(fp).nickname.unwrap_or_default();
+        s.device_rows = pages::device_rows(settings, fp);
     }
 }

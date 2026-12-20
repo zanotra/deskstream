@@ -3,6 +3,7 @@
 //! actions (pairing PIN, disconnect, per-client clipboard and unpair).
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use anyhow::Result;
 use deskstream_client::settings::Settings;
@@ -42,7 +43,7 @@ impl AppliedConfig {
 pub struct HostController {
     data_dir: Option<PathBuf>,
     runtime: Handle,
-    notify: fn(Option<PairedPeer>),
+    notify: Arc<dyn Fn(Option<PairedPeer>) + Send + Sync>,
     running: Option<RunningHost>,
     applied: Option<AppliedConfig>,
     status_task: Option<JoinHandle<()>>,
@@ -50,11 +51,15 @@ pub struct HostController {
 }
 
 impl HostController {
-    pub fn new(data_dir: Option<PathBuf>, runtime: Handle, notify: fn(Option<PairedPeer>)) -> Self {
+    pub fn new(
+        data_dir: Option<PathBuf>,
+        runtime: Handle,
+        notify: impl Fn(Option<PairedPeer>) + Send + Sync + 'static,
+    ) -> Self {
         Self {
             data_dir,
             runtime,
-            notify,
+            notify: Arc::new(notify),
             running: None,
             applied: None,
             status_task: None,
@@ -107,7 +112,7 @@ impl HostControl for HostController {
         ) {
             Ok(running) => {
                 let mut status_rx = running.host().status();
-                let notify = self.notify;
+                let notify = self.notify.clone();
                 let task = self.runtime.spawn(async move {
                     // Sequences belong to this host instance. Hand each event to the core,
                     // which owns retries even if settings restart the host.

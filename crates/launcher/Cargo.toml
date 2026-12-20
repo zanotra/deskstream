@@ -19,16 +19,20 @@ deskstream-net.workspace = true
 deskstream-proto.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-slint = { version = "1.19.1", default-features = false, features = ["std", "compat-1-2", "renderer-software", "software-renderer-path"] }
+tiny-skia = "0.12.0"
+svgtypes = "0.16.2"
+swash = "0.2.11"
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
-[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
-slint = { version = "1.19.1", default-features = false, features = ["std", "compat-1-2", "renderer-software", "software-renderer-path", "backend-winit", "system-tray", "accessibility", "unstable-winit-030"] }
-
 [target.'cfg(target_os = "macos")'.dependencies]
 directories.workspace = true
+block2 = "0.6.2"
+dispatch2 = "0.3.1"
+objc2-core-foundation = "0.3.2"
+objc2-core-graphics = "0.3.2"
+objc2-quartz-core = "0.3.2"
 objc2 = "0.6.5"
 objc2-app-kit = "0.3.2"
 objc2-foundation = "0.3.2"
@@ -37,6 +41,7 @@ objc2-foundation = "0.3.2"
 windows = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
+    "Win32_Graphics_Dwm",
     "Win32_Security",
     "Win32_System_Console",
     "Win32_System_DataExchange",
@@ -51,13 +56,8 @@ windows = { version = "0.101", features = [
 ] }
 windows-core = "0.101"
 
-# The headless snapshot renderer has no window backend to turn on SVG decoding.
-[target.'cfg(not(any(windows, target_os = "macos")))'.dependencies]
-i-slint-core = { version = "1.19.1", default-features = false, features = ["image-decoders", "svg"] }
-
 [build-dependencies]
 deskstream-app-icon.workspace = true
-slint-build = "1.19.1"
 
 [dev-dependencies]
 png = "0.18"

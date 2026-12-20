@@ -6,7 +6,7 @@ use deskstream_net::Pin;
 use deskstream_net::identity::Fingerprint;
 use deskstream_net::store::PairedClient;
 
-use crate::ui::{PairedClientRow, Tone};
+use crate::ui::{PairedClientRow, Tone, ViewState};
 
 /// Live host status rendered on the Home header pill, Settings index, Host page and tray menu.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -28,6 +28,27 @@ pub struct HostViewState {
 }
 
 impl HostViewState {
+    /// Use the same presentation of live host status in the window and snapshots.
+    pub fn populate(
+        &self,
+        s: &mut ViewState,
+        clients: &[PairedClient],
+        active: Option<Fingerprint>,
+    ) {
+        s.paired_clients = paired_client_rows(clients, active);
+        (s.host_badge, s.host_badge_tone) = self.header_badge();
+        let (status, tone, detail) = self.status_card();
+        s.host_enabled = self.enabled;
+        s.host_running = self.running;
+        s.host_status = status.into();
+        s.host_status_tone = tone;
+        s.host_detail = detail;
+        s.host_address.clone_from(&self.address);
+        s.host_session_client = self.session_client.clone().unwrap_or_default();
+        s.host_pin = self.pairing_pin.clone().unwrap_or_default();
+        s.host_pin_countdown = self.countdown_text();
+    }
+
     /// Label and tone for the quiet header pill on the Home page. Empty label hides the pill.
     pub fn header_badge(&self) -> (String, Tone) {
         if !self.enabled {
@@ -155,7 +176,7 @@ pub fn paired_client_rows(
         .iter()
         .map(|client| PairedClientRow {
             name: client.name.as_str().into(),
-            fingerprint: client.fingerprint.short().into(),
+            fingerprint: client.fingerprint.short(),
             share_clipboard: client.share_clipboard,
             connected: active == Some(client.fingerprint),
         })

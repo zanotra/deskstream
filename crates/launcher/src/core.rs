@@ -288,7 +288,7 @@ impl<H: HostControl, C: Connections, O: System> Launcher<H, C, O> {
         self.visible && self.page == Page::Setup && self.step == SetupStep::Permissions
     }
 
-    // Slint handles Back and opening the empty Pair form locally.
+    // The view handles Back and opening the empty Pair form locally.
     pub fn navigated(&mut self, page: Page) {
         self.page = page;
     }

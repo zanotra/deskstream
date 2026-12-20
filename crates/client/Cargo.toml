@@ -15,8 +15,7 @@ deskstream-net.workspace = true
 deskstream-proto.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-# The overlay's text, shapes and icons, drawn the same way on every client. Slint brings the
-# same versions for the launcher.
+# The overlay's text, shapes and icons, drawn the same way on every client and in the launcher.
 swash = "0.2.11"
 svgtypes = "0.16.2"
 tiny-skia = "0.12.0"
