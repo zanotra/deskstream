@@ -16,6 +16,43 @@ pub enum BitstreamError {
     },
 }
 
+/// Appends `parameter_sets` to `out`, each behind a 4-byte Annex B start code.
+pub fn write_parameter_sets(parameter_sets: &[&[u8]], out: &mut Vec<u8>) {
+    for set in parameter_sets {
+        out.extend_from_slice(&START_CODE);
+        out.extend_from_slice(set);
+    }
+}
+
+/// Replaces every 4-byte big-endian NAL length prefix in `data` with an Annex B start code in
+/// place. On error the slice may be partially modified and must be discarded.
+pub fn convert_4byte_in_place(data: &mut [u8]) -> Result<(), BitstreamError> {
+    let mut at = 0;
+    while at < data.len() {
+        let left = data.len() - at;
+        if left < 4 {
+            return Err(BitstreamError::Truncated {
+                at,
+                claimed: 4,
+                left,
+            });
+        }
+        let len = u32::from_be_bytes([data[at], data[at + 1], data[at + 2], data[at + 3]]) as usize;
+        let body = at + 4;
+        let left = data.len() - body;
+        if len > left {
+            return Err(BitstreamError::Truncated {
+                at: body,
+                claimed: len,
+                left,
+            });
+        }
+        data[at..body].copy_from_slice(&START_CODE);
+        at = body + len;
+    }
+    Ok(())
+}
+
 /// Appends `parameter_sets` and then every NAL unit of `data` to `out`, each behind a start code.
 pub fn to_annex_b(
     data: &[u8],
@@ -33,10 +70,7 @@ pub fn to_annex_b(
                 .map(|set| set.len() + 4)
                 .sum::<usize>(),
     );
-    for set in parameter_sets {
-        out.extend_from_slice(&START_CODE);
-        out.extend_from_slice(set);
-    }
+    write_parameter_sets(parameter_sets, out);
     let mut at = 0;
     while at < data.len() {
         let left = data.len() - at;
@@ -115,6 +149,40 @@ mod tests {
         assert_eq!(
             to_annex_b(&[], 3, &[], &mut out),
             Err(BitstreamError::LengthSize(3))
+        );
+    }
+
+    #[test]
+    fn in_place_4byte_conversion_matches_to_annex_b_and_validates_truncation() {
+        let raw = [0, 0, 0, 2, 0x26, 0x01, 0, 0, 0, 0, 0, 0, 0, 1, 0x02];
+        let mut expected = Vec::new();
+        to_annex_b(&raw, 4, &[], &mut expected).unwrap();
+        let mut in_place = raw.to_vec();
+        convert_4byte_in_place(&mut in_place).unwrap();
+        assert_eq!(in_place, expected);
+
+        let mut empty = Vec::new();
+        convert_4byte_in_place(&mut empty).unwrap();
+        assert!(empty.is_empty());
+
+        let mut short_header = [0, 0];
+        assert_eq!(
+            convert_4byte_in_place(&mut short_header),
+            Err(BitstreamError::Truncated {
+                at: 0,
+                claimed: 4,
+                left: 2
+            })
+        );
+
+        let mut short_body = [0, 0, 0, 9, 1, 2];
+        assert_eq!(
+            convert_4byte_in_place(&mut short_body),
+            Err(BitstreamError::Truncated {
+                at: 4,
+                claimed: 9,
+                left: 2
+            })
         );
     }
 }

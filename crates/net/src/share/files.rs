@@ -408,14 +408,21 @@ pub(super) async fn fetch(
             .await
             .map_err(io::Error::other)?;
         let mut buffer = BytesMut::with_capacity(CHUNK);
+        let mut bufs = [const { Bytes::new() }; framing::READ_BATCH_CHUNKS];
         loop {
-            // QUIC hands over a packet's worth at a time; a chunk gathers many, so each hand-off
-            // and grant covers [`CHUNK`]. The credit granted is larger, so the sender can fill it.
+            // QUIC hands over a packet's worth at a time; drain a batch per connection lock and
+            // hand off full [`CHUNK`] slices so each grant covers [`CHUNK`]. The credit granted is
+            // larger, so the sender can fill it.
             let ended = loop {
-                match recv.read_chunk(CHUNK - buffer.len(), true).await {
-                    Ok(Some(chunk)) => {
-                        buffer.extend_from_slice(&chunk.bytes);
-                        if buffer.len() == CHUNK {
+                match recv.read_chunks(&mut bufs).await {
+                    Ok(Some(count)) => {
+                        let added: usize = bufs[..count].iter().map(Bytes::len).sum();
+                        buffer.reserve(CHUNK.saturating_sub(buffer.len()).max(added));
+                        for chunk in &mut bufs[..count] {
+                            buffer.extend_from_slice(chunk);
+                            *chunk = Bytes::new();
+                        }
+                        if buffer.len() >= CHUNK {
                             break false;
                         }
                     }
@@ -423,8 +430,9 @@ pub(super) async fn fetch(
                     Err(error) => return Err(read_error(error)),
                 }
             };
-            if !buffer.is_empty() {
-                let chunk = buffer.split().freeze();
+            while buffer.len() >= CHUNK || (ended && !buffer.is_empty()) {
+                let take = buffer.len().min(CHUNK);
+                let chunk = buffer.split_to(take).freeze();
                 let len = chunk.len() as u32;
                 if chunks.send(Ok(chunk)).await.is_err() {
                     let _ = recv.stop(code(TransferCode::Cancelled));

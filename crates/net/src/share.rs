@@ -913,7 +913,7 @@ async fn receive_item(
         refuse(&mut recv);
         return;
     }
-    let bytes = match recv.read_to_end(len).await {
+    let bytes = match framing::read_to_end_batched(&mut recv, len, len.min(256 << 10)).await {
         Ok(bytes) if bytes.len() == len => bytes,
         Ok(_) => {
             info!(seq, "a copy ended short");

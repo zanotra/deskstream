@@ -454,21 +454,7 @@ fn frame_from(output: &Output, sample: &CMSampleBuffer) -> Result<EncodedFrame, 
         .is_some_and(|value| value.as_bool());
     let keyframe = !not_sync;
 
-    // SAFETY: an encoded sample buffer carries its bytes in a block buffer.
-    let data = unsafe {
-        let block = sample.data_buffer().ok_or("encoded frame has no data")?;
-        let len = block.data_length();
-        let mut data = vec![0u8; len];
-        if len > 0 {
-            let status =
-                block.copy_data_bytes(0, len, NonNull::new_unchecked(data.as_mut_ptr().cast()));
-            if status != 0 {
-                return Err(format!("could not copy encoded bytes (error {status})"));
-            }
-        }
-        data
-    };
-    // SAFETY: an encoded sample buffer has a format description.
+    // SAFETY: an encoded sample buffer has a format description and a data buffer.
     let format = unsafe { sample.format_description() }.ok_or("encoded frame has no format")?;
     if keyframe
         && codec == Codec::Hevc
@@ -483,11 +469,25 @@ fn frame_from(output: &Output, sample: &CMSampleBuffer) -> Result<EncodedFrame, 
         );
         let _ = output.shape.set(shape);
     }
-    let (length_size, parameter_sets) = parameter_sets(codec, &format, keyframe)?;
-    let sets: Vec<&[u8]> = parameter_sets.iter().map(Vec::as_slice).collect();
-    let mut annex_b = Vec::new();
-    bitstream::to_annex_b(&data, length_size, &sets, &mut annex_b)
-        .map_err(|error| error.to_string())?;
+    let (length_size, sets) = parameter_sets(codec, &format, keyframe)?;
+    let block = unsafe { sample.data_buffer() }.ok_or("encoded frame has no data")?;
+    let len = unsafe { block.data_length() };
+    let annex_b = if length_size == 4 {
+        let prefix_len: usize = sets.iter().map(|set| set.len() + 4).sum();
+        let mut annex_b = Vec::with_capacity(prefix_len + len);
+        bitstream::write_parameter_sets(&sets, &mut annex_b);
+        copy_block_into(&block, len, &mut annex_b)?;
+        bitstream::convert_4byte_in_place(&mut annex_b[prefix_len..])
+            .map_err(|error| error.to_string())?;
+        annex_b
+    } else {
+        let mut data = Vec::with_capacity(len);
+        copy_block_into(&block, len, &mut data)?;
+        let mut annex_b = Vec::new();
+        bitstream::to_annex_b(&data, length_size, &sets, &mut annex_b)
+            .map_err(|error| error.to_string())?;
+        annex_b
+    };
     // Captured frames are stamped on the host time clock with when the Mac's screen shows them,
     // so now on that clock less the stamp is how far encoding finished behind the Mac's own
     // screen. A frame can be encoded before its display time, which makes this negative.
@@ -510,12 +510,39 @@ fn frame_from(output: &Output, sample: &CMSampleBuffer) -> Result<EncodedFrame, 
     })
 }
 
-/// The NAL length prefix size, and the parameter sets when `keyframe`.
+/// Appends `len` bytes from `block` directly into `out`'s spare capacity without zero-filling.
+fn copy_block_into(
+    block: &objc2_core_media::CMBlockBuffer,
+    len: usize,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    if len == 0 {
+        return Ok(());
+    }
+    out.reserve(len);
+    let prev = out.len();
+    // SAFETY: `out.reserve(len)` ensures at least `len` bytes of spare capacity, and
+    // `copy_data_bytes` initializes all `len` bytes when it returns 0.
+    unsafe {
+        let status = block.copy_data_bytes(
+            0,
+            len,
+            NonNull::new_unchecked(out.spare_capacity_mut().as_mut_ptr().cast()),
+        );
+        if status != 0 {
+            return Err(format!("could not copy encoded bytes (error {status})"));
+        }
+        out.set_len(prev + len);
+    }
+    Ok(())
+}
+
+/// The NAL length prefix size, and the parameter sets borrowed from `format` when `keyframe`.
 fn parameter_sets(
     codec: Codec,
     format: &CMFormatDescription,
     keyframe: bool,
-) -> Result<(usize, Vec<Vec<u8>>), String> {
+) -> Result<(usize, Vec<&[u8]>), String> {
     let get = |index: usize,
                pointer: *mut *const u8,
                size: *mut usize,
@@ -543,6 +570,7 @@ fn parameter_sets(
     }
     let mut sets = Vec::new();
     if keyframe {
+        sets.reserve(count);
         for index in 0..count {
             let mut pointer: *const u8 = ptr::null();
             let mut size = 0usize;
@@ -558,8 +586,8 @@ fn parameter_sets(
                     "could not read parameter set {index} (error {status})"
                 ));
             }
-            // SAFETY: the pointer and size describe memory owned by `format`, alive here.
-            sets.push(unsafe { std::slice::from_raw_parts(pointer, size) }.to_vec());
+            // SAFETY: the pointer and size describe memory owned by `format`, alive for `'a`.
+            sets.push(unsafe { std::slice::from_raw_parts(pointer, size) });
         }
     }
     Ok((usize::try_from(header).unwrap_or(4), sets))

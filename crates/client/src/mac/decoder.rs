@@ -1,7 +1,9 @@
 //! Hardware HEVC and H.264 decoding with VideoToolbox, one access unit at a time and without
 //! reordering, into IOSurface-backed pixel buffers Metal can sample directly.
 
-use std::ffi::c_void;
+use std::ffi::{c_char, c_void};
+use std::mem::MaybeUninit;
+use std::ops::Range;
 use std::ptr::{self, NonNull};
 use std::sync::Mutex;
 
@@ -31,7 +33,7 @@ use objc2_video_toolbox::{
 };
 
 use super::cf::dictionary;
-use crate::annexb::length_prefixed;
+use crate::annexb::split_nal_ranges;
 use crate::yuv::{Matrix, Samples};
 
 /// How a decoded picture's two planes are laid out, from its pixel format.
@@ -121,6 +123,9 @@ pub struct Decoder {
     session: Option<CFRetained<VTDecompressionSession>>,
     /// The callback's refcon: boxed so its address outlives every session made with it.
     outputs: Box<Outputs>,
+    /// Reusable scratch ranges for the current access unit so steady-state frames allocate none.
+    param_ranges: Vec<Range<usize>>,
+    nal_ranges: Vec<Range<usize>>,
 }
 
 impl Decoder {
@@ -133,30 +138,45 @@ impl Decoder {
             format: None,
             session: None,
             outputs: Box::default(),
+            param_ranges: Vec::new(),
+            nal_ranges: Vec::new(),
         }
     }
 
     /// Decodes one access unit and returns the picture it gave, if any.
     pub fn decode(&mut self, unit: &[u8]) -> Result<Option<Picture>> {
-        let prefixed = length_prefixed(unit, self.codec);
-        if !prefixed.parameter_sets.is_empty() && prefixed.parameter_sets != self.parameter_sets {
+        let total_len = split_nal_ranges(
+            unit,
+            self.codec,
+            &mut self.param_ranges,
+            &mut self.nal_ranges,
+        );
+        let sets_changed = !self.param_ranges.is_empty()
+            && (self.param_ranges.len() != self.parameter_sets.len()
+                || self
+                    .param_ranges
+                    .iter()
+                    .zip(&self.parameter_sets)
+                    .any(|(range, saved)| &unit[range.clone()] != saved.as_slice()));
+        if sets_changed {
             self.flush();
-            let format = format_description(self.codec, &prefixed.parameter_sets)?;
+            let sets: Vec<&[u8]> = self
+                .param_ranges
+                .iter()
+                .map(|range| &unit[range.clone()])
+                .collect();
+            let format = format_description(self.codec, &sets)?;
             self.session = Some(session(self.codec, &format, Some(&self.outputs))?);
             self.format = Some(format);
-            self.parameter_sets = prefixed
-                .parameter_sets
-                .iter()
-                .map(|set| set.to_vec())
-                .collect();
+            self.parameter_sets = sets.iter().map(|set| set.to_vec()).collect();
         }
         let (Some(session), Some(format)) = (&self.session, &self.format) else {
             anyhow::bail!("the stream sent pictures before its parameter sets");
         };
-        if prefixed.data.is_empty() {
+        if total_len == 0 {
             return Ok(None);
         }
-        let sample = sample(format, &prefixed.data)?;
+        let sample = sample_from_nals(format, unit, &self.nal_ranges, total_len)?;
         let mut info = VTDecodeInfoFlags(0);
         // SAFETY: no asynchronous flag, so the callback runs before this returns, while the
         // sample and the outputs are alive.
@@ -350,34 +370,52 @@ fn session(
     Ok(session)
 }
 
-/// One access unit, length-prefixed, as a sample of `format`.
-fn sample(format: &CMFormatDescription, data: &[u8]) -> Result<CFRetained<CMSampleBuffer>> {
+/// One access unit, length-prefixed directly into CoreMedia's block buffer, as a sample of
+/// `format`.
+fn sample_from_nals(
+    format: &CMFormatDescription,
+    unit: &[u8],
+    nals: &[Range<usize>],
+    total_len: usize,
+) -> Result<CFRetained<CMSampleBuffer>> {
     let mut block: *mut CMBlockBuffer = ptr::null_mut();
-    // SAFETY: a null memory block makes the buffer allocate and own `data.len()` bytes now, which
-    // the replace call then fills from `data`.
+    // SAFETY: a null memory block makes the buffer allocate and own `total_len` bytes now.
     unsafe {
         let status = CMBlockBuffer::create_with_memory_block(
             None,
             ptr::null_mut(),
-            data.len(),
+            total_len,
             None,
             ptr::null(),
             0,
-            data.len(),
+            total_len,
             kCMBlockBufferAssureMemoryNowFlag,
             NonNull::from(&mut block),
         );
         anyhow::ensure!(status == 0, "could not make a block buffer ({status})");
         let block = CFRetained::from_raw(NonNull::new(block).context("no block buffer")?);
-        let status = CMBlockBuffer::replace_data_bytes(
-            NonNull::from(data).cast::<c_void>(),
-            &block,
-            0,
-            data.len(),
+        let mut length_at_offset = 0usize;
+        let mut pointer: *mut c_char = ptr::null_mut();
+        let status = block.data_pointer(0, &mut length_at_offset, ptr::null_mut(), &mut pointer);
+        anyhow::ensure!(
+            status == 0 && length_at_offset >= total_len && !pointer.is_null(),
+            "could not access block buffer memory ({status}, available {length_at_offset} of {total_len})"
         );
-        anyhow::ensure!(status == 0, "could not fill a block buffer ({status})");
+        // CoreMedia assures allocation but not initialization, so write through `MaybeUninit<u8>`.
+        let dest = std::slice::from_raw_parts_mut(pointer.cast::<MaybeUninit<u8>>(), total_len);
+        let mut at = 0usize;
+        for range in nals {
+            let nal = &unit[range.clone()];
+            let len = u32::try_from(nal.len())
+                .context("NAL unit exceeds 4-byte length prefix")?
+                .to_be_bytes();
+            dest[at..at + 4].write_copy_of_slice(&len);
+            at += 4;
+            dest[at..at + nal.len()].write_copy_of_slice(nal);
+            at += nal.len();
+        }
         let mut sample: *mut CMSampleBuffer = ptr::null_mut();
-        let size = data.len();
+        let size = total_len;
         let status = CMSampleBuffer::create_ready(
             None,
             Some(&block),

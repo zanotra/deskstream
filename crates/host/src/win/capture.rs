@@ -28,7 +28,7 @@ use windows_core::Interface;
 use super::desktop::{DesktopSwitch, ThreadDesktop};
 use super::display::Device;
 use super::encoder::{Encoder, InputFrame, Packet};
-use super::scale::Scaler;
+use super::scale::{Captured, Scaler};
 use crate::pacing::{self, Pacer};
 use crate::pointer_shape::{self, Kind, Shape};
 use crate::stream::Settings;
@@ -141,9 +141,9 @@ fn duplicate(source: &Source) -> Result<IDXGIOutputDuplication, String> {
     .map_err(|error| format!("Windows would not share the display: {error}"))
 }
 
-/// A picture drawn into the encoder's texture, not yet encoded.
+/// A captured desktop frame waiting for the pacer to let it go.
 struct Picture {
-    frame: InputFrame,
+    captured: Captured,
     /// When Windows presented it, in performance counter ticks.
     presented: i64,
 }
@@ -226,21 +226,20 @@ fn run(
                 if info.LastPresentTime != 0
                     && let Some(resource) = &resource
                 {
-                    let drawn = resource
+                    let captured = resource
                         .cast::<ID3D11Texture2D>()
                         .map_err(|error| format!("the desktop is not a texture: {error}"))
                         .and_then(|texture| {
-                            let frame = match pending.take() {
-                                Some(picture) => picture.frame,
-                                None => encoder.frame()?,
+                            let reuse = match pending.take().map(|picture| picture.captured) {
+                                Some(Captured::Ready(frame)) => Some(frame),
+                                Some(Captured::NeedsScale) | None => None,
                             };
-                            scaler.draw(&source.device, &texture, &frame)?;
-                            Ok(frame)
+                            scaler.capture(&source.device, &texture, reuse, || encoder.frame())
                         });
-                    match drawn {
-                        Ok(frame) => {
+                    match captured {
+                        Ok(captured) => {
                             pending = Some(Picture {
-                                frame,
+                                captured,
                                 presented: info.LastPresentTime,
                             });
                         }
@@ -291,7 +290,27 @@ fn run(
         // The newest picture, or the last one again when only a keyframe is wanted, since a
         // still screen gives nothing new to start from.
         let (frame, presented) = match pending.take() {
-            Some(picture) => (picture.frame, picture.presented),
+            Some(Picture {
+                captured: Captured::Ready(frame),
+                presented,
+            }) => (frame, presented),
+            Some(Picture {
+                captured: Captured::NeedsScale,
+                presented,
+            }) => {
+                let scaled = encoder.frame().and_then(|frame| {
+                    scaler.finish(&frame)?;
+                    Ok(frame)
+                });
+                match scaled {
+                    Ok(frame) => (frame, presented),
+                    Err(error) => {
+                        warn!("{error}");
+                        source.sink.lost();
+                        continue;
+                    }
+                }
+            }
             None if keyframe => match last.take() {
                 Some(frame) => (frame, now_ticks()),
                 None => continue,
@@ -317,6 +336,7 @@ fn run(
 #[derive(Default)]
 struct Pointer {
     shape: Option<CursorImage>,
+    visible: Option<bool>,
     buffer: Vec<u8>,
 }
 
@@ -327,6 +347,7 @@ impl Pointer {
         info: &DXGI_OUTDUPL_FRAME_INFO,
         source: &Source,
     ) {
+        let mut changed = false;
         if info.PointerShapeBufferSize > 0 {
             self.buffer.resize(info.PointerShapeBufferSize as usize, 0);
             let mut needed = 0;
@@ -360,11 +381,18 @@ impl Pointer {
                                 image.scaled(source.scale)
                             }
                         });
+                    changed = true;
                 }
                 Err(error) => tracing::debug!("could not read the pointer's shape: {error}"),
             }
         }
         let visible = info.PointerPosition.Visible.as_bool();
-        source.cursor.update(self.shape.clone().filter(|_| visible));
+        if self.visible != Some(visible) {
+            self.visible = Some(visible);
+            changed = true;
+        }
+        if changed {
+            source.cursor.update(self.shape.clone().filter(|_| visible));
+        }
     }
 }

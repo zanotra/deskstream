@@ -1,7 +1,7 @@
 //! A check of the encoder without a display or a client: a moving test picture encoded as a
 //! session would, from memory instead of the screen.
 
-use super::scale::Scaler;
+use super::scale::{Captured, Scaler};
 use super::{display, encoder};
 
 /// The moving picture to encode.
@@ -114,7 +114,6 @@ pub fn encode_test(
                 .write_all(&rgba)
                 .context("could not write the reference")?;
         }
-        let frame = encoder.frame().map_err(fail)?;
         // SAFETY: the data covers the whole texture at its row pitch.
         unsafe {
             device.context.UpdateSubresource(
@@ -127,7 +126,17 @@ pub fn encode_test(
             );
         }
         // As capture does with each desktop picture.
-        scaler.draw(&device, &source, &frame).map_err(fail)?;
+        let frame = match scaler
+            .capture(&device, &source, None, || encoder.frame())
+            .map_err(fail)?
+        {
+            Captured::Ready(frame) => frame,
+            Captured::NeedsScale => {
+                let frame = encoder.frame().map_err(fail)?;
+                scaler.finish(&frame).map_err(fail)?;
+                frame
+            }
+        };
         let started = Instant::now();
         // The first picture and one in the middle are keyframes, as a session's requests make.
         encoder

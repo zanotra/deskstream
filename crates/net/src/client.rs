@@ -897,8 +897,7 @@ async fn read_frame(
             NetError::Protocol("video stream has a malformed header"),
         )
     })?;
-    let data = stream
-        .read_to_end(MAX_FRAME_BYTES)
+    let data = framing::read_to_end_batched(stream, MAX_FRAME_BYTES, 0)
         .await
         .map_err(|error| (Some(header.slot), error.into()))?;
     let frame = VideoFrame {

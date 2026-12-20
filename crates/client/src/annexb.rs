@@ -2,6 +2,8 @@
 //! session delivers it: one picture at a time, and into NAL units for decoders that take them
 //! length-prefixed, as in MP4.
 
+use std::ops::Range;
+
 use deskstream_proto::control::Codec;
 
 /// One picture's NAL units, start codes included.
@@ -11,20 +13,75 @@ pub struct AccessUnit<'a> {
     pub keyframe: bool,
 }
 
-/// Each NAL unit as (offset of its start code, offset of its first byte).
-fn nal_starts(data: &[u8]) -> Vec<(usize, usize)> {
-    let mut starts = Vec::new();
-    let mut i = 0;
-    while i + 3 <= data.len() {
-        if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
-            let begin = if i > 0 && data[i - 1] == 0 { i - 1 } else { i };
-            starts.push((begin, i + 3));
-            i += 3;
+fn start_code_at(data: &[u8], start: usize, one: usize) -> Option<(usize, usize)> {
+    if data[one] == 1 && data[one - 1] == 0 && data[one - 2] == 0 {
+        let begin = if one > start && data[one - 3] == 0 {
+            one - 3
         } else {
-            i += 1;
+            one - 2
+        };
+        Some((begin, one + 1))
+    } else {
+        None
+    }
+}
+
+/// Returns `(start_code_begin, body_start)` for the first Annex B start code (`00 00 01` or
+/// `00 00 00 01`) whose `00 00 01` sequence begins at or after `from`. Scans 8 bytes at a time
+/// for `0x01` bytes so multi-megabyte compressed payloads skip scalar per-byte checks.
+fn find_start_code(data: &[u8], from: usize) -> Option<(usize, usize)> {
+    let start = from.checked_add(2)?;
+    if start >= data.len() {
+        return None;
+    }
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    const HIGHS: u64 = 0x8080_8080_8080_8080;
+    let mut pos = start;
+    let (chunks, remainder) = data[start..].as_chunks::<8>();
+    for chunk in chunks {
+        let word = u64::from_le_bytes(*chunk);
+        let diff = word ^ ONES;
+        let mut mask = diff.wrapping_sub(ONES) & !diff & HIGHS;
+        while mask != 0 {
+            let one = pos + (mask.trailing_zeros() / 8) as usize;
+            // SWAR subtraction can propagate a borrow into an adjacent `0x00` byte, so
+            // `start_code_at` confirms `data[one] == 1`.
+            if let Some(found) = start_code_at(data, start, one) {
+                return Some(found);
+            }
+            mask &= mask - 1;
+        }
+        pos += 8;
+    }
+    for (offset, &byte) in remainder.iter().enumerate() {
+        if byte == 1
+            && let Some(found) = start_code_at(data, start, pos + offset)
+        {
+            return Some(found);
         }
     }
-    starts
+    None
+}
+
+struct StartCodes<'a> {
+    data: &'a [u8],
+    cursor: usize,
+}
+
+impl<'a> StartCodes<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, cursor: 0 }
+    }
+}
+
+impl Iterator for StartCodes<'_> {
+    type Item = (usize, usize);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let found = find_start_code(self.data, self.cursor)?;
+        self.cursor = found.1;
+        Some(found)
+    }
 }
 
 enum Kind {
@@ -73,25 +130,6 @@ fn kind(codec: Codec, nal: &[u8]) -> Kind {
     }
 }
 
-/// Each NAL unit's bytes, without start codes or the zero bytes that may trail it.
-pub fn nal_units(data: &[u8]) -> Vec<&[u8]> {
-    let starts = nal_starts(data);
-    starts
-        .iter()
-        .enumerate()
-        .map(|(index, &(_, body))| {
-            let end = starts.get(index + 1).map_or(data.len(), |next| next.0);
-            let nal = &data[body..end];
-            let kept = nal
-                .iter()
-                .rposition(|&byte| byte != 0)
-                .map_or(0, |last| last + 1);
-            &nal[..kept]
-        })
-        .filter(|nal| !nal.is_empty())
-        .collect()
-}
-
 /// Whether `nal` is a parameter set: H.264's SPS and PPS, or HEVC's VPS, SPS and PPS.
 pub fn is_parameter_set(codec: Codec, nal: &[u8]) -> bool {
     let Some(&header) = nal.first() else {
@@ -103,41 +141,54 @@ pub fn is_parameter_set(codec: Codec, nal: &[u8]) -> bool {
     }
 }
 
-/// An access unit for a decoder that takes NAL units behind their length.
-#[derive(Debug, PartialEq, Eq)]
-pub struct LengthPrefixed<'a> {
-    /// The parameter sets the unit carried, in order, which describe the stream from here on.
-    pub parameter_sets: Vec<&'a [u8]>,
-    /// The other NAL units, each behind its length as 4 big-endian bytes.
-    pub data: Vec<u8>,
-}
-
-pub fn length_prefixed(unit: &[u8], codec: Codec) -> LengthPrefixed<'_> {
-    let mut parameter_sets = Vec::new();
-    let mut data = Vec::with_capacity(unit.len() + 16);
-    for nal in nal_units(unit) {
-        if is_parameter_set(codec, nal) {
-            parameter_sets.push(nal);
+/// Splits an Annex B access unit into parameter-set ranges and non-parameter-set NAL ranges
+/// (without start codes or trailing zero bytes), reusing the caller's scratch buffers.
+/// Returns the total byte length of the length-prefixed payload (4 bytes plus each slice length).
+pub fn split_nal_ranges(
+    unit: &[u8],
+    codec: Codec,
+    parameter_sets: &mut Vec<Range<usize>>,
+    nals: &mut Vec<Range<usize>>,
+) -> usize {
+    parameter_sets.clear();
+    nals.clear();
+    let mut total = 0usize;
+    let mut codes = StartCodes::new(unit).peekable();
+    while let Some((_, body)) = codes.next() {
+        let end = codes
+            .peek()
+            .map_or(unit.len(), |&(next_begin, _)| next_begin);
+        let nal = &unit[body..end];
+        let kept = nal
+            .iter()
+            .rposition(|&byte| byte != 0)
+            .map_or(0, |last| last + 1);
+        if kept == 0 {
+            continue;
+        }
+        let range = body..body + kept;
+        if is_parameter_set(codec, &unit[range.clone()]) {
+            parameter_sets.push(range);
         } else {
-            data.extend_from_slice(&(nal.len() as u32).to_be_bytes());
-            data.extend_from_slice(nal);
+            total += 4 + kept;
+            nals.push(range);
         }
     }
-    LengthPrefixed {
-        parameter_sets,
-        data,
-    }
+    total
 }
 
 pub fn access_units(data: &[u8], codec: Codec) -> Vec<AccessUnit<'_>> {
-    let starts = nal_starts(data);
     let mut units = Vec::new();
     let mut unit_start = None::<usize>;
     let mut has_picture = false;
     let mut keyframe = false;
-    for (index, &(begin, body)) in starts.iter().enumerate() {
-        let end = starts.get(index + 1).map_or(data.len(), |next| next.0);
-        let opens = match kind(codec, &data[body..end]) {
+    let mut codes = StartCodes::new(data).peekable();
+    while let Some((begin, body)) = codes.next() {
+        let end = codes
+            .peek()
+            .map_or(data.len(), |&(next_begin, _)| next_begin);
+        let nal_kind = kind(codec, &data[body..end]);
+        let opens = match nal_kind {
             Kind::Picture { first, .. } => first && has_picture,
             Kind::Opener => has_picture,
             Kind::Other => false,
@@ -152,7 +203,7 @@ pub fn access_units(data: &[u8], codec: Codec) -> Vec<AccessUnit<'_>> {
             keyframe = false;
         }
         unit_start.get_or_insert(begin);
-        if let Kind::Picture { keyframe: key, .. } = kind(codec, &data[body..end]) {
+        if let Kind::Picture { keyframe: key, .. } = nal_kind {
             has_picture = true;
             keyframe |= key;
         }
@@ -213,7 +264,7 @@ mod tests {
     }
 
     #[test]
-    fn length_prefixing_sets_parameter_sets_apart() {
+    fn split_nal_ranges_sets_parameter_sets_apart() {
         let sps = [0x67, 0x42, 0x1e];
         let pps = [0x68, 0xce];
         let idr = [0x65, 0x88, 0x84];
@@ -228,15 +279,51 @@ mod tests {
             &[0, 0],
         ]
         .concat();
-        let prefixed = length_prefixed(&unit, Codec::H264);
-        assert_eq!(prefixed.parameter_sets, vec![&sps[..], &pps[..]]);
-        assert_eq!(prefixed.data, [&[0, 0, 0, 3][..], &idr].concat());
+        let mut params = Vec::new();
+        let mut nals = Vec::new();
+        let total = split_nal_ranges(&unit, Codec::H264, &mut params, &mut nals);
+        let param_slices: Vec<&[u8]> = params.iter().map(|r| &unit[r.clone()]).collect();
+        let nal_slices: Vec<&[u8]> = nals.iter().map(|r| &unit[r.clone()]).collect();
+        assert_eq!(param_slices, vec![&sps[..], &pps[..]]);
+        assert_eq!(nal_slices, vec![&idr[..]]);
+        assert_eq!(total, 4 + idr.len());
+
         let hevc_vps = nal(&[32 << 1, 1]);
         let hevc_slice = nal(&[19 << 1, 1, 0x80]);
         let stream = [hevc_vps, hevc_slice].concat();
-        let prefixed = length_prefixed(&stream, Codec::Hevc);
-        assert_eq!(prefixed.parameter_sets.len(), 1);
-        assert_eq!(prefixed.data.len(), 4 + 5);
+        let total = split_nal_ranges(&stream, Codec::Hevc, &mut params, &mut nals);
+        assert_eq!(params.len(), 1);
+        assert_eq!(nals.len(), 1);
+        assert_eq!(total, 4 + 5);
+    }
+
+    #[test]
+    fn swar_start_code_scan_handles_every_alignment_and_false_ones() {
+        // Test start codes crossing every byte lane of an 8-byte SWAR chunk, with false 0x01
+        // bytes, 00 01 pairs, back-to-back start codes, and trailing zero padding.
+        for pad in 0..16 {
+            let mut buf = vec![0x01; pad];
+            buf.extend_from_slice(&[0x00, 0x01, 0x02, 0x00, 0x01]);
+            buf.extend_from_slice(&[0, 0, 1, 0x67, 0x42, 0x01, 0x00, 0x01]);
+            buf.extend_from_slice(&[0, 0, 0, 1, 0x65, 0x88, 0x00, 0x01, 0x00, 0x00]);
+            buf.extend_from_slice(&[0, 0, 1, 0, 0, 1, 0x41, 0x9a, 0, 0, 0]);
+            let mut params = Vec::new();
+            let mut nals = Vec::new();
+            let total = split_nal_ranges(&buf, Codec::H264, &mut params, &mut nals);
+            let param_slices: Vec<&[u8]> = params.iter().map(|r| &buf[r.clone()]).collect();
+            let nal_slices: Vec<&[u8]> = nals.iter().map(|r| &buf[r.clone()]).collect();
+            assert_eq!(
+                param_slices,
+                vec![&[0x67, 0x42, 0x01, 0x00, 0x01][..]],
+                "pad={pad}"
+            );
+            assert_eq!(
+                nal_slices,
+                vec![&[0x65, 0x88, 0x00, 0x01][..], &[0x41, 0x9a][..]],
+                "pad={pad}"
+            );
+            assert_eq!(total, (4 + 4) + (4 + 2), "pad={pad}");
+        }
     }
 
     #[test]

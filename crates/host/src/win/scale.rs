@@ -43,6 +43,15 @@ pub struct Scaler {
     processor: Option<Processor>,
 }
 
+/// Outcome of copying one desktop frame out of Desktop Duplication before releasing it.
+pub enum Captured {
+    /// Desktop matched the stream's target size and was copied straight into the encoder frame.
+    Ready(InputFrame),
+    /// Desktop differed from the stream's target size and was staged in `Scaler`'s desktop
+    /// texture; call [`Scaler::finish`] only once the pacer decides to encode this frame.
+    NeedsScale,
+}
+
 impl Scaler {
     /// A scaler into pictures of `width` by `height`.
     pub fn new(width: u32, height: u32) -> Self {
@@ -52,27 +61,36 @@ impl Scaler {
         }
     }
 
-    /// Puts `source`, the desktop as Desktop Duplication gave it, into `target`.
-    pub fn draw(
+    /// Copies `source`, the desktop as Desktop Duplication gave it, out of the duplicated surface.
+    /// Same-size frames land straight in an encoder frame (`reuse` or `alloc()`); scaled frames
+    /// only stage the raw desktop so `VideoProcessorBlt` is deferred until the frame is actually
+    /// encoded.
+    pub fn capture(
         &mut self,
         device: &Device,
         source: &ID3D11Texture2D,
-        target: &InputFrame,
-    ) -> Result<(), String> {
+        reuse: Option<InputFrame>,
+        alloc: impl FnOnce() -> Result<InputFrame, String>,
+    ) -> Result<Captured, String> {
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         // SAFETY: plain query into a local.
         unsafe { source.GetDesc(&mut desc) };
-        let (texture, index) = target.texture();
-        if (desc.Width, desc.Height) == self.target {
+        let source_size = (desc.Width, desc.Height);
+        if source_size == self.target {
+            let frame = match reuse {
+                Some(frame) => frame,
+                None => alloc()?,
+            };
+            let (texture, index) = frame.texture();
             // SAFETY: both textures are BGRA of the same size on this device.
             unsafe {
                 device
                     .context
                     .CopySubresourceRegion(texture, index, 0, 0, 0, source, 0, None);
             }
-            return Ok(());
+            return Ok(Captured::Ready(frame));
         }
-        let source_size = (desc.Width, desc.Height);
+        drop(reuse);
         if self
             .processor
             .as_ref()
@@ -84,8 +102,19 @@ impl Scaler {
             );
         }
         let processor = self.processor.as_mut().expect("made above");
+        processor.stage(device, source);
+        Ok(Captured::NeedsScale)
+    }
+
+    /// Scales the last staged desktop frame into `target`.
+    pub fn finish(&mut self, target: &InputFrame) -> Result<(), String> {
+        let processor = self
+            .processor
+            .as_mut()
+            .ok_or_else(|| "no staged desktop frame to scale".to_owned())?;
+        let (texture, index) = target.texture();
         processor
-            .draw(device, source, texture, index)
+            .blit(texture, index)
             .map_err(|error| format!("could not scale the desktop: {error}"))
     }
 }
@@ -174,13 +203,14 @@ impl Processor {
         }
     }
 
-    fn draw(
-        &mut self,
-        device: &Device,
-        source: &ID3D11Texture2D,
-        texture: &ID3D11Texture2D,
-        index: u32,
-    ) -> windows_core::Result<()> {
+    fn stage(&self, device: &Device, source: &ID3D11Texture2D) {
+        // SAFETY: `self.desktop` matches `source`'s size and format on this device.
+        unsafe {
+            device.context.CopyResource(&self.desktop, source);
+        }
+    }
+
+    fn blit(&mut self, texture: &ID3D11Texture2D, index: u32) -> windows_core::Result<()> {
         let key = (texture.as_raw() as usize, index);
         if !self.outputs.contains_key(&key) {
             let desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
@@ -213,10 +243,9 @@ impl Processor {
             ..Default::default()
         };
         let streams = [stream];
-        // SAFETY: the desktop copy matches the source's size and format; the stream's view is
-        // released below, once the call that reads it has returned.
+        // SAFETY: `self.input` views `self.desktop`, which was populated by `stage`, and the
+        // stream's view is released below once `VideoProcessorBlt` has returned.
         let blitted = unsafe {
-            device.context.CopyResource(&self.desktop, source);
             self.context
                 .VideoProcessorBlt(&self.processor, output, 0, &streams)
         };
