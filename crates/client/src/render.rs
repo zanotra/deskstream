@@ -19,6 +19,7 @@ use crate::overlay::{self, Painter};
 use crate::session::{Choice, Videos};
 use crate::settings::{self, Mode};
 use crate::sharing;
+use crate::sound::Sound;
 use crate::stats::{MicrophoneState, Shown, SoundState, Startup, Stats, Summary, Warning};
 use crate::windows::Windows;
 
@@ -58,26 +59,27 @@ pub trait Pipeline {
 }
 
 /// The session's sound and microphone, as the render thread sees them.
-pub trait Audio: Send {
-    fn sound(&self) -> SoundState;
-    fn microphone(&self) -> MicrophoneState;
-    /// Delays the sound to `total_us` behind the host, to play with the picture.
-    fn sync_to(&self, total_us: u64);
+#[derive(Default)]
+pub struct Audio {
+    pub sound: Option<Sound>,
+    #[cfg(windows)]
+    pub microphone: Option<crate::win::Microphone>,
+    /// Only stream 0 keeps the session's sound in step with its picture.
+    pub syncs: bool,
 }
 
-/// A session without sound or microphone.
-pub struct Silent;
-
-impl Audio for Silent {
+impl Audio {
     fn sound(&self) -> SoundState {
-        SoundState::Off
+        self.sound.as_ref().map_or(SoundState::Off, Sound::state)
     }
 
     fn microphone(&self) -> MicrophoneState {
+        #[cfg(windows)]
+        if let Some(microphone) = &self.microphone {
+            return microphone.state();
+        }
         MicrophoneState::Off
     }
-
-    fn sync_to(&self, _total_us: u64) {}
 }
 
 #[derive(Default)]
@@ -241,7 +243,7 @@ pub struct Feed {
     pub displays: watch::Receiver<Vec<Display>>,
     /// The connect steps so far, which this thread completes.
     pub startup: Startup,
-    pub audio: Box<dyn Audio>,
+    pub audio: Audio,
     /// What the session shares, for the overlay and notices, or None when this platform shares
     /// no clipboard.
     pub sharing: Option<watch::Receiver<ShareStatus>>,
@@ -380,7 +382,7 @@ struct RenderFeed {
     video_bytes: Arc<AtomicU64>,
     stream: watch::Receiver<StreamInfo>,
     displays: watch::Receiver<Vec<Display>>,
-    audio: Box<dyn Audio>,
+    audio: Audio,
     sharing: Option<watch::Receiver<ShareStatus>>,
     tells_sharing: bool,
     overlay: settings::Overlay,
@@ -603,7 +605,7 @@ fn render_with<P: Pipeline, F: FrameStream>(
                         round_trip_us,
                         &info,
                         &displays.borrow(),
-                        audio.as_ref(),
+                        &audio,
                         share_status
                             .as_ref()
                             .map(|status| (status, host_name.as_str())),
@@ -636,7 +638,7 @@ fn render_with<P: Pipeline, F: FrameStream>(
                     offers,
                     &windows,
                     shared,
-                    audio.as_ref(),
+                    &audio,
                     share_status.as_ref(),
                 )
             };
@@ -677,10 +679,12 @@ fn render_with<P: Pipeline, F: FrameStream>(
                 pipeline.presented(shown);
                 // A picture standing still keeps the last delay rather than none, which would
                 // move the sound for nothing.
-                if shown.presented_us >= synced_us + OVERLAY_REFRESH.as_micros() as u64
+                if audio.syncs
+                    && let Some(sound) = &audio.sound
+                    && shown.presented_us >= synced_us + OVERLAY_REFRESH.as_micros() as u64
                     && let Some(total_us) = stats.recent_total_us(shown.presented_us)
                 {
-                    audio.sync_to(total_us);
+                    sound.sync_to(total_us);
                     synced_us = shown.presented_us;
                 }
             }
@@ -783,7 +787,7 @@ fn menu_status(
     offers: menu::Offers,
     windows: &Windows,
     shared: &Shared,
-    audio: &dyn Audio,
+    audio: &Audio,
     sharing: Option<&ShareStatus>,
 ) -> menu::Status {
     use menu::Toggle;
@@ -863,7 +867,7 @@ fn overlay_stats(
     round_trip_us: Option<u64>,
     info: &StreamInfo,
     displays: &[Display],
-    audio: &dyn Audio,
+    audio: &Audio,
     sharing: Option<(&ShareStatus, &str)>,
     detail: settings::Detail,
 ) -> overlay::Stats {
@@ -1018,7 +1022,7 @@ mod tests {
             video_bytes: Arc::new(AtomicU64::new(0)),
             stream: stream.clone(),
             displays,
-            audio: Box::new(Silent),
+            audio: Audio::default(),
             sharing: None,
             tells_sharing: false,
             overlay,

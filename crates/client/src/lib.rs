@@ -27,6 +27,7 @@ pub mod render;
 pub mod session;
 pub mod settings;
 pub mod sharing;
+pub mod sound;
 pub mod stats;
 pub mod stop;
 pub mod wheel;

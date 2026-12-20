@@ -40,8 +40,10 @@ use crate::geometry::letterbox;
 use crate::render::{Audio, Feed};
 use crate::session::{self, Gpu};
 use crate::settings::DeviceList;
-use crate::stats::{MicrophoneState, SoundState, Startup};
+use crate::sound::Speaker;
+use crate::stats::Startup;
 use crate::{Ended, View};
+pub(crate) use microphone::Microphone;
 
 /// The GPU through Direct3D 11.
 struct D3d;
@@ -81,34 +83,6 @@ fn frame_limit(device: &d3d::Device, format: VideoFormat, screen: (u32, u32)) ->
             );
         })
         .ok()
-}
-
-/// The session's sound and microphone, for a window's render thread.
-struct WinAudio {
-    sound: Option<sound::Sound>,
-    microphone: Option<microphone::Microphone>,
-    /// Whether the sound keeps in step with this window's picture: one window's only.
-    syncs: bool,
-}
-
-impl Audio for WinAudio {
-    fn sound(&self) -> SoundState {
-        self.sound
-            .as_ref()
-            .map_or(SoundState::Off, sound::Sound::state)
-    }
-
-    fn microphone(&self) -> MicrophoneState {
-        self.microphone
-            .as_ref()
-            .map_or(MicrophoneState::Off, microphone::Microphone::state)
-    }
-
-    fn sync_to(&self, total_us: u64) {
-        if let Some(sound) = self.sound.as_ref().filter(|_| self.syncs) {
-            sound.sync_to(total_us);
-        }
-    }
 }
 
 /// The outputs and microphones Windows has, by id and name, for Settings to choose from.
@@ -188,14 +162,12 @@ pub fn connect(
         .audio
         .sound
         .then(|| {
-            sound::Speaker::start(
+            Speaker::start(
                 runtime.handle(),
                 incoming.sound,
                 Arc::clone(&session.clock),
-                session.input.clone(),
-                verdicts.clone(),
-                settings.sound.speaker.clone(),
                 settings.sound.delay,
+                sound::opener(settings.sound.speaker.clone(), verdicts.clone()),
             )
         })
         .transpose()?;
@@ -229,11 +201,11 @@ pub fn connect(
         stream: session.stream.clone(),
         displays: session.displays.clone(),
         startup,
-        audio: Box::new(WinAudio {
+        audio: Audio {
             sound: sound.clone(),
             microphone: mic.clone(),
             syncs: true,
-        }),
+        },
         sharing: Some(session.sharing.watch()),
         tells_sharing: true,
         overlay: settings.overlay,

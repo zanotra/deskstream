@@ -61,7 +61,6 @@ use super::d3d::Device;
 use super::microphone::Microphone;
 use super::monitor::Monitor;
 use super::render::{WinPipeline, WindowHandle};
-use super::sound::Sound;
 use crate::data::Data;
 use crate::displays;
 use crate::geometry::{Rect, letterbox, normalize};
@@ -71,6 +70,7 @@ use crate::pointer;
 use crate::render::{self, Feed, Shared};
 use crate::session::Videos;
 use crate::settings::{SessionSettings, Window as WindowSettings};
+use crate::sound::Sound;
 use crate::stats::Summary;
 use crate::windows::Windows;
 use crate::{Ended, View};
@@ -657,7 +657,7 @@ fn perform(shortcut: Shortcut, hwnd: HWND) {
         Shortcut::ToggleMute => {
             with_state(hwnd, |state| match &state.sound {
                 Some(sound) => {
-                    let muted = sound.toggle_mute();
+                    let muted = sound.toggle_mute(|on| state.input.set_sound(on));
                     debug!(muted, "sound toggled");
                 }
                 None => debug!("no sound to mute"),

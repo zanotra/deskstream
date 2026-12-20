@@ -39,7 +39,8 @@ use crate::decoding::Decoding;
 use crate::render::{Audio, Feed};
 use crate::session::{self, Gpu};
 use crate::settings::DeviceList;
-use crate::stats::{MicrophoneState, SoundState, Startup};
+use crate::sound::Speaker;
+use crate::stats::Startup;
 use crate::{Ended, View};
 
 /// The GPU through Metal, and VideoToolbox's hardware decoders.
@@ -73,29 +74,6 @@ impl Gpu for Metal {
             screen,
             formats,
         })
-    }
-}
-
-/// The session's sound, for the window's render thread.
-struct MacAudio {
-    sound: Option<sound::Sound>,
-}
-
-impl Audio for MacAudio {
-    fn sound(&self) -> SoundState {
-        self.sound
-            .as_ref()
-            .map_or(SoundState::Off, sound::Sound::state)
-    }
-
-    fn microphone(&self) -> MicrophoneState {
-        MicrophoneState::Off
-    }
-
-    fn sync_to(&self, total_us: u64) {
-        if let Some(sound) = &self.sound {
-            sound.sync_to(total_us);
-        }
     }
 }
 
@@ -143,13 +121,12 @@ pub fn connect(
         .audio
         .sound
         .then(|| {
-            sound::Speaker::start(
+            Speaker::start(
                 runtime.handle(),
                 opened.incoming.sound,
                 Arc::clone(&opened.session.clock),
-                opened.session.input.clone(),
-                settings.sound.speaker.clone(),
                 settings.sound.delay,
+                sound::opener(settings.sound.speaker.clone()),
             )
         })
         .transpose()?;
@@ -163,9 +140,10 @@ pub fn connect(
         stream: opened.session.stream.clone(),
         displays: opened.session.displays.clone(),
         startup: opened.startup,
-        audio: Box::new(MacAudio {
+        audio: Audio {
             sound: sound.clone(),
-        }),
+            syncs: true,
+        },
         sharing: Some(opened.session.sharing.watch()),
         tells_sharing: true,
         overlay: settings.overlay,

@@ -42,7 +42,6 @@ use tracing::{debug, warn};
 
 use super::cursor::{around, cursor, invisible_cursor};
 use super::render::{Layers, MacPipeline, OVERLAY_LAYERS, Refreshed, overlay_layer};
-use super::sound::Sound;
 use super::tap::Tap;
 use crate::data::Data;
 use crate::displays;
@@ -52,6 +51,7 @@ use crate::keymap::{self, FlagChange, from_mac_flags};
 use crate::menu::{self, Item, Menu, Outcome};
 use crate::render::{self, Feed, Shared};
 use crate::session::{Screen, Videos};
+use crate::sound::Sound;
 use crate::wheel::Wheel;
 use crate::{Ended, View};
 
@@ -610,7 +610,7 @@ impl SessionView {
             Shortcut::ToggleMute => {
                 self.with_state(|state| match &state.sound {
                     Some(sound) => {
-                        let muted = sound.toggle_mute();
+                        let muted = sound.toggle_mute(|on| state.input.set_sound(on));
                         debug!(muted, "sound toggled");
                         state.shared.wake.notify_one();
                     }

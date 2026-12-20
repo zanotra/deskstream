@@ -24,16 +24,15 @@ use crate::displays;
 use crate::geometry::Rect;
 use crate::held::Held;
 use crate::menu;
-use crate::render::{self, Feed, Shared};
+use crate::render::{self, Audio, Feed, Shared};
 use crate::session::{Screen, Videos};
 use crate::settings::{Mode, SessionSettings};
+use crate::sound::Sound;
 use crate::stats::{Startup, Summary};
-use crate::win::WinAudio;
 use crate::win::d3d::Device;
 use crate::win::microphone::Microphone;
 use crate::win::monitor::{self, Monitor};
 use crate::win::render::{WinPipeline, WindowHandle};
-use crate::win::sound::Sound;
 use crate::windows::Windows;
 
 /// Where a new window goes.
@@ -354,12 +353,12 @@ fn start_window(
         stream: stream.info.clone(),
         displays: common.session.displays.clone(),
         startup: Startup::new(Instant::now()),
-        audio: Box::new(WinAudio {
+        audio: Audio {
             sound: common.sound.clone(),
             microphone: common.microphone.clone(),
             // The session's window keeps the sound in step with its own picture.
             syncs: false,
-        }),
+        },
         sharing: Some(common.session.sharing.watch()),
         // The session's window tells what the clipboard does.
         tells_sharing: false,
