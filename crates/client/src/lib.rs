@@ -433,29 +433,55 @@ fn pair(data: &Data, address: &str, pin: &[String]) -> Result<()> {
         .parse()
         .context("the PIN is the six digits the host shows under \"Pair a Device\"")?;
     let identity = data.identity()?;
-    let settings = data.settings().unwrap_or_default();
-    let local_name = settings
-        .host
+    let settings = data.settings()?;
+    let host = runtime()?
+        .block_on(pair_device(&identity, address, &settings.host, &pin))
+        .with_context(|| format!("could not pair with {address}"))?;
+    let saved = save_pairing(data, host, |peer| {
+        Ok(data
+            .paired_clients()?
+            .add(peer.name.clone(), peer.fingerprint)?)
+    })?;
+    saved
+        .incoming
+        .context("paired, but could not allow the device to connect back")?;
+    let host = saved.peer;
+    println!("Paired with {} ({}).", host.name, host.fingerprint.short());
+    println!("Connect with: deskstream connect {address}");
+    Ok(())
+}
+
+/// Advertise the same name and return port from the CLI and the desktop app.
+pub async fn pair_device(
+    identity: &deskstream_net::identity::Identity,
+    address: &str,
+    host: &settings::Host,
+    pin: &deskstream_net::Pin,
+) -> Result<KnownHost, deskstream_net::NetError> {
+    let name = host
         .name
         .as_deref()
         .filter(|name| !name.trim().is_empty())
         .map(str::to_owned)
         .unwrap_or_else(data::client_name);
-    let host = runtime()?
-        .block_on(deskstream_net::pair(
-            &identity,
-            address,
-            &local_name,
-            Some(settings.host.port),
-            &pin,
-        ))
-        .with_context(|| format!("could not pair with {address}"))?;
-    data.known_hosts()?.add(host.clone())?;
-    data.paired_clients()?
-        .add(host.name.clone(), host.fingerprint)?;
-    println!("Paired with {} ({}).", host.name, host.fingerprint.short());
-    println!("Connect with: deskstream connect {address}");
-    Ok(())
+    deskstream_net::pair(identity, address, &name, Some(host.port), pin).await
+}
+
+pub struct SavedPairing {
+    pub peer: KnownHost,
+    pub incoming: Result<()>,
+}
+
+/// Save outgoing trust first. The launcher must use the live host's lock for the return
+/// direction, and can still show the new card if that second write fails.
+pub fn save_pairing(
+    data: &Data,
+    peer: KnownHost,
+    allow_incoming: impl FnOnce(&KnownHost) -> Result<()>,
+) -> Result<SavedPairing> {
+    data.known_hosts()?.add(peer.clone())?;
+    let incoming = allow_incoming(&peer);
+    Ok(SavedPairing { peer, incoming })
 }
 
 /// Shows a session with `host` until it ends, on the calling thread, which runs the window's

@@ -1371,6 +1371,16 @@ export component Launcher inherits Window {
                 if root.page == Page.setup: PageFrame {
                     back: root.went-back;
                     VerticalLayout {
+                        if root.page-notice != "": HorizontalLayout {
+                            padding-left: 16px;
+                            padding-right: 16px;
+                            padding-bottom: 8px;
+                            Notice {
+                                text: root.page-notice;
+                                dismissable: true;
+                                dismissed => { root.page-notice = ""; }
+                            }
+                        }
                         if root.setup-step == SetupStep.role: VerticalLayout {
                             padding: 20px;
                             spacing: 16px;

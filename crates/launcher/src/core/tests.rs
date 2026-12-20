@@ -1,0 +1,772 @@
+#![allow(clippy::unwrap_used)]
+
+use std::cell::Cell;
+use std::fs;
+use std::rc::Rc;
+
+use deskstream_client::Report;
+use deskstream_proto::control::{DisplayId, StreamInfo, VideoFormat};
+use deskstream_proto::share::Sharing;
+use tempfile::TempDir;
+
+use super::*;
+
+struct Host {
+    data: Data,
+    running: bool,
+    start_error: Option<String>,
+    syncs: usize,
+    snapshots: Cell<usize>,
+    pin: Cell<bool>,
+    active: Cell<Option<Fingerprint>>,
+}
+
+impl HostControl for Host {
+    fn sync(&mut self, settings: &Settings) {
+        self.syncs += 1;
+        self.running = settings.host.enabled && self.start_error.is_none();
+        if !self.running {
+            self.pin.set(false);
+        }
+    }
+
+    fn snapshot(&self, settings: &Settings) -> HostSnapshot {
+        self.snapshots.set(self.snapshots.get() + 1);
+        HostSnapshot {
+            clients: self
+                .data
+                .paired_clients()
+                .map(|clients| clients.list().to_vec()),
+            active: self.active.get(),
+            state: HostViewState {
+                enabled: settings.host.enabled,
+                running: self.running,
+                error: self.start_error.clone(),
+                pairing_pin: self.pin.get().then(|| "123 456".to_owned()),
+                ..Default::default()
+            },
+        }
+    }
+
+    fn open_pairing(&self) -> bool {
+        self.pin.set(self.running);
+        self.running
+    }
+
+    fn cancel_pairing(&self) {
+        self.pin.set(false);
+    }
+    fn disconnect(&self) {
+        self.active.set(None);
+    }
+
+    fn set_clipboard(&self, fingerprint: Fingerprint, share: bool) -> Result<()> {
+        assert!(
+            self.data
+                .paired_clients()?
+                .set_sharing(fingerprint, Sharing { clipboard: share })?
+        );
+        Ok(())
+    }
+
+    fn add_paired(&self, peer: &KnownHost) -> Result<()> {
+        Ok(self
+            .data
+            .paired_clients()?
+            .add(peer.name.clone(), peer.fingerprint)?)
+    }
+
+    fn unpair(&self, fingerprint: Fingerprint) -> Result<()> {
+        self.data.paired_clients()?.remove(fingerprint)?;
+        if self.active.get() == Some(fingerprint) {
+            self.disconnect();
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct Network {
+    starts: Cell<u32>,
+    stops: Rc<Cell<u32>>,
+    pair_requests: Cell<u32>,
+}
+
+impl Connections for Network {
+    type Watch = ();
+    fn watch(&self, _: u64, _: KnownHost) {}
+    fn pair(&self, address: String, _: settings::Host, pin: Pin) {
+        assert_eq!(address, "pc.local");
+        assert_eq!(pin, "123456".parse().unwrap());
+        self.pair_requests.set(self.pair_requests.get() + 1);
+    }
+
+    fn start(&self, _: &str) -> Result<Box<dyn FnOnce()>> {
+        self.starts.set(self.starts.get() + 1);
+        let stops = self.stops.clone();
+        Ok(Box::new(move || stops.set(stops.get() + 1)))
+    }
+}
+
+#[derive(Default)]
+struct Os {
+    mac: bool,
+    permissions: MacPermissions,
+    opened: Cell<bool>,
+}
+
+impl System for Os {
+    fn is_mac(&self) -> bool {
+        self.mac
+    }
+    fn permissions(&self) -> MacPermissions {
+        self.permissions
+    }
+    fn open_screen_recording(&self) {
+        self.opened.set(true);
+    }
+    fn open_accessibility(&self) {}
+    fn starts_at_sign_in(&self) -> bool {
+        false
+    }
+    fn start_at_sign_in(&self, _: bool) -> Result<()> {
+        Ok(())
+    }
+    fn sound_devices(&self) -> Result<(DeviceList, DeviceList)> {
+        Ok(Default::default())
+    }
+}
+
+type App = Launcher<Host, Network, Os>;
+
+fn data(dir: &TempDir) -> Data {
+    Data::open(Some(dir.path().to_owned())).unwrap()
+}
+
+fn launch(dir: &TempDir, mac: bool) -> App {
+    let data = data(dir);
+    let host = Host {
+        data: data.clone(),
+        running: false,
+        start_error: None,
+        syncs: 0,
+        snapshots: Cell::default(),
+        pin: Cell::default(),
+        active: Cell::default(),
+    };
+    let settings = data.settings();
+    Launcher::new(
+        data,
+        settings,
+        host,
+        Network::default(),
+        Os {
+            mac,
+            ..Default::default()
+        },
+    )
+    .unwrap()
+}
+
+fn peer(address: &str, id: u8) -> KnownHost {
+    KnownHost {
+        name: format!("Device {id}"),
+        address: address.into(),
+        fingerprint: Fingerprint([id; 32]),
+    }
+}
+
+fn event(peer: &KnownHost) -> PairedPeer {
+    PairedPeer {
+        name: peer.name.clone(),
+        fingerprint: peer.fingerprint,
+        host_address: Some(peer.address.clone()),
+    }
+}
+
+fn grant(app: &mut App) {
+    app.os.permissions.screen_recording = true;
+    app.os.permissions.accessibility = true;
+    app.continue_permissions();
+}
+
+#[test]
+fn first_run_polls_only_while_visible_and_resumes_before_opening_a_pin() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = launch(&dir, true);
+    assert_eq!(app.page(), Page::Setup);
+    assert_eq!(app.step(), SetupStep::Role);
+    assert!(!app.show_on_start(true));
+    app.open();
+    app.choose_role(true);
+    assert!(app.poll_permissions());
+    app.continue_permissions();
+    assert!(!app.host.running);
+    app.close();
+    assert!(!app.poll_permissions());
+    app.open();
+    assert!(app.poll_permissions());
+    app.open_screen_recording();
+    assert!(app.os.opened.get());
+    assert!(app.data.settings().unwrap().general.resume_mac_permissions);
+    drop(app);
+
+    let mut app = launch(&dir, true);
+    assert!(app.first_run());
+    assert_eq!(app.step(), SetupStep::Permissions);
+    app.open();
+    grant(&mut app);
+    assert!(!app.poll_permissions());
+    assert!(app.host.running);
+    assert_eq!(app.step(), SetupStep::Ready);
+    assert_eq!(
+        app.snapshot().state.pairing_remaining_secs,
+        Some(PAIRING_WINDOW.as_secs())
+    );
+    assert!(!app.data.settings().unwrap().general.resume_mac_permissions);
+    app.done();
+    assert_eq!(app.page(), Page::Hosts);
+    assert!(app.data.settings().unwrap().general.setup_completed);
+    app.cancel_pairing();
+    assert!(app.snapshot().state.pairing_remaining_secs.is_none());
+}
+
+#[test]
+fn standalone_checklist_keeps_its_origin_and_restarts_with_back_to_home() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = launch(&dir, true);
+    app.choose_role(false);
+    app.open_section(Section::Host);
+    app.toggle_host(true);
+    assert_eq!(app.step(), SetupStep::Permissions);
+    assert!(!app.first_run());
+    app.leave_permissions(false);
+    assert_eq!(app.page(), Page::Host);
+    assert_eq!(app.host_return_page(), Page::Settings);
+    app.open_permissions();
+    app.open_screen_recording();
+    drop(app);
+
+    let mut app = launch(&dir, true);
+    assert_eq!(app.page(), Page::Setup);
+    assert!(!app.first_run());
+    assert!(app.show_on_start(true));
+    assert_eq!(app.host_return_page(), Page::Hosts);
+    grant(&mut app);
+    assert_eq!(app.page(), Page::Host);
+    assert!(app.host.running);
+    assert!(!app.host.pin.get());
+    assert!(!app.data.settings().unwrap().general.resume_mac_permissions);
+    app.os.permissions.accessibility = false;
+    app.header_clicked();
+    assert_eq!(app.page(), Page::Setup);
+    assert!(app.snapshot().state.permissions_missing);
+    let syncs = app.host.syncs;
+    grant(&mut app);
+    assert_eq!(app.page(), Page::Host);
+    assert!(!app.snapshot().state.permissions_missing);
+    assert_eq!(app.snapshot().state.header_badge().0, "Hosting");
+    assert_eq!(app.snapshot().state.status_card().0, "LISTENING");
+    assert_eq!(app.system().host_summary, "On");
+    assert_eq!(app.host.syncs, syncs);
+
+    app.open_permissions();
+    app.os.permissions.accessibility = false;
+    app.leave_permissions(true);
+    assert!(app.host.running);
+    assert!(app.snapshot().state.permissions_missing);
+    assert_eq!(app.system().host_summary, "Permissions needed");
+}
+
+#[test]
+fn back_clears_resume_and_skip_finishes_as_client_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = launch(&dir, true);
+    app.choose_role(true);
+    app.open_screen_recording();
+    app.leave_permissions(false);
+    assert_eq!(app.step(), SetupStep::Role);
+    assert!(!app.data.settings().unwrap().general.resume_mac_permissions);
+    app.choose_role(true);
+    app.leave_permissions(true);
+    assert_eq!(app.page(), Page::Hosts);
+    assert!(!app.host.running);
+    assert!(app.data.settings().unwrap().general.setup_completed);
+}
+
+#[test]
+fn windows_starts_host_without_mac_permissions_and_upgrades_preserve_roles() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = launch(&dir, false);
+    app.choose_role(true);
+    assert_eq!(app.step(), SetupStep::Ready);
+    assert!(app.host.pin.get());
+
+    for incoming in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let remote = peer("desktop", 1);
+        let data = data(&dir);
+        if incoming {
+            data.paired_clients()
+                .unwrap()
+                .add(remote.name, remote.fingerprint)
+                .unwrap();
+        } else {
+            data.known_hosts().unwrap().add(remote).unwrap();
+        }
+        let app = launch(&dir, false);
+        assert_eq!(app.page(), Page::Hosts);
+        assert!(data.settings().unwrap().general.setup_completed);
+        assert_eq!(app.host.running, incoming);
+    }
+}
+
+#[test]
+fn mutual_pairing_connects_two_stores_and_both_removal_paths_clear_the_device() {
+    let a = tempfile::tempdir().unwrap();
+    let b = tempfile::tempdir().unwrap();
+    let mut client = launch(&a, false);
+    let mut server = launch(&b, false);
+    client.choose_role(false);
+    server.choose_role(true);
+    server.done();
+    let pc = peer("pc.local", 1);
+    let mac = peer("10.0.0.2", 2);
+    client.pair(" pc.local ", "bad");
+    assert!(client.take_updates().pair_error.is_some());
+    client.pair(" pc.local ", "123 456");
+    client.pair("pc.local", "123456");
+    assert_eq!(client.connections.pair_requests.get(), 1);
+    server.host.add_paired(&mac).unwrap();
+    server.host_changed(Some(event(&mac)));
+    client.paired("pc.local", Ok(pc.clone()));
+    for (app, remote) in [(&mut client, &pc), (&mut server, &mac)] {
+        assert_eq!(
+            app.data.known_hosts().unwrap().list(),
+            std::slice::from_ref(remote)
+        );
+        assert!(
+            app.data
+                .paired_clients()
+                .unwrap()
+                .find(remote.fingerprint)
+                .is_some()
+        );
+        app.open_device(0);
+        app.rename("Office");
+        assert_eq!(app.device(), Some(remote.fingerprint));
+        assert!(
+            app.data
+                .settings()
+                .unwrap()
+                .devices
+                .contains_key(&remote.fingerprint)
+        );
+    }
+    server.host.active.set(Some(mac.fingerprint));
+    server.unpair(mac.fingerprint);
+    assert_eq!(server.host.active.get(), None);
+    client.forget(0);
+    for app in [client, server] {
+        assert_eq!(app.device(), None);
+        assert!(app.data.known_hosts().unwrap().list().is_empty());
+        assert!(app.data.paired_clients().unwrap().list().is_empty());
+        assert!(app.data.settings().unwrap().devices.is_empty());
+        assert_eq!(app.entries().count(), 0);
+    }
+}
+
+#[test]
+fn failed_mutual_write_retries_until_saved_and_never_replays_after_ack() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = launch(&dir, false);
+    app.choose_role(true);
+    let a = peer("first", 1);
+    let b = peer("second", 2);
+    // Block the store's atomic temporary write without preventing reads, even as root.
+    let blocked = dir
+        .path()
+        .join(format!(".known_hosts.json.{}.tmp", std::process::id()));
+    fs::create_dir(&blocked).unwrap();
+    for peer in [&a, &b] {
+        app.host.add_paired(peer).unwrap();
+        app.host_changed(Some(event(peer)));
+        assert!(
+            app.take_updates()
+                .notice
+                .unwrap()
+                .contains("known_hosts.json")
+        );
+    }
+    assert_eq!(app.entries().count(), 0);
+    app.refresh_host();
+    assert!(app.data.known_hosts().unwrap().list().is_empty());
+    fs::remove_dir(blocked).unwrap();
+
+    // An unreadable offline client list cannot confirm either trust or revocation.
+    let path = dir.path().join("host/paired-clients.json");
+    let clients = fs::read(&path).unwrap();
+    fs::write(&path, "broken").unwrap();
+    app.toggle_host(false);
+    assert!(app.snapshot().clients().is_empty());
+    assert!(app.data.known_hosts().unwrap().list().is_empty());
+    fs::write(path, clients).unwrap();
+    app.retell();
+    assert_eq!(
+        app.data.known_hosts().unwrap().list(),
+        [a.clone(), b.clone()]
+    );
+    assert_eq!(app.entries().count(), 2);
+    app.data.known_hosts().unwrap().remove(&a.address).unwrap();
+    app.host_changed(None);
+    assert_eq!(app.data.known_hosts().unwrap().list(), [b]);
+}
+
+#[test]
+fn unpair_cancels_pending_and_delayed_mutual_events() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = launch(&dir, false);
+    let peer = peer("pc", 1);
+    app.host.add_paired(&peer).unwrap();
+    let path = dir.path().join("known_hosts.json");
+    fs::write(&path, "bad").unwrap();
+    app.host_changed(Some(event(&peer)));
+    app.unpair(peer.fingerprint);
+    assert!(app.data.paired_clients().unwrap().list().is_empty());
+    assert_eq!(fs::read_to_string(&path).unwrap(), "bad");
+    fs::remove_file(path).unwrap();
+    app.host_changed(Some(event(&peer)));
+    app.retell();
+    assert!(app.data.known_hosts().unwrap().list().is_empty());
+}
+
+#[test]
+fn home_uses_disk_aliases_and_host_unpair_removes_all_remaining_addresses() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = launch(&dir, false);
+    let a = peer("first", 1);
+    let b = peer("second", 2);
+    app.paired("first", Ok(a.clone()));
+    app.paired("second", Ok(b.clone()));
+    app.open_device(0);
+    app.rename("Office");
+    for alias in ["office", "office.local"] {
+        app.data.known_hosts().unwrap().add(peer(alias, 1)).unwrap();
+    }
+    app.forget(0);
+    assert_eq!(app.device(), Some(a.fingerprint));
+    assert!(
+        app.data
+            .settings()
+            .unwrap()
+            .devices
+            .contains_key(&a.fingerprint)
+    );
+    assert!(
+        app.data
+            .paired_clients()
+            .unwrap()
+            .find(a.fingerprint)
+            .is_some()
+    );
+    // Re-pairing moves A behind B on disk before the UI receives its update.
+    app.host.add_paired(&a).unwrap();
+    app.clipboard(a.fingerprint, false);
+    let clients = app.data.paired_clients().unwrap();
+    assert!(!clients.find(a.fingerprint).unwrap().share_clipboard);
+    assert!(clients.find(b.fingerprint).unwrap().share_clipboard);
+    app.unpair(a.fingerprint);
+    assert_eq!(app.device(), None);
+    assert_eq!(app.data.known_hosts().unwrap().list(), [b]);
+    assert!(app.data.settings().unwrap().devices.is_empty());
+}
+
+#[test]
+fn one_session_until_child_exit_even_after_disconnect_and_no_removal_while_busy() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = launch(&dir, false);
+    let a = peer("first", 1);
+    app.paired("first", Ok(a.clone()));
+    app.paired("second", Ok(peer("second", 2)));
+    app.act(0);
+    app.act(1);
+    app.unpair(a.fingerprint);
+    app.forget(0);
+    assert_eq!(app.entries().count(), 2);
+    assert!(app.busy());
+    assert!(!app.close());
+    app.act(0);
+    app.act(0);
+    app.act(1);
+    assert_eq!(app.connections.stops.get(), 1);
+    assert_eq!(app.connections.starts.get(), 1);
+    app.ended(Ok(Report {
+        reason: None,
+        summary: None,
+        stream: StreamInfo {
+            format: VideoFormat::HevcMain,
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            display: DisplayId(1),
+            bitrate: 1000,
+        },
+    }));
+    assert!(!app.busy());
+    assert!(app.store.load().unwrap().notes("first").stream.is_some());
+    app.act(1);
+    assert_eq!(app.connections.starts.get(), 2);
+    app.ended(Err(anyhow::anyhow!("child failed")));
+    assert!(!app.busy());
+    let updates = app.take_updates();
+    assert!(updates.show_window);
+    assert!(updates.notice.unwrap().contains("failed"));
+}
+
+#[test]
+fn stale_card_cannot_connect_or_delete_replacement_certificate() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = launch(&dir, false);
+    app.paired("first", Ok(peer("first", 1)));
+    let replacement = peer("FIRST", 2);
+    app.data
+        .known_hosts()
+        .unwrap()
+        .add(replacement.clone())
+        .unwrap();
+    app.act(0);
+    assert!(!app.busy());
+    app.forget(0);
+    assert_eq!(app.data.known_hosts().unwrap().list(), [replacement]);
+}
+
+#[test]
+fn damaged_files_survive_migration_setup_and_automatic_saves() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = data(&dir);
+    data.known_hosts().unwrap().add(peer("first", 1)).unwrap();
+    let launcher = dir.path().join("launcher.json");
+    for path in [&data.settings_path(), &launcher] {
+        fs::write(path, "broken").unwrap();
+    }
+    let mut app = launch(&dir, true);
+    let notice = app.take_updates().notice.unwrap();
+    assert!(notice.contains("settings.json"));
+    assert!(notice.contains("Fix or delete"));
+    assert!(notice.contains("launcher.json"));
+    app.open();
+    app.connect_on_open();
+    assert!(app.take_updates().notice.is_none());
+    app.open_screen_recording();
+    assert!(!app.os.opened.get());
+    app.choose_role(false);
+    app.toggle_host(false);
+    app.forget(0);
+    for path in [&data.settings_path(), &launcher] {
+        assert_eq!(fs::read_to_string(path).unwrap(), "broken");
+    }
+}
+
+#[test]
+fn settings_change_cancels_wait_for_presence_and_preserves_external_edits() {
+    use deskstream_proto::PROTOCOL_VERSION;
+    use deskstream_proto::control::{Os, Presence, Streaming};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = launch(&dir, false);
+    app.paired("first", Ok(peer("first", 1)));
+    app.remembered.used("first", std::time::SystemTime::now());
+    let mut external = app.data.settings().unwrap();
+    external.host.port = 9000;
+    external.general.on_open = OnOpen::ConnectLast;
+    app.data.set_settings(&external).unwrap();
+    app.open();
+    app.connect_on_reopen();
+    assert_eq!(app.connect_when_seen.as_deref(), Some("first"));
+    app.take_updates();
+    app.change("on-open", Change::Chosen(0));
+    assert_eq!(app.data.settings().unwrap().host.port, 9000);
+    assert!(app.take_updates().settings);
+    assert!(!app.take_updates().settings);
+    let presence = || {
+        rows::Observation::Presence(Presence {
+            protocol: PROTOCOL_VERSION,
+            host_name: "PC".into(),
+            streaming: Streaming::Nobody,
+            displays: Vec::new(),
+            os: Os::Windows,
+            makes_displays: false,
+            machine: None,
+        })
+    };
+    let id = app.hosts[0].id;
+    app.observe(id, presence());
+    assert!(!app.busy());
+    app.change("on-open", Change::Chosen(1));
+    app.connect_on_open();
+    assert!(app.busy());
+    app.ended(Err(anyhow::anyhow!("ended")));
+    app.forget(0);
+    app.observe(id, presence());
+    assert!(!app.busy());
+    assert!(app.store.load().unwrap().last_address().is_none());
+}
+
+#[test]
+fn outgoing_write_failure_never_grants_reverse_access_and_partial_success_is_visible() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = launch(&dir, false);
+    let known = dir.path().join("known_hosts.json");
+    fs::write(&known, "broken").unwrap();
+    app.paired("pc", Ok(peer("pc", 1)));
+    assert!(
+        app.take_updates()
+            .pair_error
+            .unwrap()
+            .contains("known_hosts.json")
+    );
+    assert!(app.data.paired_clients().unwrap().list().is_empty());
+    assert_eq!(app.entries().count(), 0);
+    fs::remove_file(known).unwrap();
+
+    let clients = dir.path().join("host").join("paired-clients.json");
+    fs::create_dir_all(clients.parent().unwrap()).unwrap();
+    fs::write(&clients, "broken").unwrap();
+    app.paired("pc", Ok(peer("pc", 1)));
+    assert!(app.take_updates().notice.unwrap().contains("connect back"));
+    assert_eq!(fs::read_to_string(clients).unwrap(), "broken");
+    assert_eq!(app.entries().count(), 1);
+    assert_eq!(app.data.known_hosts().unwrap().list(), [peer("pc", 1)]);
+}
+
+#[test]
+fn re_pairing_while_streaming_keeps_disconnect_available_on_the_new_card() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = launch(&dir, false);
+    app.paired("pc", Ok(peer("pc", 1)));
+    app.act(0);
+    app.host_changed(Some(event(&peer("new-address", 1))));
+    assert_eq!(app.entries().count(), 1);
+    assert_eq!(
+        app.entries().next().unwrap().action(),
+        Some(rows::Action::Disconnect)
+    );
+    app.act(0);
+    assert_eq!(app.connections.stops.get(), 1);
+    app.ended(Err(anyhow::anyhow!("ended")));
+    assert_eq!(
+        app.entries().next().unwrap().action(),
+        Some(rows::Action::Connect)
+    );
+}
+
+#[test]
+fn setup_shows_start_failure_without_asking_to_enable_hosting() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = launch(&dir, false);
+    app.host.start_error = Some("Port in use".into());
+    app.choose_role(true);
+    assert_eq!(app.step(), SetupStep::Ready);
+    assert_eq!(app.snapshot().state.status_card().2, "Port in use");
+    assert!(app.take_updates().notice.is_none());
+}
+
+#[test]
+fn unreadable_clients_do_not_freeze_the_pin_or_hide_host_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = launch(&dir, false);
+    app.choose_role(true);
+    assert!(app.snapshot().state.pairing_pin.is_some());
+    app.done();
+    let path = dir.path().join("host/paired-clients.json");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, "broken").unwrap();
+    app.toggle_host(false);
+    assert!(!app.snapshot().state.running);
+    assert!(app.snapshot().state.pairing_pin.is_none());
+    assert_eq!(app.system().host_summary, "Off");
+    assert!(
+        app.take_updates()
+            .notice
+            .unwrap()
+            .contains("paired-clients.json")
+    );
+
+    app.host.start_error = Some("Cannot load clients".into());
+    app.toggle_host(true);
+    assert!(app.snapshot().state.enabled);
+    assert_eq!(app.snapshot().state.header_badge().0, "Host error");
+    assert_eq!(app.snapshot().state.status_card().0, "PROBLEM");
+    assert_eq!(app.system().host_summary, "Problem");
+    assert_eq!(fs::read_to_string(path).unwrap(), "broken");
+}
+
+#[test]
+fn unchanged_host_name_preserves_notices_and_does_not_retry_startup() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = launch(&dir, false);
+    app.host.start_error = Some("Port in use".into());
+    app.toggle_host(true);
+    app.take_updates();
+    let syncs = app.host.syncs;
+    app.host_rename("");
+    let updates = app.take_updates();
+    assert!(!updates.clear_notices);
+    assert!(!updates.host);
+    assert_eq!(app.host.syncs, syncs);
+}
+
+#[test]
+fn removal_refreshes_host_once_with_or_without_device_overrides() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = launch(&dir, false);
+    for nickname in ["", "Office"] {
+        app.paired("pc", Ok(peer("pc", 1)));
+        app.open_device(0);
+        app.rename(nickname);
+        let before = app.host.snapshots.get();
+        app.forget(0);
+        assert_eq!(app.host.snapshots.get(), before + 1);
+    }
+}
+
+#[test]
+fn damaged_history_does_not_force_setup_to_open_in_the_background() {
+    let dir = tempfile::tempdir().unwrap();
+    data(&dir).settings().unwrap();
+    fs::write(dir.path().join("launcher.json"), "broken").unwrap();
+    let mut app = launch(&dir, true);
+    assert_eq!(app.page(), Page::Setup);
+    assert!(!app.show_on_start(true));
+    let updates = app.take_updates();
+    assert!(!updates.show_window);
+    assert!(updates.notice.unwrap().contains("launcher.json"));
+}
+
+#[test]
+fn standalone_permissions_refresh_after_restart_even_when_hosting_stays_enabled() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = launch(&dir, true);
+    app.choose_role(true);
+    grant(&mut app);
+    app.done();
+    app.open_permissions();
+    app.open_screen_recording();
+    drop(app);
+
+    let mut app = launch(&dir, true);
+    app.open();
+    assert!(app.poll_permissions());
+    assert!(app.snapshot().state.permissions_missing);
+    grant(&mut app);
+    assert_eq!(app.page(), Page::Host);
+    assert!(!app.poll_permissions());
+    assert!(!app.snapshot().state.permissions_missing);
+    assert!(!app.data.settings().unwrap().general.resume_mac_permissions);
+
+    app.open_permissions();
+    app.os.permissions.screen_recording = false;
+    app.leave_permissions(false);
+    assert_eq!(app.page(), Page::Host);
+    assert!(app.snapshot().state.permissions_missing);
+}

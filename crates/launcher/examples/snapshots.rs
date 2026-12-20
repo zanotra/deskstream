@@ -566,6 +566,9 @@ fn host_pages(camera: &Camera, settings: &Settings, system: &System, theme: &str
     ui.set_page(Page::Setup);
     ui.set_setup_step(SetupStep::Role);
     camera.settled(&format!("{theme}-setup-role"))?;
+    ui.set_page_notice("Could not read launcher.json. Invalid JSON at line 1.".into());
+    camera.settled(&format!("{theme}-setup-notice"))?;
+    ui.set_page_notice("".into());
 
     ui.set_setup_step(SetupStep::Permissions);
     ui.set_perm_screen_recording(true);
