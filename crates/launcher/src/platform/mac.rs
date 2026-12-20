@@ -92,10 +92,13 @@ pub fn run(
 ) -> Result<()> {
     let mtm = MainThreadMarker::new().context("the launcher requires the macOS main thread")?;
     let app = NSApplication::sharedApplication(mtm);
-    anyhow::ensure!(
-        app.setActivationPolicy(NSApplicationActivationPolicy::Accessory),
-        "could not start deskstream in menu bar mode"
-    );
+    // Bundled launches with LSUIElement=true already start in Accessory mode, where
+    // setActivationPolicy(Accessory) returns false.
+    if app.activationPolicy() != NSApplicationActivationPolicy::Accessory
+        && !app.setActivationPolicy(NSApplicationActivationPolicy::Accessory)
+    {
+        tracing::warn!("could not start deskstream in menu bar mode");
+    }
     let delegate = Controller::new(mtm, initial_light);
     let mut shell = Shell {
         app: app.clone(),
@@ -691,9 +694,10 @@ impl LauncherView {
 
 impl PlatformControl for Shell {
     fn open_window(&mut self, size: (f32, f32), min_size: (f32, f32), light_theme: bool) {
-        if !self
-            .app
-            .setActivationPolicy(NSApplicationActivationPolicy::Regular)
+        if self.app.activationPolicy() != NSApplicationActivationPolicy::Regular
+            && !self
+                .app
+                .setActivationPolicy(NSApplicationActivationPolicy::Regular)
         {
             tracing::warn!("could not bring deskstream into the Dock");
         }
@@ -711,9 +715,10 @@ impl PlatformControl for Shell {
                 CLOSING.with_borrow_mut(Vec::clear);
             });
             REDRAW_PENDING.set(false);
-            if !self
-                .app
-                .setActivationPolicy(NSApplicationActivationPolicy::Accessory)
+            if self.app.activationPolicy() != NSApplicationActivationPolicy::Accessory
+                && !self
+                    .app
+                    .setActivationPolicy(NSApplicationActivationPolicy::Accessory)
             {
                 tracing::warn!("could not return deskstream to menu bar mode");
             }
