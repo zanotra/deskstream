@@ -19,7 +19,8 @@ pub(crate) async fn read_to_end_batched(
     initial_capacity: usize,
 ) -> std::result::Result<Vec<u8>, quinn::ReadToEndError> {
     let mut bufs = [const { Bytes::new() }; READ_BATCH_CHUNKS];
-    let mut out = Vec::with_capacity(initial_capacity.min(size_limit));
+    // Wait for payload before reserving memory for a possibly stalled stream.
+    let mut out = Vec::new();
     while let Some(count) = stream
         .read_chunks(&mut bufs)
         .await
@@ -36,7 +37,11 @@ pub(crate) async fn read_to_end_batched(
         {
             return Err(quinn::ReadToEndError::TooLong);
         }
-        out.reserve(added);
+        if out.is_empty() {
+            out.reserve(added.max(initial_capacity.min(size_limit)));
+        } else {
+            out.reserve(added);
+        }
         for chunk in &mut bufs[..count] {
             out.extend_from_slice(chunk);
             *chunk = Bytes::new();

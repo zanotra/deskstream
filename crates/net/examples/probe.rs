@@ -589,7 +589,7 @@ fn listen(
                     let Some(packet) = packet else { return };
                     let mut played = shared.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                     let now_us = clock.now_us();
-                    played.playout.push(packet.seq, &packet.data, packet.captured_us, now_us);
+                    played.playout.push(packet.seq, packet.data, packet.captured_us, now_us);
                     if let Some(captured_us) = packet.captured_us {
                         played.arrivals_us.push(now_us as i64 - captured_us);
                     }

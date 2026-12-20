@@ -770,3 +770,28 @@ fn standalone_permissions_refresh_after_restart_even_when_hosting_stays_enabled(
     assert_eq!(app.page(), Page::Host);
     assert!(app.snapshot().state.permissions_missing);
 }
+
+#[test]
+fn only_visible_idle_cards_receive_round_trip_updates() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = launch(&dir, false);
+    app.paired("first", Ok(peer("first", 1)));
+    let id = app.hosts[0].id;
+    let sample = |app: &mut App| {
+        app.take_updates();
+        app.observe(
+            id,
+            crate::rows::Observation::RoundTrip(std::time::Duration::from_millis(2)),
+        );
+        let updates = app.take_updates();
+        assert!(!updates.cards);
+        updates.readings
+    };
+    app.close();
+    assert!(!sample(&mut app));
+    app.open();
+    assert!(sample(&mut app));
+    app.act(0);
+    assert!(app.busy());
+    assert!(!sample(&mut app));
+}

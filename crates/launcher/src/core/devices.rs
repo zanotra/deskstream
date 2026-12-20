@@ -49,6 +49,13 @@ impl<H: HostControl, C: Connections, O: System> Launcher<H, C, O> {
             return;
         };
         let entry = &mut self.hosts[index].entry;
+        if matches!(observation, Observation::RoundTrip(_)) {
+            if self.visible && self.session.is_none() {
+                entry.observe(observation, SystemTime::now());
+                self.updates.readings = true;
+            }
+            return;
+        }
         let presence = matches!(observation, Observation::Presence(_));
         entry.observe(observation, SystemTime::now());
         let waited_for = presence

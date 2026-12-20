@@ -62,7 +62,7 @@ impl Microphone {
     pub fn push(&self, packet: MicrophonePacket) {
         let captured_us = packet.captured_us_after(self.epoch);
         self.playout
-            .push(packet.seq, &packet.data, Some(captured_us));
+            .push(packet.seq, packet.data, Some(captured_us));
     }
 }
 

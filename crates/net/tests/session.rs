@@ -17,7 +17,7 @@ use deskstream_net::host::{
     Host, HostPlatform, PlatformSession, PlatformStream, SessionRequest, View,
 };
 use deskstream_net::identity::{Fingerprint, Identity};
-use deskstream_net::presence::PresenceWatch;
+use deskstream_net::presence::{PresenceEndpoint, PresenceWatch};
 use deskstream_net::store::{KnownHost, PairedClients};
 use deskstream_net::{
     AudioSink, Clipboard, ClipboardChanges, Copied, EncodedAudio, EncodedFrame, FilesOutcome,
@@ -2226,8 +2226,12 @@ async fn presence_follows_the_session_and_measures_the_round_trip() {
     let (client, known) = paired(&fixture).await;
     // Paired under the same name, so only the certificate tells the two apart.
     let (other, other_known) = paired(&fixture).await;
-    let (mut watch, presence) = PresenceWatch::open(&client, &known).await.unwrap();
-    let (mut other_watch, _) = PresenceWatch::open(&other, &other_known).await.unwrap();
+    let endpoint = PresenceEndpoint::default();
+    let ((mut watch, presence), (mut other_watch, _)) = tokio::try_join!(
+        PresenceWatch::open_on(&endpoint, &client, &known),
+        PresenceWatch::open_on(&endpoint, &other, &other_known),
+    )
+    .unwrap();
     assert_eq!(presence.host_name, "Test PC");
     assert_eq!(presence.streaming, Streaming::Nobody);
     assert_eq!(presence.os, Os::Windows);

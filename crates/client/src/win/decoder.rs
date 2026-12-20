@@ -199,6 +199,7 @@ pub struct Decoder {
     ffmpeg: &'static Ffmpeg,
     context: *mut AVCodecContext,
     packet: *mut AVPacket,
+    spare: Option<Frame>,
 }
 
 // SAFETY: the decoder is only ever used from one thread at a time; FFmpeg's context has no
@@ -291,6 +292,7 @@ impl Decoder {
                 ffmpeg,
                 context: decoder_context,
                 packet,
+                spare: None,
             })
         }
     }
@@ -341,10 +343,10 @@ impl Decoder {
         let ffmpeg = self.ffmpeg;
         loop {
             // SAFETY: the context is live; each frame is owned by a `Frame` from allocation.
-            let frame = Frame {
+            let frame = self.spare.take().unwrap_or_else(|| Frame {
                 ffmpeg,
                 frame: unsafe { (ffmpeg.avutil.av_frame_alloc)() },
-            };
+            });
             if frame.frame.is_null() {
                 bail!("FFmpeg could not allocate a frame");
             }
@@ -352,7 +354,11 @@ impl Decoder {
                 unsafe { (ffmpeg.avcodec.avcodec_receive_frame)(self.context, frame.frame) };
             match status {
                 0 => picture(picture_from(frame)?),
-                ffmpeg::AGAIN | ffmpeg::END_OF_FILE => return Ok(()),
+                ffmpeg::AGAIN | ffmpeg::END_OF_FILE => {
+                    // receive_frame unrefs the destination before attempting a decode.
+                    self.spare = Some(frame);
+                    return Ok(());
+                }
                 status => bail!(
                     "the decoder failed on a frame: {}",
                     ffmpeg::error_text(status)

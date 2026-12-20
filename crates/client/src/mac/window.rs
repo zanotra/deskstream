@@ -204,6 +204,10 @@ define_class!(
         // The display link's callback, on each refresh of the window's display.
         #[unsafe(method(displayRefreshed:))]
         fn display_refreshed(&self, link: &CADisplayLink) {
+ if self.ivars().refreshed.reported() {
+ link.invalidate();
+ return;
+ }
             self.ivars()
                 .refreshed
                 .record(link.timestamp(), link.targetTimestamp());

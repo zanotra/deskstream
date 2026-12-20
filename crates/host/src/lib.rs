@@ -7,6 +7,8 @@ pub mod bitstream;
 pub mod cli;
 pub mod control;
 pub mod cursor_image;
+#[cfg(any(windows, test))]
+mod encoding;
 pub mod engine;
 pub mod input_state;
 pub mod machine;

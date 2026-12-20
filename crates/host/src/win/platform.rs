@@ -1,5 +1,8 @@
-use std::sync::atomic::AtomicU64;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use windows::Win32::Graphics::Dxgi::{IDXGIAdapter1, IDXGIDevice};
+use windows_core::Interface;
 
 use deskstream_net::host::{HostPlatform, PlatformSession, PlatformStream, SessionRequest, View};
 use deskstream_net::{
@@ -16,6 +19,7 @@ use super::display::{self, Device, Display};
 use super::encoder::{Config, Encoder};
 use super::input::Injector;
 use super::sound::SoundCapture;
+use crate::encoding;
 use crate::stream::{self, Settings};
 
 /// The size each format is tried at when the host starts, to learn which NVENC makes.
@@ -24,23 +28,70 @@ const PROBE_SIZE: u32 = 256;
 pub struct WinPlatform {
     /// Overrides the bitrate [`crate::sizing::bitrate`] would pick, in bits per second.
     bitrate: Option<u32>,
-    formats: Vec<VideoFormat>,
+    encoders: Arc<Encoders>,
+}
+
+struct Encoders {
+    path: PathBuf,
+    cached: AtomicBool,
+    formats: Mutex<Vec<VideoFormat>>,
 }
 
 impl WinPlatform {
-    pub fn new(bitrate: Option<u32>) -> Self {
-        let formats = supported_formats().unwrap_or_else(|error| {
+    pub fn new(bitrate: Option<u32>, data: &Path) -> Self {
+        let path = data.join("encoding.json");
+        let (formats, cached) = supported_formats(&path, true).unwrap_or_else(|error| {
             tracing::warn!("no hardware encoder: {error}");
-            Vec::new()
+            (Vec::new(), false)
         });
-        info!(formats = %VideoFormat::names(&formats), "hardware encoders");
-        Self { bitrate, formats }
+        info!(formats = %VideoFormat::names(&formats), cached, "hardware encoders");
+        Self {
+            bitrate,
+            encoders: Arc::new(Encoders {
+                path,
+                cached: AtomicBool::new(cached),
+                formats: Mutex::new(formats),
+            }),
+        }
     }
 }
 
-/// The formats NVENC encodes, found by opening each on the primary display's GPU, or on the
-/// largest GPU while no display is attached, as before anyone signs in.
-fn supported_formats() -> Result<Vec<VideoFormat>, String> {
+impl Encoders {
+    fn refresh_if_cached(&self) {
+        if !self.cached.swap(false, Ordering::Relaxed) {
+            return;
+        }
+        match supported_formats(&self.path, false) {
+            Ok((formats, _)) => *self.formats.lock().unwrap_or_else(|p| p.into_inner()) = formats,
+            Err(error) => {
+                warn!(%error, "could not refresh hardware encoders");
+                self.formats
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clear();
+                if let Err(error) = std::fs::remove_file(&self.path)
+                    && error.kind() != std::io::ErrorKind::NotFound
+                {
+                    warn!(%error, path = %self.path.display(), "cannot invalidate encoder cache");
+                }
+            }
+        }
+    }
+}
+
+fn adapter_identity(adapter: &IDXGIAdapter1) -> windows_core::Result<String> {
+    // SAFETY: both calls only read the live DXGI adapter.
+    unsafe {
+        let desc = adapter.GetDesc1()?;
+        let driver = adapter.CheckInterfaceSupport(&IDXGIDevice::IID)?;
+        Ok(format!(
+            "{:04x}:{:04x}:{:08x}:{:02x} driver {driver:x}",
+            desc.VendorId, desc.DeviceId, desc.SubSysId, desc.Revision
+        ))
+    }
+}
+
+fn supported_formats(path: &Path, use_cache: bool) -> Result<(Vec<VideoFormat>, bool), String> {
     let adapter = match display::find(None) {
         Ok(screen) => screen.adapter,
         Err(error) => {
@@ -48,6 +99,13 @@ fn supported_formats() -> Result<Vec<VideoFormat>, String> {
             display::largest_adapter()?
         }
     };
+    let gpu = adapter_identity(&adapter).unwrap_or_else(|error| {
+        warn!(%error, "cannot identify GPU driver for encoder cache");
+        String::new()
+    });
+    if use_cache && let Some(formats) = encoding::load(path, &gpu) {
+        return Ok((formats, true));
+    }
     let device = Device::new(&adapter)?;
     let mut failures = Vec::new();
     let formats: Vec<VideoFormat> = VideoFormat::ALL
@@ -74,7 +132,10 @@ fn supported_formats() -> Result<Vec<VideoFormat>, String> {
         failures.dedup();
         return Err(failures.join("; "));
     }
-    Ok(formats)
+    if let Err(error) = encoding::save(path, gpu, &formats) {
+        warn!(%error, path = %path.display(), "cannot save encoder cache");
+    }
+    Ok((formats, false))
 }
 
 /// What the stream shows now and the encoder running, which a restart that fails opens again as
@@ -87,6 +148,7 @@ struct Running {
 }
 
 struct WinSession {
+    encoders: Arc<Encoders>,
     /// The formats both sides support, in the client's order.
     formats: Vec<VideoFormat>,
     /// Overrides the bitrate [`crate::sizing::bitrate`] would pick, in bits per second.
@@ -260,8 +322,12 @@ impl PlatformSession for WinSession {
         )?);
         let settings = &source.settings;
         source.sink.begin_stream(settings.width, settings.height);
-        let (format, encoder) =
-            stream::first_encoder(&self.formats, |format| encoder(&source, format, 1))?;
+        let (format, encoder) = stream::first_encoder(&self.formats, |format| {
+            encoder(&source, format, 1).inspect_err(|error| {
+                warn!(%error, format = format.name(), "cannot open hardware encoder");
+                self.encoders.refresh_if_cached();
+            })
+        })?;
         let capture = Capture::start(Arc::clone(&source), encoder)?;
         self.injector
             .set_monitor(screen.rect, display::virtual_screen());
@@ -357,7 +423,11 @@ fn listed(target: Target) -> Result<DisplayId, String> {
 
 impl HostPlatform for WinPlatform {
     fn formats(&self) -> Vec<VideoFormat> {
-        self.formats.clone()
+        self.encoders
+            .formats
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     }
 
     fn clipboard(&self) -> Option<Arc<dyn Clipboard>> {
@@ -405,6 +475,7 @@ impl HostPlatform for WinPlatform {
         // The whole desktop until the stream opens on its monitor.
         let injector = Arc::new(Injector::new(desktop, desktop, Arc::clone(&desktop_epoch))?);
         Ok(Box::new(WinSession {
+            encoders: Arc::clone(&self.encoders),
             formats: request.formats.clone(),
             bitrate: self.bitrate,
             audio,

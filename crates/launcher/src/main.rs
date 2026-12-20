@@ -102,15 +102,26 @@ fn handle_parse_error(error: clap::Error) -> ExitCode {
     }
 }
 
+fn log_filter(value: Option<&str>) -> tracing_subscriber::filter::Targets {
+    use tracing_subscriber::filter::{LevelFilter, Targets};
+    value
+        .filter(|s| !s.trim().is_empty())
+        .and_then(|s| s.parse::<Targets>().ok())
+        .unwrap_or_else(|| Targets::new().with_default(LevelFilter::INFO))
+}
+
 fn init_client_logging() {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+    use tracing_subscriber::prelude::*;
+
+    let filter = crate::log_filter(std::env::var("RUST_LOG").ok().as_deref());
+    tracing_subscriber::registry()
+        .with(filter)
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_writer(std::io::stderr)
+                // Colour codes would litter a log or report redirected to a file.
+                .with_ansi(std::io::stderr().is_terminal()),
         )
-        .with_writer(std::io::stderr)
-        // Colour codes would litter a log or report redirected to a file.
-        .with_ansi(std::io::stderr().is_terminal())
         .init();
 }
 
@@ -143,6 +154,17 @@ mod tests {
     use std::path::Path;
 
     use super::*;
+
+    #[test]
+    fn log_levels_and_target_overrides() {
+        use tracing_subscriber::filter::LevelFilter;
+        for value in [None, Some(""), Some("net=invalid")] {
+            assert_eq!(log_filter(value).default_level(), Some(LevelFilter::INFO));
+        }
+        let filter = log_filter(Some("warn,net=debug"));
+        assert_eq!(filter.default_level(), Some(LevelFilter::WARN));
+        assert_eq!(filter.iter().next(), Some(("net", LevelFilter::DEBUG)));
+    }
 
     #[test]
     fn desktop_app_flags_parse() {

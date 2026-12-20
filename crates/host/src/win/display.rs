@@ -2,6 +2,7 @@
 //! Duplication hands over textures only on that GPU, and NVENC reads them there.
 
 use std::collections::HashMap;
+use std::sync::mpsc;
 
 use deskstream_net::host::Host;
 use deskstream_proto::control::{self, DisplayBounds, DisplayId};
@@ -11,7 +12,9 @@ use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME, DisplayConfigGetDeviceInfo,
     GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
 };
-use windows::Win32::Foundation::{ERROR_SUCCESS, HMODULE};
+use windows::Win32::Foundation::{
+    ERROR_CLASS_ALREADY_EXISTS, ERROR_SUCCESS, GetLastError, HMODULE, HWND, LPARAM, LRESULT, WPARAM,
+};
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
 };
@@ -23,9 +26,16 @@ use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput5,
 };
 use windows::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, MSG, PostMessageW,
+    PostQuitMessage, RegisterClassW, WM_APP, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WNDCLASSW,
+    WS_POPUP,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
 };
+use windows_core::w;
 use windows_core::{Interface, PCWSTR};
 
 use crate::windows_input::Rect;
@@ -165,40 +175,148 @@ pub fn list() -> Vec<control::Display> {
         .collect()
 }
 
-/// How often the host looks for monitors added, removed or rearranged. It has no window to hear
-/// `WM_DISPLAYCHANGE` with, and listing them takes well under a millisecond.
-const LIST_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
-
-/// Stops the display-polling thread when dropped.
 pub struct DisplayPublisher {
-    stop: Option<std::sync::mpsc::Sender<()>>,
+    window: Option<usize>,
+    stop: Option<mpsc::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Drop for DisplayPublisher {
     fn drop(&mut self) {
         self.stop.take();
+        if let Some(handle) = self.window {
+            // SAFETY: only the owning thread destroys the window. Post without passing pointers.
+            if let Err(error) =
+                unsafe { PostMessageW(Some(HWND(handle as _)), WM_CLOSE, WPARAM(0), LPARAM(0)) }
+            {
+                tracing::warn!(%error, "cannot wake display listener");
+                return;
+            }
+        }
+        if let Some(thread) = self.thread.take()
+            && thread.join().is_err()
+        {
+            tracing::warn!("display listener panicked");
+        }
     }
 }
 
-/// Tells `host` the displays now and after every change, until the returned publisher is dropped.
-pub fn publish(host: Host) -> DisplayPublisher {
+unsafe extern "system" fn display_event(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    // SAFETY: Windows dispatched this message to our window on the owning thread.
+    unsafe {
+        match message {
+            WM_DISPLAYCHANGE => {
+                // Enumerate outside the synchronous broadcast so other windows can respond.
+                if let Err(error) = PostMessageW(Some(hwnd), WM_APP, WPARAM(0), LPARAM(0)) {
+                    tracing::warn!(%error, "cannot schedule display refresh");
+                }
+                LRESULT(0)
+            }
+            WM_DESTROY => {
+                PostQuitMessage(0);
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, message, wparam, lparam),
+        }
+    }
+}
+
+fn display_window() -> windows_core::Result<HWND> {
+    // SAFETY: static class name and procedure. HWND_MESSAGE would miss broadcast messages,
+    // so create a hidden top-level popup without WS_VISIBLE.
+    unsafe {
+        let instance = GetModuleHandleW(None)?.into();
+        let class = w!("deskstream.displays");
+        let description = WNDCLASSW {
+            lpfnWndProc: Some(display_event),
+            hInstance: instance,
+            lpszClassName: class,
+            ..Default::default()
+        };
+        if RegisterClassW(&description) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
+            return Err(windows_core::Error::from_thread());
+        }
+        CreateWindowExW(
+            Default::default(),
+            class,
+            w!(""),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some(instance),
+            None,
+        )
+    }
+}
+
+fn listen(host: Host, ready: mpsc::Sender<Option<usize>>, stopped: mpsc::Receiver<()>) {
+    let window = display_window();
+    // Enumerate after subscribing so no change can land between the two.
     host.set_displays(list());
-    let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
-    let spawned = std::thread::Builder::new()
-        .name("deskstream-displays".into())
-        .spawn(move || {
+    let window = match window {
+        Ok(window) => window,
+        Err(error) => {
+            tracing::warn!(%error, "cannot create display listener, polling instead");
+            if ready.send(None).is_err() {
+                return;
+            }
             while matches!(
-                stop_rx.recv_timeout(LIST_INTERVAL),
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                stopped.recv_timeout(std::time::Duration::from_secs(2)),
+                Err(mpsc::RecvTimeoutError::Timeout)
             ) {
                 host.set_displays(list());
             }
-        });
-    if let Err(error) = spawned {
-        tracing::warn!(%error, "will not notice displays changing");
+            return;
+        }
+    };
+    if ready.send(Some(window.0 as usize)).is_err() {
+        return;
     }
+    // SAFETY: this thread owns the window and dispatches its own message queue.
+    unsafe {
+        let mut msg = MSG::default();
+        loop {
+            match GetMessageW(&mut msg, None, 0, 0).0 {
+                -1 => {
+                    tracing::warn!(error = %windows_core::Error::from_thread(), "display listener stopped");
+                    break;
+                }
+                0 => break,
+                _ if msg.message == WM_APP => host.set_displays(list()),
+                _ => {
+                    DispatchMessageW(&msg);
+                }
+            }
+        }
+    }
+}
+
+pub fn publish(host: Host) -> DisplayPublisher {
+    let (stop, stopped) = mpsc::channel();
+    let (ready, started) = mpsc::channel();
+    let publisher = host.clone();
+    let thread = std::thread::Builder::new()
+        .name("deskstream-displays".into())
+        .spawn(move || listen(publisher, ready, stopped))
+        .inspect_err(|error| tracing::warn!(%error, "will not notice display changes"))
+        .ok();
+    let window = started.recv().unwrap_or_else(|_| {
+        host.set_displays(list());
+        None
+    });
     DisplayPublisher {
-        stop: Some(stop_tx),
+        window,
+        stop: Some(stop),
+        thread,
     }
 }
 

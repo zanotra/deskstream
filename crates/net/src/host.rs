@@ -1135,7 +1135,7 @@ async fn send_sound(
         let packet = AudioPacket {
             seq,
             captured_us: micros(packet.captured_at.saturating_duration_since(epoch)),
-            data: packet.data.to_vec(),
+            data: &packet.data[..],
         };
         if !send_audio(&connection, packet) {
             return;

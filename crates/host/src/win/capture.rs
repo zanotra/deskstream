@@ -212,8 +212,7 @@ fn run(
         // blocking in AcquireNextFrame first.
         keyframe |= source.sink.take_keyframe_request();
         let due = pacer.wait(Instant::now());
-        let wait = pacing::capture_wait(due, pending.is_some(), keyframe && last.is_some());
-        let wait_ms = wait.as_millis() as u32;
+        let wait_ms = pacing::capture_wait_ms(due, pending.is_some(), keyframe && last.is_some());
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut resource: Option<IDXGIResource> = None;
         // SAFETY: plain DXGI call; a frame acquired is released below before the next.
@@ -255,13 +254,7 @@ fn run(
                     tracing::debug!("could not release a duplicated frame: {error}");
                 }
             }
-            Err(error) if error.code() == DXGI_ERROR_WAIT_TIMEOUT => {
-                // Sub-millisecond pacing wait truncated to 0 ms: yield so we do not spin against
-                // the encoder or QUIC threads while waiting out the fraction of a millisecond.
-                if wait_ms == 0 && !wait.is_zero() {
-                    std::thread::yield_now();
-                }
-            }
+            Err(error) if error.code() == DXGI_ERROR_WAIT_TIMEOUT => {}
             Err(error) if error.code() == DXGI_ERROR_ACCESS_LOST => {
                 // A mode change, a full-screen app, or the secure desktop of a UAC prompt or the
                 // lock screen. Follow the active input desktop and try re-acquiring immediately so

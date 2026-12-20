@@ -677,7 +677,7 @@ impl CursorImage {
 /// What travels as unreliable datagrams: pointer motion, where a lost move is superseded by the
 /// next one, and audio, where a lost packet is concealed rather than waited for.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Datagram {
+pub enum Datagram<T = Vec<u8>> {
     /// `seq` increases with every move so the host can drop one that arrives after a newer one,
     /// whichever stream either was over. The position is over the display `slot` shows.
     PointerMove {
@@ -687,7 +687,7 @@ pub enum Datagram {
         y: u16,
     },
     /// The host's sound to the client, or the client's microphone to the host.
-    Audio(AudioPacket),
+    Audio(AudioPacket<T>),
 }
 
 /// Legacy v19 pairing start (positional postcard). Protocol 20+ peers use
@@ -803,6 +803,11 @@ pub fn decode_json_body<T: DeserializeOwned>(body: &[u8]) -> Result<T, FrameErro
 pub fn encode_datagram(datagram: &Datagram) -> Vec<u8> {
     // Integers and bytes always serialize.
     postcard::to_stdvec(datagram).unwrap_or_default()
+}
+
+/// Borrows the encoder buffer while serializing the same datagram as an owned packet.
+pub fn encode_audio(packet: AudioPacket<&[u8]>) -> Vec<u8> {
+    postcard::to_stdvec(&Datagram::Audio(packet)).expect("integers and byte slices serialize")
 }
 
 pub fn decode_datagram(bytes: &[u8]) -> Result<Datagram, FrameError> {
@@ -941,6 +946,16 @@ mod tests {
             data: vec![7; crate::audio::MAX_PACKET_BYTES],
         });
         let encoded = encode_datagram(&audio);
+        if let Datagram::Audio(packet) = &audio {
+            assert_eq!(
+                encoded,
+                encode_audio(AudioPacket {
+                    seq: packet.seq,
+                    captured_us: packet.captured_us,
+                    data: &packet.data
+                })
+            );
+        }
         assert!(
             encoded.len() <= crate::audio::MAX_PACKET_BYTES + 32,
             "the largest audio packet leaves its header {} bytes",

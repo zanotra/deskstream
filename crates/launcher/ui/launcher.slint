@@ -224,7 +224,7 @@ component HostCard inherits Rectangle {
                     // A fixed column, so every card's graph starts at the same place.
                     Text {
                         color: root.health;
-                        text: root.format(root.reading);
+                        text: root.format(Motion.reduced ? root.host.reading : root.reading);
                         font-family: Theme.mono;
                         font-size: 18px;
                         font-weight: 600;

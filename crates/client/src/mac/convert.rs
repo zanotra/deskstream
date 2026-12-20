@@ -110,7 +110,7 @@ impl Converter {
         commands: &ProtocolObject<dyn MTLCommandBuffer>,
         picture: &Picture,
         target: &ProtocolObject<dyn MTLTexture>,
-    ) -> Result<Vec<CFRetained<CVMetalTexture>>> {
+    ) -> Result<[CFRetained<CVMetalTexture>; 2]> {
         let pass = MTLRenderPassDescriptor::renderPassDescriptor();
         // SAFETY: index 0 is the pass's one colour attachment.
         let colour = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
@@ -159,7 +159,11 @@ impl Converter {
             encoder.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::TriangleStrip, 0, 4);
         }
         encoder.endEncoding();
-        Ok(vec![luma, chroma])
+        Ok([luma, chroma])
+    }
+
+    pub fn flush(&self) {
+        self.cache.flush(0);
     }
 
     /// Plane `index` of the picture's pixel buffer as a texture of `format`, without a copy.

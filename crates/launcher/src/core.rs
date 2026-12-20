@@ -77,6 +77,7 @@ pub trait System {
 #[derive(Default)]
 pub struct Updates {
     pub cards: bool,
+    pub readings: bool,
     pub settings: bool,
     pub host: bool,
     pub clear_notices: bool,
@@ -294,6 +295,8 @@ impl<H: HostControl, C: Connections, O: System> Launcher<H, C, O> {
 
     pub fn open(&mut self) {
         self.visible = true;
+        self.updates.show_window = true;
+        self.updates.readings = true;
         self.refresh_host();
     }
 
@@ -515,7 +518,7 @@ impl<H: HostControl, C: Connections, O: System> Launcher<H, C, O> {
     }
 
     pub fn retell(&mut self) {
-        self.updates.cards = true;
+        self.updates.readings = true;
         if !self.pending.is_empty() {
             self.refresh_host();
         }

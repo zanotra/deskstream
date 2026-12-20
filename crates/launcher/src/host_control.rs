@@ -100,7 +100,11 @@ impl HostControl for HostController {
             #[cfg(windows)]
             service_worker: None,
         };
-        match RunningHost::start(self.data_dir.as_deref(), config) {
+        match RunningHost::start_with_runtime(
+            self.data_dir.as_deref(),
+            config,
+            self.runtime.clone(),
+        ) {
             Ok(running) => {
                 let mut status_rx = running.host().status();
                 let notify = self.notify;

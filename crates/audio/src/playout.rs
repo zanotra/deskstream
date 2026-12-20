@@ -94,6 +94,8 @@ pub struct Playout {
     device_rate: u32,
     device_channels: usize,
     resampler: Async<f32>,
+    /// While bypassing, the start of resampled holds this many delayed PCM frames.
+    direct_tail: Option<usize>,
     packets: BTreeMap<u64, Queued>,
     /// The sequence number unwrapped packets are counted from.
     anchor: Option<u64>,
@@ -126,7 +128,7 @@ pub struct Playout {
     /// What the queue should still hold at its lowest.
     margin_us: i64,
     stats: PlayoutStats,
-    latency: Histogram<u64>,
+    latency: Histogram<u32>,
 }
 
 impl Playout {
@@ -149,6 +151,7 @@ impl Playout {
             device_rate,
             device_channels,
             resampler,
+            direct_tail: None,
             packets: BTreeMap::new(),
             anchor: None,
             next: None,
@@ -169,7 +172,7 @@ impl Playout {
             at_margin_us: None,
             margin_us: MARGIN_US,
             stats: PlayoutStats::default(),
-            latency: Histogram::new_with_bounds(1, 10_000_000, 3)
+            latency: Histogram::new_with_bounds(1, 10_000_000, 2)
                 .unwrap_or_else(|error| unreachable!("constant bounds are valid: {error}")),
         })
     }
@@ -183,7 +186,7 @@ impl Playout {
 
     /// Takes a packet arriving at `now_us`. `captured_us` is when its first sample was
     /// captured, when the sender's clock is related to this one.
-    pub fn push(&mut self, seq: u32, data: &[u8], captured_us: Option<i64>, now_us: u64) {
+    pub fn push(&mut self, seq: u32, data: Vec<u8>, captured_us: Option<i64>, now_us: u64) {
         self.stats.received += 1;
         let seq = self.unwrap(seq);
         let in_order = self
@@ -212,13 +215,7 @@ impl Playout {
             self.stats.late += 1;
             return;
         }
-        self.packets.insert(
-            seq,
-            Queued {
-                data: data.to_vec(),
-                captured_us,
-            },
-        );
+        self.packets.insert(seq, Queued { data, captured_us });
         if self.next.is_none() {
             self.next = self.packets.keys().next().copied();
         }
@@ -306,7 +303,7 @@ impl Playout {
     }
 
     /// The latency of every packet played so far, for a session summary.
-    pub fn latency(&self) -> &Histogram<u64> {
+    pub fn latency(&self) -> &Histogram<u32> {
         &self.latency
     }
 
@@ -391,9 +388,9 @@ impl Playout {
         self.resample();
     }
 
-    fn resample(&mut self) {
+    fn filter(&mut self) -> usize {
         let frames_out = self.resampled.len() / self.channels;
-        let produced = match (
+        match (
             InterleavedSlice::new(&self.decoded[..], self.channels, FRAME_SAMPLES),
             InterleavedSlice::new_mut(&mut self.resampled[..], self.channels, frames_out),
         ) {
@@ -402,11 +399,68 @@ impl Playout {
                 .process_into_buffer(&input, &mut output, None)
                 .map_or(0, |(_, produced)| produced),
             _ => 0,
-        };
-        for frame in self.resampled[..produced * self.channels].chunks_exact(self.channels) {
+        }
+    }
+
+    fn resample(&mut self) {
+        let channels = self.channels;
+        if let Some(tail) = self.direct_tail {
+            let split = self.decoded.len() - tail * channels;
+            for frame in self.resampled[..tail * channels]
+                .chunks_exact(channels)
+                .chain(self.decoded[..split].chunks_exact(channels))
+            {
+                push_frame(&mut self.pcm, frame, self.device_channels);
+            }
+            self.resampled[..tail * channels].copy_from_slice(&self.decoded[split..]);
+            self.written += FRAME_SAMPLES as u64;
+            return;
+        }
+
+        let produced = self.filter();
+        if self.device_rate == SAMPLE_RATE && self.stats.skew_ppm.abs() < 1.0 && produced != 0 {
+            // Finish the ratio ramp through the filter, then fade its fractional phase
+            // into integer samples. A fresh filter holds back a few extra samples on
+            // its first call in addition to the sinc group delay. Rubato advances
+            // the input index once before emitting the first sample.
+            self.resampler.reset();
+            let tail = self.resampler.output_delay() + FRAME_SAMPLES
+                - self.resampler.output_frames_next()
+                - 1;
+            let fade = (FADE_US * u64::from(SAMPLE_RATE) / 1_000_000) as usize;
+            for i in 0..fade {
+                let weight = (i + 1) as f32 / fade as f32;
+                for channel in 0..channels {
+                    let out = &mut self.resampled[(produced - fade + i) * channels + channel];
+                    let input =
+                        self.decoded[(FRAME_SAMPLES - tail - fade + i) * channels + channel];
+                    *out += weight * (input - *out);
+                }
+            }
+            self.direct_tail = Some(tail);
+        }
+        for frame in self.resampled[..produced * channels].chunks_exact(channels) {
             push_frame(&mut self.pcm, frame, self.device_channels);
         }
         self.written += produced as u64;
+        if let Some(tail) = self.direct_tail {
+            self.resampled[..tail * channels]
+                .copy_from_slice(&self.decoded[(FRAME_SAMPLES - tail) * channels..]);
+        }
+    }
+
+    fn set_skew(&mut self, skew: f64) {
+        self.stats.skew_ppm = skew * 1e6;
+        if self.direct_tail.is_some() {
+            if self.stats.skew_ppm.abs() < 1.0 {
+                return;
+            }
+            // Prime the reset filter with the preceding packet before decode overwrites it.
+            self.filter();
+            self.direct_tail = None;
+        }
+        // The ratio is within the bounds the resampler was made with.
+        let _ = self.resampler.set_resample_ratio_relative(1.0 + skew, true);
     }
 
     /// Records the latency of each packet whose first sample is among the `frames` the device
@@ -489,9 +543,7 @@ impl Playout {
         }
         let error = (lowest - target) as f64;
         let skew = (-error / CORRECTION_US).clamp(-MAX_SKEW, MAX_SKEW);
-        // The ratio is within the bounds the resampler was made with.
-        let _ = self.resampler.set_resample_ratio_relative(1.0 + skew, true);
-        self.stats.skew_ppm = skew * 1e6;
+        self.set_skew(skew);
         self.stats.queued_us = lowest;
         tracing::debug!(
             latency_us = latency,
@@ -567,6 +619,7 @@ impl Playout {
         // Concealment fades out on its own; the next stream starts clean.
         let _ = self.decoder.reset_state();
         self.resampler.reset();
+        self.direct_tail = None;
         self.stats.skew_ppm = 0.0;
     }
 }

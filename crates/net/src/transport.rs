@@ -51,6 +51,12 @@ fn common_config() -> quinn::TransportConfig {
 /// cannot make the host buffer much; a paired client's session gets [`SESSION_RECEIVE_WINDOW`].
 fn host_transport() -> quinn::TransportConfig {
     let mut config = common_config();
+    // Clients drive keep-alives: active sessions send 1 s keep-alives (and 500 ms pings) with an
+    // 8 s idle timeout, while idle presence watches use 5 s keep-alives with a 20 s idle timeout.
+    // Leaving host keep-alives off avoids waking an idle host every second per watching launcher,
+    // while QUIC negotiates min(host, client) for the effective idle timeout.
+    config.keep_alive_interval(None);
+    config.max_idle_timeout(Some(quinn::VarInt::from_u32(20_000).into()));
     config.max_concurrent_bidi_streams(quinn::VarInt::from_u32(1));
     config.max_concurrent_uni_streams(quinn::VarInt::from_u32(0));
     // A file's credit, not this window, bounds what a transfer has on the way: a transfer moves
@@ -85,6 +91,10 @@ fn client_transport() -> quinn::TransportConfig {
 /// A UDP socket on `addr`. An unspecified IPv6 address also accepts IPv4, so one host endpoint
 /// serves both.
 fn bind(addr: SocketAddr) -> std::io::Result<std::net::UdpSocket> {
+    bind_with_buffer(addr, SOCKET_BUFFER)
+}
+
+fn bind_with_buffer(addr: SocketAddr, size: usize) -> std::io::Result<std::net::UdpSocket> {
     let socket = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
     if addr.is_ipv6() {
         socket.set_only_v6(false)?;
@@ -92,14 +102,16 @@ fn bind(addr: SocketAddr) -> std::io::Result<std::net::UdpSocket> {
     // Linux's default, about 200 KB, holds under 2 ms of a gigabit transfer: packets arriving
     // while the network task is busy for longer are dropped, and the sender takes each drop as
     // congestion. Systems may cap the size lower, which only costs speed.
-    if let Err(error) = socket.set_recv_buffer_size(SOCKET_BUFFER) {
-        warn!(%error, "could not enlarge the socket's receive buffer");
+    if let Err(error) = socket.set_recv_buffer_size(size) {
+        warn!(%error, "could not set the socket's receive buffer");
     }
-    if let Err(error) = socket.set_send_buffer_size(SOCKET_BUFFER) {
-        warn!(%error, "could not enlarge the socket's send buffer");
+    if let Err(error) = socket.set_send_buffer_size(size) {
+        warn!(%error, "could not set the socket's send buffer");
     }
     #[cfg(target_os = "macos")]
-    set_interactive_video_service_type(&socket);
+    if size == SOCKET_BUFFER {
+        set_interactive_video_service_type(&socket);
+    }
     socket.bind(&addr.into())?;
     Ok(socket.into())
 }
@@ -177,10 +189,74 @@ pub async fn connect(
         bind(local)?,
         runtime,
     )?;
+    dial(&endpoint, identity, remote, expected, client_transport()).await
+}
+
+fn presence_transport() -> quinn::TransportConfig {
+    let mut config = quinn::TransportConfig::default();
+    config.max_concurrent_bidi_streams(1u32.into());
+    config.max_concurrent_uni_streams(0u32.into());
+    config.receive_window((64u32 << 10).into());
+    config.stream_receive_window((64u32 << 10).into());
+    config.datagram_receive_buffer_size(None);
+    config.keep_alive_interval(Some(Duration::from_secs(5)));
+    config.max_idle_timeout(Some(quinn::VarInt::from_u32(20_000).into()));
+    config
+}
+
+/// Watches share one small socket per address family, bound on first use.
+#[derive(Default)]
+pub struct PresenceEndpoint {
+    v4: tokio::sync::OnceCell<quinn::Endpoint>,
+    v6: tokio::sync::OnceCell<quinn::Endpoint>,
+}
+
+impl PresenceEndpoint {
+    pub(crate) async fn connect(
+        &self,
+        identity: &Identity,
+        address: &str,
+        expected: Fingerprint,
+    ) -> Result<quinn::Connection> {
+        let remote = resolve(address).await?;
+        let (cell, local) = match remote {
+            SocketAddr::V4(_) => (&self.v4, SocketAddr::from(([0, 0, 0, 0], 0))),
+            SocketAddr::V6(_) => (&self.v6, SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))),
+        };
+        let endpoint = cell
+            .get_or_try_init(|| async {
+                let runtime = quinn::default_runtime()
+                    .ok_or(NetError::Protocol("no async runtime for the QUIC endpoint"))?;
+                Ok::<_, NetError>(quinn::Endpoint::new(
+                    quinn::EndpointConfig::default(),
+                    None,
+                    bind_with_buffer(local, 64 << 10)?,
+                    runtime,
+                )?)
+            })
+            .await?;
+        dial(
+            endpoint,
+            identity,
+            remote,
+            Some(expected),
+            presence_transport(),
+        )
+        .await
+    }
+}
+
+async fn dial(
+    endpoint: &quinn::Endpoint,
+    identity: &Identity,
+    remote: SocketAddr,
+    expected: Option<Fingerprint>,
+    transport: quinn::TransportConfig,
+) -> Result<quinn::Connection> {
     let crypto = QuicClientConfig::try_from(tls::client_config(identity, expected)?)
         .map_err(|_| NetError::Protocol("TLS configuration has no QUIC cipher suite"))?;
     let mut config = quinn::ClientConfig::new(Arc::new(crypto));
-    config.transport_config(Arc::new(client_transport()));
+    config.transport_config(Arc::new(transport));
     let connecting = endpoint.connect_with(config, remote, SERVER_NAME)?;
     connecting.await.map_err(NetError::from_connection)
 }
@@ -219,6 +295,23 @@ mod tests {
     use deskstream_proto::CloseCode;
 
     use super::*;
+
+    #[tokio::test]
+    async fn presence_connections_share_a_source_port() {
+        let host = Identity::generate().unwrap();
+        let client = Identity::generate().unwrap();
+        let server = host_endpoint(&host, SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        let address = server.local_addr().unwrap().to_string();
+        let endpoint = PresenceEndpoint::default();
+        let connect = || endpoint.connect(&client, &address, host.fingerprint());
+        let accept = || async { server.accept().await.unwrap().await.unwrap() };
+        let (one, first) = tokio::join!(connect(), accept());
+        let _one = one.unwrap();
+        let (two, second) = tokio::join!(connect(), accept());
+        let _two = two.unwrap();
+        assert_eq!(first.remote_address(), second.remote_address());
+        assert_ne!(first.stable_id(), second.stable_id());
+    }
 
     #[tokio::test]
     async fn addresses_get_the_default_port() {

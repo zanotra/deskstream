@@ -61,7 +61,7 @@ impl Sound {
         if !self.0.muted.load(Ordering::Acquire)
             && let Some(playout) = playout.as_mut()
         {
-            playout.push(packet.seq, &packet.data, packet.captured_us, now_us);
+            playout.push(packet.seq, packet.data, packet.captured_us, now_us);
         }
     }
 
@@ -194,7 +194,7 @@ mod tests {
     fn packet(seq: u32) -> SoundPacket {
         SoundPacket {
             seq,
-            data: bytes::Bytes::new(),
+            data: Vec::new(),
             captured_us: None,
         }
     }
@@ -216,7 +216,7 @@ mod tests {
                 Instant::now(),
                 |data, _| {
                     sound.push(SoundPacket {
-                        data: bytes::Bytes::copy_from_slice(data),
+                        data: data.to_vec(),
                         ..packet(seq)
                     });
                     seq += 1;

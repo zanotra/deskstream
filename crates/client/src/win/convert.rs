@@ -31,6 +31,7 @@ struct Processor {
     enumerator: ID3D11VideoProcessorEnumerator,
     processor: ID3D11VideoProcessor,
     format: Option<OutputFormat>,
+    outputs: Vec<(usize, ID3D11VideoProcessorOutputView)>,
     inputs: Vec<(usize, u32, ID3D11VideoProcessorInputView)>,
 }
 
@@ -70,6 +71,18 @@ impl Converter {
         })
     }
 
+    pub fn clear_inputs(&mut self) {
+        if let Some(processor) = &mut self.processor {
+            processor.inputs.clear();
+        }
+    }
+
+    pub fn clear_outputs(&mut self) {
+        if let Some(processor) = &mut self.processor {
+            processor.outputs.clear();
+        }
+    }
+
     /// A view the processor can draw into, for a render-target texture.
     pub fn output_view(
         &mut self,
@@ -79,6 +92,10 @@ impl Converter {
     ) -> Result<ID3D11VideoProcessorOutputView> {
         let device = self.device.clone();
         let processor = self.processor(input_size, size)?;
+        let key = target.as_raw() as usize;
+        if let Some((_, view)) = processor.outputs.iter().find(|(id, _)| *id == key) {
+            return Ok(view.clone());
+        }
         let desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
             ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
             Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
@@ -96,7 +113,9 @@ impl Converter {
             )
         }
         .context("could not draw into the window's buffer")?;
-        view.context("no output view")
+        let view = view.context("no output view")?;
+        processor.outputs.push((key, view.clone()));
+        Ok(view)
     }
 
     fn processor(
@@ -161,6 +180,7 @@ impl Converter {
                 processor,
                 format: None,
                 inputs: Vec::new(),
+                outputs: Vec::new(),
             });
         }
         self.processor.as_mut().context("no video processor")

@@ -11,7 +11,7 @@ use deskstream_proto::share::{MAX_TRANSFERS, Sharing};
 use deskstream_proto::video::{FrameHeader, HEADER_LEN, MAX_FRAME_BYTES, first_frame};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -525,7 +525,7 @@ async fn receive_sound(
         let sound = SoundPacket {
             seq: packet.seq,
             captured_us: clock.from_host(packet.captured_us),
-            data: packet.data.into(),
+            data: packet.data,
         };
         match out.try_send(sound) {
             Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
@@ -807,13 +807,16 @@ async fn receive_video(
     let accept = {
         let connection = connection.clone();
         tokio::spawn(async move {
+            // Slots share a receiver but can have very different resolutions.
+            let estimates = Arc::new([const { AtomicUsize::new(16 << 10) }; MAX_STREAMS]);
             while let Ok(mut stream) = connection.accept_uni().await {
+                let estimates = Arc::clone(&estimates);
                 let finished = finished_tx.clone();
                 let clock = Arc::clone(&clock);
                 let video_bytes = Arc::clone(&video_bytes);
                 let connection = connection.clone();
                 tokio::spawn(async move {
-                    let outcome = match read_frame(&mut stream, &clock).await {
+                    let outcome = match read_frame(&estimates, &mut stream, &clock).await {
                         Ok((slot, frame)) => {
                             let bytes = (HEADER_LEN + frame.data.len()) as u64;
                             video_bytes.fetch_add(bytes, Ordering::Relaxed);
@@ -871,6 +874,7 @@ async fn receive_video(
 /// Reads one frame and the stream it belongs to. A failure says which stream when it got that
 /// far.
 async fn read_frame(
+    estimates: &[AtomicUsize; MAX_STREAMS],
     stream: &mut quinn::RecvStream,
     clock: &SessionClock,
 ) -> std::result::Result<(Slot, VideoFrame), (Option<Slot>, NetError)> {
@@ -897,14 +901,29 @@ async fn read_frame(
             NetError::Protocol("video stream has a malformed header"),
         )
     })?;
-    let data = framing::read_to_end_batched(stream, MAX_FRAME_BYTES, 0)
+    let estimate = estimates.get(usize::from(header.slot));
+    let capacity = estimate.map_or(0, |size| size.load(Ordering::Relaxed));
+    let mut data = framing::read_to_end_batched(stream, MAX_FRAME_BYTES, capacity)
         .await
         .map_err(|error| (Some(header.slot), error.into()))?;
+    // Vec growth may overshoot the protocol limit for a very large keyframe.
+    if data.capacity() > MAX_FRAME_BYTES {
+        data.shrink_to_fit();
+    }
+    // Leave headroom for normal variation without sizing delta frames for a keyframe.
+    if !header.keyframe
+        && let Some(estimate) = estimate
+    {
+        estimate.store(
+            (data.len() * 5 / 4).clamp(16 << 10, 2 << 20),
+            Ordering::Relaxed,
+        );
+    }
     let frame = VideoFrame {
         number: header.number,
         codec: header.codec,
         keyframe: header.keyframe,
-        data: data.into(),
+        data,
         timing: FrameTiming {
             sent_us: header.sent_us,
             encode_us: header.encode_us,

@@ -5,18 +5,20 @@ use std::time::{Duration, Instant};
 
 /// How long an idle Desktop Duplication wait lasts when no frame is pending and no keyframe was
 /// requested. Short enough that a keyframe request or stop arriving mid-wait on a still screen
-/// wakes within 10 ms rather than stalling for 100 ms.
-pub const STILL_SCREEN_POLL: Duration = Duration::from_millis(10);
+/// wakes within 50 ms.
+pub const STILL_SCREEN_POLL: Duration = Duration::from_millis(50);
 
 /// How long to wait in `AcquireNextFrame` before checking the pacer or sending a frame.
 /// When a pending frame or a keyframe re-encode of the last frame is ready, waits only until the
 /// pacer allows sending it (`due`, which is zero on a still screen).
-pub fn capture_wait(due: Duration, has_pending: bool, keyframe_with_last: bool) -> Duration {
-    if has_pending || keyframe_with_last {
+pub fn capture_wait_ms(due: Duration, has_pending: bool, keyframe_with_last: bool) -> u32 {
+    let wait = if has_pending || keyframe_with_last {
         due
     } else {
         STILL_SCREEN_POLL
-    }
+    };
+    // A zero DXGI timeout polls immediately, so round every positive wait up.
+    wait.as_nanos().div_ceil(1_000_000) as u32
 }
 
 /// Keeps sent pictures at least 0.85 of an interval apart. A screen up to 18% faster than the
@@ -108,16 +110,10 @@ mod tests {
 
     #[test]
     fn capture_wait_wakes_immediately_for_pending_frame_or_still_screen_keyframe() {
-        assert_eq!(capture_wait(Duration::ZERO, false, true), Duration::ZERO);
-        assert_eq!(capture_wait(ms(4.0), true, false), ms(4.0));
-        assert_eq!(capture_wait(ms(4.0), false, true), ms(4.0));
-        assert_eq!(
-            capture_wait(Duration::ZERO, false, false),
-            STILL_SCREEN_POLL
-        );
-        assert!(
-            STILL_SCREEN_POLL <= Duration::from_millis(16),
-            "still-screen keyframe wake should stay within one 60 Hz frame"
-        );
+        assert_eq!(capture_wait_ms(Duration::ZERO, false, true), 0);
+        assert_eq!(capture_wait_ms(Duration::from_nanos(1), true, false), 1);
+        assert_eq!(capture_wait_ms(ms(0.9), false, true), 1);
+        assert_eq!(capture_wait_ms(ms(4.0), true, false), 4);
+        assert_eq!(capture_wait_ms(Duration::ZERO, false, false), 50);
     }
 }

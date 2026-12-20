@@ -40,7 +40,7 @@ export component Icon {
     // Lucide's stroke is 2 of its 24 units.
     in property <length> stroke: root.size / 12;
     // One turn a second for the loader.
-    property <angle> turn: Motion.reduced ? 0deg : mod(animation-tick() / 1ms, 1000) * 0.36deg;
+    property <angle> turn: root.glyph != Glyph.loader || Motion.reduced ? 0deg : mod(animation-tick() / 1ms, 1000) * 0.36deg;
 
     width: root.size;
     height: root.size;

@@ -49,14 +49,14 @@ impl HostAudio {
 
 /// One Opus packet of [`FRAME_SAMPLES`] per channel.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AudioPacket {
+pub struct AudioPacket<T = Vec<u8>> {
     /// Counts the sender's packets from 0 in each direction of a session, so the receiver can
     /// put them in order and conceal one that never arrives.
     pub seq: u32,
     /// When the packet's first sample was captured, in microseconds on the host's session clock.
     /// The client relates its own clock to the host's before it sends.
     pub captured_us: u64,
-    pub data: Vec<u8>,
+    pub data: T,
 }
 
 #[cfg(test)]

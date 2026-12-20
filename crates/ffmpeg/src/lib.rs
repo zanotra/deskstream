@@ -30,12 +30,31 @@ mod win {
     use crate::sys::types::*;
 
     #[cfg(bundled_ffmpeg)]
+    const fn bundle_number(value: &str) -> u32 {
+        match u32::from_str_radix(value, 10) {
+            Ok(number) => number,
+            Err(_) => panic!("invalid generated FFmpeg metadata"),
+        }
+    }
+
+    #[cfg(bundled_ffmpeg)]
+    macro_rules! payload {
+        ($key:literal) => {
+            bundle::Payload {
+                compressed: include_bytes!(env!(concat!("DESKSTREAM_BUNDLED_", $key, "_PATH"))),
+                size: bundle_number(env!(concat!("DESKSTREAM_BUNDLED_", $key, "_SIZE"))) as usize,
+                crc: bundle_number(env!(concat!("DESKSTREAM_BUNDLED_", $key, "_CRC"))),
+            }
+        };
+    }
+
+    #[cfg(bundled_ffmpeg)]
     const BUNDLED: bundle::BundledFiles = bundle::BundledFiles {
         hash: env!("DESKSTREAM_BUNDLED_FFMPEG_HASH"),
-        avutil: include_bytes!(env!("DESKSTREAM_BUNDLED_AVUTIL_PATH")),
-        avcodec: include_bytes!(env!("DESKSTREAM_BUNDLED_AVCODEC_PATH")),
-        ffmpeg_license: include_bytes!(env!("DESKSTREAM_BUNDLED_FFMPEG_LICENSE_PATH")),
-        nv_license: include_bytes!(env!("DESKSTREAM_BUNDLED_NV_LICENSE_PATH")),
+        avutil: payload!("AVUTIL"),
+        avcodec: payload!("AVCODEC"),
+        ffmpeg_license: payload!("FFMPEG_LICENSE"),
+        nv_license: payload!("NV_LICENSE"),
     };
 
     pub struct Ffmpeg {

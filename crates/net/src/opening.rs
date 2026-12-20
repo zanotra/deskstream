@@ -15,7 +15,7 @@ use deskstream_proto::{
 
 use crate::client::SessionOptions;
 use crate::error::{NetError, Result};
-use crate::identity::{Fingerprint, Identity};
+use crate::identity::Identity;
 use crate::store::KnownHost;
 use crate::{framing, names, transport};
 
@@ -71,26 +71,50 @@ pub(crate) struct Channel {
 pub(crate) struct Client<'a> {
     connection: quinn::Connection,
     identity: &'a Identity,
-    address: &'a str,
-    expected: Option<Fingerprint>,
+    destination: Destination<'a>,
+}
+
+enum Destination<'a> {
+    Pair(&'a str),
+    Session(&'a KnownHost),
+    Presence(&'a transport::PresenceEndpoint, &'a KnownHost),
+}
+
+impl Destination<'_> {
+    async fn connect(&self, identity: &Identity) -> Result<quinn::Connection> {
+        match self {
+            Self::Pair(address) => transport::connect(identity, address, None).await,
+            Self::Session(host) => {
+                transport::connect(identity, &host.address, Some(host.fingerprint)).await
+            }
+            Self::Presence(endpoint, host) => {
+                endpoint
+                    .connect(identity, &host.address, host.fingerprint)
+                    .await
+            }
+        }
+    }
 }
 
 impl<'a> Client<'a> {
     pub async fn connect(identity: &'a Identity, host: &'a KnownHost) -> Result<Self> {
-        Self::dial(identity, &host.address, Some(host.fingerprint)).await
+        Self::dial(identity, Destination::Session(host)).await
     }
 
-    async fn dial(
+    pub async fn watch(
+        endpoint: &'a transport::PresenceEndpoint,
         identity: &'a Identity,
-        address: &'a str,
-        expected: Option<Fingerprint>,
+        host: &'a KnownHost,
     ) -> Result<Self> {
-        let connection = transport::connect(identity, address, expected).await?;
+        Self::dial(identity, Destination::Presence(endpoint, host)).await
+    }
+
+    async fn dial(identity: &'a Identity, destination: Destination<'a>) -> Result<Self> {
+        let connection = destination.connect(identity).await?;
         Ok(Self {
             connection,
             identity,
-            address,
-            expected,
+            destination,
         })
     }
 
@@ -134,8 +158,7 @@ impl<'a> Client<'a> {
                     | NetError::Connection(_),
                 ) if matches!(codec, Codec::Json) => {
                     close(&self.connection, CloseCode::Normal);
-                    self.connection =
-                        transport::connect(self.identity, self.address, self.expected).await?;
+                    self.connection = self.destination.connect(self.identity).await?;
                     codec = Codec::Postcard;
                     continue;
                 }
@@ -212,7 +235,7 @@ pub(crate) async fn pair<S>(
     host_port: Option<u16>,
     start: impl Fn() -> (S, Vec<u8>),
 ) -> Result<(Channel, S, (String, Vec<u8>))> {
-    let client = Client::dial(identity, address, None).await?;
+    let client = Client::dial(identity, Destination::Pair(address)).await?;
     let request = || {
         let (state, spake) = start();
         let opening = ExtensibleOpening::Pair(ExtensiblePairStart {

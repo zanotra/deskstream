@@ -364,9 +364,9 @@ fn init_logging(path: &std::path::Path) -> anyhow::Result<()> {
     use std::sync::Mutex;
 
     use anyhow::Context;
+    use tracing_subscriber::filter::{LevelFilter, Targets};
     use tracing_subscriber::layer::SubscriberExt;
     use tracing_subscriber::util::SubscriberInitExt;
-    use tracing_subscriber::{EnvFilter, Layer};
 
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
@@ -376,18 +376,20 @@ fn init_logging(path: &std::path::Path) -> anyhow::Result<()> {
         .append(true)
         .open(path)
         .with_context(|| format!("cannot open the log {}", path.display()))?;
-    let filter = || EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let filter = std::env::var("RUST_LOG")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .and_then(|s| s.parse::<Targets>().ok())
+        .unwrap_or_else(|| Targets::new().with_default(LevelFilter::INFO));
     let to_file = tracing_subscriber::fmt::layer()
         .with_ansi(false)
-        .with_writer(Mutex::new(file))
-        .with_filter(filter());
+        .with_writer(Mutex::new(file));
     // Launched from Finder or in the background there is no terminal; from a shell, also log there.
-    let to_terminal = std::io::stderr().is_terminal().then(|| {
-        tracing_subscriber::fmt::layer()
-            .with_writer(std::io::stderr)
-            .with_filter(filter())
-    });
+    let to_terminal = std::io::stderr()
+        .is_terminal()
+        .then(|| tracing_subscriber::fmt::layer().with_writer(std::io::stderr));
     tracing_subscriber::registry()
+        .with(filter)
         .with(to_file)
         .with(to_terminal)
         .try_init()

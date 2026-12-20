@@ -10,7 +10,7 @@ use deskstream_proto::control::{
     Display, DisplayId, Fit, HostMessage, MAX_SESSION_BITRATE, MAX_STREAMS, MIN_STREAM_BITRATE,
     Slot, StreamInfo, Target, VideoFormat,
 };
-use deskstream_proto::video::{FrameHeader, first_frame};
+use deskstream_proto::video::{FrameHeader, HEADER_LEN, first_frame};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant as Deadline, sleep_until};
@@ -743,6 +743,9 @@ async fn send_video(
     first: u64,
 ) -> Result<()> {
     let mut number = first;
+    // Quinn copies borrowed writes into owned chunks. Split many headers from
+    // one allocation and queue each with its payload in the same write.
+    let mut headers = bytes::BytesMut::new();
     while let Some(frame) = frames.recv().await {
         // Opened first, so waiting for stream credit counts as queueing, not network.
         let mut stream = connection
@@ -760,9 +763,11 @@ async fn send_video(
             codec: frame.codec,
             keyframe: frame.keyframe,
         };
-        // Queue header and payload together so the first packet carries frame data rather than a
-        // 29-byte header on its own.
-        let mut chunks = [bytes::Bytes::copy_from_slice(&header.encode()), frame.data];
+        if headers.capacity() < HEADER_LEN {
+            headers.reserve(128 * HEADER_LEN);
+        }
+        headers.extend_from_slice(&header.encode());
+        let mut chunks = [headers.split_to(HEADER_LEN).freeze(), frame.data];
         stream.write_all_chunks(&mut chunks).await?;
         // Finishing only fails on a stream already reset, which ends the session anyway.
         let _ = stream.finish();

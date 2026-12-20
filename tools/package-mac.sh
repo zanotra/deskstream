@@ -61,8 +61,7 @@ hdiutil create \
 	-volname "$app_name $version" \
 	-srcfolder "$dmg_root" \
 	-ov \
-	-format UDZO \
-	-imagekey zlib-level=9 \
+	-format ULMO \
 	"$dmg_stage" >/dev/null || fail "hdiutil create failed for $dmg_name"
 hdiutil verify "$dmg_stage" >/dev/null || fail "hdiutil verify failed for $dmg_name"
 

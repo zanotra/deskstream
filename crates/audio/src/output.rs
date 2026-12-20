@@ -52,7 +52,7 @@ impl DevicePlayout {
     }
 
     /// Takes a packet as it arrives; before a device opened there is nowhere to play it.
-    pub fn push(&self, seq: u32, data: &[u8], captured_us: Option<i64>) {
+    pub fn push(&self, seq: u32, data: Vec<u8>, captured_us: Option<i64>) {
         let now_us = self.now_us();
         if let Some(playout) = self.lock().as_mut() {
             playout.push(seq, data, captured_us, now_us);

@@ -354,7 +354,8 @@ pub struct VideoFrame {
     pub number: u64,
     pub codec: Codec,
     pub keyframe: bool,
-    pub data: Bytes,
+    /// The decoder owns this allocation. Both queues charge its full capacity.
+    pub data: Vec<u8>,
     pub timing: FrameTiming,
     /// Frames before this one that this machine dropped because its decoder fell behind,
     /// rather than lost on the way: one that did not fit and those after it until a keyframe.
@@ -388,7 +389,7 @@ pub(crate) const DECODE_QUEUE: usize = 3;
 pub(crate) const STARTUP_QUEUE: usize = 120;
 /// Bytes the queue may hold, so a host cannot fill the client's memory with large frames while
 /// its decoder starts. A startup backlog is a few megabytes.
-const QUEUE_BYTES: usize = 64 << 20;
+const QUEUE_BYTES: usize = 24 << 20;
 
 /// The decoder's queue: the sending half and the [`Frames`] the decoder reads.
 pub(crate) fn decode_queue() -> (FrameQueue, Frames) {
@@ -424,8 +425,10 @@ impl FrameQueue {
             STARTUP_QUEUE
         };
         let queued = self.tx.max_capacity() - self.tx.capacity();
-        let bytes = frame.data.len();
-        if queued >= limit || self.shared.bytes.load(Ordering::Acquire) + bytes > QUEUE_BYTES {
+        let bytes = frame.data.capacity();
+        // A single legal keyframe can exceed the normal queue budget.
+        let held = self.shared.bytes.load(Ordering::Acquire);
+        if queued >= limit || (held != 0 && held + bytes > QUEUE_BYTES) {
             return false;
         }
         // Counted before sending, so the decoder never takes away bytes not yet added.
@@ -455,7 +458,7 @@ impl Frames {
         if let Some(frame) = &frame {
             self.shared
                 .bytes
-                .fetch_sub(frame.data.len(), Ordering::AcqRel);
+                .fetch_sub(frame.data.capacity(), Ordering::AcqRel);
         }
         if self.rx.is_empty() {
             self.shared.caught_up.store(true, Ordering::Release);
@@ -490,7 +493,7 @@ enum Skip {
 /// Frames held for an earlier one. On a working connection frames finish within a round trip of
 /// each other, so this many waiting means the earlier one is not coming.
 const MAX_PENDING: usize = 32;
-const MAX_PENDING_BYTES: usize = 64 << 20;
+const MAX_PENDING_BYTES: usize = 24 << 20;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Delivery {
@@ -519,15 +522,19 @@ impl Sequencer {
         // A keyframe makes everything before it unnecessary, so don't wait for stragglers.
         if frame.keyframe && frame.number > self.next {
             self.pending = self.pending.split_off(&frame.number);
-            self.pending_bytes = self.pending.values().map(|frame| frame.data.len()).sum();
+            self.pending_bytes = self
+                .pending
+                .values()
+                .map(|frame| frame.data.capacity())
+                .sum();
             self.next = frame.number;
         }
-        self.pending_bytes += frame.data.len();
+        self.pending_bytes += frame.data.capacity();
         self.pending.insert(frame.number, frame);
         let mut result = Delivery::Delivered;
         while let Some(mut frame) = self.pending.remove(&self.next) {
             self.next += 1;
-            self.pending_bytes -= frame.data.len();
+            self.pending_bytes -= frame.data.capacity();
             if frame.keyframe {
                 self.skipping = None;
             } else if let Some(skip) = self.skipping {
@@ -585,7 +592,7 @@ mod tests {
             number,
             codec: Codec::Hevc,
             keyframe,
-            data: Bytes::new(),
+            data: Vec::new(),
             timing: FrameTiming::default(),
             dropped_behind: 0,
         }
@@ -764,9 +771,8 @@ mod tests {
     async fn large_frames_are_bounded_by_bytes_while_the_decoder_starts() {
         let (tx, mut rx) = decode_queue();
         let mut sequencer = Sequencer::new(0);
-        let quarter = Bytes::from(vec![0; QUEUE_BYTES / 4]);
         let sized = |number: u64| VideoFrame {
-            data: quarter.clone(),
+            data: Vec::with_capacity(QUEUE_BYTES / 4),
             ..frame(number, number == 0)
         };
         for number in 0..4 {
@@ -776,6 +782,41 @@ mod tests {
         // Taking a frame frees its bytes.
         assert_eq!(rx.recv().await.map(|frame| frame.number), Some(0));
         assert_eq!(rx.shared.bytes.load(Ordering::Acquire), 3 * QUEUE_BYTES / 4);
+    }
+
+    #[test]
+    fn one_maximum_keyframe_fits_but_cannot_queue_another_frame() {
+        let (tx, _rx) = decode_queue();
+        let key = VideoFrame {
+            data: vec![0; deskstream_proto::video::MAX_FRAME_BYTES],
+            ..frame(0, true)
+        };
+        assert!(tx.push(key));
+        assert!(!tx.push(frame(1, false)));
+    }
+
+    #[test]
+    fn pending_frames_are_bounded_by_bytes_before_the_count_limit() {
+        let (tx, _rx) = decode_queue();
+        let mut sequencer = Sequencer::new(0);
+        for number in 1..=3 {
+            let result = sequencer.accept(
+                VideoFrame {
+                    data: Vec::with_capacity(MAX_PENDING_BYTES / 2),
+                    ..frame(number, false)
+                },
+                &tx,
+            );
+            assert_eq!(
+                result,
+                if number < 3 {
+                    Delivery::Delivered
+                } else {
+                    Delivery::NeedKeyframe
+                }
+            );
+        }
+        assert_eq!(sequencer.pending_bytes, 0);
     }
 
     #[test]

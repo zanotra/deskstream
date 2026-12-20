@@ -10,12 +10,12 @@ use deskstream_net::store::{PairedClient, PairedClients};
 
 /// Worker count for the host's dedicated Tokio runtime: at least 2 so QUIC I/O, video sends,
 /// control/input and background transfers never serialize on one thread, capped at 4 so high-core
-/// machines do not spawn excess idle threads inside the desktop app.
+/// machines do not spawn excess idle threads in standalone hosts.
 pub fn host_worker_threads(parallelism: usize) -> usize {
     parallelism.clamp(2, 4)
 }
 
-/// Builds the dedicated multi-threaded Tokio runtime used by both in-app and CLI hosting, with
+/// Builds the dedicated multi-threaded Tokio runtime used by standalone hosting, with
 /// elevated OS scheduling priority on macOS (`QOS_CLASS_USER_INTERACTIVE`) and Windows
 /// (`THREAD_PRIORITY_ABOVE_NORMAL`).
 pub fn build_runtime() -> Result<tokio::runtime::Runtime> {
@@ -24,6 +24,15 @@ pub fn build_runtime() -> Result<tokio::runtime::Runtime> {
             .map(std::num::NonZeroUsize::get)
             .unwrap_or(2),
     );
+    network_runtime(workers)
+}
+
+/// Two workers keep the launcher responsive while sharing QUIC I/O with its host.
+pub fn launcher_runtime() -> Result<tokio::runtime::Runtime> {
+    network_runtime(2)
+}
+
+fn network_runtime(workers: usize) -> Result<tokio::runtime::Runtime> {
     let mut builder = tokio::runtime::Builder::new_multi_thread();
     builder
         .worker_threads(workers)
@@ -329,10 +338,10 @@ mod running {
 
     /// A live in-process host. Dropping it ends any active session, closes the UDP endpoint,
     /// stops the control server and display watcher, releases any virtual displays and shuts down
-    /// its dedicated network runtime.
+    /// the runtime if the host owns it.
     pub struct RunningHost {
         host: Host,
-        endpoint: quinn::Endpoint,
+        endpoint: Option<quinn::Endpoint>,
         serve_task: JoinHandle<()>,
         control_task: JoinHandle<()>,
         fingerprint: Fingerprint,
@@ -351,10 +360,24 @@ mod running {
         #[cfg(windows)]
         _displays: crate::win::DisplayPublisher,
         runtime: Option<tokio::runtime::Runtime>,
+        handle: tokio::runtime::Handle,
     }
 
     impl RunningHost {
         pub fn start(data_dir_override: Option<&Path>, config: HostConfig) -> Result<Self> {
+            let runtime = build_runtime()?;
+            let mut host =
+                Self::start_with_runtime(data_dir_override, config, runtime.handle().clone())?;
+            host.runtime = Some(runtime);
+            Ok(host)
+        }
+
+        /// The caller keeps the runtime alive until the host has stopped.
+        pub fn start_with_runtime(
+            data_dir_override: Option<&Path>,
+            config: HostConfig,
+            handle: tokio::runtime::Handle,
+        ) -> Result<Self> {
             #[cfg(target_os = "macos")]
             let mtm = objc2::MainThreadMarker::new()
                 .context("hosting on macOS must start on the main thread")?;
@@ -371,11 +394,9 @@ mod running {
             let fingerprint = identity.fingerprint();
             let clients =
                 PairedClients::load(data.join(deskstream_net::store::PAIRED_CLIENTS_FILE))?;
-            let runtime = build_runtime()?;
-            let handle = runtime.handle().clone();
 
             // Claim the control channel before QUIC or restoring any virtual displays.
-            let guard = runtime.enter();
+            let guard = handle.enter();
             #[cfg(target_os = "macos")]
             // Locals drop in reverse order on a UDP bind error. Unlink before closing the listener.
             let (listener, control_socket) = super::ControlSocket::bind(&data)?;
@@ -406,7 +427,7 @@ mod running {
             #[cfg(windows)]
             let (os, machine, platform, keep_made) = {
                 crate::win::enable_dpi_awareness();
-                let platform = Arc::new(crate::win::WinPlatform::new(bitrate));
+                let platform = Arc::new(crate::win::WinPlatform::new(bitrate, &data));
                 (Os::Windows, crate::win::machine(), platform, None)
             };
 
@@ -447,7 +468,7 @@ mod running {
 
             Ok(Self {
                 host,
-                endpoint,
+                endpoint: Some(endpoint),
                 serve_task,
                 control_task,
                 fingerprint,
@@ -462,17 +483,15 @@ mod running {
                 #[cfg(target_os = "macos")]
                 made,
                 _displays,
-                runtime: Some(runtime),
+                runtime: None,
+                handle,
             })
         }
 
         /// Keep the CLI host alive until Quit or a process stop request, then drop it.
         #[cfg(target_os = "macos")]
         pub(crate) fn wait(self) -> Result<()> {
-            let runtime = self
-                .runtime
-                .as_ref()
-                .expect("running host owns its runtime");
+            let runtime = &self.handle;
             let signals = {
                 let _guard = runtime.enter();
                 watch_stop_signals().context("cannot watch host stop signals")?
@@ -484,10 +503,7 @@ mod running {
 
         #[cfg(windows)]
         pub(crate) fn wait(mut self) -> Result<()> {
-            let runtime = self
-                .runtime
-                .as_ref()
-                .expect("running host owns its runtime");
+            let runtime = &self.handle;
             let stop_event = self.stop_event.take();
             runtime.block_on(async {
                 tokio::select! {
@@ -565,8 +581,10 @@ mod running {
             info!(port = self.port, "stopping host");
             self.host.close_pairing();
             self.host.disconnect();
-            self.endpoint
-                .close((CloseCode::Normal as u32).into(), b"host stopped");
+            let endpoint = self.endpoint.take();
+            if let Some(endpoint) = &endpoint {
+                endpoint.close((CloseCode::Normal as u32).into(), b"host stopped");
+            }
             #[cfg(target_os = "macos")]
             {
                 self.made.shutdown();
@@ -575,6 +593,50 @@ mod running {
             }
             self.control_task.abort();
             self.serve_task.abort();
+            // A settings change may immediately bind the same port and control pipe.
+            // With a shared runtime, cancellation alone leaves both alive until polled.
+            if self.runtime.is_none() && tokio::runtime::Handle::try_current().is_err() {
+                self.handle.block_on(async {
+                    // Both tasks were explicitly aborted above.
+                    let _ = tokio::join!(&mut self.control_task, &mut self.serve_task);
+                    if let Some(endpoint) = endpoint {
+                        if tokio::time::timeout(Duration::from_secs(2), endpoint.wait_idle())
+                            .await
+                            .is_err()
+                        {
+                            tracing::warn!(port = self.port, "timed out draining host connections");
+                        }
+                        // Quinn keeps the first rebound socket in `prev_socket` until the driver
+                        // polls; rebinding twice drops the bound host port synchronously before
+                        // `Drop` returns so an immediate restart on the same port cannot race.
+                        for _ in 0..2 {
+                            match std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0)) {
+                                Ok(socket) => {
+                                    if let Err(error) = endpoint.rebind(socket) {
+                                        tracing::warn!(
+                                            %error,
+                                            port = self.port,
+                                            "could not release host UDP socket synchronously"
+                                        );
+                                        break;
+                                    }
+                                }
+                                Err(error) => {
+                                    tracing::warn!(
+                                        %error,
+                                        port = self.port,
+                                        "could not bind temporary socket to release host port"
+                                    );
+                                    break;
+                                }
+                            }
+                        }
+                        drop(endpoint);
+                    }
+                });
+            } else {
+                drop(endpoint);
+            }
             if let Some(runtime) = self.runtime.take() {
                 if tokio::runtime::Handle::try_current().is_ok() {
                     runtime.shutdown_background();
@@ -681,6 +743,12 @@ mod tests {
 
         assert!(unpair_offline(Some(dir.path()), fp).unwrap());
         assert!(!has_existing_pairings(Some(dir.path())));
+    }
+
+    #[test]
+    fn launcher_shares_two_workers() {
+        let runtime = launcher_runtime().unwrap();
+        assert_eq!(runtime.metrics().num_workers(), 2);
     }
 
     #[test]

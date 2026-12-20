@@ -70,7 +70,7 @@ impl PlatformSession for FileSession {
 
     fn microphone(&self, packet: MicrophonePacket) {
         if let Some(speaker) = &self.microphone {
-            speaker.push(&packet);
+            speaker.push(packet);
         }
     }
 
@@ -281,12 +281,12 @@ impl Speaker {
         self.epoch.elapsed().as_micros() as u64
     }
 
-    fn push(&self, packet: &MicrophonePacket) {
+    fn push(&self, packet: MicrophonePacket) {
         let captured_us = packet.captured_us_after(self.epoch);
         let now_us = self.now_us();
         self.played()
             .0
-            .push(packet.seq, &packet.data, Some(captured_us), now_us);
+            .push(packet.seq, packet.data, Some(captured_us), now_us);
     }
 
     fn report(&self) {
@@ -416,11 +416,16 @@ fn play_tone(sink: AudioSink, stop: Arc<AtomicBool>) -> Result<(), String> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
+    use tracing_subscriber::filter::{LevelFilter, Targets};
+    use tracing_subscriber::prelude::*;
+    let filter = std::env::var("RUST_LOG")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .and_then(|s| s.parse::<Targets>().ok())
+        .unwrap_or_else(|| Targets::new().with_default(LevelFilter::INFO));
+    tracing_subscriber::registry()
+        .with(filter)
+        .with(tracing_subscriber::fmt::layer())
         .init();
     let mut args = std::env::args().skip(1);
     let usage = "usage: fake_host <file> <width>x<height> [listen address] [format]";

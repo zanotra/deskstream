@@ -4,7 +4,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use deskstream_net::CursorSink;
 use deskstream_proto::control::{CursorImage, MAX_CURSOR_SIDE};
@@ -20,8 +20,6 @@ use tracing::{debug, warn};
 
 use crate::cursor_image;
 
-/// Checking the seed is cheap, so polling at twice the usual frame rate costs nothing and keeps
-/// a shape change within a frame of the picture.
 const POLL: Duration = Duration::from_millis(8);
 
 unsafe extern "C-unwind" {
@@ -67,7 +65,11 @@ impl CursorMonitor {
 
     /// Draws the pointer at `scale` video pixels per point from now on, sending it again.
     pub fn set_scale(&self, scale: f64) {
-        self.scale.store(scale.to_bits(), Ordering::Release);
+        if self.scale.swap(scale.to_bits(), Ordering::AcqRel) != scale.to_bits()
+            && let Some(thread) = &self.thread
+        {
+            thread.thread().unpark();
+        }
     }
 }
 
@@ -75,6 +77,7 @@ impl Drop for CursorMonitor {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         if let Some(thread) = self.thread.take() {
+            thread.thread().unpark();
             // A panicked watcher has already stopped reporting; nothing else depends on it.
             let _ = thread.join();
         }
@@ -83,6 +86,7 @@ impl Drop for CursorMonitor {
 
 fn watch(scale: &AtomicU64, sink: &CursorSink, stop: &AtomicBool) {
     let mut drawn = None;
+    let mut changed = Instant::now();
     while !stop.load(Ordering::Acquire) {
         // SAFETY: takes no arguments and only reads a counter.
         let current = (
@@ -94,12 +98,15 @@ fn watch(scale: &AtomicU64, sink: &CursorSink, stop: &AtomicBool) {
                 Some(image) => {
                     sink.update(image);
                     drawn = Some(current);
+                    changed = Instant::now();
                 }
                 // Left unrecorded, so the next poll tries again.
                 None => debug!("the system pointer was not available"),
             }
         }
-        std::thread::sleep(POLL);
+        // After a second of inactivity, ramp up to 50 ms over the next second.
+        let idle = changed.elapsed().as_secs_f64() - 1.0;
+        std::thread::park_timeout(POLL + Duration::from_millis(42).mul_f64(idle.clamp(0.0, 1.0)));
     }
 }
 

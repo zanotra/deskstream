@@ -56,11 +56,12 @@ cd "$work/build"
 # redistributable. The decoding runs on the GPU, so the CPU's assembly paths are left out and
 # nasm is not needed.
 "$work/src/configure" \
+	--enable-small \
 	--prefix="$work/install" \
 	--target-os=win64 --arch=x86_64 --toolchain=msvc --enable-cross-compile \
 	--cc=clang-cl --cxx=clang-cl --ld=lld-link --ar=llvm-lib --nm=llvm-nm --host-cc=cc \
-	--extra-cflags="--target=x86_64-pc-windows-msvc -MT /imsvc $xwin/crt/include /imsvc $xwin/sdk/include/ucrt /imsvc $xwin/sdk/include/um /imsvc $xwin/sdk/include/shared" \
-	--extra-ldflags="-libpath:$xwin/crt/lib/x86_64 -libpath:$xwin/sdk/lib/um/x86_64 -libpath:$xwin/sdk/lib/ucrt/x86_64" \
+	--extra-cflags="--target=x86_64-pc-windows-msvc -MT -Os /imsvc $xwin/crt/include /imsvc $xwin/sdk/include/ucrt /imsvc $xwin/sdk/include/um /imsvc $xwin/sdk/include/shared" \
+	--extra-ldflags="-opt:ref -opt:icf -libpath:$xwin/crt/lib/x86_64 -libpath:$xwin/sdk/lib/um/x86_64 -libpath:$xwin/sdk/lib/ucrt/x86_64" \
 	--disable-everything --disable-autodetect --disable-programs --disable-doc --disable-network \
 	--disable-avdevice --disable-avformat --disable-avfilter --disable-swscale --disable-swresample \
 	--disable-x86asm --disable-debug --enable-shared --disable-static \

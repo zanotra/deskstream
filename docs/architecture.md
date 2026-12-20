@@ -120,7 +120,7 @@ Both sides present self-signed certificates; trust is by SHA-256 fingerprint, pi
 The first bidirectional stream the client opens is the control stream. Its first message,
 `ClientOpening`, says what the connection is for.
 
-Both endpoints ask for 4 MiB socket buffers. Linux's default, about 200 KB, holds under 2 ms of a
+Video endpoints ask for 4 MiB socket buffers. Linux's default, about 200 KB, holds under 2 ms of a
 gigabit transfer (the Mac's, 768 KB, about 6 ms), so packets arriving while the network task is
 busy are dropped, and the sender slows down at each drop as if the network were congested. A transfer stream moves at most its receive window each round
 trip, so the host gives each stream a file's credit, 4 MiB, and the credit alone bounds what a
@@ -162,6 +162,10 @@ from the host. The export binds the proof to this TLS session and so to both cer
 
 ## Presence
 
+Presence watches share a UDP socket per address family with 64 KiB send and receive buffers.
+The launcher samples RTT once a second while visible and outside a session. In the tray it
+continues to receive status changes and spaces retries up to a minute apart.
+
 The launcher keeps a connection open to each paired Mac, opened with `ClientOpening::Presence`,
 to show whether it answers and who is streaming from it.
 
@@ -192,8 +196,10 @@ to show whether it answers and who is streaming from it.
   a non-blocking update hint on the card. Only when version ranges do not overlap does the host
   reply with `protocol: 0` (extensible) or its own version (legacy) and close with
   `CloseCode::VersionMismatch`, so the launcher can say which side to update.
-- The round trip on each card is QUIC's own estimate, which the keep-alive refreshes each second,
-  so watching costs no traffic beyond the keep-alive.
+- Each card reads QUIC's round trip estimate without sending a probe. A watch sets a 5 second
+  keep-alive and a 20 second idle timeout, while the host disables keep-alives and sets a 20 second
+  idle timeout so clients drive keep-alives (5 s / 20 s for presence watches, 1 s / 8 s for active
+  sessions).
 
 ## Connection limits
 
@@ -324,8 +330,9 @@ host captured and encoded on its own, in the session's formats.
 - The client queues at most three frames for the decoder; past that it skips to the next keyframe
   and asks for one. Until the decoder has first emptied the queue, while the PC's GPU is still
   starting, up to 120 frames wait instead: the host streams from the moment the session opens,
-  and decoding a short backlog is far quicker than the keyframe a skip would cost. The queue
-  never holds more than 64 MiB, so a host cannot fill the client's memory meanwhile.
+  and decoding a short backlog is far quicker than the keyframe a skip would cost. The decoder
+  queue and out-of-order frames each have a 24 MiB buffer budget. An empty decoder queue
+  accepts one larger frame up to the protocol limit of 32 MiB.
 - The renderer decodes every frame but presents only when no newer one waits, so a backlog clears
   in one present.
 - The encoder runs in real-time mode, no B-frames, and makes a keyframe only on request.
@@ -379,7 +386,10 @@ Either side can say it has no audio at all.
   across the cut over 2 ms; with a packet overdue at that moment it measures 100 ms more. Otherwise where packets happen to land between the device's reads
   would leave up to a packet more, which the speed change would take seconds to remove. It then
   keeps the queue's lowest point, over the last two seconds, at 3 ms by playing up to 0.3% faster
-  or slower through the resampler that also converts to the device's rate. That one loop absorbs jitter and follows the Mac's sample clock, which drifts
+  or slower through the resampler that also converts to the device's rate. At 48 kHz with
+  less than one part per million of correction, decoded samples pass through directly after
+  a short fade. The last packet primes the filter when correction resumes.
+  That one loop absorbs jitter and follows the Mac's sample clock, which drifts
   from the PC's. The lowest point is measured as each packet arrives: what is queued, less the
   time since the device last took any. Lost packets are concealed by Opus. A device that runs dry is fed concealment and the late packet keeps its
   place, so the queue grows by what the jitter needed. When the network delivers a burst, or the
@@ -598,8 +608,9 @@ from 1 in that order, which `deskstream displays`, `--display` and Ctrl+Alt+Shif
   Windows, else "Display" and the id. Displays mirroring another are left out: they show the
   same picture.
 - Changes: the Mac host hears of them through `CGDisplayRegisterReconfigurationCallback` and
-  makes the list again on the main thread, which AppKit needs for the names. The Windows host has
-  no window to hear `WM_DISPLAYCHANGE` with, so it lists its monitors every 2 seconds.
+  makes the list again on the main thread, which AppKit needs for the names. The Windows host uses
+  a hidden top-level window for `WM_DISPLAYCHANGE` broadcasts. It checks every 2 seconds only
+  if it cannot create the window.
 - Switching: `ClientMessage::Show` asks for another listed display. The host moves the stream
   through `PlatformStream::show`, one switch at a time and, when asks come faster, only the
   latest: it stops the capture, finishes the encoder so its frames come first, and captures the
@@ -857,7 +868,7 @@ estimates the time as the first refresh of the window's display after the GPU fi
 drawable, from the command buffer's `GPUEndTime` and a display link on the window's view. That can
 be a refresh early or late, so the overlay and the summary mark the display and glass-to-glass
 stages with `*` and a note, and the JSON gives them `"estimated": true`. The first reported time
-replaces the estimates for the rest of the session.
+replaces the estimates for the rest of the session and stops the display link.
 
 The report also says when each step of connecting finished, from the start: the handshake, Media
 Foundation's decoder list, the host accepting (after its capture starts), the GPU device, the
@@ -942,6 +953,9 @@ points. The Windows host maps them to the display's rectangle on the virtual des
   the host's screen" timing the Mac sends; no capture border or consent prompt; and, run as
   SYSTEM, the UAC and sign-in screens, which the service needs. The process is per-monitor DPI
   aware, or Windows would duplicate a scaled picture.
+- The Windows host saves successful NVENC probes in `encoding.json` in its data directory.
+  On startup it checks the DXGI adapter and driver before reusing the formats. If opening a
+  cached format fails, it probes again and updates the formats for future sessions.
 - One GPU copy moves each frame out of the duplication's surface, which must be released before
   the next, into the encoder's frame pool: a plain copy at the same size, else the D3D11 video
   processor scales it. The encoder is FFmpeg's `hevc_nvenc` or `h264_nvenc` on those D3D11

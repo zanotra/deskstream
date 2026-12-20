@@ -174,9 +174,9 @@ const LONGEST_US: u64 = 60_000_000;
 /// Times on the client's session clock, in microseconds. Rates count from its origin, so the
 /// video that arrived while the GPU was starting counts too.
 pub struct Stats {
-    histograms: Vec<Histogram<u64>>,
+    histograms: Vec<Histogram<u32>>,
     /// GPU execution time for decode and draw, in microseconds, when the platform measures it.
-    gpu_us: Histogram<u64>,
+    gpu_us: Histogram<u32>,
     /// Shown frames in the last second, with their stages.
     recent: VecDeque<(u64, Stages)>,
     /// GPU execution times completed in the last second, as `(at_us, duration_us)`.
@@ -251,7 +251,7 @@ impl Startup {
 impl Stats {
     pub fn new(startup: Startup) -> Self {
         let histogram = || {
-            Histogram::new_with_bounds(1, LONGEST_US, 3)
+            Histogram::new_with_bounds(1, LONGEST_US, 2)
                 .unwrap_or_else(|error| unreachable!("constant bounds are valid: {error}"))
         };
         Self {
@@ -419,6 +419,12 @@ impl Stats {
             .filter(|(at_us, _)| at_us + RECENT_US >= now_us)
             .map(|(_, stages)| stages)
             .collect()
+    }
+
+    pub fn has_recent_arrivals(&self, now_us: u64) -> bool {
+        self.recent_arrivals
+            .back()
+            .is_some_and(|(at, _)| now_us <= at + RECENT_US)
     }
 
     /// Totals at the latest arrival, and at the last one before the second up to `now_us`.
@@ -698,7 +704,7 @@ pub struct StageSummary {
 }
 
 impl StageSummary {
-    fn new(stage: &'static str, histogram: &Histogram<u64>) -> Self {
+    fn new(stage: &'static str, histogram: &Histogram<u32>) -> Self {
         Self {
             stage,
             samples: histogram.len(),
@@ -744,7 +750,7 @@ pub struct SoundSummary {
 impl SoundSummary {
     pub fn new(
         stats: &PlayoutStats,
-        latency: &Histogram<u64>,
+        latency: &Histogram<u32>,
         device_delay_us: Option<u64>,
     ) -> Self {
         Self {
@@ -970,7 +976,7 @@ mod tests {
         assert_eq!(json.matches(r#""estimated":true"#).count(), 2, "{json}");
         assert!(!json.contains(r#""estimated":false"#), "{json}");
         let text = summary.to_string();
-        assert!(text.contains("\ndisplay*            2.00"), "{text}");
+        assert!(text.contains("\ndisplay*            2.01"), "{text}");
         assert!(text.contains("\nglass to glass*"), "{text}");
         assert!(text.contains(ESTIMATED_NOTE), "{text}");
         let reading = stats.reading(first.presented_us);
@@ -1019,6 +1025,8 @@ mod tests {
         let timing = FrameTiming::default();
         stats.arrived(0, false, &timing, 2_000_000, 50_000);
         stats.arrived(1, false, &timing, 2_020_000, 100_000);
+        assert!(stats.has_recent_arrivals(3_020_000));
+        assert!(!stats.has_recent_arrivals(3_020_001));
         let rate = |stats: &Stats, now_us| format!("{:.1}", stats.reading(now_us).megabits);
         assert_eq!(rate(&stats, 2_500_000), "0.8");
         assert_eq!(rate(&stats, 3_500_000), "0.0");
@@ -1064,7 +1072,7 @@ mod tests {
 
     #[test]
     fn the_summary_reports_sound_when_there_was_some() {
-        let mut latency = Histogram::new_with_bounds(1, LONGEST_US, 3).unwrap();
+        let mut latency = Histogram::new_with_bounds(1, LONGEST_US, 2).unwrap();
         for us in [30_000, 32_000, 34_000] {
             latency.record(us).unwrap();
         }
@@ -1077,7 +1085,7 @@ mod tests {
         assert!(!summary.to_string().contains("sound"));
         summary.sound = Some(SoundSummary::new(&played, &latency, Some(9_500)));
         let text = summary.to_string();
-        assert!(text.contains("\nsound              32.02"), "{text}");
+        assert!(text.contains("\nsound              32.13"), "{text}");
         assert!(
             text.contains("sound: 3 packets, 0 made up, 1 late"),
             "{text}"

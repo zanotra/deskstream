@@ -10,6 +10,7 @@ use crate::identity::Identity;
 use crate::names::{clean_displays, clean_name};
 use crate::opening;
 use crate::store::KnownHost;
+pub use crate::transport::PresenceEndpoint;
 
 /// An open line to a paired host that reports its presence as it changes. Dropping it closes the
 /// connection.
@@ -33,7 +34,15 @@ impl PresenceWatch {
     /// Connects to the host and reads its presence. Fails with
     /// [`crate::NetError::is_unanswered`] when nothing answers at the host's address.
     pub async fn open(identity: &Identity, host: &KnownHost) -> Result<(Self, Presence)> {
-        let (connection, reader, presence) = opening::Client::connect(identity, host)
+        Self::open_on(&PresenceEndpoint::default(), identity, host).await
+    }
+
+    pub async fn open_on(
+        endpoint: &PresenceEndpoint,
+        identity: &Identity,
+        host: &KnownHost,
+    ) -> Result<(Self, Presence)> {
+        let (connection, reader, presence) = opening::Client::watch(endpoint, identity, host)
             .await?
             .presence()
             .await?;

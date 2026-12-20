@@ -98,6 +98,7 @@ pub struct Shared {
     /// What each video mode in the menu asks for.
     videos: Videos,
     menu: Mutex<Menu>,
+    menu_dirty: AtomicBool,
     menu_status: Box<dyn Fn(&Shared) -> menu::Status + Send + Sync>,
     /// A notice from the window, waiting for the render thread.
     notice: Mutex<Option<String>>,
@@ -108,9 +109,14 @@ pub struct Shared {
 struct Snapshot {
     window: (u32, u32),
     scale: f32,
-    menu: Option<menu::View>,
+    menu: MenuUpdate,
     opacity: f32,
     fading: Option<Instant>,
+}
+
+enum MenuUpdate {
+    Unchanged,
+    Changed(Option<menu::View>),
 }
 
 impl Shared {
@@ -130,6 +136,7 @@ impl Shared {
             fullscreen: AtomicBool::new(false),
             videos,
             menu: Mutex::new(menu),
+            menu_dirty: AtomicBool::new(true),
             menu_status: Box::new(menu_status),
             notice: Mutex::new(None),
             wake: Notify::new(),
@@ -148,8 +155,9 @@ impl Shared {
         }
         menu.refade(Instant::now());
         let changed = menu.seen() != before;
-        drop(menu);
         if changed {
+            self.menu_dirty.store(true, Ordering::Relaxed);
+            drop(menu);
             self.wake.notify_one();
         }
         result
@@ -165,15 +173,22 @@ impl Shared {
         }
     }
 
-    fn snapshot(&self) -> Snapshot {
+    fn snapshot(&self, refresh: bool) -> Snapshot {
         let mut menu = self.menu();
-        self.refresh_menu(&mut menu);
+        // The menu lock protects both the view and its dirty flag.
+        let update = if self.menu_dirty.load(Ordering::Relaxed) || (refresh && menu.is_open()) {
+            self.menu_dirty.store(false, Ordering::Relaxed);
+            self.refresh_menu(&mut menu);
+            MenuUpdate::Changed(menu.view())
+        } else {
+            MenuUpdate::Unchanged
+        };
         let now = Instant::now();
         let sizes = self.sizes();
         Snapshot {
             window: sizes.window,
             scale: sizes.scale,
-            menu: menu.view(),
+            menu: update,
             opacity: menu.opacity(now),
             fading: menu.fading_until(now),
         }
@@ -221,6 +236,7 @@ impl Shared {
         let mut sizes = self.sizes();
         sizes.window = size;
         sizes.scale = scale;
+        self.menu_dirty.store(true, Ordering::Relaxed);
         menu.resize((size.0 as f32 / scale, size.1 as f32 / scale));
         drop(sizes);
         drop(menu);
@@ -377,6 +393,7 @@ pub fn spawn<P: Pipeline>(
 enum Wake {
     Frame(Option<VideoFrame>),
     Poke,
+    Fade,
     /// A notice to show.
     Notice(String),
     /// Time to bring the overlay's numbers up to date, or to look for trouble.
@@ -459,6 +476,7 @@ fn render<P: Pipeline, F: FrameStream>(
     let mut image: Option<overlay::Image> = None;
     let mut painted_for = None;
     let mut menu_painted = MenuPainted::default();
+    let mut menu_refresh_us = 0;
     // When the button's fade under way ends.
     let mut fading: Option<Instant> = None;
     let mut overlay_written = None;
@@ -502,13 +520,12 @@ fn render<P: Pipeline, F: FrameStream>(
                         .unwrap_or_else(|| "its main display".to_owned());
                     Wake::Notice(format!("{gone} went away; {host_name} now shows {shown}"))
                 }),
-                // Keeps the overlay's numbers current while the picture stands still, and looks
-                // for trouble then too, since a still desktop sends no frames to look on.
-                () = tokio::time::sleep(OVERLAY_REFRESH), if was_visible || shown.warnings => {
+                // Check recent losses once the picture stops, then sleep until new activity.
+                () = tokio::time::sleep(OVERLAY_REFRESH), if was_visible || warning.showing() || (shown.warnings && stats.has_recent_arrivals(clock.now_us())) => {
                     Wake::Refresh
                 }
                 // Each step of the button's fade.
-                () = tokio::time::sleep(FADE_STEP), if fading.is_some() => Wake::Poke,
+                () = tokio::time::sleep(FADE_STEP), if fading.is_some() => Wake::Fade,
             }
         });
         if shared.sizes().quit {
@@ -516,10 +533,11 @@ fn render<P: Pipeline, F: FrameStream>(
         }
         let mut timed = None;
         let refresh = matches!(wake, Wake::Refresh);
+        let poke = matches!(wake, Wake::Poke);
         let mut told = None;
         match wake {
             Wake::Frame(None) => break,
-            Wake::Poke | Wake::Refresh => {}
+            Wake::Poke | Wake::Refresh | Wake::Fade => {}
             Wake::Notice(text) => told = Some(text),
             Wake::Frame(Some(frame)) => {
                 let decode_start_us = clock.now_us();
@@ -646,7 +664,7 @@ fn render<P: Pipeline, F: FrameStream>(
             }
             overlay_written = Some(now);
         }
-        let snapshot = shared.snapshot();
+        let snapshot = shared.snapshot(poke || now >= menu_refresh_us);
         let (window, scale) = (snapshot.window, snapshot.scale);
         if painted_for != Some((window, scale.to_bits())) {
             image = painter.paint(&content, shown.corner, window, scale);
@@ -655,7 +673,11 @@ fn render<P: Pipeline, F: FrameStream>(
         let visible = image.is_some() && (was_visible || warning.showing());
         let menu_before = menu_painted.shown();
         fading = snapshot.fading;
-        menu_painted.paint(snapshot.menu, snapshot.opacity, &mut painter, scale);
+        if let MenuUpdate::Changed(view) = snapshot.menu {
+            menu_refresh_us = now + OVERLAY_REFRESH.as_micros() as u64;
+            menu_painted.paint(view, &mut painter, scale);
+        }
+        menu_painted.opacity(snapshot.opacity);
         let menu_changed = menu_painted.shown() != menu_before;
         if refresh && !visible && !overlay_drawn && !menu_changed {
             if !collected {
@@ -665,13 +687,15 @@ fn render<P: Pipeline, F: FrameStream>(
             continue;
         }
         overlay_drawn = visible;
-        let overlays: Vec<&overlay::Image> = image
-            .as_ref()
-            .filter(|_| visible)
-            .into_iter()
-            .chain(menu_painted.image.as_ref())
-            .collect();
-        if pipeline.present(window, last.as_ref(), &overlays)? {
+        let overlays: &[&overlay::Image] = match (
+            image.as_ref().filter(|_| visible),
+            menu_painted.image.as_ref(),
+        ) {
+            (Some(a), Some(b)) => &[a, b],
+            (Some(a), None) | (None, Some(a)) => &[a],
+            _ => &[],
+        };
+        if pipeline.present(window, last.as_ref(), overlays)? {
             presented += 1;
             if presented == 1 {
                 stats.startup.first_picture_ms = stats.startup.at(Instant::now());
@@ -721,13 +745,7 @@ impl MenuPainted {
         self.view.as_ref().is_some_and(|view| view.looks.open)
     }
 
-    fn paint(
-        &mut self,
-        view: Option<overlay::MenuView>,
-        opacity: f32,
-        painter: &mut Painter,
-        scale: f32,
-    ) {
+    fn paint(&mut self, view: Option<overlay::MenuView>, painter: &mut Painter, scale: f32) {
         if self.view != view || self.scale != scale {
             self.image = view
                 .as_ref()
@@ -735,6 +753,9 @@ impl MenuPainted {
             self.view = view;
             self.scale = scale;
         }
+    }
+
+    fn opacity(&mut self, opacity: f32) {
         if let Some(image) = &mut self.image {
             image.opacity = opacity;
         }
@@ -855,7 +876,6 @@ fn overlay_stats(
 mod tests {
     use std::sync::Mutex;
 
-    use bytes::Bytes;
     use deskstream_net::FrameTiming;
     use deskstream_proto::control::{DisplayId, VideoFormat};
     use tokio::sync::mpsc;
@@ -1004,7 +1024,7 @@ mod tests {
             number,
             codec: Codec::Hevc,
             keyframe,
-            data: Bytes::from_static(&[1, 2, 3, 4]),
+            data: vec![1, 2, 3, 4],
             timing: FrameTiming::default(),
             dropped_behind: 0,
         }
@@ -1018,11 +1038,15 @@ mod tests {
         let (shared, _feed) = test_setup(false, TestFrames(rx));
         shared.with_menu(Menu::toggle);
         let mut draw = |opacity, scale| {
-            let view = shared.snapshot().menu;
-            painted.paint(view, opacity, &mut painter, scale);
+            let MenuUpdate::Changed(view) = shared.snapshot(true).menu else {
+                panic!("an open menu should refresh")
+            };
+            painted.paint(view, &mut painter, scale);
+            painted.opacity(opacity);
             painted.shown().unwrap()
         };
         let (version, _) = draw(1.0, 1.0);
+        assert!(matches!(shared.snapshot(false).menu, MenuUpdate::Unchanged));
         assert_eq!(draw(0.5, 1.0), (version, 0.5f32.to_bits()));
         shared.toggle_stats();
         let (updated, _) = draw(1.0, 1.0);
@@ -1102,7 +1126,7 @@ mod tests {
         let (tx, rx) = mpsc::channel(2);
         let (shared, mut feed) = test_setup(false, TestFrames(rx));
         let mut broken = video_frame(0, true);
-        broken.data = Bytes::new();
+        broken.data.clear();
         tx.try_send(broken).unwrap();
         tx.try_send(video_frame(1, false)).unwrap();
         drop(tx);

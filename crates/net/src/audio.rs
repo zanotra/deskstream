@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use deskstream_proto::audio::{AudioPacket, MAX_PACKET_BYTES};
-use deskstream_proto::control::{Datagram, encode_datagram};
+use deskstream_proto::control::encode_audio;
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
 
@@ -77,7 +77,7 @@ pub struct SoundPacket {
     /// When its first sample was captured on the Mac, on the client's session clock, once the
     /// clocks are related.
     pub captured_us: Option<i64>,
-    pub data: Bytes,
+    pub data: Vec<u8>,
 }
 
 /// Sends the client's microphone to the host. Callable from any thread without blocking.
@@ -114,7 +114,7 @@ impl MicrophoneSender {
         let packet = AudioPacket {
             seq,
             captured_us,
-            data: data.to_vec(),
+            data,
         };
         send_audio(&self.connection, packet);
     }
@@ -126,7 +126,7 @@ pub struct MicrophonePacket {
     pub seq: u32,
     /// When its first sample was captured on the PC, on the host's clock.
     pub captured_at: Instant,
-    pub data: Bytes,
+    pub data: Vec<u8>,
 }
 
 impl MicrophonePacket {
@@ -135,7 +135,7 @@ impl MicrophonePacket {
         Self {
             seq: packet.seq,
             captured_at: epoch + Duration::from_micros(packet.captured_us),
-            data: packet.data.into(),
+            data: packet.data,
         }
     }
 
@@ -150,8 +150,8 @@ impl MicrophonePacket {
 
 /// Sends one packet as a datagram, which quinn puts ahead of stream data in each packet it
 /// builds, so sound never waits behind a video frame. Says whether the connection still lives.
-pub(crate) fn send_audio(connection: &quinn::Connection, packet: AudioPacket) -> bool {
-    let datagram = encode_datagram(&Datagram::Audio(packet));
+pub(crate) fn send_audio(connection: &quinn::Connection, packet: AudioPacket<&[u8]>) -> bool {
+    let datagram = encode_audio(packet);
     match connection.send_datagram(datagram.into()) {
         Ok(()) => true,
         Err(quinn::SendDatagramError::ConnectionLost(_)) => false,

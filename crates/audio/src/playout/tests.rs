@@ -80,7 +80,7 @@ impl Sim {
             }
             if let Some(index) = self.in_flight.iter().position(|packet| packet.0 == next) {
                 let (_, seq, data, captured) = self.in_flight.swap_remove(index);
-                self.playout.push(seq, &data, Some(captured), next);
+                self.playout.push(seq, data, Some(captured), next);
             }
             if self.next_pull_us as u64 == next {
                 let mut out = vec![0.0; self.period_frames * self.device_channels];
@@ -511,4 +511,33 @@ fn catching_up_plays_the_sound_after_the_cut_as_sent() {
         let snr = 10.0 * (signal / error).log10();
         assert!(snr > 15.0, "{snr:.1} dB, {block} x 10 ms after the cut");
     }
+}
+
+#[test]
+fn unity_bypasses_filter_and_drift_resumes_without_clicks() {
+    let mut player = Playout::new(1, SAMPLE_RATE, 1).unwrap();
+    let sample = |index: usize| (index as f32 * 0.05).sin();
+    for block in 0..12 {
+        let skew = if (4..8).contains(&block) { 0.002 } else { 0.0 };
+        player.set_skew(skew);
+        for (i, x) in player.decoded.iter_mut().enumerate() {
+            *x = sample(block * FRAME_SAMPLES + i);
+        }
+        player.resample();
+        assert_eq!(player.direct_tail.is_some(), skew == 0.0);
+        if block == 2 {
+            let tail = player.direct_tail.unwrap();
+            assert_eq!(
+                player.pcm.back(),
+                Some(&sample(3 * FRAME_SAMPLES - tail - 1))
+            );
+        }
+    }
+    let largest = player
+        .pcm
+        .make_contiguous()
+        .windows(2)
+        .map(|w| (w[0] - w[1]).abs())
+        .fold(0.0f32, f32::max);
+    assert!(largest < 0.055, "largest jump {largest}");
 }

@@ -75,6 +75,7 @@ impl Pipeline for WinPipeline {
 
     fn restart(&mut self, codec: Codec) -> Result<()> {
         self.gpu_timer.cancel();
+        self.converter.clear_inputs();
         self.decoder = Decoder::new(&self.device.device, codec)?;
         Ok(())
     }
@@ -231,10 +232,10 @@ impl Screen {
             gpu_timer.cancel();
             return Ok(false);
         }
-        // SAFETY: COM calls on the live swap chain; no view on its buffers outlives this call,
-        // which ResizeBuffers requires.
+        // SAFETY: ResizeBuffers requires releasing all views of the old buffers first.
         unsafe {
             if window != self.size {
+                converter.clear_outputs();
                 let flags = if self.tearing {
                     DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as u32
                 } else {

@@ -1,8 +1,10 @@
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result};
+use flate2::{Crc, read::ZlibDecoder};
 
 /// The DLLs `tools/build-ffmpeg.sh` builds, named by the major versions the bindings were made
 /// from: a DLL of another major version lays its structures out differently.
@@ -13,12 +15,33 @@ pub(crate) const NV_LICENSE_FILE: &str = "nv-codec-headers-LICENSE.txt";
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
+#[derive(Clone, Copy)]
+pub(crate) struct Payload {
+    pub(crate) compressed: &'static [u8],
+    pub(crate) size: usize,
+    pub(crate) crc: u32,
+}
+
+impl Payload {
+    fn matches(self, bytes: &[u8]) -> bool {
+        let mut crc = Crc::new();
+        crc.update(bytes);
+        bytes.len() == self.size && crc.sum() == self.crc
+    }
+
+    fn cached(self, path: &Path) -> bool {
+        // Check length before reading a potentially oversized, damaged cache entry.
+        fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() == self.size as u64)
+            && fs::read(path).is_ok_and(|bytes| self.matches(&bytes))
+    }
+}
+
 pub(crate) struct BundledFiles {
     pub(crate) hash: &'static str,
-    pub(crate) avutil: &'static [u8],
-    pub(crate) avcodec: &'static [u8],
-    pub(crate) ffmpeg_license: &'static [u8],
-    pub(crate) nv_license: &'static [u8],
+    pub(crate) avutil: Payload,
+    pub(crate) avcodec: Payload,
+    pub(crate) ffmpeg_license: Payload,
+    pub(crate) nv_license: Payload,
 }
 
 /// Chooses where FFmpeg's DLLs should be loaded from.
@@ -60,22 +83,28 @@ pub(crate) fn cache_dir(hash: &str) -> PathBuf {
 fn extract_all(dir: &Path, bundled: &BundledFiles) -> Result<()> {
     fs::create_dir_all(dir)
         .with_context(|| format!("could not create FFmpeg cache directory {}", dir.display()))?;
-    for (name, bytes) in [
+    for (name, payload) in [
         (AVUTIL_DLL, bundled.avutil),
         (AVCODEC_DLL, bundled.avcodec),
         (FFMPEG_LICENSE_FILE, bundled.ffmpeg_license),
         (NV_LICENSE_FILE, bundled.nv_license),
     ] {
-        extract_file(dir, name, bytes)?;
+        extract_file(dir, name, payload)?;
     }
     Ok(())
 }
 
-fn extract_file(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
+fn extract_file(dir: &Path, name: &str, payload: Payload) -> Result<()> {
     let target = dir.join(name);
-    if matches_expected_size(&target, bytes.len()) {
+    if payload.cached(&target) {
         return Ok(());
     }
+
+    let mut bytes = Vec::with_capacity(payload.size);
+    ZlibDecoder::new(payload.compressed)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("could not decompress bundled {name}"))?;
+    anyhow::ensure!(payload.matches(&bytes), "invalid bundled {name}");
 
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let temp = dir.join(format!("{name}.{}.{seq}.tmp", std::process::id()));
@@ -88,7 +117,7 @@ fn extract_file(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
     if let Err(err) = fs::rename(&temp, &target) {
         // Best-effort cleanup of our temp file if another process raced and won.
         let _ = fs::remove_file(&temp);
-        if matches_expected_size(&target, bytes.len()) {
+        if payload.cached(&target) {
             return Ok(());
         }
         return Err(err).with_context(|| {
@@ -102,23 +131,34 @@ fn extract_file(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn matches_expected_size(path: &Path, expected_len: usize) -> bool {
-    fs::metadata(path)
-        .map(|meta| meta.is_file() && meta.len() == expected_len as u64)
-        .unwrap_or(false)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const SAMPLE: BundledFiles = BundledFiles {
+    use flate2::{Compression, read::ZlibEncoder};
+    use std::sync::LazyLock;
+
+    fn payload(bytes: &[u8]) -> Payload {
+        let mut compressed = Vec::new();
+        ZlibEncoder::new(bytes, Compression::best())
+            .read_to_end(&mut compressed)
+            .unwrap();
+        let mut crc = Crc::new();
+        crc.update(bytes);
+        Payload {
+            compressed: compressed.leak(),
+            size: bytes.len(),
+            crc: crc.sum(),
+        }
+    }
+
+    static SAMPLE: LazyLock<BundledFiles> = LazyLock::new(|| BundledFiles {
         hash: "0123456789abcdef",
-        avutil: b"fake-avutil-dll-bytes",
-        avcodec: b"fake-avcodec-dll-bytes-longer",
-        ffmpeg_license: b"LGPL v2.1 license text",
-        nv_license: b"MIT license text",
-    };
+        avutil: payload(b"fake-avutil-dll-bytes"),
+        avcodec: payload(b"fake-avcodec-dll-bytes-longer"),
+        ffmpeg_license: payload(b"LGPL v2.1 license text"),
+        nv_license: payload(b"MIT license text"),
+    });
 
     struct TempDir(PathBuf);
 
@@ -170,8 +210,14 @@ mod tests {
         let chosen =
             resolve_dll_dir_with(&exe_dir, Some(&SAMPLE), |hash| cache_root.join(hash)).unwrap();
         assert_eq!(chosen, cache_root.join(SAMPLE.hash));
-        assert_eq!(fs::read(chosen.join(AVUTIL_DLL)).unwrap(), SAMPLE.avutil);
-        assert_eq!(fs::read(chosen.join(AVCODEC_DLL)).unwrap(), SAMPLE.avcodec);
+        assert_eq!(
+            fs::read(chosen.join(AVUTIL_DLL)).unwrap(),
+            b"fake-avutil-dll-bytes"
+        );
+        assert_eq!(
+            fs::read(chosen.join(AVCODEC_DLL)).unwrap(),
+            b"fake-avcodec-dll-bytes-longer"
+        );
     }
 
     #[test]
@@ -184,15 +230,21 @@ mod tests {
         let first =
             resolve_dll_dir_with(&exe_dir, Some(&SAMPLE), |hash| cache_root.join(hash)).unwrap();
         assert_eq!(first, cache_root.join(SAMPLE.hash));
-        assert_eq!(fs::read(first.join(AVUTIL_DLL)).unwrap(), SAMPLE.avutil);
-        assert_eq!(fs::read(first.join(AVCODEC_DLL)).unwrap(), SAMPLE.avcodec);
+        assert_eq!(
+            fs::read(first.join(AVUTIL_DLL)).unwrap(),
+            b"fake-avutil-dll-bytes"
+        );
+        assert_eq!(
+            fs::read(first.join(AVCODEC_DLL)).unwrap(),
+            b"fake-avcodec-dll-bytes-longer"
+        );
         assert_eq!(
             fs::read(first.join(FFMPEG_LICENSE_FILE)).unwrap(),
-            SAMPLE.ffmpeg_license
+            b"LGPL v2.1 license text"
         );
         assert_eq!(
             fs::read(first.join(NV_LICENSE_FILE)).unwrap(),
-            SAMPLE.nv_license
+            b"MIT license text"
         );
 
         let second =
@@ -214,13 +266,34 @@ mod tests {
         fs::write(cache.join(AVCODEC_DLL), b"short").unwrap();
 
         extract_all(&cache, &SAMPLE).unwrap();
-        assert_eq!(fs::read(cache.join(AVCODEC_DLL)).unwrap(), SAMPLE.avcodec);
+        assert_eq!(
+            fs::read(cache.join(AVCODEC_DLL)).unwrap(),
+            b"fake-avcodec-dll-bytes-longer"
+        );
         let leftovers: Vec<_> = fs::read_dir(&cache)
             .unwrap()
             .filter_map(|e| e.ok())
             .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
             .collect();
         assert!(leftovers.is_empty());
+    }
+
+    #[test]
+    fn same_size_corruption_is_repaired_and_cache_hits_skip_decompression() {
+        let root = TempDir::new("roundtrip");
+        let target = root.path().join(AVUTIL_DLL);
+        let file = SAMPLE.avutil;
+        fs::write(&target, vec![0; file.size]).unwrap();
+        extract_file(root.path(), AVUTIL_DLL, file).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"fake-avutil-dll-bytes");
+        let invalid = Payload {
+            compressed: b"broken",
+            ..file
+        };
+        extract_file(root.path(), AVUTIL_DLL, invalid).unwrap();
+        fs::remove_file(&target).unwrap();
+        assert!(extract_file(root.path(), AVUTIL_DLL, invalid).is_err());
+        assert!(!target.exists());
     }
 
     #[test]
@@ -247,8 +320,14 @@ mod tests {
             }
         });
 
-        assert_eq!(fs::read(cache.join(AVUTIL_DLL)).unwrap(), SAMPLE.avutil);
-        assert_eq!(fs::read(cache.join(AVCODEC_DLL)).unwrap(), SAMPLE.avcodec);
+        assert_eq!(
+            fs::read(cache.join(AVUTIL_DLL)).unwrap(),
+            b"fake-avutil-dll-bytes"
+        );
+        assert_eq!(
+            fs::read(cache.join(AVCODEC_DLL)).unwrap(),
+            b"fake-avcodec-dll-bytes-longer"
+        );
         let leftovers: Vec<_> = fs::read_dir(&cache)
             .unwrap()
             .filter_map(|e| e.ok())

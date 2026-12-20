@@ -4,6 +4,7 @@
 //! estimated as the window display's first refresh after the GPU finished the drawable.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
@@ -47,13 +48,20 @@ pub struct Layers {
 
 /// The last refresh of the window's display, which its display link reports on the main thread.
 #[derive(Default)]
-pub struct Refreshed(Mutex<Option<Refreshes>>);
+pub struct Refreshed {
+    latest: Mutex<Option<Refreshes>>,
+    reported: AtomicBool,
+}
 
 impl Refreshed {
+    pub fn reported(&self) -> bool {
+        self.reported.load(Ordering::Relaxed)
+    }
+
     /// Records a refresh that began at `at`, with the next due at `next`, in host seconds.
     pub fn record(&self, at: f64, next: f64) {
         *self
-            .0
+            .latest
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Refreshes {
             at,
@@ -62,8 +70,11 @@ impl Refreshed {
     }
 
     fn latest(&self) -> Option<Refreshes> {
+        if self.reported() {
+            return None;
+        }
         *self
-            .0
+            .latest
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
@@ -271,14 +282,19 @@ impl MacPipeline {
             },
         );
         let reports = Arc::clone(&self.reports);
+        let refreshed = Arc::clone(&self.layers.refreshed);
         let report = RcBlock::new(
             move |drawable: std::ptr::NonNull<ProtocolObject<dyn MTLDrawable>>| {
                 // SAFETY: the drawable is alive for the handler's call.
                 let drawable = unsafe { drawable.as_ref() };
+                let at = drawable.presentedTime();
+                if at > 0.0 {
+                    refreshed.reported.store(true, Ordering::Relaxed);
+                }
                 reports
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .reached(drawable.drawableID() as u64, drawable.presentedTime());
+                    .reached(drawable.drawableID() as u64, at);
             },
         );
         let drawable: &ProtocolObject<dyn MTLDrawable> = ProtocolObject::from_ref(&*drawable);
@@ -291,6 +307,9 @@ impl MacPipeline {
         commands.presentDrawable(drawable);
         commands.commit();
         self.presents += 1;
+        if self.presents.is_multiple_of(120) {
+            self.converter.flush();
+        }
         Ok(true)
     }
 }

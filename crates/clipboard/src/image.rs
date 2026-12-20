@@ -2,7 +2,7 @@
 //! bitmaps. Sizes are checked before pixels are allocated, so a small header cannot ask for
 //! gigabytes.
 
-use std::io::Cursor;
+use std::io::{Cursor, Write};
 
 /// The most pixels a side may have to be converted.
 pub const MAX_SIDE: u32 = 16384;
@@ -223,7 +223,14 @@ impl Image {
             png::ColorType::Grayscale => 1,
             png::ColorType::GrayscaleAlpha => 2,
             png::ColorType::Rgb => 3,
-            png::ColorType::Rgba => 4,
+            png::ColorType::Rgba => {
+                buffer.truncate(frame.buffer_size());
+                return Some(Self {
+                    width: frame.width,
+                    height: frame.height,
+                    rgba: buffer,
+                });
+            }
             png::ColorType::Indexed => return None,
         };
         // An animated PNG's first frame can be smaller than the image.
@@ -238,7 +245,6 @@ impl Image {
                     [gray] => [gray, gray, gray, 255],
                     [gray, alpha] => [gray, gray, gray, alpha],
                     [red, green, blue] => [red, green, blue, 255],
-                    [red, green, blue, alpha] => [red, green, blue, alpha],
                     _ => return None,
                 });
             }
@@ -265,15 +271,11 @@ impl Image {
     /// As PNG, without the alpha channel when every pixel is opaque.
     pub fn png(&self) -> Option<Vec<u8>> {
         let pixels = self.rgba.as_chunks::<4>().0;
-        let rgb: Vec<u8>;
-        let (color, data) = if pixels.iter().all(|pixel| pixel[3] == 255) {
-            rgb = pixels
-                .iter()
-                .flat_map(|pixel| [pixel[0], pixel[1], pixel[2]])
-                .collect();
-            (png::ColorType::Rgb, rgb.as_slice())
+        let opaque = pixels.iter().all(|pixel| pixel[3] == 255);
+        let color = if opaque {
+            png::ColorType::Rgb
         } else {
-            (png::ColorType::Rgba, self.rgba.as_slice())
+            png::ColorType::Rgba
         };
         let mut out = Vec::new();
         let mut encoder = png::Encoder::new(&mut out, self.width, self.height);
@@ -282,7 +284,18 @@ impl Image {
         // Screenshots are large and copies should go at once; the bytes count less on a LAN.
         encoder.set_compression(png::Compression::Fast);
         let mut writer = encoder.write_header().ok()?;
-        writer.write_image_data(data).ok()?;
+        if opaque {
+            let mut stream = writer.stream_writer().ok()?;
+            let mut row = Vec::with_capacity(self.width as usize * 3);
+            for line in pixels.chunks_exact(self.width as usize) {
+                row.clear();
+                row.extend(line.iter().flat_map(|pixel| [pixel[0], pixel[1], pixel[2]]));
+                stream.write_all(&row).ok()?;
+            }
+            stream.finish().ok()?;
+        } else {
+            writer.write_image_data(&self.rgba).ok()?;
+        }
         writer.finish().ok()?;
         Some(out)
     }

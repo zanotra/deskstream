@@ -289,6 +289,10 @@ fn files(board: &NSPasteboard, types: &NSArray<NSPasteboardType>) -> Vec<PathBuf
 
 /// An image in another file format.
 fn converted(data: &NSData, to: NSBitmapImageFileType) -> Result<Vec<u8>, LeftOut> {
+    representation(data, to).map(|bytes| bytes.to_vec())
+}
+
+fn representation(data: &NSData, to: NSBitmapImageFileType) -> Result<Retained<NSData>, LeftOut> {
     let bitmap = NSBitmapImageRep::imageRepWithData(data).ok_or(LeftOut::Unreadable)?;
     let size = |side: isize| u32::try_from(side).map_err(|_| LeftOut::Unreadable);
     if !image::fits(size(bitmap.pixelsWide())?, size(bitmap.pixelsHigh())?) {
@@ -297,7 +301,7 @@ fn converted(data: &NSData, to: NSBitmapImageFileType) -> Result<Vec<u8>, LeftOu
     // SAFETY: an empty dictionary holds no object of the wrong type.
     let bytes = unsafe { bitmap.representationUsingType_properties(to, &NSDictionary::new()) }
         .ok_or(LeftOut::Unreadable)?;
-    Ok(bytes.to_vec())
+    Ok(bytes)
 }
 
 fn write(board: &NSPasteboard, item: &ClipboardItem) -> Result<(), String> {
@@ -306,9 +310,9 @@ fn write(board: &NSPasteboard, item: &ClipboardItem) -> Result<(), String> {
         .as_deref()
         .map(|png| {
             let png = NSData::with_bytes(&Image::received(png)?.1);
-            let tiff = converted(&png, NSBitmapImageFileType::TIFF)
+            let tiff = representation(&png, NSBitmapImageFileType::TIFF)
                 .map_err(|_| "the copied image did not convert to TIFF")?;
-            Ok::<_, &str>((png, NSData::with_bytes(&tiff)))
+            Ok::<_, &str>((png, tiff))
         })
         .transpose()?;
     // SAFETY: AppKit's constant strings, valid for the life of the process.

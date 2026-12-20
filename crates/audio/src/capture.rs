@@ -172,12 +172,13 @@ mod tests {
         let mut playout = Playout::new(channels, SAMPLE_RATE, channels).unwrap();
         let mut out = Vec::new();
         let mut block = vec![0.0; FRAME_SAMPLES * channels];
-        for (seq, (data, _)) in packets.iter().enumerate() {
+        let mut times = Vec::with_capacity(packets.len());
+        for (seq, (data, at)) in packets.into_iter().enumerate() {
+            times.push(at);
             playout.push(seq as u32, data, None, seq as u64 * 10_000);
             playout.pull(&mut block, seq as u64 * 10_000, 0);
             out.extend_from_slice(&block);
         }
-        let times = packets.into_iter().map(|(_, at)| at).collect();
         (times, out, start)
     }
 

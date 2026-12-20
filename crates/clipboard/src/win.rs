@@ -603,9 +603,10 @@ fn write(formats: &Formats, hwnd: HWND, item: &ClipboardItem) -> Result<(), Stri
     // Richest first: an app that takes the first format it knows then keeps the formatting. A
     // copy with an image is about the image. Windows offers the bitmap as CF_DIB and CF_BITMAP
     // too.
-    if let Some((png, dib)) = &image {
-        open.set(formats.png, png)?;
-        open.set(CF_DIBV5.0.into(), dib)?;
+    if let Some((png, dib)) = image {
+        open.set(formats.png, &png)?;
+        drop(png);
+        open.set(CF_DIBV5.0.into(), &dib)?;
     }
     if let Some(rtf) = &item.rtf {
         let mut bytes = rtf.clone();
