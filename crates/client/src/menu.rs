@@ -94,7 +94,7 @@ pub enum Toggle {
 
 impl Toggle {
     /// The shortcut that does the same.
-    pub fn shortcut(self) -> Shortcut {
+    pub(crate) fn shortcut(self) -> Shortcut {
         match self {
             Self::Fullscreen => Shortcut::ToggleFullscreen,
             Self::Stats => Shortcut::ToggleStats,

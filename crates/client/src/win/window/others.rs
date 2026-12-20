@@ -22,7 +22,6 @@ use super::{
 use crate::data::Data;
 use crate::displays;
 use crate::geometry::Rect;
-use crate::held::Held;
 use crate::menu;
 use crate::render::{self, Audio, Feed, Shared};
 use crate::session::{Screen, Videos};
@@ -33,6 +32,7 @@ use crate::win::d3d::Device;
 use crate::win::microphone::Microphone;
 use crate::win::monitor::{self, Monitor};
 use crate::win::render::{WinPipeline, WindowHandle};
+use crate::window::{Event as WindowEvent, Window};
 use crate::windows::Windows;
 
 /// Where a new window goes.
@@ -229,7 +229,6 @@ struct Common {
     microphone: Option<Microphone>,
     made: Option<VirtualMode>,
     data: Data,
-    swap: bool,
 }
 
 /// Makes a window for stream `slot`, which the host opened in the hello's formats at the fit of
@@ -291,21 +290,21 @@ fn add_window(
     let mut state = State {
         hwnd,
         slot,
-        input: stream.input.clone(),
-        swap: common.swap,
-        shared,
-        held: Held::default(),
-        last_pointer: None,
+        controls: Window::new(
+            shared,
+            &common.settings,
+            stream.input.clone(),
+            &common.session,
+            common.sound,
+            common.data,
+        ),
         windowed,
         host_pointer: common.session.cursor.clone(),
         shown_pointer: HostPointer::Hidden,
         pointer_scale: 0.0,
-        sound: common.sound,
         microphone: common.microphone,
-        sharing: common.session.sharing.clone(),
         stream: stream.info.clone(),
         made: common.made,
-        data: common.data,
         leave_tracked: false,
         // Last, since it takes the stream the fields above read.
         own: Some(Own {
@@ -434,7 +433,7 @@ impl App {
             .position(|state| state.hwnd == hwnd)
             .unwrap_or(0);
         if let Some(state) = self.windows.get(at) {
-            state.shared.tell(text);
+            state.controls.shared.tell(text);
         }
     }
 
@@ -454,11 +453,10 @@ impl App {
             events: Arc::clone(&self.events),
             main: handle(self.main),
             runtime: self.runtime.clone(),
-            sound: first.sound.clone(),
+            sound: first.controls.sound(),
             microphone: first.microphone.clone(),
             made: first.made,
-            data: first.data.clone(),
-            swap: first.swap,
+            data: first.controls.data.clone(),
         }
     }
 
@@ -467,8 +465,9 @@ impl App {
     fn take(&mut self, hwnd: HWND) -> Option<State> {
         let at = self.windows.iter().position(|state| state.hwnd == hwnd)?;
         let mut state = self.windows.remove(at);
-        state.release_all();
-        state.shared.quit();
+        // Destruction takes care of capture and the cursor.
+        let _ = state.controls.dispatch(WindowEvent::LostFocus);
+        state.controls.shared.quit();
         self.shown.release(state.slot);
         if let Some(own) = state.own.take() {
             own.closed.abort();
@@ -483,7 +482,7 @@ impl App {
     /// The windows' displays changed: an open menu offers others now.
     fn menus_changed(&self) {
         for state in &self.windows {
-            state.shared.wake.notify_one();
+            state.controls.shared.wake.notify_one();
         }
     }
 }

@@ -10,7 +10,7 @@ pub mod decoding;
 pub mod displays;
 pub mod fidelity;
 pub mod geometry;
-pub mod held;
+mod held;
 pub mod keymap;
 #[cfg(target_os = "macos")]
 mod mac;
@@ -33,6 +33,7 @@ pub mod stop;
 pub mod wheel;
 #[cfg(windows)]
 mod win;
+pub mod window;
 pub mod windows;
 pub mod yuv;
 
