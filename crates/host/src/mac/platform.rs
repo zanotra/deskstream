@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use deskstream_net::host::{HostPlatform, PlatformSession, PlatformStream, SessionRequest, View};
 use deskstream_net::{
-    AudioSink, Clipboard, CursorSink, FrameSink, MicrophonePacket, ReceivedFiles,
+    AudioSink, Clipboard, CursorSink, FrameSink, MicrophonePacket, ReceivedFiles, StreamControl,
 };
 use deskstream_proto::audio::HostAudio;
 use deskstream_proto::control::{
@@ -72,7 +72,7 @@ struct Shared {
 struct Claim {
     want: sizing::Want,
     /// Restarts the stream when the share changes its frame rate.
-    sink: FrameSink,
+    control: StreamControl,
 }
 
 impl Shared {
@@ -95,7 +95,7 @@ impl Shared {
         let share = sizing::check_share(&wanted)?;
         let claim = Claim {
             want,
-            sink: sink.clone(),
+            control: sink.control(),
         };
         let was = Self::replace(&mut claims, slot, Some(claim));
         let fps = sizing::fitted_fps(settings.fps, share);
@@ -122,7 +122,7 @@ impl Shared {
         }
         for other in sizing::refitted(&before, &after) {
             if let Some(claim) = &claims[other] {
-                claim.sink.refit();
+                claim.control.refit();
             }
         }
         was
@@ -487,7 +487,7 @@ impl PlatformSession for MacSession {
         let shown = Arc::new(AtomicU32::new(screen.id));
         self.shared
             .displays
-            .watch(slot, Arc::clone(&shown), sink.clone());
+            .watch(slot, Arc::clone(&shown), sink.control());
         let stream = MacStream {
             slot,
             sink,

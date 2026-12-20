@@ -7,155 +7,134 @@ use deskstream_proto::control::{
     Display, DisplayId, HostMessage, MAX_MADE_DISPLAYS, Target, VirtualMode,
 };
 use tokio::sync::watch;
-use tracing::{info, warn};
+use tokio::time::{Instant, timeout_at};
+use tracing::warn;
 
-use crate::streams::Changing;
+use crate::frames::Stop;
+use crate::streams::Controller;
 
 /// How long a display's going may take to reach the host's list of displays once its capture
 /// has noticed: longer than the Windows host's 2 s between listings.
 const LIST_CATCHES_UP: Duration = Duration::from_secs(3);
 
-/// Moves a stream to each display the client asks for, and to the main display when the
-/// platform asks through its sink. Asks that come while a switch runs leave only the latest,
-/// which runs once it is done.
-pub(crate) async fn show_displays(
-    changing: Changing,
-    mut shows: watch::Receiver<Option<Target>>,
-    displays: watch::Receiver<Vec<Display>>,
+pub(crate) struct Displays {
+    listed: watch::Receiver<Vec<Display>>,
     made: Arc<[DisplayId]>,
     makes_displays: bool,
-) {
-    let slot = changing.slot;
-    loop {
-        let wanted = tokio::select! {
-            changed = shows.changed() => {
-                if changed.is_err() {
-                    return;
-                }
-                *shows.borrow_and_update()
-            }
-            () = changing.sink.main_wanted() => displays
+    lost: Option<Lost>,
+}
+
+struct Lost {
+    id: DisplayId,
+    name: String,
+    deadline: Instant,
+}
+
+impl Displays {
+    pub fn new(
+        listed: watch::Receiver<Vec<Display>>,
+        made: Arc<[DisplayId]>,
+        makes_displays: bool,
+    ) -> Self {
+        Self {
+            listed,
+            made,
+            makes_displays,
+            lost: None,
+        }
+    }
+
+    pub fn main(&self) -> Option<DisplayId> {
+        self.listed.borrow().iter().find(|d| d.main).map(|d| d.id)
+    }
+
+    pub fn is_lost(&self) -> bool {
+        self.lost.is_some()
+    }
+
+    pub fn lost(&mut self, id: DisplayId) {
+        self.lost.get_or_insert_with(|| {
+            let name = self
+                .listed
                 .borrow()
                 .iter()
-                .find(|display| display.main)
-                .map(|display| Target::Display(display.id)),
-        };
-        let Some(wanted) = wanted else {
-            continue;
-        };
-        let checked = check_target(&wanted, &displays.borrow(), &made, makes_displays);
-        let shown = match checked {
-            Ok(()) => changing
-                .exclusive(move |stream| match wanted {
-                    Target::Display(id) if stream.info().display == id => Ok(None),
-                    _ => stream.show(wanted).map(Some),
-                })
-                .await
-                .unwrap_or_else(|| Err("the switch panicked".to_owned())),
-            Err(reason) => Err(reason),
-        };
-        let told = match shown {
-            Ok(None) => continue,
-            Ok(Some(info)) => {
-                info!(
-                    slot,
-                    display = info.display.0,
-                    width = info.width,
-                    height = info.height,
-                    "the stream moved to another display"
-                );
-                changing.changed(info).await
+                .find(|d| d.id == id)
+                .map_or_else(|| format!("display {}", id.0), |d| d.name.clone());
+            Lost {
+                id,
+                name,
+                deadline: Instant::now() + LIST_CATCHES_UP,
             }
-            Err(reason) => {
-                warn!(slot, target = ?wanted, %reason, "could not show the display");
-                changing
-                    .tell(HostMessage::ShowRefused {
-                        slot,
-                        target: wanted,
-                        reason,
-                    })
-                    .await
-            }
+        });
+    }
+
+    pub fn moved(&mut self) {
+        self.lost = None;
+    }
+
+    /// Keep the original deadline across other requests. A successful switch
+    /// while the list catches up cancels the pending move.
+    pub async fn caught_up(&mut self) {
+        let Some(lost) = &self.lost else {
+            return std::future::pending().await;
         };
-        if !told {
-            return;
-        }
+        let caught_up = self
+            .listed
+            .wait_for(|listed| listed.iter().all(|d| d.id != lost.id));
+        // On timeout or a closed list, use the last known main display.
+        let _ = timeout_at(lost.deadline, caught_up).await;
     }
 }
 
-/// Whether the stream still shows display `gone`, once any switch under way has finished.
-pub(crate) async fn still_shows(changing: &Changing, gone: DisplayId) -> bool {
-    changing
-        .exclusive(move |stream| stream.info().display == gone)
-        .await
-        .unwrap_or(true)
-}
-
-/// Moves a stream off display `gone`, which went away, to the host's main display, and tells the
-/// client why the picture changed. True too when the client moved it elsewhere meanwhile; false
-/// when no other display is the main one, or the move failed.
-pub(crate) async fn move_off(
-    changing: &Changing,
-    mut displays: watch::Receiver<Vec<Display>>,
-    gone: DisplayId,
-) -> bool {
-    let slot = changing.slot;
-    let name = displays
-        .borrow()
-        .iter()
-        .find(|display| display.id == gone)
-        .map_or_else(
-            || format!("display {}", gone.0),
-            |display| display.name.clone(),
+impl Controller {
+    pub async fn show(&mut self, target: Target) {
+        let displays = &self.displays;
+        let checked = check_target(
+            &target,
+            &displays.listed.borrow(),
+            &displays.made,
+            displays.makes_displays,
         );
-    // The capture notices first; the list follows once the OS has rearranged its displays.
-    let caught_up = displays.wait_for(|listed| listed.iter().all(|display| display.id != gone));
-    let _ = tokio::time::timeout(LIST_CATCHES_UP, caught_up).await;
-    let main = displays
-        .borrow()
-        .iter()
-        .find(|display| display.main && display.id != gone)
-        .map(|display| display.id);
-    let Some(main) = main else {
-        warn!(
-            slot,
-            display = gone.0,
-            "a display went away and no other is the main one"
-        );
-        return false;
-    };
-    let moved = changing
-        .exclusive(move |stream| {
-            if stream.info().display != gone {
-                return Ok(None);
-            }
-            stream.show(Target::Display(main)).map(Some)
-        })
-        .await
-        .unwrap_or_else(|| Err("the switch panicked".to_owned()));
-    match moved {
-        Ok(None) => true,
-        Ok(Some(info)) => {
-            info!(
+        let shown = match checked {
+            Ok(()) if target == Target::Display(self.current().display) => return,
+            Ok(()) => self.change(None, move |stream| stream.show(target)).await,
+            Err(reason) => Err(reason),
+        };
+        if let Err(reason) = shown {
+            let slot = self.slot;
+            warn!(slot, ?target, %reason, "could not show the display");
+            self.tell(HostMessage::ShowRefused {
                 slot,
-                gone = gone.0,
-                display = info.display.0,
-                "the stream's display went away; it moved to the main display"
-            );
-            changing.info.send_replace(info);
-            // A client gone meanwhile ends the session on its own.
-            let _ = changing
-                .tell(HostMessage::StreamMoved {
-                    slot,
-                    info,
-                    gone: name,
-                })
-                .await;
-            true
+                target,
+                reason,
+            })
+            .await;
         }
-        Err(reason) => {
-            warn!(slot, display = gone.0, %reason, "could not move the stream off a display that went away");
-            false
+    }
+
+    pub async fn move_off(&mut self) -> Option<Stop> {
+        let lost = self.displays.lost.take()?;
+        let gone = lost.id;
+        let slot = self.slot;
+        let Some(main) = self.displays.main().filter(|&id| id != gone) else {
+            warn!(
+                slot,
+                display = gone.0,
+                "a display went away and no other is the main one"
+            );
+            return Some(Stop::DisplayGone(gone));
+        };
+        match self
+            .change(Some(lost.name), move |stream| {
+                stream.show(Target::Display(main))
+            })
+            .await
+        {
+            Ok(()) => None,
+            Err(reason) => {
+                warn!(slot, display = gone.0, %reason, "could not move the stream off a display that went away");
+                Some(Stop::DisplayGone(gone))
+            }
         }
     }
 }

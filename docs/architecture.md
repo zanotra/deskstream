@@ -218,7 +218,7 @@ The host serves one person, so it bounds what strangers on the network can make 
   bench). It shares that evenly: every stream runs at the same frame rate, the bound over the
   streams' pixels, or slower when it wants less. A stream opening, closing, switching display
   or changing video mode shares it again, and the others restart at the new rate
-  (`FrameSink::refit`) and tell the client. A stream, a switch or a video mode that would slow
+  (`StreamControl::refit`) and tell the client. A stream, a switch or a video mode that would slow
   one below 30 fps (`sizing::MIN_SHARED_FPS`), or below what it wants when that is less, is
   refused; a stream alone is never slowed or refused.
 
@@ -646,7 +646,7 @@ from 1 in that order, which `deskstream displays`, `--display` and Ctrl+Alt+Shif
   for shapes at the start takes kept ones of each shape first and makes only the rest; kept ones
   it did not ask for stay listed and reachable. The menu lists each made display with Remove,
   then Remove All. One the session shows goes once no stream shows it: stream 0 moves to the
-  main display, as the platform asks through `FrameSink::show_main`, which switches as a
+  main display, as the platform asks through `StreamControl::show_main`, which switches as a
   client's `Show` would and tells the client, and another stream closes, as for a display that
   went away. One that is itself the main display goes at once, and its streams are treated as
   for a display that went away. Turning keeping off removes the made displays the running

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Barrier, Mutex, MutexGuard, Weak};
 
-use deskstream_net::FrameSink;
+use deskstream_net::StreamControl;
 use deskstream_net::host::{Host, SessionClient};
 use deskstream_net::identity::Fingerprint;
 use deskstream_proto::control::{DisplayId, MAX_MADE_DISPLAYS, Slot, Target, VirtualMode};
@@ -67,7 +67,7 @@ impl Entry {
 struct Watcher {
     slot: Slot,
     shown: Arc<AtomicU32>,
-    sink: FrameSink,
+    control: StreamControl,
 }
 
 impl Watcher {
@@ -271,9 +271,9 @@ impl Shared {
             let mut shown = false;
             for stream in state.shown(*id) {
                 if main || stream.slot != 0 {
-                    stream.sink.display_gone(DisplayId(*id));
+                    stream.control.display_gone(DisplayId(*id));
                 } else {
-                    stream.sink.show_main();
+                    stream.control.show_main();
                 }
                 shown = true;
             }
@@ -424,7 +424,7 @@ impl Shared {
             let mut state = shared.lock();
             state
                 .shown(id)
-                .for_each(|stream| stream.sink.display_gone(DisplayId(id)));
+                .for_each(|stream| stream.control.display_gone(DisplayId(id)));
             state.displays.retain(|entry| entry.display.id != id);
             shared.save(&state);
         }
@@ -439,12 +439,16 @@ pub struct SessionDisplays {
 }
 
 impl SessionDisplays {
-    /// Watches stream `slot`, which sends its frames to `sink` and shows the display in `shown`,
+    /// Watches stream `slot`, which shows the display in `shown`,
     /// until [`SessionDisplays::unwatch`].
-    pub fn watch(&self, slot: Slot, shown: Arc<AtomicU32>, sink: FrameSink) {
+    pub fn watch(&self, slot: Slot, shown: Arc<AtomicU32>, control: StreamControl) {
         let mut state = self.shared.lock();
         state.streams.retain(|stream| stream.slot != slot);
-        state.streams.push(Watcher { slot, shown, sink });
+        state.streams.push(Watcher {
+            slot,
+            shown,
+            control,
+        });
     }
 
     /// Stream `slot` has stopped, showing display `id`: one removed while shown goes now, unless

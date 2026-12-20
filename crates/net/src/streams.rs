@@ -1,9 +1,8 @@
-//! A session's video streams: each one's platform stream, frame sink, sender and the tasks that
-//! change it. Streams open one at a time, so each opens knowing what the others take.
+//! A session's video streams: each one's platform stream, frame sink, sender and controller.
+//! Streams open one at a time, so each opens knowing what the others take.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use deskstream_proto::CloseCode;
@@ -12,78 +11,204 @@ use deskstream_proto::control::{
     Slot, StreamInfo, Target, VideoFormat,
 };
 use deskstream_proto::video::{FrameHeader, first_frame};
-use tokio::sync::{Mutex, mpsc, watch};
-use tokio::task::{JoinHandle, JoinSet};
+use tokio::sync::{mpsc, watch};
+use tokio::task::JoinHandle;
+use tokio::time::{Instant as Deadline, sleep_until};
 use tracing::{info, warn};
 
 use crate::error::{NetError, Result};
-use crate::fit::adapt_stream;
-use crate::frames::{EncodedFrame, FrameSink, HOST_QUEUE, Stop, client_limit};
+use crate::fit::Video;
+use crate::frames::{EncodedFrame, FrameSink, HOST_QUEUE, Stop};
 use crate::host::{PlatformSession, PlatformStream, View};
-use crate::switch::{check_target, move_off, show_displays, still_shows};
+use crate::switch::{Displays, check_target};
 
 /// Keyframes are large; a client asking repeatedly gets at most one per interval and stream.
 const KEYFRAME_INTERVAL: Duration = Duration::from_millis(250);
 
-/// What a stream's switches and restarts share, one at a time.
-#[derive(Clone)]
-pub(crate) struct Changing {
-    pub stream: Arc<dyn PlatformStream>,
-    lock: Arc<Mutex<()>>,
+/// Only this task changes the platform stream and publishes its results. It returns
+/// the capture to the session for teardown after the last blocking call completes.
+pub(crate) struct Controller {
+    stream: Arc<dyn PlatformStream>,
     pub slot: Slot,
     pub sink: FrameSink,
-    /// The stream as the client last heard of it.
-    pub info: Arc<watch::Sender<StreamInfo>>,
+    info: watch::Sender<StreamInfo>,
     messages: mpsc::Sender<HostMessage>,
+    pub video: Video,
+    pub displays: Displays,
 }
 
-impl Changing {
-    /// Runs `work` on a blocking thread while holding the stream's lock, so changes to it never
-    /// overlap, and a session that ends meanwhile waits for it. None when `work` panicked.
-    pub async fn exclusive<T: Send + 'static>(
-        &self,
-        work: impl FnOnce(&dyn PlatformStream) -> T + Send + 'static,
-    ) -> Option<T> {
-        let busy = Arc::clone(&self.lock).lock_owned().await;
+struct Requests {
+    show: watch::Receiver<Option<Target>>,
+    video: watch::Receiver<Option<(Vec<VideoFormat>, Fit)>>,
+    keyframe: watch::Receiver<()>,
+}
+
+impl Controller {
+    async fn run(
+        mut self,
+        requests: Requests,
+        opening: u32,
+        stopped: mpsc::Sender<Stopped>,
+    ) -> Arc<dyn PlatformStream> {
+        if let Some(stop) = self.drive(requests).await {
+            let event = Stopped {
+                slot: self.slot,
+                opening,
+                code: stop.code(),
+            };
+            // A closed stream no longer needs a stop report.
+            tokio::select! {
+                _ = stopped.send(event) => {}
+                () = self.info.closed() => {}
+            }
+        }
+        self.stream
+    }
+
+    async fn drive(&mut self, mut requests: Requests) -> Option<Stop> {
+        let control = self.sink.control();
+        let mut keyframes = KeyframePacer::default();
+        while !self.info.is_closed() {
+            // Restarting a lost display can stop capture for good. Leave requests
+            // pending until a switch or the move to the main display succeeds.
+            let can_restart = !self.displays.is_lost();
+            tokio::select! {
+                () = self.info.closed() => break,
+                stop = control.stopped() => match stop {
+                    Stop::DisplayGone(gone) if self.current().display != gone => continue,
+                    Stop::DisplayGone(gone) if self.slot == 0 => self.displays.lost(gone),
+                    stop => return Some(stop),
+                },
+                () = self.displays.caught_up() => {
+                    if let Some(stop) = self.move_off().await {
+                        return Some(stop);
+                    }
+                }
+                Ok(()) = requests.show.changed() => {
+                    let target = *requests.show.borrow_and_update();
+                    if let Some(target) = target {
+                        self.show(target).await;
+                    }
+                }
+                () = control.main_wanted() => {
+                    if let Some(id) = self.displays.main() {
+                        self.show(Target::Display(id)).await;
+                    }
+                }
+                Ok(()) = requests.video.changed(), if can_restart => {
+                    let asked = requests.video.borrow_and_update().clone();
+                    if let Some((formats, fit)) = asked {
+                        self.want(&formats, fit).await;
+                    }
+                }
+                () = control.refit_wanted(), if can_restart => self.refit().await,
+                bytes = self.sink.oversized(), if can_restart && self.video.retry.is_none() => {
+                    self.shrink(bytes).await;
+                }
+                () = due(self.video.retry) => {
+                    self.video.retry = None;
+                    self.sink.request_fresh_keyframe();
+                }
+                Ok(()) = requests.keyframe.changed() => keyframes.request(&self.sink),
+                () = due(keyframes.deferred) => keyframes.send(&self.sink),
+            };
+        }
+        None
+    }
+
+    pub fn current(&self) -> StreamInfo {
+        *self.info.borrow()
+    }
+
+    /// A successful platform call always publishes before the next change can start.
+    pub async fn change(
+        &mut self,
+        gone: Option<String>,
+        work: impl FnOnce(&dyn PlatformStream) -> Result<StreamInfo, String> + Send + 'static,
+    ) -> Result<(), String> {
+        // A close can race a ready request or arrive between format attempts.
+        if self.info.is_closed() {
+            return Ok(());
+        }
         let stream = Arc::clone(&self.stream);
-        tokio::task::spawn_blocking(move || {
-            let done = work(&*stream);
-            // The stream first: once `busy` goes, the session may drop the last reference, which
-            // must stop the capture on its own blocking thread.
-            drop(stream);
-            drop(busy);
-            done
-        })
-        .await
-        .ok()
+        let info = tokio::task::spawn_blocking(move || work(&*stream))
+            .await
+            .map_err(|_| format!("stream {} change did not finish", self.slot))??;
+        // A refit can succeed without replacing the encoder. An unchanged
+        // stream may still be waiting for its retry.
+        let previous = self.info.send_replace(info);
+        if previous != info {
+            self.video.retry = None;
+        }
+        if previous.display != info.display {
+            self.displays.moved();
+        }
+        let slot = self.slot;
+        let message = match gone {
+            Some(gone) => HostMessage::StreamMoved { slot, info, gone },
+            None if previous == info => return Ok(()),
+            None => HostMessage::StreamChanged { slot, info },
+        };
+        info!(
+            slot,
+            display = info.display.0,
+            format = info.format.name(),
+            width = info.width,
+            height = info.height,
+            fps = info.fps,
+            "the stream changed"
+        );
+        self.tell(message).await;
+        Ok(())
     }
 
-    /// Records that the stream is now `info` and tells the client. False once the client is
-    /// gone.
-    pub async fn changed(&self, info: StreamInfo) -> bool {
-        self.info.send_replace(info);
-        self.tell(HostMessage::StreamChanged {
-            slot: self.slot,
-            info,
-        })
-        .await
-    }
-
-    pub async fn tell(&self, message: HostMessage) -> bool {
-        self.messages.send(message).await.is_ok()
+    pub async fn tell(&self, message: HostMessage) {
+        // Closing the stream must also interrupt a blocked control send.
+        tokio::select! {
+            biased;
+            () = self.info.closed() => {}
+            _ = self.messages.send(message) => {}
+        }
     }
 }
 
-/// One open stream.
+async fn due(deadline: Option<Deadline>) {
+    match deadline {
+        Some(at) => sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
 struct Open {
-    /// Which of its slot's openings it is.
     opening: u32,
-    changing: Changing,
+    info: watch::Receiver<StreamInfo>,
     show: watch::Sender<Option<Target>>,
-    /// The video the client asked for last, which [`adapt_stream`] restarts the stream in.
     video: watch::Sender<Option<(Vec<VideoFormat>, Fit)>>,
-    keyframes: KeyframePacer,
-    tasks: Vec<JoinHandle<()>>,
+    keyframe: watch::Sender<()>,
+    sender: JoinHandle<()>,
+    controller: JoinHandle<Arc<dyn PlatformStream>>,
+}
+
+impl Open {
+    fn stop(self, slot: Slot) -> impl Future<Output = Option<Arc<dyn PlatformStream>>> {
+        self.sender.abort();
+        // Dropping the info receiver tells the controller to finish its current change.
+        drop(self.info);
+        async move {
+            if let Err(error) = self.sender.await
+                && !error.is_cancelled()
+            {
+                warn!(slot, %error, "video sender failed");
+            }
+            match self.controller.await {
+                Ok(stream) => Some(stream),
+                Err(error) => {
+                    warn!(slot, %error, "stream controller failed");
+                    None
+                }
+            }
+        }
+    }
 }
 
 /// The stream starting now.
@@ -123,15 +248,12 @@ pub(crate) struct Streams {
     max_bitrate: Option<u32>,
     /// The `Open`s each slot has had, as [`first_frame`] counts them.
     openings: [u32; MAX_STREAMS],
-    /// Held by a slot's stream while it stops and by the next while it starts, so the platform
-    /// never has two of a slot's streams at once.
-    slots: [Arc<Mutex<()>>; MAX_STREAMS],
     open: HashMap<Slot, Open>,
     /// Asked for and not started yet, in order.
     waiting: VecDeque<Waiting>,
     starting: Option<Starting>,
     /// Streams being stopped, which the session waits for before it ends.
-    closing: JoinSet<()>,
+    closing: [Option<JoinHandle<()>>; MAX_STREAMS],
 }
 
 struct Waiting {
@@ -186,11 +308,10 @@ impl Streams {
             stopped_rx,
             max_bitrate: session.max_bitrate,
             openings: [0; MAX_STREAMS],
-            slots: std::array::from_fn(|_| Arc::new(Mutex::new(()))),
             open: HashMap::new(),
             waiting: VecDeque::new(),
             starting: None,
-            closing: JoinSet::new(),
+            closing: std::array::from_fn(|_| None),
         }
     }
 
@@ -210,7 +331,7 @@ impl Streams {
             0,
             view,
             self.formats.clone(),
-            Arc::clone(&self.slots[0]),
+            None,
         )
         .await?;
         let info = started.info;
@@ -283,7 +404,7 @@ impl Streams {
             let taken: u64 = self
                 .open
                 .values()
-                .map(|open| u64::from(open.changing.info.borrow().bitrate))
+                .map(|open| u64::from(open.info.borrow().bitrate))
                 .sum();
             let left = u64::from(MAX_SESSION_BITRATE).saturating_sub(taken);
             if left < u64::from(MIN_STREAM_BITRATE) {
@@ -302,7 +423,7 @@ impl Streams {
                 slot,
                 view,
                 self.formats.clone(),
-                Arc::clone(&self.slots[usize::from(slot)]),
+                self.closing[usize::from(slot)].take(),
             ));
             self.starting = Some(Starting {
                 slot,
@@ -378,7 +499,10 @@ impl Streams {
         };
         let (closed, opening) = (starting.closed, starting.opening);
         match started {
-            Ok(started) if closed => self.stop(slot, started.stream, Vec::new(), None),
+            Ok(started) if closed => {
+                self.closing[usize::from(slot)] =
+                    Some(tokio::task::spawn_blocking(move || drop(started.stream)));
+            }
             Ok(started) => {
                 let info = started.info;
                 info!(
@@ -389,7 +513,6 @@ impl Streams {
                     fps = info.fps,
                     "opened a stream"
                 );
-                self.join(slot, opening, started);
                 let _ = self
                     .messages
                     .send(HostMessage::Opened {
@@ -398,6 +521,7 @@ impl Streams {
                         info,
                     })
                     .await;
+                self.join(slot, opening, started);
             }
             Err(reason) if closed => warn!(slot, %reason, "a stream closed while starting failed"),
             Err(reason) => self.refuse(slot, opening, reason).await,
@@ -426,77 +550,52 @@ impl Streams {
             info,
             fit,
         } = started;
-        let changing = Changing {
-            stream,
-            lock: Arc::new(Mutex::new(())),
-            slot,
-            sink: sink.clone(),
-            info: Arc::new(watch::Sender::new(info)),
-            messages: self.messages.clone(),
-        };
+        let (updates, info) = watch::channel(info);
         let (show, shows) = watch::channel(None);
         let (video, wanted) = watch::channel(None);
-        let stopped = self.stopped.clone();
-        let tasks = vec![
-            tokio::spawn({
-                let (connection, sink, epoch) = (self.connection.clone(), sink.clone(), self.epoch);
-                async move {
-                    // A send that fails means the connection closed, which ends the session.
-                    let first = first_frame(opening);
-                    let _ = send_video(connection, frames, sink, epoch, slot, first).await;
-                }
-            }),
-            tokio::spawn(show_displays(
-                changing.clone(),
-                shows,
+        let (keyframe, keys) = watch::channel(());
+        let requests = Requests {
+            show: shows,
+            video: wanted,
+            keyframe: keys,
+        };
+        let (connection, sending, epoch) = (self.connection.clone(), sink.clone(), self.epoch);
+        let sender = tokio::spawn(async move {
+            // A send that fails means the connection closed, which ends the session.
+            let _ = send_video(
+                connection,
+                frames,
+                sending,
+                epoch,
+                slot,
+                first_frame(opening),
+            )
+            .await;
+        });
+        let controller = Controller {
+            stream,
+            slot,
+            sink,
+            info: updates,
+            messages: self.messages.clone(),
+            video: Video::new(self.encodable.clone(), &self.formats, fit),
+            displays: Displays::new(
                 self.displays.clone(),
                 Arc::clone(&self.made),
                 self.makes_displays,
-            )),
-            tokio::spawn(adapt_stream(
-                changing.clone(),
-                self.encodable.clone(),
-                self.formats.clone(),
-                fit,
-                wanted,
-            )),
-            tokio::spawn({
-                let (changing, displays) = (changing.clone(), self.displays.clone());
-                async move {
-                    let stop = loop {
-                        let stop = sink.stopped().await;
-                        let Stop::DisplayGone(gone) = stop else {
-                            break stop;
-                        };
-                        // From the capture of a display the stream has since left.
-                        if !still_shows(&changing, gone).await {
-                            continue;
-                        }
-                        // Stream 0 lasts as long as the session, so it moves rather than ends.
-                        if slot != 0 || !move_off(&changing, displays.clone(), gone).await {
-                            break stop;
-                        }
-                    };
-                    let code = stop.code();
-                    let _ = stopped
-                        .send(Stopped {
-                            slot,
-                            opening,
-                            code,
-                        })
-                        .await;
-                }
-            }),
-        ];
+            ),
+        };
+        let controller = tokio::spawn(controller.run(requests, opening, self.stopped.clone()));
         self.open.insert(
             slot,
             Open {
                 opening,
-                changing,
+                info,
                 show,
                 video,
-                keyframes: KeyframePacer::default(),
-                tasks,
+                keyframe,
+                sender,
+                controller,
             },
         );
     }
@@ -538,9 +637,9 @@ impl Streams {
         }
     }
 
-    pub fn request_keyframe(&mut self, slot: Slot) {
-        if let Some(open) = self.open.get_mut(&slot) {
-            open.keyframes.request(&open.changing.sink);
+    pub fn request_keyframe(&self, slot: Slot) {
+        if let Some(open) = self.open.get(&slot) {
+            open.keyframe.send_replace(());
         }
     }
 
@@ -558,68 +657,41 @@ impl Streams {
         }
         if let Some(open) = self.open.remove(&slot) {
             info!(slot, "closed a stream");
-            open.tasks.iter().for_each(JoinHandle::abort);
-            self.stop(
-                slot,
-                open.changing.stream,
-                open.tasks,
-                Some(open.changing.lock),
-            );
+            let stopping = open.stop(slot);
+            self.closing[usize::from(slot)] = Some(tokio::spawn(async move {
+                if let Some(stream) = stopping.await {
+                    await_close(tokio::task::spawn_blocking(move || drop(stream))).await;
+                }
+            }));
         }
     }
 
-    /// Stops stream `slot` once its tasks have ended and any change to it is done. The session
-    /// waits for it before it ends, and the slot's next stream until it is gone.
-    fn stop(
-        &mut self,
-        slot: Slot,
-        stream: Arc<dyn PlatformStream>,
-        tasks: Vec<JoinHandle<()>>,
-        lock: Option<Arc<Mutex<()>>>,
-    ) {
-        // Taken now, before any later start of the slot can ask for it: only a start holds it
-        // otherwise, and the slot's stream has started.
-        let held = Arc::clone(&self.slots[usize::from(slot)]).try_lock_owned();
-        let slot_lock = Arc::clone(&self.slots[usize::from(slot)]);
-        while self.closing.try_join_next().is_some() {}
-        self.closing.spawn(async move {
-            let _held = match held {
-                Ok(held) => held,
-                Err(_) => slot_lock.lock_owned().await,
-            };
-            for task in tasks {
-                let _ = task.await;
-            }
-            if let Some(lock) = lock {
-                let _ = lock.lock().await;
-            }
-            // Stopping a capture may wait on the OS.
-            let _ = tokio::task::spawn_blocking(move || drop(stream)).await;
-        });
-    }
-
-    /// Ends every stream's tasks and returns the streams, for the session to stop before it
-    /// stops itself. A stream starting or stopping is waited for.
+    /// Stops all the controllers before the session drops their captures on its blocking thread.
     pub async fn end(mut self) -> Vec<Arc<dyn PlatformStream>> {
         let mut streams = Vec::new();
-        for open in self.open.values() {
-            open.tasks.iter().for_each(JoinHandle::abort);
-        }
-        for (_, open) in self.open.drain() {
-            for task in open.tasks {
-                let _ = task.await;
-            }
-            // A restart or a switch cannot be aborted, so it is waited for.
-            let _ = open.changing.lock.lock().await;
-            streams.push(open.changing.stream);
+        let stopping: Vec<_> = self
+            .open
+            .drain()
+            .map(|(slot, open)| open.stop(slot))
+            .collect();
+        for stop in stopping {
+            streams.extend(stop.await);
         }
         if let Some(starting) = self.starting.take()
             && let Ok(Ok(started)) = starting.task.await
         {
             streams.push(started.stream);
         }
-        while self.closing.join_next().await.is_some() {}
+        for closing in self.closing.into_iter().flatten() {
+            await_close(closing).await;
+        }
         streams
+    }
+}
+
+async fn await_close(closing: JoinHandle<()>) {
+    if let Err(error) = closing.await {
+        warn!(%error, "could not stop stream");
     }
 }
 
@@ -630,14 +702,15 @@ async fn start(
     slot: Slot,
     view: View,
     formats: Vec<VideoFormat>,
-    slot_lock: Arc<Mutex<()>>,
+    closing: Option<JoinHandle<()>>,
 ) -> Result<Started, String> {
-    let held = slot_lock.lock_owned().await;
+    if let Some(closing) = closing {
+        await_close(closing).await;
+    }
     let fit = view.fit;
-    let (sink, frames) = FrameSink::limited(HOST_QUEUE, client_limit(&fit));
+    let (sink, frames) = FrameSink::limited(HOST_QUEUE, Some(fit));
     let starting = sink.clone();
     let started = tokio::task::spawn_blocking(move || {
-        let _held = held;
         let stream: Arc<dyn PlatformStream> = platform.open(slot, &view, starting)?.into();
         let info = stream.info();
         if !formats.contains(&info.format) {
@@ -705,32 +778,24 @@ pub(crate) fn micros(duration: Duration) -> u64 {
 /// Spaces out one stream's keyframes.
 #[derive(Default)]
 struct KeyframePacer {
-    last: Option<tokio::time::Instant>,
-    deferred: Arc<AtomicBool>,
+    last: Option<Deadline>,
+    deferred: Option<Deadline>,
 }
 
 impl KeyframePacer {
     fn request(&mut self, sink: &FrameSink) {
-        let now = tokio::time::Instant::now();
-        match self.last {
-            // Too soon for another, but never dropped: the client may still be waiting when the
-            // one it got arrived too late to use.
-            Some(at) if now < at + KEYFRAME_INTERVAL => {
-                if !self.deferred.swap(true, Ordering::AcqRel) {
-                    let due = at + KEYFRAME_INTERVAL;
-                    self.last = Some(due);
-                    let (sink, deferred) = (sink.clone(), Arc::clone(&self.deferred));
-                    tokio::spawn(async move {
-                        tokio::time::sleep_until(due).await;
-                        deferred.store(false, Ordering::Release);
-                        sink.request_keyframe();
-                    });
-                }
-            }
-            _ => {
-                self.last = Some(now);
-                sink.request_keyframe();
-            }
+        if let Some(last) = self.last
+            && Deadline::now() < last + KEYFRAME_INTERVAL
+        {
+            self.deferred = Some(last + KEYFRAME_INTERVAL);
+        } else {
+            self.send(sink);
         }
+    }
+
+    fn send(&mut self, sink: &FrameSink) {
+        self.deferred = None;
+        self.last = Some(Deadline::now());
+        sink.request_keyframe();
     }
 }

@@ -39,6 +39,12 @@ const WAIT: Duration = Duration::from_secs(5);
 /// Copies of several MiB take up to 7 s in a debug build on a busy runner.
 const BULK_WAIT: Duration = Duration::from_secs(30);
 
+/// Lets a test hold a platform change just before it returns.
+struct Change {
+    info: StreamInfo,
+    finish: std::sync::mpsc::Sender<()>,
+}
+
 struct FakePlatform {
     inputs: Arc<Mutex<Vec<InputEvent>>>,
     requests: Mutex<Vec<SessionRequest>>,
@@ -56,6 +62,8 @@ struct FakePlatform {
     keyframe_bytes: Option<fn(VideoFormat, u32) -> usize>,
     /// Every restart asked for, in order, and the fit each asked for.
     restarts: Arc<Mutex<Vec<(VideoFormat, u32)>>>,
+    changes: Option<mpsc::UnboundedSender<Change>>,
+    refuse_restart: bool,
     fits: Arc<Mutex<Vec<Fit>>>,
     /// Sessions running now, and whether a session ever started while another still ran.
     running: Arc<AtomicUsize>,
@@ -305,6 +313,8 @@ impl Default for FakePlatform {
             starts: None,
             keyframe_bytes: None,
             restarts: Arc::default(),
+            changes: None,
+            refuse_restart: false,
             fits: Arc::default(),
             running: Arc::default(),
             overlapped: AtomicBool::default(),
@@ -385,6 +395,8 @@ struct FakeSession {
     bitrate: u32,
     keyframe_bytes: Option<fn(VideoFormat, u32) -> usize>,
     restarts: Arc<Mutex<Vec<(VideoFormat, u32)>>>,
+    changes: Option<mpsc::UnboundedSender<Change>>,
+    refuse_restart: bool,
     fits: Arc<Mutex<Vec<Fit>>>,
     audio: HostAudio,
     inputs: Arc<Mutex<Vec<InputEvent>>>,
@@ -469,6 +481,8 @@ impl PlatformSession for FakeSession {
             sink,
             keyframe_bytes: self.keyframe_bytes,
             restarts: Arc::clone(&self.restarts),
+            changes: self.changes.clone(),
+            refuse_restart: self.refuse_restart,
             fits: Arc::clone(&self.fits),
             unshowable: self.unshowable,
             made: Arc::clone(&self.made),
@@ -500,11 +514,24 @@ struct FakeStream {
     sink: FrameSink,
     keyframe_bytes: Option<fn(VideoFormat, u32) -> usize>,
     restarts: Arc<Mutex<Vec<(VideoFormat, u32)>>>,
+    changes: Option<mpsc::UnboundedSender<Change>>,
+    refuse_restart: bool,
     fits: Arc<Mutex<Vec<Fit>>>,
     unshowable: Option<DisplayId>,
     made: Arc<Mutex<Vec<VirtualMode>>>,
     divisor: Mutex<u32>,
     shown: Arc<Mutex<HashMap<Slot, DisplayId>>>,
+}
+
+impl FakeStream {
+    fn finish_change(&self, info: StreamInfo) -> StreamInfo {
+        if let Some(changes) = &self.changes {
+            let (finish, wait) = std::sync::mpsc::channel();
+            changes.send(Change { info, finish }).unwrap();
+            wait.recv_timeout(WAIT).unwrap();
+        }
+        info
+    }
 }
 
 impl PlatformStream for FakeStream {
@@ -523,6 +550,10 @@ impl PlatformStream for FakeStream {
             .unwrap()
             .push((format, bitrate_divisor));
         self.fits.lock().unwrap().push(fit);
+        if self.refuse_restart {
+            self.finish_change(self.info());
+            return Err("the encoder could not restart".into());
+        }
         let mut stream = self.stream.lock().unwrap();
         if let Some(encoder) = stream.1.take() {
             encoder.finish();
@@ -538,7 +569,9 @@ impl PlatformStream for FakeStream {
             bitrate_divisor,
             self.keyframe_bytes,
         ));
-        Ok(stream.0)
+        let info = stream.0;
+        drop(stream);
+        Ok(self.finish_change(info))
     }
 
     fn show(&self, target: Target) -> Result<StreamInfo, String> {
@@ -559,7 +592,9 @@ impl PlatformStream for FakeStream {
             divisor,
             self.keyframe_bytes,
         ));
-        Ok(stream.0)
+        let info = stream.0;
+        drop(stream);
+        Ok(self.finish_change(info))
     }
 }
 
@@ -630,6 +665,8 @@ impl HostPlatform for FakePlatform {
             bitrate: self.bitrate,
             keyframe_bytes: self.keyframe_bytes,
             restarts: Arc::clone(&self.restarts),
+            changes: self.changes.clone(),
+            refuse_restart: self.refuse_restart,
             fits: Arc::clone(&self.fits),
             // Claims everything it can, as a careless platform might; the host narrows it.
             audio: self.audio,
@@ -1340,6 +1377,17 @@ fn limited_options() -> SessionOptions {
     }
 }
 
+/// A dependent frame over the limit set by limited_options.
+fn oversized_frame() -> EncodedFrame {
+    EncodedFrame {
+        codec: Codec::Hevc,
+        data: Bytes::from_static(&[0; 1_500]),
+        keyframe: false,
+        encode_us: 1_000,
+        encoded_at: std::time::Instant::now(),
+    }
+}
+
 /// Frames until a keyframe of this many bytes, checking that none is over the client's limit.
 async fn keyframe_of(frames: &mut Frames, bytes: usize) -> VideoFrame {
     tokio::time::timeout(WAIT, async {
@@ -1573,6 +1621,210 @@ async fn keyframes_too_large_at_every_setting_are_retried() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn oversized_frames_during_backoff_do_not_restart_the_retry() {
+    let fixture = start_host(FakePlatform {
+        refuse_restart: true,
+        ..FakePlatform::default()
+    });
+    let (client, known) = paired(&fixture).await;
+    let (session, incoming) = open_session(&client, &known, limited_options())
+        .await
+        .unwrap();
+    let mut frames = incoming.frames;
+    keyframe_of(&mut frames, 8).await;
+    let sink = fixture.platform.sinks.lock().unwrap()[0].clone();
+    sink.push(oversized_frame());
+    eventually("the encoder refuses the lower bitrate", || {
+        !fixture.platform.restarts.lock().unwrap().is_empty()
+    })
+    .await;
+    // Another oversized frame arrives while the controller waits to retry.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    sink.push(oversized_frame());
+    keyframe_of(&mut frames, 8).await;
+    next_frame(&mut frames).await;
+    assert_eq!(
+        fixture.platform.restarts.lock().unwrap().len(),
+        1,
+        "the stale frame must not trigger another restart"
+    );
+    session.close();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stream_changes_continue_during_keyframe_backoff() {
+    static AT_FLOOR: AtomicBool = AtomicBool::new(false);
+    let fixture = start_host(FakePlatform {
+        keyframe_bytes: Some(|_, divisor| {
+            if divisor == 4 {
+                AT_FLOOR.store(true, Ordering::Release);
+            }
+            1_500
+        }),
+        ..FakePlatform::default()
+    });
+    let (client, known) = paired(&fixture).await;
+    let (mut session, _incoming) = open_session(&client, &known, limited_options())
+        .await
+        .unwrap();
+    eventually("the last setting makes an oversized keyframe", || {
+        AT_FLOOR.load(Ordering::Acquire)
+    })
+    .await;
+    // Give the controller time to receive the last oversized frame and arm its timer.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let sink = fixture.platform.sinks.lock().unwrap()[0].clone();
+    tokio::time::timeout(Duration::from_millis(700), async {
+        sink.control().refit();
+        eventually("the platform gets its refit", || {
+            fixture.platform.restarts.lock().unwrap().len() == 5
+        })
+        .await;
+        session.input.show(Target::Display(LEFT));
+        session.input.video(vec![VideoFormat::H264], FIT);
+        session
+            .stream
+            .wait_for(|s| s.display == LEFT && s.format == VideoFormat::H264)
+            .await
+            .unwrap();
+    })
+    .await
+    .expect("refit, switch and video finish before the one-second retry");
+    assert_eq!(
+        &fixture.platform.restarts.lock().unwrap()[4..],
+        &[(VideoFormat::HevcMain, 4), (VideoFormat::H264, 4)]
+    );
+    session.close();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stream_changes_reach_the_client_in_platform_order() {
+    let (tx, mut changes) = mpsc::unbounded_channel();
+    let fixture = start_host(FakePlatform {
+        changes: Some(tx),
+        ..FakePlatform::default()
+    });
+    let (client, known) = paired(&fixture).await;
+    let (mut session, _incoming) = open_session(&client, &known, options()).await.unwrap();
+    let next = async |changes: &mut mpsc::UnboundedReceiver<Change>| {
+        tokio::time::timeout(WAIT, changes.recv())
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    session.input.show(Target::Display(LEFT));
+    let mut change = next(&mut changes).await;
+    assert_eq!(change.info.display, LEFT);
+    session.input.video(vec![VideoFormat::HevcMain], FIT);
+    session.input.video(vec![VideoFormat::H264], FIT);
+    session.input.show(Target::Virtual(SIZED));
+    session.input.show(Target::Display(MAIN));
+    fixture.platform.sinks.lock().unwrap()[0].control().refit();
+    // The input follows both video requests and the switch on the control stream.
+    session.input.send(InputEvent::ReleaseAll);
+    eventually("the host received the pending changes", || {
+        fixture
+            .platform
+            .inputs
+            .lock()
+            .unwrap()
+            .contains(&InputEvent::ReleaseAll)
+    })
+    .await;
+    assert!(changes.is_empty(), "no platform changes overlap");
+    // Each of the three pending changes can run next. Hold it until the client
+    // has seen the preceding result, including the display and format together.
+    for _ in 0..3 {
+        let previous = change.info;
+        change.finish.send(()).unwrap();
+        change = next(&mut changes).await;
+        tokio::time::timeout(WAIT, session.stream.wait_for(|s| *s == previous))
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    change.finish.send(()).unwrap();
+    tokio::time::timeout(WAIT, session.stream.wait_for(|s| *s == change.info))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(change.info.display, MAIN);
+    assert!(
+        fixture.platform.made.lock().unwrap().is_empty(),
+        "only the latest switch runs"
+    );
+    assert_eq!(change.info.format, VideoFormat::H264);
+    let restarts = fixture.platform.restarts.lock().unwrap();
+    assert_eq!(restarts.len(), 2, "one video and one refit");
+    assert!(
+        !restarts.contains(&(VideoFormat::HevcMain, 1)),
+        "only the latest video runs"
+    );
+    session.close();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reopening_a_slot_waits_for_an_in_flight_change() {
+    let (tx, mut changes) = mpsc::unbounded_channel();
+    let fixture = start_host(FakePlatform {
+        changes: Some(tx),
+        ..FakePlatform::default()
+    });
+    let (client, known) = paired(&fixture).await;
+    let (session, _incoming) = open_session(&client, &known, options()).await.unwrap();
+    let (stream, _frames) = session.open(1, None, FIT).await.unwrap();
+    stream.input.show(Target::Display(LEFT));
+    let change = tokio::time::timeout(WAIT, changes.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    drop(stream);
+    let reopened = session.open(1, None, FIT);
+    tokio::pin!(reopened);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut reopened)
+            .await
+            .is_err()
+    );
+    change.finish.send(()).unwrap();
+    let (stream, _) = tokio::time::timeout(WAIT, reopened).await.unwrap().unwrap();
+    assert_eq!(stream.info.borrow().display, MAIN);
+    session.close();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn closing_during_a_failed_restart_skips_the_next_format() {
+    let (tx, mut changes) = mpsc::unbounded_channel();
+    let fixture = start_host(FakePlatform {
+        changes: Some(tx),
+        refuse_restart: true,
+        ..FakePlatform::default()
+    });
+    let (client, known) = paired(&fixture).await;
+    let (session, _incoming) = open_session(&client, &known, options()).await.unwrap();
+    let (stream, _frames) = session.open(1, None, FIT).await.unwrap();
+    let sink = fixture.platform.sinks.lock().unwrap()[1].clone();
+    stream
+        .input
+        .video(vec![VideoFormat::H264, VideoFormat::HevcMain], FIT);
+    let first = tokio::time::timeout(WAIT, changes.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    drop(stream);
+    eventually("the host stops sending frames", || sink.is_closed()).await;
+    first.finish.send(()).unwrap();
+    tokio::select! {
+        Some(extra) = changes.recv() => {
+            extra.finish.send(()).unwrap();
+            panic!("the closed stream tried a fallback format");
+        }
+        () = eventually("the platform drops the stream", || fixture.platform.live.load(Ordering::Acquire) == 1) => {}
+    }
+    session.close();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn unpairing_ends_the_clients_session() {
     let fixture = start_host(FakePlatform::default());
     let (client, known) = paired(&fixture).await;
@@ -1736,6 +1988,111 @@ async fn the_session_moves_to_the_main_display_when_its_display_goes() {
     assert!(!moved.has_changed().unwrap(), "no second move");
     let ended = tokio::time::timeout(Duration::from_millis(200), session.closed()).await;
     assert!(ended.is_err(), "the session carries on");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn restarts_wait_for_a_live_display_after_display_loss() {
+    let fixture = start_host(FakePlatform::default());
+    let (client, known) = paired(&fixture).await;
+    let (mut session, _incoming) = open_session(
+        &client,
+        &known,
+        SessionOptions {
+            show: Some(Target::Display(LEFT)),
+            ..limited_options()
+        },
+    )
+    .await
+    .unwrap();
+    let sink = fixture.platform.sinks.lock().unwrap()[0].clone();
+    sink.display_gone(LEFT);
+    // The capture reports the loss before the OS updates the display list.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    sink.push(oversized_frame());
+    sink.control().refit();
+    session.input.video(vec![VideoFormat::H264], FIT);
+    session.input.send(InputEvent::ReleaseAll);
+    wait_for(&fixture.platform, |events| {
+        events.contains(&InputEvent::ReleaseAll)
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        fixture.platform.restarts.lock().unwrap().is_empty(),
+        "no restart on the lost display"
+    );
+
+    fixture.host.set_displays(
+        fake_displays()
+            .into_iter()
+            .filter(|d| d.id != LEFT)
+            .collect(),
+    );
+    tokio::time::timeout(
+        WAIT,
+        session
+            .stream
+            .wait_for(|s| s.display == MAIN && s.format == VideoFormat::H264),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    eventually(
+        "both the refit and video request run on the live display",
+        || fixture.platform.restarts.lock().unwrap().len() == 2,
+    )
+    .await;
+    // The oversized frame belonged to the old capture.
+    assert!(
+        fixture
+            .platform
+            .restarts
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|&(_, divisor)| divisor == 1)
+    );
+    session.close();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_switch_cancels_a_pending_move_to_main() {
+    let fixture = start_host(FakePlatform::default());
+    let (client, known) = paired(&fixture).await;
+    let (mut session, _incoming) = open_session(
+        &client,
+        &known,
+        SessionOptions {
+            show: Some(Target::Display(LEFT)),
+            ..options()
+        },
+    )
+    .await
+    .unwrap();
+    fixture.platform.sinks.lock().unwrap()[0].display_gone(LEFT);
+    // The list still includes LEFT. Moving elsewhere must not wait for it to catch up.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    session.input.show(Target::Virtual(SIZED));
+    tokio::time::timeout(Duration::from_secs(1), shows(&session, MADE))
+        .await
+        .unwrap();
+    fixture.host.set_displays(
+        fake_displays()
+            .into_iter()
+            .filter(|d| d.id != LEFT)
+            .collect(),
+    );
+    session.input.video(vec![VideoFormat::H264], FIT);
+    let info = *tokio::time::timeout(
+        WAIT,
+        session.stream.wait_for(|s| s.format == VideoFormat::H264),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(info.display, MADE);
+    assert!(session.moved.borrow().is_none());
+    session.close();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -3207,7 +3564,9 @@ async fn the_platform_can_move_a_session_to_the_main_display() {
     let (session, incoming) = open_session(&client, &known, options).await.unwrap();
     next_frame(&mut { incoming.frames }).await;
     assert_eq!(session.stream.borrow().display, LEFT);
-    fixture.platform.sinks.lock().unwrap()[0].show_main();
+    fixture.platform.sinks.lock().unwrap()[0]
+        .control()
+        .show_main();
     shows(&session, MAIN).await;
     assert!(session.refused.borrow().is_none());
 }
@@ -3220,7 +3579,7 @@ async fn the_platform_can_restart_a_stream_to_apply_a_changed_limit() {
     let mut frames = incoming.frames;
     next_frame(&mut frames).await;
     let format = session.stream.borrow().format;
-    fixture.platform.sinks.lock().unwrap()[0].refit();
+    fixture.platform.sinks.lock().unwrap()[0].control().refit();
     tokio::time::timeout(WAIT, async {
         while fixture.platform.restarts.lock().unwrap().is_empty() {
             tokio::time::sleep(Duration::from_millis(10)).await;

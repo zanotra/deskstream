@@ -37,6 +37,20 @@ struct SinkState {
     broken: AtomicBool,
     keyframe_wanted: AtomicBool,
     dropped: AtomicU32,
+    limits: Mutex<Limits>,
+    /// What [`Limits`] leave one frame, `usize::MAX` for no limit.
+    frame_limit: AtomicUsize,
+    /// The size of the last frame too large for the client, 0 once the session has seen it.
+    oversized: AtomicUsize,
+    oversized_signal: Notify,
+}
+
+/// Platform requests for one stream, without a sender for its frame queue.
+#[derive(Clone, Debug)]
+pub struct StreamControl(Arc<Signals>);
+
+#[derive(Debug, Default)]
+struct Signals {
     /// Wakes the session for either of the two below.
     stopped: Notify,
     /// The capture stopped for good. Kept apart from `display_gone`, which may be a late report
@@ -48,12 +62,6 @@ struct SinkState {
     main_wanted: Notify,
     /// The platform wants the stream restarted as it is, to apply a changed limit.
     refit_wanted: Notify,
-    limits: Mutex<Limits>,
-    /// What [`Limits`] leave one frame, `usize::MAX` for no limit.
-    frame_limit: AtomicUsize,
-    /// The size of the last frame too large for the client, 0 once the session has seen it.
-    oversized: AtomicUsize,
-    oversized_signal: Notify,
 }
 
 /// Why a stream's capture stopped.
@@ -72,35 +80,26 @@ impl Stop {
     }
 }
 
-/// What decides how large a frame the client's decoder takes.
 #[derive(Debug)]
 struct Limits {
-    /// The decoder's limit as bytes for a picture of so many pixels.
-    client: Option<(u64, u64)>,
-    /// The picture size the encoder last reported.
-    size: Option<(u32, u32)>,
+    current: Option<Fit>,
+    /// Only the first begin_stream during a restart uses this fit. If capture
+    /// fails, the platform begins the old stream again before returning.
+    restarting: Option<Fit>,
 }
 
 impl Limits {
-    fn frame_limit(&self) -> usize {
-        match (self.client, self.size) {
-            (Some((bytes, pixels)), Some((width, height))) => {
-                let share = bytes * u64::from(width) * u64::from(height) / pixels;
-                usize::try_from(share).unwrap_or(usize::MAX)
-            }
-            _ => usize::MAX,
-        }
+    fn begin(&mut self, width: u32, height: u32) -> usize {
+        let Some(fit) = self.restarting.take().or(self.current) else {
+            return usize::MAX;
+        };
+        let Some(bytes) = fit.max_frame_bytes else {
+            return usize::MAX;
+        };
+        let pixels = u64::from(fit.max_width) * u64::from(fit.max_height);
+        let share = u64::from(bytes) * u64::from(width) * u64::from(height) / pixels.max(1);
+        usize::try_from(share).unwrap_or(usize::MAX)
     }
-}
-
-/// The decoder limit `fit` gives, as [`FrameSink::limited`] takes it.
-pub(crate) fn client_limit(fit: &Fit) -> Option<(u32, u64)> {
-    fit.max_frame_bytes
-        .map(|bytes| (bytes, u64::from(fit.max_width) * u64::from(fit.max_height)))
-}
-
-fn per_pixels((bytes, pixels): (u32, u64)) -> (u64, u64) {
-    (u64::from(bytes), pixels.max(1))
 }
 
 /// Where the host's encoder delivers frames. Cheap to clone and safe to call from the encoder's
@@ -109,6 +108,7 @@ fn per_pixels((bytes, pixels): (u32, u64)) -> (u64, u64) {
 pub struct FrameSink {
     tx: mpsc::Sender<EncodedFrame>,
     state: Arc<SinkState>,
+    control: StreamControl,
 }
 
 impl FrameSink {
@@ -118,11 +118,10 @@ impl FrameSink {
         Self::limited(capacity, None)
     }
 
-    /// A sink that keeps frames from the client that its decoder would refuse: at most `bytes`
-    /// for a picture of `pixels`, and proportionally fewer for a smaller one.
+    /// The decoder's byte limit scales with the encoder's picture size.
     pub(crate) fn limited(
         capacity: usize,
-        client_limit: Option<(u32, u64)>,
+        fit: Option<Fit>,
     ) -> (Self, mpsc::Receiver<EncodedFrame>) {
         let (tx, rx) = mpsc::channel(capacity);
         // A session starts broken: the client can only begin decoding at a keyframe.
@@ -130,20 +129,22 @@ impl FrameSink {
             broken: AtomicBool::new(true),
             keyframe_wanted: AtomicBool::new(true),
             dropped: AtomicU32::new(0),
-            stopped: Notify::new(),
-            capture_ended: AtomicBool::new(false),
-            display_gone: Mutex::new(None),
-            main_wanted: Notify::new(),
-            refit_wanted: Notify::new(),
             limits: Mutex::new(Limits {
-                client: client_limit.map(per_pixels),
-                size: None,
+                current: fit,
+                restarting: None,
             }),
             frame_limit: AtomicUsize::new(usize::MAX),
             oversized: AtomicUsize::new(0),
             oversized_signal: Notify::new(),
         });
-        (Self { tx, state }, rx)
+        (
+            Self {
+                tx,
+                state,
+                control: StreamControl(Arc::default()),
+            },
+            rx,
+        )
     }
 
     /// Starts a stream of `width` by `height` pictures, whose size decides how large a frame the
@@ -151,28 +152,61 @@ impl FrameSink {
     /// before a replacement does: frames too large from before say nothing about the new one,
     /// and its first frame is a keyframe.
     pub fn begin_stream(&self, width: u32, height: u32) {
-        self.update_limits(|limits| limits.size = Some((width, height)));
+        let limit = self.limits().begin(width, height);
+        self.state.frame_limit.store(limit, Ordering::Release);
+        self.request_fresh_keyframe();
+    }
+
+    /// Only frames from the new encoder or after the retry should drive adaptation.
+    /// Clear old reports before the encoder can observe the request.
+    pub(crate) fn request_fresh_keyframe(&self) {
         self.state.oversized.store(0, Ordering::Release);
         self.request_keyframe();
     }
 
-    /// Replaces the client's decoder limit, as [`FrameSink::limited`] takes it, for the stream
-    /// there is now and every one after.
-    pub(crate) fn set_client_limit(&self, client_limit: Option<(u32, u64)>) {
-        self.update_limits(|limits| limits.client = client_limit.map(per_pixels));
+    /// A replacement encoder can deliver frames before restart returns. Keep its
+    /// limit only on success, even if the platform unwinds after begin_stream.
+    pub(crate) fn restart_with_limit<T, E>(
+        &self,
+        fit: &Fit,
+        restart: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E> {
+        struct Restart<'a> {
+            sink: &'a FrameSink,
+            before: usize,
+            committed: Option<Fit>,
+        }
+        impl Drop for Restart<'_> {
+            fn drop(&mut self) {
+                let mut limits = self.sink.limits();
+                limits.restarting = None;
+                if let Some(fit) = self.committed {
+                    limits.current = Some(fit);
+                } else {
+                    self.sink
+                        .state
+                        .frame_limit
+                        .store(self.before, Ordering::Release);
+                }
+            }
+        }
+
+        let mut change = Restart {
+            sink: self,
+            before: self.frame_limit(),
+            committed: None,
+        };
+        self.limits().restarting = Some(*fit);
+        let restarted = restart()?;
+        change.committed = Some(*fit);
+        Ok(restarted)
     }
 
-    fn update_limits(&self, change: impl FnOnce(&mut Limits)) {
-        let mut limits = self
-            .state
+    fn limits(&self) -> std::sync::MutexGuard<'_, Limits> {
+        self.state
             .limits
             .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        change(&mut limits);
-        // Under the lock, so the stored limit is always the latest change's.
-        self.state
-            .frame_limit
-            .store(limits.frame_limit(), Ordering::Release);
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The most bytes a frame may take for the client to decode it.
@@ -222,63 +256,20 @@ impl FrameSink {
         self.state.keyframe_wanted.store(true, Ordering::Release);
     }
 
+    pub fn control(&self) -> StreamControl {
+        self.control.clone()
+    }
+
     /// Reports that the capture stopped and will send nothing more, which ends the stream, and
     /// the session with stream 0.
     pub fn capture_stopped(&self) {
-        self.state.capture_ended.store(true, Ordering::Release);
-        self.state.stopped.notify_one();
+        self.control.0.capture_ended.store(true, Ordering::Release);
+        self.control.0.stopped.notify_one();
     }
 
-    /// Reports that display `id`, which the capture showed, went away. Stream 0 moves to the
-    /// host's main display, and the session ends only when it cannot; another stream closes.
+    /// The capture lost its display.
     pub fn display_gone(&self, id: DisplayId) {
-        *self.gone() = Some(id);
-        self.state.stopped.notify_one();
-    }
-
-    fn gone(&self) -> std::sync::MutexGuard<'_, Option<DisplayId>> {
-        // Plain data, still usable after a panic elsewhere.
-        self.state
-            .display_gone
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Asks for the stream to move to the host's main display, as a client's `Show` would, and
-    /// tells the client.
-    pub fn show_main(&self) {
-        self.state.main_wanted.notify_one();
-    }
-
-    /// Waits for [`FrameSink::show_main`].
-    pub(crate) async fn main_wanted(&self) {
-        self.state.main_wanted.notified().await;
-    }
-
-    /// Asks for the stream to restart in its format and bitrate, for the platform to apply a
-    /// limit that changed, such as a frame rate shared with the session's other streams, and
-    /// tells the client what changed.
-    pub fn refit(&self) {
-        self.state.refit_wanted.notify_one();
-    }
-
-    /// Waits for [`FrameSink::refit`].
-    pub(crate) async fn refit_wanted(&self) {
-        self.state.refit_wanted.notified().await;
-    }
-
-    /// Waits for the capture to stop or its display to go, and says which.
-    pub(crate) async fn stopped(&self) -> Stop {
-        loop {
-            self.state.stopped.notified().await;
-            if self.state.capture_ended.load(Ordering::Acquire) {
-                return Stop::Capture;
-            }
-            // Empty when an earlier wake already took the report this one signals.
-            if let Some(id) = self.gone().take() {
-                return Stop::DisplayGone(id);
-            }
-        }
+        self.control.display_gone(id);
     }
 
     /// Waits for a frame too large for the client and returns its size.
@@ -300,6 +291,60 @@ impl FrameSink {
     /// True once the session ended and nothing reads the frames any more.
     pub fn is_closed(&self) -> bool {
         self.tx.is_closed()
+    }
+}
+
+impl StreamControl {
+    /// Reports that display `id`, which the capture showed, went away. Stream 0 moves to the
+    /// host's main display, and the session ends only when it cannot; another stream closes.
+    pub fn display_gone(&self, id: DisplayId) {
+        *self.gone() = Some(id);
+        self.0.stopped.notify_one();
+    }
+
+    fn gone(&self) -> std::sync::MutexGuard<'_, Option<DisplayId>> {
+        // Plain data, still usable after a panic elsewhere.
+        self.0
+            .display_gone
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Asks for the stream to move to the host's main display, as a client's `Show` would, and
+    /// tells the client.
+    pub fn show_main(&self) {
+        self.0.main_wanted.notify_one();
+    }
+
+    /// Waits for [`StreamControl::show_main`].
+    pub(crate) async fn main_wanted(&self) {
+        self.0.main_wanted.notified().await;
+    }
+
+    /// Asks for the stream to restart in its format and bitrate, for the platform to apply a
+    /// limit that changed, such as a frame rate shared with the session's other streams, and
+    /// tells the client what changed.
+    pub fn refit(&self) {
+        self.0.refit_wanted.notify_one();
+    }
+
+    /// Waits for [`StreamControl::refit`].
+    pub(crate) async fn refit_wanted(&self) {
+        self.0.refit_wanted.notified().await;
+    }
+
+    /// Waits for the capture to stop or its display to go, and says which.
+    pub(crate) async fn stopped(&self) -> Stop {
+        loop {
+            self.0.stopped.notified().await;
+            if self.0.capture_ended.load(Ordering::Acquire) {
+                return Stop::Capture;
+            }
+            // Empty when an earlier wake already took the report this one signals.
+            if let Some(id) = self.gone().take() {
+                return Stop::DisplayGone(id);
+            }
+        }
     }
 }
 
@@ -522,7 +567,7 @@ mod tests {
         let (sink, _frames) = FrameSink::new(HOST_QUEUE);
         sink.display_gone(DisplayId(7));
         sink.capture_stopped();
-        assert_eq!(sink.stopped().await, Stop::Capture);
+        assert_eq!(sink.control().stopped().await, Stop::Capture);
     }
 
     fn encoded(keyframe: bool) -> EncodedFrame {
@@ -587,13 +632,33 @@ mod tests {
 
     #[test]
     fn a_failed_restart_holds_the_stream_to_its_own_limit_again() {
-        let (sink, _rx) = FrameSink::limited(2, Some((1_000, 100)));
+        let original = Fit {
+            max_width: 10,
+            max_height: 10,
+            max_fps: 60,
+            max_frame_bytes: Some(1_000),
+        };
+        let (sink, _rx) = FrameSink::limited(2, Some(original));
         sink.begin_stream(10, 10);
         assert_eq!(sink.frame_limit(), 1_000);
-        // A restart at another fit that fails: the platform begins the old stream again.
-        sink.set_client_limit(Some((1_000, 400)));
-        sink.begin_stream(10, 10);
-        sink.set_client_limit(Some((1_000, 100)));
+        let fit = Fit {
+            max_width: 20,
+            max_height: 20,
+            ..original
+        };
+        let result = sink.restart_with_limit(&fit, || {
+            assert_eq!(sink.frame_limit(), 1_000, "old encoder is still draining");
+            sink.begin_stream(10, 10);
+            assert_eq!(sink.frame_limit(), 250);
+            sink.begin_stream(10, 10);
+            assert_eq!(
+                sink.frame_limit(),
+                1_000,
+                "old capture resumed before the error"
+            );
+            Err::<(), _>("restart failed")
+        });
+        assert!(result.is_err());
         assert_eq!(sink.frame_limit(), 1_000);
     }
 
