@@ -3,10 +3,8 @@
 
 use deskstream_proto::audio::{ClientAudio, HostAudio, MAX_PACKET_BYTES};
 use deskstream_proto::control::{
-    ClientHello, ClientMessage, ClientOpening, CursorImage, Datagram, Display, DisplayId,
-    ExtensibleClientHello, ExtensibleHostHello, ExtensibleOpening, Fit, HostHello, HostMessage,
-    MAX_STREAMS, Os, SessionRequests, Slot, StreamInfo, Target, VideoFormat, VirtualMode,
-    decode_json_body, encode_datagram, encode_json_body,
+    ClientMessage, CursorImage, Datagram, Display, DisplayId, Fit, HostMessage, MAX_STREAMS, Os,
+    SessionRequests, Slot, StreamInfo, Target, VideoFormat, VirtualMode, encode_datagram,
 };
 use deskstream_proto::input::InputEvent;
 use deskstream_proto::share::{MAX_TRANSFERS, Sharing};
@@ -17,9 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use deskstream_proto::{
-    CloseCode, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, local_capabilities, negotiate_protocol,
-};
+use deskstream_proto::CloseCode;
 use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{debug, warn};
 
@@ -31,9 +27,9 @@ use crate::frames::{
 };
 use crate::framing;
 use crate::identity::Identity;
+use crate::opening;
 use crate::share::{self, Announcements, Clipboard, FilesCommand, ShareLink, ShareStatus};
 use crate::store::KnownHost;
-use crate::transport;
 
 /// Pings that start a session, close together so the clocks relate within its first moments,
 /// and the pace after them.
@@ -377,203 +373,34 @@ impl InputSender {
 }
 
 /// A connection to a paired host, before any session starts on it.
-pub struct Connected {
-    connection: quinn::Connection,
-    identity: Identity,
-    host: KnownHost,
-}
+pub struct Connected<'a>(opening::Client<'a>);
 
 /// Connects to a paired host. Splitting this from [`Connected::start`] lets the client get its
 /// decoders ready while the handshake runs.
-pub async fn connect(identity: &Identity, host: &KnownHost) -> Result<Connected> {
-    let connection = transport::connect(identity, &host.address, Some(host.fingerprint)).await?;
-    Ok(Connected {
-        connection,
-        identity: identity.clone(),
-        host: host.clone(),
-    })
+pub async fn connect<'a>(identity: &'a Identity, host: &'a KnownHost) -> Result<Connected<'a>> {
+    Ok(Connected(opening::Client::connect(identity, host).await?))
 }
 
-struct AcceptedHello {
-    host_name: String,
-    host_os: Os,
-    stream: StreamInfo,
-    audio: HostAudio,
-    displays: Vec<Display>,
-    makes_displays: bool,
-    made: Vec<Option<DisplayId>>,
-    theirs: Sharing,
-}
-
-async fn start_extensible(
-    connection: &quinn::Connection,
-    options: &SessionOptions,
-) -> Result<Option<(quinn::SendStream, quinn::RecvStream, AcceptedHello)>> {
-    let (mut send, mut recv) = connection
-        .open_bi()
-        .await
-        .map_err(NetError::from_connection)?;
-    // Input events, keyframe requests and clock pings preempt any background transfers.
-    let _ = send.set_priority(transport::CONTROL_PRIORITY);
-    let payload = encode_json_body(&ExtensibleOpening::Session(ExtensibleClientHello {
-        min_protocol: MIN_PROTOCOL_VERSION,
-        max_protocol: PROTOCOL_VERSION,
-        formats: options.formats.clone(),
-        fit: options.fit,
-        audio: options.audio,
-        sharing: options.sharing,
-        show: options.show,
-        make: options.make.clone(),
-        max_bitrate: options.max_bitrate,
-        requests: options.requests,
-        capabilities: local_capabilities(),
-    }))?;
-    framing::send(&mut send, &ClientOpening::Extensible(payload)).await?;
-    let body = match framing::recv_body(&mut recv).await {
-        Ok(Some(body)) => body,
-        Ok(None) => return Ok(None),
-        Err(error) if framing::should_fallback_to_legacy(&error) => return Ok(None),
-        Err(error) => return Err(error),
-    };
-    let reply: ExtensibleHostHello = decode_json_body(&body)?;
-    let accepted = match reply {
-        ExtensibleHostHello::Accepted {
-            host_name,
-            os,
-            stream,
-            audio,
-            displays,
-            sharing,
-            makes_displays,
-            made,
-            ..
-        } => AcceptedHello {
-            host_name: crate::names::clean_name(&host_name),
-            host_os: os,
-            stream,
-            audio,
-            displays: crate::names::clean_displays(displays),
-            makes_displays,
-            made,
-            theirs: sharing,
-        },
-        ExtensibleHostHello::Refused {
-            protocol,
-            max_protocol,
-            reason,
-            ..
-        } => {
-            if protocol == 0 {
-                return Err(NetError::VersionMismatch {
-                    host: Some(max_protocol),
-                });
-            }
-            return Err(NetError::SessionRefused(crate::names::clean_reason(
-                &reason,
-            )));
-        }
-    };
-    Ok(Some((send, recv, accepted)))
-}
-
-async fn start_legacy(
-    connection: &quinn::Connection,
-    options: &SessionOptions,
-) -> Result<(quinn::SendStream, quinn::RecvStream, AcceptedHello)> {
-    let (mut send, mut recv) = connection
-        .open_bi()
-        .await
-        .map_err(NetError::from_connection)?;
-    let _ = send.set_priority(transport::CONTROL_PRIORITY);
-    let hello = ClientHello {
-        protocol: MIN_PROTOCOL_VERSION,
-        formats: options.formats.clone(),
-        fit: options.fit,
-        audio: options.audio,
-        sharing: options.sharing,
-        show: options.show,
-        make: options.make.clone(),
-        max_bitrate: options.max_bitrate,
-        requests: options.requests,
-    };
-    framing::send(&mut send, &ClientOpening::Session(hello)).await?;
-    let reply = match framing::recv::<HostHello>(&mut recv).await {
-        Ok(Some(reply)) => reply,
-        Ok(None) => {
-            return Err(NetError::Protocol(
-                "host ended the session before accepting it",
-            ));
-        }
-        // A host that refuses an unpaired client closes the connection with the reason.
-        Err(error) => return Err(error),
-    };
-    let accepted = match reply {
-        HostHello::Accepted {
-            host_name,
-            os,
-            stream,
-            audio,
-            displays,
-            sharing,
-            makes_displays,
-            made,
-            ..
-        } => AcceptedHello {
-            host_name: crate::names::clean_name(&host_name),
-            host_os: os,
-            stream,
-            audio,
-            displays: crate::names::clean_displays(displays),
-            makes_displays,
-            made,
-            theirs: sharing,
-        },
-        HostHello::Refused { protocol, reason } => {
-            if negotiate_protocol(MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, protocol, protocol)
-                .is_none()
-            {
-                return Err(NetError::VersionMismatch {
-                    host: Some(protocol),
-                });
-            }
-            return Err(NetError::SessionRefused(crate::names::clean_reason(
-                &reason,
-            )));
-        }
-    };
-    Ok((send, recv, accepted))
-}
-
-impl Connected {
-    /// Starts a session, negotiating via the extensible JSON handshake first and falling back to
-    /// legacy protocol 19 if an older host rejects the extensible opening.
+impl Connected<'_> {
+    /// Starts a session on the paired connection.
     pub async fn start(self, options: SessionOptions) -> Result<(ClientSession, Incoming)> {
-        let (connection, send, recv, accepted) =
-            match start_extensible(&self.connection, &options).await? {
-                Some((send, recv, accepted)) => (self.connection, send, recv, accepted),
-                None => {
-                    self.connection
-                        .close(quinn::VarInt::from_u32(CloseCode::Normal as u32), b"");
-                    let connection = transport::connect(
-                        &self.identity,
-                        &self.host.address,
-                        Some(self.host.fingerprint),
-                    )
-                    .await?;
-                    let (send, recv, accepted) = start_legacy(&connection, &options).await?;
-                    (connection, send, recv, accepted)
-                }
-            };
-        let AcceptedHello {
-            host_name,
-            host_os,
-            stream,
-            audio,
-            displays,
-            makes_displays,
-            made,
-            theirs,
-        } = accepted;
+        let (
+            opening::Channel {
+                connection,
+                send,
+                recv,
+            },
+            opening::Accepted {
+                host_name,
+                os: host_os,
+                stream,
+                audio,
+                displays,
+                makes_displays,
+                made,
+                sharing: theirs,
+            },
+        ) = self.0.session(&options).await?;
         let audio = audio.within(options.audio);
 
         let (stream_tx, stream_rx) = watch::channel(stream);

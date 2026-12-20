@@ -10,6 +10,7 @@ mod fit;
 mod frames;
 mod framing;
 mod names;
+mod opening;
 mod pairing;
 mod pin;
 mod renamed;

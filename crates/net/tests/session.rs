@@ -1932,7 +1932,7 @@ async fn presence_reports_an_unanswered_address() {
 #[tokio::test(flavor = "multi_thread")]
 async fn legacy_v19_client_works_against_v20_host() {
     use deskstream_proto::control::{
-        ClientHello, ClientOpening, HostHello, Presence, decode_body, encode_frame, frame_len,
+        ClientHello, ClientOpening, HostHello, Presence, decode_body, encode_frame,
     };
 
     let fixture = start_host(FakePlatform::default());
@@ -1947,10 +1947,7 @@ async fn legacy_v19_client_works_against_v20_host() {
         .await
         .unwrap();
     let _ = send.finish();
-    let mut prefix = [0u8; 4];
-    recv.read_exact(&mut prefix).await.unwrap();
-    let mut body = vec![0u8; frame_len(prefix).unwrap()];
-    recv.read_exact(&mut body).await.unwrap();
+    let body = read_frame(&mut recv).await;
     let presence: Presence = decode_body(&body).unwrap();
     assert_eq!(presence.protocol, 19);
     assert_eq!(presence.host_name, "Test PC");
@@ -1975,20 +1972,144 @@ async fn legacy_v19_client_works_against_v20_host() {
     send.write_all(&encode_frame(&ClientOpening::Session(hello)).unwrap())
         .await
         .unwrap();
-    let mut prefix = [0u8; 4];
-    recv.read_exact(&mut prefix).await.unwrap();
-    let mut body = vec![0u8; frame_len(prefix).unwrap()];
-    recv.read_exact(&mut body).await.unwrap();
+    let body = read_frame(&mut recv).await;
     let reply: HostHello = decode_body(&body).unwrap();
     assert!(matches!(reply, HostHello::Accepted { protocol: 19, .. }));
     conn.close(0u32.into(), b"");
     no_session(&fixture).await;
 }
 
+async fn read_frame(recv: &mut quinn::RecvStream) -> Vec<u8> {
+    let mut prefix = [0; 4];
+    recv.read_exact(&mut prefix).await.unwrap();
+    let mut body = vec![0; deskstream_proto::control::frame_len(prefix).unwrap()];
+    recv.read_exact(&mut body).await.unwrap();
+    body
+}
+
+async fn next_opening(
+    endpoint: &quinn::Endpoint,
+) -> (
+    quinn::Connection,
+    quinn::SendStream,
+    deskstream_proto::control::ClientOpening,
+) {
+    use deskstream_proto::control::decode_body;
+
+    // Retransmitted Initial packets can arrive ahead of the validated retry.
+    let connection = loop {
+        let incoming = endpoint.accept().await.unwrap();
+        if incoming.remote_address_validated() {
+            break incoming.await.unwrap();
+        }
+        incoming.retry().unwrap();
+    };
+    let (send, mut recv) = connection.accept_bi().await.unwrap();
+    let body = read_frame(&mut recv).await;
+    (connection, send, decode_body(&body).unwrap())
+}
+
+fn extensible(
+    opening: deskstream_proto::control::ClientOpening,
+) -> deskstream_proto::control::ExtensibleOpening {
+    let deskstream_proto::control::ClientOpening::Extensible(bytes) = opening else {
+        panic!("expected an extensible opening");
+    };
+    deskstream_proto::control::decode_json_body(&bytes).unwrap()
+}
+
+async fn peer_close(connection: &quinn::Connection) -> CloseCode {
+    let quinn::ConnectionError::ApplicationClosed(close) = connection.closed().await else {
+        panic!("expected a peer close code");
+    };
+    CloseCode::from_u32(close.error_code.into_inner().try_into().unwrap()).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn incompatible_openings_get_a_version_reply_and_mismatch_close() {
+    use deskstream_proto::control::{ClientOpening, decode_json_body, encode_frame};
+    use serde_json::json;
+
+    let fixture = start_host(FakePlatform::default());
+    let (client, known) = paired(&fixture).await;
+    for mut request in [
+        json!({"kind": "presence"}),
+        json!({"kind": "session", "formats": [], "fit": FIT}),
+        json!({"kind": "pair", "client_name": "Laptop", "spake": []}),
+    ] {
+        request["min_protocol"] = json!(30);
+        request["max_protocol"] = json!(31);
+        let opening = ClientOpening::Extensible(serde_json::to_vec(&request).unwrap());
+        let conn = transport::connect(&client, &known.address, Some(known.fingerprint))
+            .await
+            .unwrap();
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        send.write_all(&encode_frame(&opening).unwrap())
+            .await
+            .unwrap();
+        let body = tokio::time::timeout(WAIT, read_frame(&mut recv))
+            .await
+            .unwrap();
+        let reply: serde_json::Value = decode_json_body(&body).unwrap();
+        assert_eq!(reply["protocol"], 0);
+        assert_eq!(reply["max_protocol"], deskstream_proto::PROTOCOL_VERSION);
+        assert_eq!(
+            tokio::time::timeout(WAIT, peer_close(&conn)).await.unwrap(),
+            CloseCode::VersionMismatch
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pairing_reconnects_with_v19_after_an_unanswered_opening() {
+    use deskstream_proto::control::ExtensibleOpening;
+
+    let fixture = start_host(FakePlatform::default());
+    let endpoint =
+        transport::host_endpoint(&fixture.host_identity, "127.0.0.1:0".parse().unwrap()).unwrap();
+    let address = endpoint.local_addr().unwrap().to_string();
+    let client = Identity::generate().unwrap();
+    let pin = fixture.host.open_pairing();
+    let server = async {
+        let (conn, mut send, request) = next_opening(&endpoint).await;
+        let ExtensibleOpening::Pair(start) = extensible(request) else {
+            panic!("expected pairing")
+        };
+        assert_eq!(start.host_port, Some(9420));
+        // Leave the connection open to observe how the client abandons the first attempt.
+        send.finish().unwrap();
+        let code = peer_close(&conn).await;
+        let host = fixture.host.clone();
+        tokio::spawn(async move { host.serve(endpoint).await });
+        code
+    };
+    let (code, result) = tokio::time::timeout(WAIT, async {
+        tokio::join!(server, pair(&client, &address, "Laptop", Some(9420), &pin))
+    })
+    .await
+    .unwrap();
+    assert_eq!(code, CloseCode::Normal);
+    assert_eq!(
+        result.unwrap().fingerprint,
+        fixture.host_identity.fingerprint()
+    );
+    let peer = fixture
+        .host
+        .status()
+        .borrow()
+        .last_paired
+        .clone()
+        .unwrap()
+        .peer;
+    assert_eq!(peer.fingerprint, client.fingerprint());
+    // Only the positional v19 request omits the advertised port.
+    assert_eq!(peer.host_address, None);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn v20_client_falls_back_to_unmodified_v19_host() {
     use deskstream_proto::control::{
-        ClientOpening, HostHello, Presence, Streaming, decode_body, encode_frame, frame_len,
+        ClientOpening, ExtensibleOpening, HostHello, PairReply, Presence, Streaming, encode_frame,
     };
 
     let host_identity = Identity::generate().unwrap();
@@ -2002,93 +2123,109 @@ async fn v20_client_falls_back_to_unmodified_v19_host() {
     };
     let client = Identity::generate().unwrap();
 
-    // Simulated unmodified v19 host: drops unknown ClientOpening::Extensible without replying,
-    // and accepts only legacy v19 Presence / Session openings with protocol == 19.
-    let server = tokio::spawn(async move {
-        while let Some(incoming) = endpoint.accept().await {
-            if !incoming.remote_address_validated() {
-                let _ = incoming.retry();
-                continue;
+    let server = async {
+        for _ in 0..3 {
+            // A v19 host drops the unknown variant without replying.
+            let first = {
+                let (_conn, _send, opening) = next_opening(&endpoint).await;
+                extensible(opening)
+            };
+            let (conn, mut send, retry) = next_opening(&endpoint).await;
+            let frame = match (first, retry) {
+                (ExtensibleOpening::Presence(_), ClientOpening::Presence { protocol: 19 }) => {
+                    let presence = Presence {
+                        protocol: 19,
+                        host_name: "Legacy\u{7}Mac".into(),
+                        streaming: Streaming::Nobody,
+                        os: Os::MacOs,
+                        machine: Some(Machine::Compact),
+                        displays: fake_displays(),
+                        makes_displays: true,
+                    };
+
+                    send.write_all(&encode_frame(&presence).unwrap())
+                        .await
+                        .unwrap();
+                    encode_frame(&Presence {
+                        streaming: Streaming::You,
+                        ..presence
+                    })
+                }
+                (ExtensibleOpening::Session(_), ClientOpening::Session(hello))
+                    if hello.protocol == 19 =>
+                {
+                    let reply = HostHello::Accepted {
+                        protocol: 19,
+                        host_name: "Legacy Mac".into(),
+                        os: Os::MacOs,
+                        stream: StreamInfo {
+                            format: VideoFormat::H264,
+                            width: 1920,
+                            height: 1080,
+                            fps: 60,
+                            display: DisplayId(1),
+                            bitrate: 16_000_000,
+                        },
+                        audio: HostAudio::default(),
+                        sharing: Sharing::NONE,
+                        displays: fake_displays(),
+                        makes_displays: true,
+                        made: Vec::new(),
+                    };
+
+                    encode_frame(&reply)
+                }
+                (ExtensibleOpening::Pair(first), ClientOpening::Pair(start))
+                    if start.protocol == 19 =>
+                {
+                    assert!(
+                        start.spake != first.spake,
+                        "retry must use fresh pairing state"
+                    );
+                    encode_frame(&PairReply::Refused(PairRefusal::VersionMismatch))
+                }
+                _ => panic!("expected a matching v19 retry"),
             }
-            tokio::spawn(async move {
-                let Ok(conn) = incoming.await else { return };
-                let Ok((mut send, mut recv)) = conn.accept_bi().await else {
-                    return;
-                };
-                let mut prefix = [0u8; 4];
-                if recv.read_exact(&mut prefix).await.is_err() {
-                    return;
-                }
-                let mut body = vec![0u8; frame_len(prefix).unwrap()];
-                if recv.read_exact(&mut body).await.is_err() {
-                    return;
-                }
-                let Ok(opening) = decode_body::<ClientOpening>(&body) else {
-                    return;
-                };
-                match opening {
-                    ClientOpening::Extensible(_) => {
-                        // Unmodified v19 host cannot decode variant 3 and drops the connection.
-                    }
-                    ClientOpening::Presence { protocol: 19 } => {
-                        let presence = Presence {
-                            protocol: 19,
-                            host_name: "Legacy Mac".into(),
-                            streaming: Streaming::Nobody,
-                            os: Os::MacOs,
-                            machine: Some(Machine::Compact),
-                            displays: fake_displays(),
-                            makes_displays: true,
-                        };
-                        let _ = send.write_all(&encode_frame(&presence).unwrap()).await;
-                        conn.closed().await;
-                    }
-                    ClientOpening::Session(hello) if hello.protocol == 19 => {
-                        let reply = HostHello::Accepted {
-                            protocol: 19,
-                            host_name: "Legacy Mac".into(),
-                            os: Os::MacOs,
-                            stream: StreamInfo {
-                                format: VideoFormat::H264,
-                                width: 1920,
-                                height: 1080,
-                                fps: 60,
-                                display: DisplayId(1),
-                                bitrate: 16_000_000,
-                            },
-                            audio: HostAudio::default(),
-                            sharing: Sharing::NONE,
-                            displays: fake_displays(),
-                            makes_displays: true,
-                            made: Vec::new(),
-                        };
-                        let _ = send.write_all(&encode_frame(&reply).unwrap()).await;
-                        conn.closed().await;
-                    }
-                    _ => {}
-                }
-            });
+            .unwrap();
+            send.write_all(&frame).await.unwrap();
+            assert_eq!(peer_close(&conn).await, CloseCode::Normal);
         }
-    });
+    };
 
-    // PresenceWatch falls back cleanly to v19.
-    let (_watch, presence) = PresenceWatch::open(&client, &known).await.unwrap();
-    assert_eq!(presence.protocol, 19);
-    assert_eq!(presence.host_name, "Legacy Mac");
+    let attempts = async {
+        let (mut watch, presence) = PresenceWatch::open(&client, &known).await.unwrap();
+        assert_eq!(presence.protocol, 19);
+        assert_eq!(presence.host_name, "Legacy Mac");
+        assert_eq!(watch.changed().await.unwrap().streaming, Streaming::You);
+        drop(watch);
 
-    // Session connect falls back cleanly to v19.
-    let (session, _incoming) = open_session(&client, &known, options()).await.unwrap();
-    assert_eq!(session.host_name, "Legacy Mac");
-    session.close();
+        let (session, _incoming) = open_session(&client, &known, options()).await.unwrap();
+        assert_eq!(session.host_name, "Legacy Mac");
+        session.close();
 
-    server.abort();
+        let error = pair(
+            &client,
+            &known.address,
+            "Laptop",
+            None,
+            &deskstream_net::Pin::random(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(error, NetError::VersionMismatch { host: None }),
+            "{error}"
+        );
+    };
+    tokio::time::timeout(WAIT, async { tokio::join!(server, attempts) })
+        .await
+        .unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn future_and_breaking_extensible_peers_negotiate_cleanly() {
     use deskstream_proto::control::{
         ClientOpening, ExtensiblePresence, decode_json_body, encode_frame, encode_json_frame,
-        frame_len,
     };
 
     // 1. Future v25 client with unknown JSON fields connects to our v20 host.
@@ -2109,10 +2246,7 @@ async fn future_and_breaking_extensible_peers_negotiate_cleanly() {
         .await
         .unwrap();
     let _ = send.finish();
-    let mut prefix = [0u8; 4];
-    recv.read_exact(&mut prefix).await.unwrap();
-    let mut body = vec![0u8; frame_len(prefix).unwrap()];
-    recv.read_exact(&mut body).await.unwrap();
+    let body = read_frame(&mut recv).await;
     let reply: ExtensiblePresence = decode_json_body(&body).unwrap();
     assert_eq!(reply.protocol, deskstream_proto::PROTOCOL_VERSION);
     assert_eq!(reply.max_protocol, deskstream_proto::PROTOCOL_VERSION);
@@ -2128,26 +2262,12 @@ async fn future_and_breaking_extensible_peers_negotiate_cleanly() {
         address,
         fingerprint: host_identity.fingerprint(),
     };
-    let server = tokio::spawn(async move {
-        while let Some(incoming) = endpoint.accept().await {
-            if !incoming.remote_address_validated() {
-                let _ = incoming.retry();
-                continue;
-            }
-            tokio::spawn(async move {
-                let Ok(conn) = incoming.await else { return };
-                let Ok((mut send, mut recv)) = conn.accept_bi().await else {
-                    return;
-                };
-                let mut prefix = [0u8; 4];
-                if recv.read_exact(&mut prefix).await.is_err() {
-                    return;
-                }
-                let mut body = vec![0u8; frame_len(prefix).unwrap()];
-                if recv.read_exact(&mut body).await.is_err() {
-                    return;
-                }
-                let refused = ExtensiblePresence {
+    use deskstream_proto::control::{ExtensibleHostHello, ExtensibleOpening, ExtensiblePairReply};
+    let server = async {
+        for _ in 0..3 {
+            let (conn, mut send, opening) = next_opening(&endpoint).await;
+            let frame = match extensible(opening) {
+                ExtensibleOpening::Presence(_) => encode_json_frame(&ExtensiblePresence {
                     protocol: 0,
                     min_protocol: 30,
                     max_protocol: 30,
@@ -2158,22 +2278,56 @@ async fn future_and_breaking_extensible_peers_negotiate_cleanly() {
                     displays: Vec::new(),
                     makes_displays: false,
                     capabilities: Vec::new(),
-                };
-                let _ = send.write_all(&encode_json_frame(&refused).unwrap()).await;
-                let _ = send.finish();
-                conn.closed().await;
-            });
+                }),
+                ExtensibleOpening::Session(_) => encode_json_frame(&ExtensibleHostHello::Refused {
+                    protocol: 30,
+                    min_protocol: 30,
+                    max_protocol: 30,
+                    reason: "incompatible".into(),
+                }),
+                ExtensibleOpening::Pair(_) => encode_json_frame(&ExtensiblePairReply::Refused {
+                    protocol: 0,
+                    min_protocol: 30,
+                    max_protocol: 30,
+                    refusal: PairRefusal::VersionMismatch,
+                }),
+            }
+            .unwrap();
+            send.write_all(&frame).await.unwrap();
+            send.finish().unwrap();
+            assert_eq!(peer_close(&conn).await, CloseCode::Normal);
         }
-    });
-    let error = PresenceWatch::open(&client, &future_known)
+    };
+    let attempts = async {
+        let errors = [
+            PresenceWatch::open(&client, &future_known)
+                .await
+                .err()
+                .unwrap(),
+            open_session(&client, &future_known, options())
+                .await
+                .err()
+                .unwrap(),
+            pair(
+                &client,
+                &future_known.address,
+                "Laptop",
+                None,
+                &deskstream_net::Pin::random(),
+            )
+            .await
+            .unwrap_err(),
+        ];
+        for error in errors {
+            assert!(
+                matches!(error, NetError::VersionMismatch { host: Some(30) }),
+                "{error}"
+            );
+        }
+    };
+    tokio::time::timeout(WAIT, async { tokio::join!(server, attempts) })
         .await
-        .err()
         .unwrap();
-    assert!(
-        matches!(error, NetError::VersionMismatch { host: Some(30) }),
-        "{error}"
-    );
-    server.abort();
 }
 
 /// Pushes a packet into `sink` every 5 ms, each captured 5 ms before it is pushed, until the
