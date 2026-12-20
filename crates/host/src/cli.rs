@@ -42,8 +42,8 @@ impl Cli {
             self.service_worker
                 || matches!(
                     self.command,
-                    Some(Command::Service(crate::windows_service::ServiceArgs {
-                        command: crate::windows_service::ServiceCommand::Run { .. }
+                    Some(Command::Service(ServiceArgs {
+                        command: ServiceCommand::Run { .. }
                     }))
                 )
         }
@@ -90,7 +90,7 @@ pub enum Command {
     },
     /// Install, start, stop, or inspect the DeskstreamHost Windows Service.
     #[cfg(windows)]
-    Service(crate::windows_service::ServiceArgs),
+    Service(ServiceArgs),
     /// Encode a moving test picture without a display or a client, and write the stream and the
     /// pictures it was made from, to check the encoder.
     #[cfg(windows)]
@@ -115,6 +115,57 @@ pub enum Command {
         source: Option<(u32, u32)>,
         #[arg(long, value_enum, default_value_t = crate::win::Pattern::Desktop)]
         pattern: crate::win::Pattern,
+    },
+}
+
+/// Arguments for `deskstream host service`.
+#[derive(Debug, Args)]
+pub struct ServiceArgs {
+    #[command(subcommand)]
+    pub command: ServiceCommand,
+}
+
+/// Subcommands under `deskstream host service`.
+#[derive(Debug, Subcommand)]
+pub enum ServiceCommand {
+    /// Install (or update) the DeskstreamHost Windows Service. Requires Administrator.
+    Install {
+        /// UDP port to listen on. Defaults to the host's --port option (7420).
+        #[arg(long)]
+        port: Option<u16>,
+        /// Name shown to clients. Defaults to the computer's name.
+        #[arg(long)]
+        name: Option<String>,
+        /// Video bitrate cap in megabits per second.
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=1000))]
+        bitrate_mbps: Option<u32>,
+        /// Windows SID of the user allowed to control the service over its named pipe.
+        /// Defaults to the account running `install`.
+        #[arg(long, value_name = "SID")]
+        owner_sid: Option<String>,
+    },
+    /// Stop and remove the DeskstreamHost Windows Service. Requires Administrator.
+    Uninstall,
+    /// Start the DeskstreamHost Windows Service. Requires Administrator.
+    Start,
+    /// Stop the DeskstreamHost Windows Service. Requires Administrator.
+    Stop,
+    /// Print the DeskstreamHost Windows Service status.
+    Status,
+    /// Run as the Windows Service Control Manager process (started by Windows, not directly).
+    Run {
+        /// UDP port to listen on.
+        #[arg(long)]
+        port: Option<u16>,
+        /// Name shown to clients.
+        #[arg(long)]
+        name: Option<String>,
+        /// Video bitrate cap in megabits per second.
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=1000))]
+        bitrate_mbps: Option<u32>,
+        /// Windows SID of the owning user for the control pipe.
+        #[arg(long, value_name = "SID")]
+        owner_sid: Option<String>,
     },
 }
 
@@ -509,11 +560,12 @@ mod host {
     use deskstream_proto::CloseCode;
     use deskstream_proto::control::Os;
 
-    use super::{Paths, init_logging, start};
+    use super::{Paths, ServiceCommand, init_logging, start};
     use crate::control;
+    use crate::control::pipe_policy::validate_sid;
     use crate::win::service::{self, InstallOutcome};
     use crate::win::{self, WinPlatform};
-    use crate::windows_service::{SERVICE_NAME, ServiceCommand, ServiceConfig, validate_sid};
+    use crate::windows_service::{SERVICE_NAME, ServiceConfig};
 
     pub fn paths(
         data_dir_override: Option<&Path>,
@@ -702,5 +754,76 @@ mod host {
         }
         runtime.block_on(serve);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    use super::*;
+
+    #[derive(Debug, Parser)]
+    struct TestServiceCli {
+        #[command(flatten)]
+        args: ServiceArgs,
+    }
+
+    #[test]
+    fn service_subcommands_parse_all_variants() {
+        let parsed = TestServiceCli::try_parse_from([
+            "service",
+            "install",
+            "--port",
+            "9000",
+            "--name",
+            "Workstation",
+            "--bitrate-mbps",
+            "120",
+            "--owner-sid",
+            "S-1-5-21-100-200-300-1001",
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed.args.command,
+            ServiceCommand::Install {
+                port: Some(9000),
+                name: Some(name),
+                bitrate_mbps: Some(120),
+                owner_sid: Some(sid),
+            } if name == "Workstation" && sid == "S-1-5-21-100-200-300-1001"
+        ));
+
+        for (argv, check) in [
+            (
+                vec!["service", "uninstall"],
+                matches_variant as fn(&ServiceCommand) -> bool,
+            ),
+            (vec!["service", "start"], |c| {
+                matches!(c, ServiceCommand::Start)
+            }),
+            (vec!["service", "stop"], |c| {
+                matches!(c, ServiceCommand::Stop)
+            }),
+            (vec!["service", "status"], |c| {
+                matches!(c, ServiceCommand::Status)
+            }),
+            (vec!["service", "run", "--port", "7420"], |c| {
+                matches!(
+                    c,
+                    ServiceCommand::Run {
+                        port: Some(7420),
+                        ..
+                    }
+                )
+            }),
+        ] {
+            let parsed = TestServiceCli::try_parse_from(argv).unwrap();
+            assert!(check(&parsed.args.command));
+        }
+
+        fn matches_variant(c: &ServiceCommand) -> bool {
+            matches!(c, ServiceCommand::Uninstall)
+        }
     }
 }

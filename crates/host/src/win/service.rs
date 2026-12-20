@@ -18,10 +18,10 @@ use anyhow::{Context, Result, anyhow, bail};
 use tracing::{debug, info, warn};
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_CALL_NOT_IMPLEMENTED,
-    ERROR_FAILED_SERVICE_CONTROLLER_CONNECT, ERROR_SERVICE_ALREADY_RUNNING,
+    ERROR_FAILED_SERVICE_CONTROLLER_CONNECT, ERROR_GEN_FAILURE, ERROR_SERVICE_ALREADY_RUNNING,
     ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_EXISTS, ERROR_SERVICE_MARKED_FOR_DELETE,
-    ERROR_SERVICE_NOT_ACTIVE, HANDLE, HLOCAL, LocalFree, NO_ERROR, WAIT_OBJECT_0, WAIT_TIMEOUT,
-    WIN32_ERROR,
+    ERROR_SERVICE_NOT_ACTIVE, HANDLE, HLOCAL, LocalFree, NO_ERROR, WAIT_FAILED, WAIT_OBJECT_0,
+    WAIT_TIMEOUT, WIN32_ERROR,
 };
 use windows::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -61,10 +61,10 @@ use windows::Win32::System::Threading::{
 };
 use windows_core::{HSTRING, PCWSTR, PWSTR};
 
+use crate::supervisor::{self, Platform};
 use crate::windows_service::{
     SERVICE_DESCRIPTION, SERVICE_DISPLAY_NAME, SERVICE_NAME, ServiceConfig, ServiceState,
-    Supervisor, SupervisorAction, normalize_console_session, service_binary_path, stop_event_name,
-    stop_event_sddl, worker_command_line,
+    service_binary_path, stop_event_name, stop_event_sddl, worker_command_line,
 };
 
 /// How long CLI `start`, `stop`, and `uninstall` wait for SCM to finish a state transition.
@@ -512,7 +512,9 @@ impl SupervisorSignal {
 
     fn wake(&self) {
         // SAFETY: `self.wake_event.0` is an open Win32 event handle.
-        let _ = unsafe { SetEvent(self.wake_event.0) };
+        if let Err(error) = unsafe { SetEvent(self.wake_event.0) } {
+            warn!(%error, "could not wake service supervisor");
+        }
     }
 
     fn set_status(
@@ -621,7 +623,16 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
         0,
     );
 
-    supervise(&context.config, &signal);
+    let mut platform = WindowsSupervisor {
+        config: &context.config,
+        signal: &signal,
+        generation: 0,
+    };
+    if let Err(error) = supervisor::run(&mut platform) {
+        warn!("service supervisor failed: {error:#}");
+        signal.set_status(SERVICE_STOPPED, 0, ERROR_GEN_FAILURE.0, 0);
+        return;
+    }
 
     info!("DeskstreamHost service supervisor stopped");
     signal.set_status(SERVICE_STOPPED, 0, NO_ERROR.0, 0);
@@ -654,97 +665,112 @@ unsafe extern "system" fn service_ctrl_handler(
     }
 }
 
+struct WindowsSupervisor<'a> {
+    config: &'a ServiceConfig,
+    signal: &'a SupervisorSignal,
+    generation: u64,
+}
+
 struct RunningWorker {
-    session_id: u32,
     process: OwnedHandle,
     job: OwnedHandle,
     stop_event: OwnedHandle,
 }
 
+fn normalize_console_session(session: u32) -> Option<u32> {
+    // Session 0 has no interactive desktop. UINT_MAX means no console is attached.
+    match session {
+        0 | u32::MAX => None,
+        id => Some(id),
+    }
+}
+
+impl Platform for WindowsSupervisor<'_> {
+    type Worker = RunningWorker;
+
+    fn stopping(&self) -> bool {
+        self.signal.stop_requested.load(Ordering::Acquire)
+    }
+
+    fn active_session(&self) -> Option<u32> {
+        // SAFETY: WTSGetActiveConsoleSessionId takes no arguments.
+        normalize_console_session(unsafe { WTSGetActiveConsoleSessionId() })
+    }
+
+    fn spawn(&mut self, session: u32) -> Result<RunningWorker> {
+        self.generation = self.generation.wrapping_add(1);
+        spawn_worker_in_session(session, self.config, self.generation)
+    }
+
+    fn stop_gracefully(&mut self, worker: RunningWorker) {
+        // SAFETY: the worker owns the open manual-reset event and job handles.
+        if let Err(error) = unsafe { SetEvent(worker.stop_event.0) } {
+            warn!(%error, "could not signal worker stop event");
+        }
+        match worker.wait_for_exit(WORKER_GRACEFUL_STOP) {
+            Ok(true) => return,
+            Ok(false) => warn!("worker did not exit in time, terminating job"),
+            Err(error) => warn!(%error, "worker stop wait failed, terminating job"),
+        }
+        // SAFETY: the job contains this worker and remains open until the final wait.
+        if let Err(error) = unsafe { TerminateJobObject(worker.job.0, 1) } {
+            warn!(%error, "could not terminate worker job");
+        }
+        match worker.wait_for_exit(Duration::from_secs(2)) {
+            Ok(true) => {}
+            Ok(false) => warn!("worker did not exit after job termination"),
+            Err(error) => warn!(%error, "could not confirm worker termination"),
+        }
+    }
+
+    fn wait(&mut self, worker: Option<&RunningWorker>, timeout: Duration) -> Result<()> {
+        let wake = self.signal.wake_event.0;
+        let wait_ms = wait_millis(timeout);
+        let result = if let Some(worker) = worker {
+            // SAFETY: both handles remain open for the duration of the wait.
+            unsafe { WaitForMultipleObjects(&[wake, worker.process.0], false, wait_ms) }
+        } else {
+            // SAFETY: the wake event remains open for the duration of the wait.
+            unsafe { WaitForSingleObject(wake, wait_ms) }
+        };
+        if result == WAIT_FAILED {
+            return Err(std::io::Error::last_os_error()).context("service supervisor wait failed");
+        }
+        Ok(())
+    }
+
+    fn exited(&self, worker: &RunningWorker) -> Result<bool> {
+        // WaitForMultipleObjects returns the lowest signaled index, which may be the wake event.
+        if !worker.wait_for_exit(Duration::ZERO)? {
+            return Ok(false);
+        }
+        let mut exit_code = 0;
+        // SAFETY: the signaled process handle remains open during the query.
+        match unsafe { GetExitCodeProcess(worker.process.0, &mut exit_code) } {
+            Ok(()) => warn!(exit_code, "active-session worker exited unexpectedly"),
+            Err(error) => warn!(%error, "worker exited but its exit code was unavailable"),
+        }
+        Ok(true)
+    }
+}
+
 impl RunningWorker {
-    fn stop_gracefully(self, timeout: Duration) {
-        info!(
-            session_id = self.session_id,
-            "stopping active-session worker"
-        );
-        // SAFETY: `self.stop_event.0` is a valid manual-reset Win32 event handle.
-        let _ = unsafe { SetEvent(self.stop_event.0) };
-        let wait_ms = timeout.as_millis().min(u128::from(u32::MAX)) as u32;
-        // SAFETY: `self.process.0` is an open process handle with SYNCHRONIZE rights.
-        let waited = unsafe { WaitForSingleObject(self.process.0, wait_ms) };
-        if waited != WAIT_OBJECT_0 {
-            warn!(
-                session_id = self.session_id,
-                "worker did not exit in time; terminating job"
-            );
-            // SAFETY: `self.job.0` is an open job object containing the worker.
-            let _ = unsafe { TerminateJobObject(self.job.0, 1) };
-            let _ = unsafe { WaitForSingleObject(self.process.0, 2_000) };
+    fn wait_for_exit(&self, timeout: Duration) -> Result<bool> {
+        // SAFETY: the worker owns an open process handle with SYNCHRONIZE rights.
+        match unsafe { WaitForSingleObject(self.process.0, wait_millis(timeout)) } {
+            WAIT_OBJECT_0 => Ok(true),
+            WAIT_TIMEOUT => Ok(false),
+            _ => Err(std::io::Error::last_os_error()).context("worker process wait failed"),
         }
     }
 }
 
-fn supervise(config: &ServiceConfig, signal: &SupervisorSignal) {
-    let mut state = Supervisor::new();
-    let mut worker: Option<RunningWorker> = None;
-    let mut generation: u64 = 0;
-
-    while !signal.stop_requested.load(Ordering::Acquire) {
-        // SAFETY: plain Win32 query returning the active console session ID (or 0xFFFFFFFF).
-        let raw_session = unsafe { WTSGetActiveConsoleSessionId() };
-        let active_session = normalize_console_session(raw_session);
-        let now = Instant::now();
-
-        match state.step(active_session, now) {
-            SupervisorAction::StopWorker => {
-                if let Some(running) = worker.take() {
-                    running.stop_gracefully(WORKER_GRACEFUL_STOP);
-                }
-                state.note_stopped();
-            }
-            SupervisorAction::SpawnWorker(session_id) => {
-                generation = generation.wrapping_add(1);
-                match spawn_worker_in_session(session_id, config, generation) {
-                    Ok(running) => {
-                        info!(session_id, "started active-session SYSTEM worker");
-                        worker = Some(running);
-                        state.note_spawned(session_id, Instant::now());
-                    }
-                    Err(error) => {
-                        warn!(session_id, "could not start worker: {error:#}");
-                        state.note_spawn_failed(session_id, Instant::now());
-                    }
-                }
-            }
-            SupervisorAction::Wait(timeout) => {
-                let wait_ms = timeout.as_millis().min(u128::from(u32::MAX - 1)) as u32;
-                let worker_exited = if let Some(running) = &worker {
-                    let handles = [signal.wake_event.0, running.process.0];
-                    // SAFETY: both handles remain open for the duration of the wait.
-                    let result = unsafe { WaitForMultipleObjects(&handles, false, wait_ms) };
-                    result.0 == WAIT_OBJECT_0.0 + 1
-                } else {
-                    // SAFETY: `wake_event` remains open for the duration of the wait.
-                    let _ = unsafe { WaitForSingleObject(signal.wake_event.0, wait_ms) };
-                    false
-                };
-                if worker_exited && let Some(running) = worker.take() {
-                    let mut exit_code = 0u32;
-                    // SAFETY: `running.process.0` is an open process handle.
-                    let _ = unsafe { GetExitCodeProcess(running.process.0, &mut exit_code) };
-                    warn!(
-                        session_id = running.session_id,
-                        exit_code, "active-session worker exited unexpectedly"
-                    );
-                    state.note_exited(Instant::now());
-                }
-            }
-        }
-    }
-
-    if let Some(running) = worker.take() {
-        running.stop_gracefully(WORKER_GRACEFUL_STOP);
-    }
+fn wait_millis(timeout: Duration) -> u32 {
+    // Round up fractional milliseconds to avoid polling at the end of a retry delay.
+    timeout
+        .as_nanos()
+        .div_ceil(1_000_000)
+        .min(u128::from(INFINITE - 1)) as u32
 }
 
 /// Duplicates this SYSTEM process's token into `session_id` and launches `deskstream.exe host
@@ -880,7 +906,6 @@ fn spawn_worker_in_session(
     }
 
     Ok(RunningWorker {
-        session_id,
         process,
         job,
         stop_event,
@@ -915,4 +940,11 @@ pub fn watch_stop_event(name: String, on_stop: impl FnOnce() + Send + 'static) -
         })
         .context("could not start service stop watcher thread")?;
     Ok(())
+}
+
+#[test]
+fn only_interactive_console_sessions_have_workers() {
+    assert_eq!(normalize_console_session(0), None);
+    assert_eq!(normalize_console_session(u32::MAX), None);
+    assert_eq!(normalize_console_session(1), Some(1));
 }

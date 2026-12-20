@@ -27,8 +27,8 @@ use windows::Win32::Storage::FileSystem::SECURITY_IDENTIFICATION;
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows_core::{HSTRING, PWSTR};
 
+use super::pipe_policy::{is_trusted_pipe_owner, pipe_name_for_sid, pipe_sddl, validate_sid};
 use super::{ControlError, HostInfo, Reply, Request, answer, exchange, io_error};
-use crate::windows_service::{is_trusted_pipe_owner, pipe_name_for_sid, pipe_sddl, validate_sid};
 
 /// How long a request waits while the host is busy answering another.
 const BUSY_WAIT: Duration = Duration::from_secs(2);

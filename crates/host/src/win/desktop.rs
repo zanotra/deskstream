@@ -20,7 +20,15 @@ use windows::Win32::System::StationsAndDesktops::{
 };
 use windows::Win32::System::Threading::GetCurrentThreadId;
 
-use crate::windows_service::should_switch_desktop;
+/// Whether a thread currently attached to `current` should call `SetThreadDesktop` to switch to
+/// `target`. Compares desktop names case-insensitively and switches conservatively when either
+/// name could not be queried.
+fn should_switch_desktop(current: Option<&str>, target: Option<&str>) -> bool {
+    match (current, target) {
+        (Some(cur), Some(tgt)) => !cur.eq_ignore_ascii_case(tgt),
+        _ => true,
+    }
+}
 
 /// Access rights needed to query a desktop's name, attach a thread to it, duplicate its output,
 /// and inject keyboard/mouse input.
@@ -175,4 +183,14 @@ fn desktop_name(desk: HDESK) -> Option<String> {
     let text = String::from_utf16_lossy(&wide[..units]);
     let trimmed = text.trim_end_matches('\0');
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+#[test]
+fn switch_on_changed_or_unknown_desktop() {
+    assert!(!should_switch_desktop(Some("Default"), Some("Default")));
+    assert!(!should_switch_desktop(Some("default"), Some("DEFAULT")));
+    assert!(should_switch_desktop(Some("Default"), Some("Winlogon")));
+    assert!(should_switch_desktop(Some("Winlogon"), Some("Default")));
+    assert!(should_switch_desktop(None, Some("Default")));
+    assert!(should_switch_desktop(Some("Default"), None));
 }

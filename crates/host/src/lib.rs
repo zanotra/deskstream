@@ -15,8 +15,11 @@ pub mod pacing;
 pub mod pointer_shape;
 pub mod sizing;
 pub mod stream;
+#[cfg(any(windows, test))]
+mod supervisor;
 pub mod windows_audio;
 pub mod windows_input;
+#[cfg(any(windows, test))]
 pub mod windows_service;
 
 #[cfg(target_os = "macos")]

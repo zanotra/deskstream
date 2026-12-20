@@ -271,8 +271,8 @@ mod tests {
         assert!(matches!(
             host_cli.command,
             Some(deskstream_host::cli::Command::Service(
-                deskstream_host::windows_service::ServiceArgs {
-                    command: deskstream_host::windows_service::ServiceCommand::Run {
+                deskstream_host::cli::ServiceArgs {
+                    command: deskstream_host::cli::ServiceCommand::Run {
                         port: Some(7420),
                         name: Some(ref name),
                         bitrate_mbps: Some(150),

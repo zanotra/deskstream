@@ -1,9 +1,6 @@
-//! The local control channel: lets `deskstream-host pair`, `status`, `unpair`, `clipboard` and
-//! `keep-displays`, run
-//! in a terminal or over SSH, talk to the host already running in the login session. One JSON request
-//! line, one JSON reply line. Only the user running the host can reach it: on macOS it is a Unix
-//! socket of mode 0600 inside a 0700 directory, on Windows a named pipe whose only access entry
-//! is that user's.
+//! Local host commands exchange one JSON request line and one reply line. On macOS the user
+//! owns a Unix socket of mode 0600 inside a 0700 directory. On Windows the control pipe grants
+//! access to the owning user and, in service mode, SYSTEM.
 
 use std::fmt::Display;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -17,6 +14,8 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt};
 
 #[cfg(windows)]
 mod pipe;
+#[cfg(any(windows, test))]
+pub(crate) mod pipe_policy;
 #[cfg(unix)]
 mod unix;
 

@@ -10,7 +10,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use deskstream_proto::input::{InputEvent, MouseButton};
 use tracing::{debug, info, warn};
@@ -25,7 +25,15 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 
 use super::desktop::{DesktopSwitch, ThreadDesktop};
 use crate::windows_input::{Action, Rect, Translator};
-use crate::windows_service::should_check_input_desktop;
+
+/// How often the input thread checks whether Windows switched the active input desktop when no
+/// failure or capture desktop-switch notification has triggered a check yet.
+const INPUT_DESKTOP_CHECK_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Whether the input thread should re-check `OpenInputDesktop` before calling `SendInput`.
+fn should_check_input_desktop(seen_epoch: u64, current_epoch: u64, elapsed: Duration) -> bool {
+    seen_epoch != current_epoch || elapsed >= INPUT_DESKTOP_CHECK_INTERVAL
+}
 
 /// `XBUTTON1` and `XBUTTON2`, the back and forward buttons.
 const XBUTTON1: i32 = 1;
@@ -269,4 +277,19 @@ fn input(action: Action) -> INPUT {
             },
         ),
     }
+}
+
+#[test]
+fn check_desktop_on_new_epoch_or_timeout() {
+    assert!(!should_check_input_desktop(
+        3,
+        3,
+        Duration::from_millis(100)
+    ));
+    assert!(should_check_input_desktop(3, 4, Duration::from_millis(1)));
+    assert!(should_check_input_desktop(
+        3,
+        3,
+        INPUT_DESKTOP_CHECK_INTERVAL
+    ));
 }
