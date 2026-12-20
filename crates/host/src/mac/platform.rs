@@ -20,10 +20,10 @@ use super::cursor::CursorMonitor;
 use super::display::{self, Display};
 use super::encoder::{self, Encoder, EncoderConfig};
 use super::input::{self, Injector};
-use super::made_displays::{MadeDisplays, SessionDisplays};
 use super::microphone::{self, Microphone};
 use super::permissions;
 use super::sound::SoundTap;
+use crate::made_displays::{MadeDisplays, SessionDisplays, StreamRequest};
 use crate::sizing;
 use crate::stream::{self, Settings};
 
@@ -485,9 +485,13 @@ impl PlatformSession for MacSession {
             }
         };
         let shown = Arc::new(AtomicU32::new(screen.id));
+        let control = sink.control();
         self.shared
             .displays
-            .watch(slot, Arc::clone(&shown), sink.control());
+            .watch(slot, Arc::clone(&shown), move |request| match request {
+                StreamRequest::ShowMain => control.show_main(),
+                StreamRequest::DisplayGone(id) => control.display_gone(id),
+            });
         let stream = MacStream {
             slot,
             sink,

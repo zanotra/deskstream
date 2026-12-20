@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::sync::Arc;
 
 use deskstream_net::host::Host;
 use deskstream_proto::control::{self, DisplayBounds, DisplayId};
@@ -18,18 +19,11 @@ use objc2_core_graphics::{
 use objc2_foundation::{NSNumber, ns_string};
 use tracing::warn;
 
-use super::made_displays::MadeDisplays;
+pub(super) use crate::made_displays::Display;
+use crate::made_displays::{MadeDisplays, Publisher};
 
 /// More than the protocol lists, so mirrors left out still leave room.
 const MAX_ONLINE: usize = 32;
-
-#[derive(Clone, Copy, Debug)]
-pub struct Display {
-    pub id: CGDirectDisplayID,
-    /// The display's backing size in pixels, twice the points on a Retina display.
-    pub pixels: (u32, u32),
-    pub refresh_hz: f64,
-}
 
 impl Display {
     fn read(id: CGDirectDisplayID) -> Self {
@@ -141,21 +135,37 @@ fn names(mtm: MainThreadMarker) -> HashMap<CGDirectDisplayID, String> {
         .collect()
 }
 
-/// What the display list is made from.
-type Published = (Host, MadeDisplays);
+struct Published {
+    host: Host,
+    made: MadeDisplays,
+}
 
-/// Keeps the display reconfiguration callback alive until dropped.
+impl Publisher for Published {
+    fn republish(&self) {
+        let (host, made) = (self.host.clone(), self.made.clone());
+        DispatchQueue::main().exec_async(move || {
+            if let Some(mtm) = MainThreadMarker::new() {
+                host.set_displays(list(mtm, &made));
+            }
+        });
+    }
+}
+
+/// Keeps updates from both CoreGraphics and the keep setting alive until dropped.
 pub struct DisplayPublisher {
-    published: Option<*mut Published>,
+    published: Arc<Published>,
+    registered: bool,
 }
 
 impl Drop for DisplayPublisher {
     fn drop(&mut self) {
-        if let Some(published) = self.published.take() {
-            // SAFETY: `published` was registered in `publish` and is removed before freeing.
+        if self.registered {
+            // SAFETY: the Arc keeps the callback context alive until unregistration.
             unsafe {
-                CGDisplayRemoveReconfigurationCallback(Some(reconfigured), published.cast());
-                drop(Box::from_raw(published));
+                CGDisplayRemoveReconfigurationCallback(
+                    Some(reconfigured),
+                    Arc::as_ptr(&self.published).cast_mut().cast(),
+                );
             }
         }
     }
@@ -163,19 +173,23 @@ impl Drop for DisplayPublisher {
 
 /// Tells `host` the displays now and after every change, until the returned publisher is dropped.
 pub fn publish(mtm: MainThreadMarker, host: Host, made: MadeDisplays) -> DisplayPublisher {
-    host.set_displays(list(mtm, &made));
-    let published = Box::into_raw(Box::new((host, made)));
-    // SAFETY: `published` stays alive until `DisplayPublisher::drop` unregisters the callback.
-    let error =
-        unsafe { CGDisplayRegisterReconfigurationCallback(Some(reconfigured), published.cast()) };
+    let published = Arc::new(Published { host, made });
+    let publisher = Arc::downgrade(&published);
+    published.made.set_publisher(publisher);
+    published.host.set_displays(list(mtm, &published.made));
+    // SAFETY: the Arc stays alive until DisplayPublisher unregisters the callback.
+    let error = unsafe {
+        CGDisplayRegisterReconfigurationCallback(
+            Some(reconfigured),
+            Arc::as_ptr(&published).cast_mut().cast(),
+        )
+    };
     if error != CGError::Success {
         warn!(?error, "will not notice displays changing");
-        // SAFETY: registration failed, so CoreGraphics never stored `published`.
-        unsafe { drop(Box::from_raw(published)) };
-        return DisplayPublisher { published: None };
     }
     DisplayPublisher {
-        published: Some(published),
+        published,
+        registered: error == CGError::Success,
     }
 }
 
@@ -189,17 +203,7 @@ unsafe extern "C-unwind" fn reconfigured(
     if flags.contains(CGDisplayChangeSummaryFlags::BeginConfigurationFlag) {
         return;
     }
-    // SAFETY: `publish` registered `user_info` and `DisplayPublisher::drop` removes the callback
-    // before freeing it.
-    let (host, made): &Published = unsafe { &*user_info.cast::<Published>() };
-    republish(host.clone(), made.clone());
-}
-
-/// Tells `host` the displays again, from the main thread.
-pub(super) fn republish(host: Host, made: MadeDisplays) {
-    DispatchQueue::main().exec_async(move || {
-        if let Some(mtm) = MainThreadMarker::new() {
-            host.set_displays(list(mtm, &made));
-        }
-    });
+    // SAFETY: DisplayPublisher owns the context throughout registration.
+    let published = unsafe { &*user_info.cast::<Published>() };
+    published.republish();
 }

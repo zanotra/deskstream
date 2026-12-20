@@ -423,7 +423,7 @@ mod running {
                 if let Some(keep) = config.keep_made_displays
                     && made.available()
                     && made.keeps() != keep
-                    && let Err(error) = made.set_keep(&host, keep)
+                    && let Err(error) = made.set_keep(keep)
                 {
                     tracing::warn!("could not apply keep_made_displays: {error}");
                 }
@@ -515,7 +515,7 @@ mod running {
 
         #[cfg(target_os = "macos")]
         pub fn set_keep_made_displays(&self, keep: bool) -> Result<(), String> {
-            self.made.set_keep(&self.host, keep)
+            self.made.set_keep(keep)
         }
     }
 

@@ -1,0 +1,1069 @@
+//! Every display the host has made: those of the running session, and with keeping on, those
+//! kept from sessions that ended. Kept displays live while the host runs; their shapes are saved
+//! so the host makes them again, with the same serial numbers, when it starts.
+
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Barrier, Mutex, MutexGuard, Weak};
+
+use deskstream_net::host::SessionClient;
+use deskstream_net::identity::Fingerprint;
+use deskstream_proto::control::{DisplayId, MAX_MADE_DISPLAYS, Slot, Target, VirtualMode};
+use serde::{Deserialize, Serialize};
+use tracing::{info, warn};
+
+use crate::control::KeepMadeDisplays;
+
+#[derive(Clone, Copy, Debug)]
+pub struct Display {
+    pub id: u32,
+    /// The backing size in pixels, twice the points on a Retina display.
+    pub pixels: (u32, u32),
+    pub refresh_hz: f64,
+}
+
+pub(crate) type Lost = Box<dyn FnOnce(u32) + Send>;
+
+pub(crate) trait Publisher: Send + Sync {
+    fn republish(&self);
+}
+
+pub(crate) trait Adapter: Send + Sync {
+    fn make(
+        &self,
+        mode: VirtualMode,
+        serial: u32,
+        name: String,
+        lost: Lost,
+    ) -> Result<Box<dyn HeldDisplay>, String>;
+    fn is_main(&self, id: u32) -> bool;
+    fn is_made(&self, id: u32) -> bool;
+    fn is_made_with(&self, id: u32, serial: u32) -> bool;
+    fn find(&self, id: DisplayId) -> Result<Display, String>;
+    fn save(&self, saved: &Saved) -> Result<(), String>;
+}
+
+/// Dropping this handle releases the display. Its size and rate come from the requested mode
+/// because a newly placed display may not report them yet.
+pub(crate) trait HeldDisplay: Send {
+    fn display(&self) -> Display;
+    fn mode(&self) -> VirtualMode;
+    fn serial(&self) -> u32;
+    fn name(&self) -> &str;
+    fn is_gone(&self) -> bool;
+}
+
+/// The host's made displays, shared by the platform, each session and the menu.
+#[derive(Clone)]
+pub struct MadeDisplays {
+    shared: Arc<Shared>,
+}
+
+struct Shared {
+    /// Held across each make, so two never place their displays at once, and while kept
+    /// displays are made again at start, so a session that starts then finds them.
+    making: Mutex<()>,
+    state: Mutex<State>,
+    adapter: Box<dyn Adapter>,
+    available: bool,
+}
+
+struct State {
+    keep: bool,
+    // The publisher owns the host, which owns this manager through its platform.
+    publisher: Option<Weak<dyn Publisher>>,
+    displays: Vec<Entry>,
+    /// What each stream of the running session shows and how to stop it, for a display that
+    /// goes unasked.
+    streams: Vec<Watcher>,
+    /// Saved displays not made again yet.
+    saved: Vec<SavedDisplay>,
+    /// The serial and client of the display being made, which macOS lists before it is in
+    /// `displays`.
+    coming: Option<(u32, Option<Fingerprint>)>,
+}
+
+struct Entry {
+    held: Box<dyn HeldDisplay>,
+    /// The client it was made for, which may remove it; None for one kept from before the host
+    /// recorded that.
+    client: Option<Fingerprint>,
+    /// The running session made or showed it, so turning keeping off leaves it until the
+    /// session ends.
+    used: bool,
+    /// Removed while the session shows it: it goes once the stream has moved off it.
+    removing: bool,
+}
+
+impl Entry {
+    fn id(&self) -> u32 {
+        self.held.display().id
+    }
+
+    fn is_there(&self) -> bool {
+        !self.removing && !self.held.is_gone()
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum StreamRequest {
+    ShowMain,
+    DisplayGone(DisplayId),
+}
+
+struct Watcher {
+    slot: Slot,
+    shown: Arc<AtomicU32>,
+    notify: Box<dyn Fn(StreamRequest) + Send>,
+}
+
+impl Watcher {
+    fn shows(&self, id: u32) -> bool {
+        self.shown.load(Ordering::Acquire) == id
+    }
+}
+
+impl State {
+    fn shown(&self, id: u32) -> impl Iterator<Item = &Watcher> {
+        self.streams.iter().filter(move |stream| stream.shows(id))
+    }
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub(crate) struct Saved {
+    keep: bool,
+    displays: Vec<SavedDisplay>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct SavedDisplay {
+    mode: VirtualMode,
+    serial: u32,
+    name: String,
+    #[serde(default)]
+    client: Option<Fingerprint>,
+}
+
+/// A made display as the menu lists it.
+pub struct Listed {
+    pub id: u32,
+    pub name: String,
+    pub mode: VirtualMode,
+}
+
+impl MadeDisplays {
+    pub(crate) fn new(adapter: impl Adapter + 'static, available: bool, saved: Saved) -> Self {
+        Self {
+            shared: Arc::new(Shared {
+                making: Mutex::new(()),
+                state: Mutex::new(State {
+                    keep: saved.keep,
+                    publisher: None,
+                    displays: Vec::new(),
+                    streams: Vec::new(),
+                    coming: None,
+                    saved: if saved.keep {
+                        saved.displays
+                    } else {
+                        Vec::new()
+                    },
+                }),
+                adapter: Box::new(adapter),
+                available,
+            }),
+        }
+    }
+
+    pub(crate) fn set_publisher(&self, publisher: Weak<dyn Publisher>) {
+        self.shared.lock().publisher = Some(publisher);
+    }
+
+    /// Whether this host can make displays at all.
+    pub fn available(&self) -> bool {
+        self.shared.available
+    }
+
+    /// Makes the kept displays again, on a thread of their own: each takes up to seconds. Returns
+    /// once that thread holds `making`, so a session that starts after waits for them.
+    pub fn restore(&self) {
+        if !self.available() || self.shared.lock().saved.is_empty() {
+            return;
+        }
+        let shared = Arc::clone(&self.shared);
+        let holding = Arc::new(Barrier::new(2));
+        let held = Arc::clone(&holding);
+        let spawned = std::thread::Builder::new()
+            .name("deskstream-kept-displays".to_owned())
+            .spawn(move || {
+                let _making = shared.making();
+                held.wait();
+                shared.restore();
+            });
+        match spawned {
+            Ok(_) => {
+                holding.wait();
+            }
+            Err(error) => warn!(%error, "cannot make the kept displays again"),
+        }
+    }
+
+    pub fn list(&self) -> Vec<Listed> {
+        self.shared
+            .lock()
+            .displays
+            .iter()
+            .filter(|entry| entry.is_there())
+            .map(|entry| Listed {
+                id: entry.id(),
+                name: entry.held.name().to_owned(),
+                mode: entry.held.mode(),
+            })
+            .collect()
+    }
+
+    /// Closes every live virtual display helper without erasing saved kept displays.
+    pub fn shutdown(&self) {
+        self.shared.lock().displays.clear();
+    }
+
+    /// Removes the made displays `ids`, as [`Shared::remove`] does.
+    pub fn remove(&self, ids: &[u32]) {
+        self.shared.remove(ids);
+    }
+
+    /// Starts holding displays for a session.
+    pub fn begin(&self, client: SessionClient) -> SessionDisplays {
+        SessionDisplays {
+            shared: Arc::clone(&self.shared),
+            client,
+        }
+    }
+
+    /// Whether display `id` is one the host made that goes when the running session ends.
+    pub fn goes_with_session(&self, id: u32) -> bool {
+        self.shared.adapter.is_made(id) && !self.shared.lock().keep
+    }
+}
+
+impl KeepMadeDisplays for MadeDisplays {
+    fn keeps(&self) -> bool {
+        self.shared.lock().keep
+    }
+
+    fn set_keep(&self, keep: bool) -> Result<(), String> {
+        if !self.available() {
+            return Err("this Mac cannot make displays".to_owned());
+        }
+        let mut state = self.shared.lock();
+        let was = std::mem::replace(&mut state.keep, keep);
+        // Written before anything changes, so a setting shown as changed holds after a restart.
+        if let Err(error) = self.shared.write(&state) {
+            state.keep = was;
+            return Err(format!("could not save the setting: {error}"));
+        }
+        let mut taken = Vec::new();
+        if !keep {
+            state.saved.clear();
+            // A display shown may be a kept main display a stream found without asking.
+            let shown: Vec<u32> = state
+                .streams
+                .iter()
+                .map(|stream| stream.shown.load(Ordering::Acquire))
+                .collect();
+            let (used, unused): (Vec<Entry>, Vec<Entry>) = std::mem::take(&mut state.displays)
+                .into_iter()
+                .partition(|entry| entry.used || shown.contains(&entry.id()));
+            state.displays = used;
+            taken = unused.into_iter().map(|entry| entry.held).collect();
+        }
+        let publisher = state.publisher.as_ref().and_then(Weak::upgrade);
+        drop(state);
+        info!(keep, "keeping displays made for sessions");
+        drop_later(taken);
+        // Whether a display goes with the session changed.
+        if let Some(publisher) = publisher {
+            publisher.republish();
+        }
+        Ok(())
+    }
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn making(&self) -> MutexGuard<'_, ()> {
+        self.making
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Removes the made displays `ids`. Stream 0 showing one moves to the main display, and
+    /// another stream showing it closes; it goes once no stream shows it. A display that is the
+    /// main one goes now, as a lost one does, and stream 0 moves off it the same way.
+    fn remove(&self, ids: &[u32]) {
+        let mut state = self.lock();
+        let mut taken = Vec::new();
+        for id in ids {
+            let Some(at) = state.displays.iter().position(|entry| entry.id() == *id) else {
+                continue;
+            };
+            let main = self.adapter.is_main(*id);
+            let mut shown = false;
+            for stream in state.shown(*id) {
+                if main || stream.slot != 0 {
+                    (stream.notify)(StreamRequest::DisplayGone(DisplayId(*id)));
+                } else {
+                    (stream.notify)(StreamRequest::ShowMain);
+                }
+                shown = true;
+            }
+            if shown && !main {
+                state.displays[at].removing = true;
+            } else {
+                taken.push(state.displays.remove(at).held);
+            }
+        }
+        self.save(&state);
+        drop(state);
+        drop_later(taken);
+    }
+
+    /// Writes whether to keep displays and, when keeping, every one there or not made again yet.
+    fn save(&self, state: &State) {
+        if let Err(error) = self.write(state) {
+            warn!(%error, "could not save the made displays");
+        }
+    }
+
+    fn write(&self, state: &State) -> Result<(), String> {
+        let displays = if state.keep {
+            let made = state.displays.iter().filter(|entry| entry.is_there());
+            made.map(|entry| SavedDisplay {
+                mode: entry.held.mode(),
+                serial: entry.held.serial(),
+                name: entry.held.name().to_owned(),
+                client: entry.client,
+            })
+            .chain(state.saved.iter().cloned())
+            .collect()
+        } else {
+            Vec::new()
+        };
+        let saved = Saved {
+            keep: state.keep,
+            displays,
+        };
+        self.adapter.save(&saved)
+    }
+
+    /// Makes the saved displays again. The caller holds `making`.
+    fn restore(self: &Arc<Self>) {
+        loop {
+            let next = {
+                let mut state = self.lock();
+                if !state.keep || state.saved.is_empty() {
+                    break;
+                }
+                let next = state.saved.remove(0);
+                state.coming = Some((next.serial, next.client));
+                next
+            };
+            let made = self
+                .adapter
+                .make(next.mode, next.serial, next.name, self.when_lost());
+            let mut state = self.lock();
+            state.coming = None;
+            if !state.keep {
+                drop(state);
+                drop(made);
+                break;
+            }
+            match made {
+                Ok(display) => state.displays.push(Entry {
+                    held: display,
+                    client: next.client,
+                    used: false,
+                    removing: false,
+                }),
+                Err(error) => {
+                    warn!(mode = %next.mode, %error, "could not make a kept display again")
+                }
+            }
+            self.save(&state);
+        }
+    }
+
+    /// Makes and adds a display of `mode` for `client`, numbered after the client's others. The
+    /// caller holds `making`.
+    fn make(
+        self: &Arc<Self>,
+        mode: VirtualMode,
+        client: &SessionClient,
+    ) -> Result<Display, String> {
+        let (serial, name) = {
+            let mut state = self.lock();
+            let count = state
+                .displays
+                .iter()
+                .filter(|entry| entry.is_there())
+                .count();
+            if count >= MAX_MADE_DISPLAYS {
+                return Err(format!(
+                    "the Mac already has {MAX_MADE_DISPLAYS} made displays, the most it may"
+                ));
+            }
+            // From the client's fingerprint, so macOS keeps that client's settings for each, and
+            // apart from every other made display's, as macOS needs of displays that exist
+            // together.
+            let fingerprint = client.fingerprint.0;
+            let first = u32::from_le_bytes([
+                fingerprint[0],
+                fingerprint[1],
+                fingerprint[2],
+                fingerprint[3],
+            ]);
+            let taken = |serial| {
+                state
+                    .displays
+                    .iter()
+                    .any(|entry| entry.held.serial() == serial)
+            };
+            let mut place = 0;
+            while taken(first.wrapping_add(place)) {
+                place += 1;
+            }
+            let name = match place {
+                0 => format!("deskstream for {}", client.name),
+                _ => format!("deskstream {} for {}", place + 1, client.name),
+            };
+            let serial = first.wrapping_add(place);
+            state.coming = Some((serial, Some(client.fingerprint)));
+            (serial, name)
+        };
+        let made = self.adapter.make(mode, serial, name, self.when_lost());
+        let mut state = self.lock();
+        state.coming = None;
+        let display = made?;
+        let shown = display.display();
+        state.displays.push(Entry {
+            held: display,
+            client: Some(client.fingerprint),
+            used: true,
+            removing: false,
+        });
+        Ok(shown)
+    }
+
+    /// What to do when a made display goes without the host asking: stop each stream that shows
+    /// it, and forget it.
+    fn when_lost(self: &Arc<Self>) -> Lost {
+        let shared = Arc::downgrade(self);
+        Box::new(move |id| {
+            let Some(shared) = Weak::upgrade(&shared) else {
+                return;
+            };
+            let mut state = shared.lock();
+            state
+                .shown(id)
+                .for_each(|stream| (stream.notify)(StreamRequest::DisplayGone(DisplayId(id))));
+            state.displays.retain(|entry| entry.id() != id);
+            shared.save(&state);
+        })
+    }
+}
+
+/// The running session's hold on the made displays. Dropping it ends the session's hold:
+/// without keeping, its displays go then.
+pub struct SessionDisplays {
+    shared: Arc<Shared>,
+    client: SessionClient,
+}
+
+impl SessionDisplays {
+    /// Watches stream `slot`, which shows the display in `shown`,
+    /// until [`SessionDisplays::unwatch`].
+    pub(crate) fn watch(
+        &self,
+        slot: Slot,
+        shown: Arc<AtomicU32>,
+        notify: impl Fn(StreamRequest) + Send + 'static,
+    ) {
+        let mut state = self.shared.lock();
+        state.streams.retain(|stream| stream.slot != slot);
+        state.streams.push(Watcher {
+            slot,
+            shown,
+            notify: Box::new(notify),
+        });
+    }
+
+    /// Stream `slot` has stopped, showing display `id`: one removed while shown goes now, unless
+    /// another stream shows it.
+    pub fn unwatch(&self, slot: Slot, id: u32) {
+        self.shared
+            .lock()
+            .streams
+            .retain(|stream| stream.slot != slot);
+        self.left(id);
+    }
+
+    /// The displays for a request's `make`, in its order: kept ones of the same shape first,
+    /// then made ones, one at a time, each placed right of every display there already.
+    pub fn start(&self, make: &[VirtualMode]) -> Vec<Option<DisplayId>> {
+        if make.is_empty() {
+            return Vec::new();
+        }
+        let _making = self.shared.making();
+        let ids = make
+            .iter()
+            .map(|&mode| {
+                if let Some(kept) = self.reuse(|entry| !entry.used && entry.held.mode() == mode) {
+                    return Some(DisplayId(kept.id));
+                }
+                match self.shared.make(mode, &self.client) {
+                    Ok(display) => Some(DisplayId(display.id)),
+                    Err(error) => {
+                        warn!(%mode, %error, "could not make a display for the session");
+                        None
+                    }
+                }
+            })
+            .collect();
+        self.shared.save(&self.shared.lock());
+        ids
+    }
+
+    /// The display `target` names. A made display in the shape asked for is shown again while
+    /// it is there; otherwise one is made.
+    pub fn resolve(&self, target: Target) -> Result<Display, String> {
+        match target {
+            Target::Display(DisplayId(id)) => match self.reuse(|entry| entry.id() == id) {
+                Some(made) => Ok(made),
+                None => self.shared.adapter.find(DisplayId(id)),
+            },
+            Target::Virtual(mode) => {
+                let _making = self.shared.making();
+                if let Some(made) = self.reuse(|entry| entry.held.mode() == mode) {
+                    return Ok(made);
+                }
+                let display = self.shared.make(mode, &self.client)?;
+                self.shared.save(&self.shared.lock());
+                Ok(display)
+            }
+        }
+    }
+
+    /// Marks the first made display there that `wanted` picks as the session's, and returns it
+    /// sized by its shape, which macOS may not report yet.
+    fn reuse(&self, wanted: impl Fn(&Entry) -> bool) -> Option<Display> {
+        let mut state = self.shared.lock();
+        let entry = state
+            .displays
+            .iter_mut()
+            .find(|entry| entry.is_there() && wanted(entry))?;
+        entry.used = true;
+        Some(entry.held.display())
+    }
+
+    /// Whether display `id` is one made for this session's client, now or kept from before, or
+    /// being made for it.
+    pub fn yours(&self, id: u32) -> bool {
+        let state = self.shared.lock();
+        let client = Some(self.client.fingerprint);
+        self.owns(&state, id)
+            || state.coming.is_some_and(|(serial, made_for)| {
+                made_for == client && self.shared.adapter.is_made_with(id, serial)
+            })
+    }
+
+    fn owns(&self, state: &State, id: u32) -> bool {
+        state.displays.iter().any(|entry| {
+            entry.id() == id && entry.is_there() && entry.client == Some(self.client.fingerprint)
+        })
+    }
+
+    /// Removes display `id` for the session's client, as [`Shared::remove`] does, or says why
+    /// not.
+    pub fn remove(&self, id: u32) -> Result<(), String> {
+        if !self.owns(&self.shared.lock(), id) {
+            return Err(format!("display {id} was not made for this device"));
+        }
+        info!(display = id, client = %self.client.name, "the client removed a made display");
+        self.shared.remove(&[id]);
+        Ok(())
+    }
+
+    /// A stream has moved off display `id`: one removed while shown goes now, unless another
+    /// stream shows it.
+    pub fn left(&self, id: u32) {
+        let mut state = self.shared.lock();
+        if state.shown(id).next().is_some() {
+            return;
+        }
+        let Some(at) = state
+            .displays
+            .iter()
+            .position(|entry| entry.id() == id && entry.removing)
+        else {
+            return;
+        };
+        let gone = state.displays.remove(at);
+        drop(state);
+        drop(gone);
+    }
+}
+
+impl Drop for SessionDisplays {
+    fn drop(&mut self) {
+        let mut state = self.shared.lock();
+        state.streams.clear();
+        let keep = state.keep;
+        let (stay, go): (Vec<Entry>, Vec<Entry>) = std::mem::take(&mut state.displays)
+            .into_iter()
+            .partition(|entry| keep && !entry.removing);
+        state.displays = stay;
+        for entry in &mut state.displays {
+            entry.used = false;
+        }
+        self.shared.save(&state);
+        drop(state);
+        // Here rather than on a thread, so they are gone before the next session starts.
+        drop(go);
+    }
+}
+
+/// Drops `displays` on a thread: each waits up to a second for its process to exit.
+fn drop_later(displays: Vec<Box<dyn HeldDisplay>>) {
+    if displays.is_empty() {
+        return;
+    }
+    // A thread that cannot start drops them here instead, along with the closure.
+    let _ = std::thread::Builder::new()
+        .name("deskstream-remove-displays".to_owned())
+        .spawn(move || drop(displays));
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::mpsc::{self, Receiver, Sender};
+    use std::time::Duration;
+
+    use super::*;
+
+    const MODE: VirtualMode = VirtualMode {
+        width: 1280,
+        height: 720,
+        refresh_hz: 120,
+        hidpi: true,
+    };
+    const OTHER: VirtualMode = VirtualMode {
+        width: 1440,
+        ..MODE
+    };
+    const WAIT: Duration = Duration::from_secs(5);
+
+    fn client() -> SessionClient {
+        let mut fingerprint = [0; 32];
+        fingerprint[..4].copy_from_slice(&[1, 2, 3, 4]);
+        SessionClient {
+            name: "PC".into(),
+            fingerprint: Fingerprint(fingerprint),
+        }
+    }
+
+    #[derive(Default)]
+    struct Fake {
+        next: AtomicU32,
+        main: AtomicU32,
+        live: Mutex<HashMap<u32, (u32, Lost)>>,
+        saved: Mutex<Saved>,
+        fail_save: AtomicBool,
+        pause: Mutex<Option<(Sender<u32>, Receiver<()>)>>,
+        dropped: Mutex<Option<Sender<u32>>>,
+    }
+
+    impl Fake {
+        fn host(self: &Arc<Self>) -> MadeDisplays {
+            MadeDisplays::new(self.clone(), true, self.saved.lock().unwrap().clone())
+        }
+
+        // Pause after the OS lists a display but before the manager gets its handle.
+        fn pause_creation(&self) -> (Receiver<u32>, Sender<()>) {
+            let (started, display) = mpsc::channel();
+            let (resume, resumed) = mpsc::channel();
+            *self.pause.lock().unwrap() = Some((started, resumed));
+            (display, resume)
+        }
+
+        fn drops(&self) -> Receiver<u32> {
+            let (send, receive) = mpsc::channel();
+            *self.dropped.lock().unwrap() = Some(send);
+            receive
+        }
+
+        fn lose(&self, id: u32) {
+            let (_, lost) = self.live.lock().unwrap().remove(&id).unwrap();
+            lost(id);
+        }
+    }
+
+    struct Screen {
+        os: Arc<Fake>,
+        id: u32,
+        mode: VirtualMode,
+        serial: u32,
+        name: String,
+    }
+
+    impl HeldDisplay for Screen {
+        fn display(&self) -> Display {
+            Display {
+                id: self.id,
+                pixels: self.mode.pixels(),
+                refresh_hz: f64::from(self.mode.refresh_hz),
+            }
+        }
+
+        fn mode(&self) -> VirtualMode {
+            self.mode
+        }
+        fn serial(&self) -> u32 {
+            self.serial
+        }
+        fn name(&self) -> &str {
+            &self.name
+        }
+        fn is_gone(&self) -> bool {
+            !self.os.is_made(self.id)
+        }
+    }
+
+    impl Drop for Screen {
+        fn drop(&mut self) {
+            self.os.live.lock().unwrap().remove(&self.id);
+            if let Some(send) = self.os.dropped.lock().unwrap().as_ref() {
+                // The test can stop listening before the session drops its remaining screens.
+                let _ = send.send(self.id);
+            }
+        }
+    }
+
+    impl Adapter for Arc<Fake> {
+        fn make(
+            &self,
+            mode: VirtualMode,
+            serial: u32,
+            name: String,
+            lost: Lost,
+        ) -> Result<Box<dyn HeldDisplay>, String> {
+            let id = self.next.fetch_add(1, Ordering::Relaxed) + 1;
+            self.live.lock().unwrap().insert(id, (serial, lost));
+            let pause = self.pause.lock().unwrap().take();
+            if let Some((started, resume)) = pause {
+                started.send(id).unwrap();
+                resume.recv_timeout(WAIT).unwrap();
+            }
+            Ok(Box::new(Screen {
+                os: self.clone(),
+                id,
+                mode,
+                serial,
+                name,
+            }))
+        }
+
+        fn is_main(&self, id: u32) -> bool {
+            self.main.load(Ordering::Relaxed) == id
+        }
+
+        fn is_made(&self, id: u32) -> bool {
+            self.live.lock().unwrap().contains_key(&id)
+        }
+
+        fn is_made_with(&self, id: u32, serial: u32) -> bool {
+            self.live
+                .lock()
+                .unwrap()
+                .get(&id)
+                .is_some_and(|(actual, _)| *actual == serial)
+        }
+
+        fn find(&self, id: DisplayId) -> Result<Display, String> {
+            Err(format!("unknown display {}", id.0))
+        }
+
+        fn save(&self, saved: &Saved) -> Result<(), String> {
+            if self.fail_save.load(Ordering::Relaxed) {
+                return Err("disk full".into());
+            }
+            *self.saved.lock().unwrap() = saved.clone();
+            Ok(())
+        }
+    }
+
+    fn watch(
+        session: &SessionDisplays,
+        slot: Slot,
+        id: u32,
+    ) -> (Arc<AtomicU32>, Receiver<StreamRequest>) {
+        let shown = Arc::new(AtomicU32::new(id));
+        let (send, receive) = mpsc::channel();
+        session.watch(slot, shown.clone(), move |request| {
+            send.send(request).unwrap()
+        });
+        (shown, receive)
+    }
+
+    #[test]
+    fn kept_displays_count_towards_eight_but_can_be_reused_at_capacity() {
+        let os = Arc::new(Fake::default());
+        let made = os.host();
+        made.set_keep(true).unwrap();
+        let ids = made.begin(client()).start(&[MODE; 7]);
+        assert!(ids.iter().all(Option::is_some));
+        let session = made.begin(client());
+        assert_eq!(
+            session.start(&[MODE, OTHER, OTHER]),
+            [ids[0], Some(DisplayId(8)), None]
+        );
+        assert!(
+            session
+                .resolve(Target::Virtual(VirtualMode {
+                    refresh_hz: 60,
+                    ..MODE
+                }))
+                .is_err()
+        );
+        let screen = session.resolve(Target::Virtual(MODE)).unwrap();
+        assert_eq!(
+            (screen.id, screen.pixels, screen.refresh_hz),
+            (1, (2560, 1440), 120.0)
+        );
+        assert_eq!(os.next.load(Ordering::Relaxed), 8);
+        assert_eq!(os.saved.lock().unwrap().displays.len(), 8);
+    }
+
+    #[test]
+    fn serials_use_little_endian_prefix_but_removal_requires_the_whole_fingerprint() {
+        let os = Arc::new(Fake::default());
+        let made = os.host();
+        made.set_keep(true).unwrap();
+        made.begin(client()).start(&[MODE, MODE]);
+        assert!(os.is_made_with(1, 0x04030201));
+        assert!(os.is_made_with(2, 0x04030202));
+        let mut other = client();
+        other.fingerprint.0[31] = 1;
+        let session = made.begin(other);
+        session.start(&[MODE, OTHER]);
+        assert!(!session.yours(1));
+        assert!(session.remove(1).is_err());
+        assert!(session.yours(3));
+        assert!(os.is_made_with(3, 0x04030203));
+        let listed = made.list();
+        assert_eq!(listed[2].name, "deskstream 3 for PC");
+        assert_eq!(listed[2].mode, OTHER);
+        assert!(session.resolve(Target::Display(DisplayId(99))).is_err());
+        drop(session);
+        let owner = made.begin(client());
+        assert!(owner.yours(1));
+        owner.remove(1).unwrap();
+        assert!(!owner.yours(1));
+        owner
+            .resolve(Target::Virtual(VirtualMode {
+                refresh_hz: 60,
+                ..MODE
+            }))
+            .unwrap();
+        assert!(os.is_made_with(4, 0x04030201));
+    }
+
+    #[test]
+    fn coming_display_is_listed_for_its_client_but_cannot_be_removed_yet() {
+        let os = Arc::new(Fake::default());
+        let made = os.host();
+        let session = made.begin(client());
+        let (started, resume) = os.pause_creation();
+        std::thread::scope(|scope| {
+            let making = scope.spawn(|| session.resolve(Target::Virtual(MODE)).unwrap());
+            let id = started.recv_timeout(WAIT).unwrap();
+            assert!(made.goes_with_session(id));
+            assert!(!made.goes_with_session(99));
+            assert!(session.yours(id));
+            assert!(!session.yours(99));
+            os.live.lock().unwrap().get_mut(&id).unwrap().0 += 1;
+            assert!(!session.yours(id));
+            os.live.lock().unwrap().get_mut(&id).unwrap().0 -= 1;
+            assert!(session.remove(id).is_err());
+            assert!(made.list().is_empty());
+            resume.send(()).unwrap();
+            assert_eq!(making.join().unwrap().id, id);
+            assert!(session.yours(id));
+        });
+    }
+
+    #[test]
+    fn keep_changes_republish_after_saving_and_retain_used_or_shown_only() {
+        let os = Arc::new(Fake::default());
+        let made = os.host();
+        let (send, updates) = mpsc::channel();
+        struct Updates(MadeDisplays, Sender<bool>);
+        impl Publisher for Updates {
+            fn republish(&self) {
+                self.1.send(self.0.goes_with_session(1)).unwrap();
+            }
+        }
+        let updates_from_host = Arc::new(Updates(made.clone(), send));
+        made.set_publisher(Arc::downgrade(&updates_from_host) as Weak<dyn Publisher>);
+        let first = made.begin(client());
+        first.start(&[MODE; 3]);
+        made.set_keep(true).unwrap();
+        assert!(!updates.try_recv().unwrap());
+        drop(first);
+        let session = made.begin(client());
+        session.resolve(Target::Display(DisplayId(1))).unwrap();
+        watch(&session, 0, 2);
+        os.fail_save.store(true, Ordering::Relaxed);
+        assert!(made.set_keep(false).unwrap_err().contains("disk full"));
+        assert!(made.keeps());
+        assert_eq!(made.list().len(), 3);
+        assert!(updates.try_recv().is_err());
+        os.fail_save.store(false, Ordering::Relaxed);
+        let drops = os.drops();
+        made.set_keep(false).unwrap();
+        assert!(updates.try_recv().unwrap());
+        assert_eq!(drops.recv_timeout(WAIT).unwrap(), 3);
+        assert_eq!(made.list().iter().map(|d| d.id).collect::<Vec<_>>(), [1, 2]);
+        assert!(os.saved.lock().unwrap().displays.is_empty());
+        drop(session);
+        assert!(os.live.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn removal_waits_for_the_last_stream_to_leave_or_stop() {
+        for last_stops in [false, true] {
+            let os = Arc::new(Fake::default());
+            let made = os.host();
+            made.set_keep(true).unwrap();
+            let session = made.begin(client());
+            let id = session.resolve(Target::Virtual(MODE)).unwrap().id;
+            let (shown, first) = watch(&session, 0, id);
+            let (_, second) = watch(&session, 1, id);
+            session.remove(id).unwrap();
+            assert_eq!(first.try_recv().unwrap(), StreamRequest::ShowMain);
+            assert_eq!(
+                second.try_recv().unwrap(),
+                StreamRequest::DisplayGone(DisplayId(id))
+            );
+            assert!(!session.yours(id));
+            assert!(made.list().is_empty());
+            assert!(os.saved.lock().unwrap().displays.is_empty());
+            if last_stops {
+                shown.store(99, Ordering::Release);
+                session.left(id);
+                assert!(os.is_made(id));
+                session.unwatch(1, id);
+            } else {
+                session.unwatch(1, id);
+                assert!(os.is_made(id));
+                shown.store(99, Ordering::Release);
+                session.left(id);
+            }
+            assert!(!os.is_made(id));
+        }
+    }
+
+    #[test]
+    fn main_display_is_released_without_waiting_for_the_watching_stream() {
+        let os = Arc::new(Fake::default());
+        let made = os.host();
+        let session = made.begin(client());
+        let id = session.resolve(Target::Virtual(MODE)).unwrap().id;
+        os.main.store(id, Ordering::Relaxed);
+        let (_, stream) = watch(&session, 0, id);
+        let drops = os.drops();
+        made.remove(&[id]);
+        assert_eq!(
+            stream.try_recv().unwrap(),
+            StreamRequest::DisplayGone(DisplayId(id))
+        );
+        assert_eq!(drops.recv_timeout(WAIT).unwrap(), id);
+    }
+
+    fn restart(os: &Arc<Fake>) -> MadeDisplays {
+        let made = os.host();
+        made.set_keep(true).unwrap();
+        made.begin(client()).start(&[MODE, OTHER]);
+        made.shutdown();
+        assert!(os.live.lock().unwrap().is_empty());
+        os.host()
+    }
+
+    #[test]
+    fn immediate_session_reuses_restored_displays_without_acquiring_ownership() {
+        let os = Arc::new(Fake::default());
+        let made = restart(&os);
+        let (started, resume) = os.pause_creation();
+        made.restore();
+        let mut other = client();
+        other.fingerprint.0[31] = 1;
+        let session = made.begin(other);
+        let id = started.recv_timeout(WAIT).unwrap();
+        assert!(!session.yours(id));
+        assert!(made.shared.making.try_lock().is_err());
+        resume.send(()).unwrap();
+        assert_eq!(
+            session.start(&[OTHER, MODE]),
+            [Some(DisplayId(4)), Some(DisplayId(id))]
+        );
+        assert!(!session.yours(id));
+        assert!(os.is_made_with(id, 0x04030201));
+        drop(session);
+        assert!(made.begin(client()).yours(id));
+    }
+
+    #[test]
+    fn disabling_keep_mid_restore_releases_the_in_flight_display_and_skips_the_rest() {
+        let os = Arc::new(Fake::default());
+        let made = restart(&os);
+        let (started, resume) = os.pause_creation();
+        made.restore();
+        let id = started.recv_timeout(WAIT).unwrap();
+        made.set_keep(false).unwrap();
+        resume.send(()).unwrap();
+        let _finished = made.shared.making();
+        assert!(!os.is_made(id));
+        assert!(made.list().is_empty());
+        assert_eq!(os.next.load(Ordering::Relaxed), 3);
+        let saved = os.saved.lock().unwrap();
+        assert!(!saved.keep);
+        assert!(saved.displays.is_empty());
+    }
+
+    #[test]
+    fn unexpected_loss_notifies_only_watchers_and_forgets_the_kept_display() {
+        let os = Arc::new(Fake::default());
+        let made = os.host();
+        made.set_keep(true).unwrap();
+        let session = made.begin(client());
+        let id = session.resolve(Target::Virtual(MODE)).unwrap().id;
+        let (_, first) = watch(&session, 0, id);
+        let (_, second) = watch(&session, 1, id);
+        let (_, other) = watch(&session, 2, 99);
+        os.lose(id);
+        for stream in [first, second] {
+            assert_eq!(
+                stream.try_recv().unwrap(),
+                StreamRequest::DisplayGone(DisplayId(id))
+            );
+        }
+        assert!(other.try_recv().is_err());
+        assert!(!session.yours(id));
+        assert!(os.saved.lock().unwrap().displays.is_empty());
+        assert_ne!(session.resolve(Target::Virtual(MODE)).unwrap().id, id);
+    }
+}

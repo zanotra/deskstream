@@ -84,7 +84,7 @@ pub struct HostInfo {
 /// Whether displays a host made for sessions stay when they end.
 pub trait KeepMadeDisplays: Send + Sync {
     fn keeps(&self) -> bool;
-    fn set_keep(&self, host: &Host, keep: bool) -> Result<(), String>;
+    fn set_keep(&self, keep: bool) -> Result<(), String>;
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -141,7 +141,7 @@ async fn answer(
             Err(message) => Reply::Error(message),
         },
         Ok(Request::Clipboard { client, share }) => clipboard(host, &client, share),
-        Ok(Request::KeepDisplays(keep)) => keep_displays(host, info, keep),
+        Ok(Request::KeepDisplays(keep)) => keep_displays(info, keep),
         Err(error) => Reply::Error(format!("unknown request: {error}")),
     };
     let mut json = serde_json::to_vec(&reply).map_err(io::Error::other)?;
@@ -168,12 +168,12 @@ fn clipboard(host: &Host, query: &str, share: Option<bool>) -> Reply {
     Reply::Clipboard(client)
 }
 
-fn keep_displays(host: &Host, info: &HostInfo, keep: Option<bool>) -> Reply {
+fn keep_displays(info: &HostInfo, keep: Option<bool>) -> Reply {
     let Some(made) = &info.keep_made else {
         return Reply::Error("this host cannot make displays".to_owned());
     };
     if let Some(keep) = keep
-        && let Err(error) = made.set_keep(host, keep)
+        && let Err(error) = made.set_keep(keep)
     {
         return Reply::Error(format!("could not change keeping displays: {error}"));
     }
@@ -291,7 +291,7 @@ mod testing {
             self.0.load(std::sync::atomic::Ordering::Acquire)
         }
 
-        fn set_keep(&self, _: &Host, keep: bool) -> Result<(), String> {
+        fn set_keep(&self, keep: bool) -> Result<(), String> {
             self.0.store(keep, std::sync::atomic::Ordering::Release);
             Ok(())
         }

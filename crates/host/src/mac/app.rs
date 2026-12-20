@@ -21,9 +21,9 @@ use objc2_app_kit::{
 use objc2_core_graphics::CGDirectDisplayID;
 use objc2_foundation::{NSData, NSObject, NSObjectProtocol, NSPoint, NSSize, NSString, ns_string};
 
-use super::made_displays::MadeDisplays;
 use super::permissions;
 use crate::control::KeepMadeDisplays;
+use crate::made_displays::MadeDisplays;
 
 // The foreground host runs once per process. A signal can arrive before app.run()
 // or while AppKit is running a nested event loop.
@@ -105,7 +105,7 @@ define_class!(
         #[unsafe(method(toggleKeepDisplays:))]
         fn toggle_keep_displays(&self, _sender: Option<&AnyObject>) {
             let made = &self.ivars().made;
-            if let Err(error) = made.set_keep(&self.ivars().host, !made.keeps()) {
+            if let Err(error) = made.set_keep(!made.keeps()) {
                 alert(self.mtm(), "Could Not Change Keeping Displays", &error);
             }
         }

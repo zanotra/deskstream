@@ -10,6 +10,8 @@ pub mod cursor_image;
 pub mod engine;
 pub mod input_state;
 pub mod machine;
+#[cfg(any(target_os = "macos", test))]
+mod made_displays;
 pub mod nvenc;
 pub mod pacing;
 pub mod pointer_shape;
