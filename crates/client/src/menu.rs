@@ -5,6 +5,7 @@
 //! Units are Windows DIPs or Mac points, as for the overlay. Points are from the window's top
 //! left.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use deskstream_proto::control::DisplayId;
@@ -141,19 +142,6 @@ pub enum Item {
     Video(Mode),
     Toggle(Toggle),
     Disconnect,
-}
-
-/// The displays a session's menu can offer.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Offers {
-    /// Choosing among the host's displays.
-    pub displays: bool,
-    /// A display the host makes for the session.
-    pub new_display: bool,
-    /// Opening a display in a window of its own.
-    pub windows: bool,
-    /// Removing a display the host made for this client.
-    pub remove: bool,
 }
 
 /// What the menu offers, from the session as it is now.
@@ -548,9 +536,8 @@ pub struct Menu {
     at: Option<(f32, f32)>,
     /// Where a drag has the button's centre now, in units.
     dragged: Option<Point>,
-    open: bool,
-    /// Whether the display dropdown's list is open.
-    list: bool,
+    window: (f32, f32),
+    status: Arc<Status>,
     /// Whether the button shows while the menu is closed; the shortcut opens it either way.
     show_button: bool,
     pointer: Option<Point>,
@@ -560,8 +547,8 @@ pub struct Menu {
     fade: Fade,
     /// Fades take no time when the system asks for less motion.
     fade_time: Duration,
-    /// The panel as last painted: its top left in units, and its layout.
-    placed: Option<(Point, Layout)>,
+    /// An open panel always has a hit map, even before the next frame.
+    placed: Option<(Point, Arc<Layout>)>,
 }
 
 impl Menu {
@@ -571,8 +558,8 @@ impl Menu {
         Self {
             at: at.filter(|(x, y)| (0.0..=1.0).contains(x) && (0.0..=1.0).contains(y)),
             dragged: None,
-            open: false,
-            list: false,
+            window: (0.0, 0.0),
+            status: Arc::default(),
             show_button,
             pointer: None,
             press: None,
@@ -588,23 +575,25 @@ impl Menu {
     }
 
     pub fn is_open(&self) -> bool {
-        self.open
+        self.placed.is_some()
     }
 
     /// Whether the display dropdown's list is open, which the panel's layout follows.
     pub fn list_open(&self) -> bool {
-        self.list
+        self.placed
+            .as_ref()
+            .is_some_and(|(_, layout)| layout.list > 0.0)
     }
 
     /// Whether anything shows: the button, unless it is turned off and the menu is closed.
     pub fn shows(&self) -> bool {
-        self.show_button || self.open
+        self.show_button || self.is_open()
     }
 
     /// Whether `point` is on the button, which counts only while it shows and the panel, when
     /// placed over it, does not cover it.
-    fn on_button(&self, point: Point, window: (f32, f32)) -> bool {
-        self.shows() && !self.over_panel(point) && self.button(window).contains(point)
+    fn on_button(&self, point: Point) -> bool {
+        self.shows() && !self.over_panel(point) && self.button().contains(point)
     }
 
     /// Whether the button is pressed, and may be dragging.
@@ -612,15 +601,15 @@ impl Menu {
         self.press.is_some()
     }
 
-    /// Where the button is in a window of `window` units.
-    pub fn button(&self, window: (f32, f32)) -> Rect {
+    /// The button's bounds in window units.
+    pub fn button(&self) -> Rect {
         let centre = self.dragged.unwrap_or_else(|| match self.at {
             Some((x, y)) => Point {
-                x: x * window.0,
-                y: y * window.1,
+                x: x * self.window.0,
+                y: y * self.window.1,
             },
             None => Point {
-                x: window.0 / 2.0,
+                x: self.window.0 / 2.0,
                 y: EDGE + BUTTON / 2.0,
             },
         });
@@ -630,24 +619,24 @@ impl Menu {
             centre.clamp(low, high) - BUTTON / 2.0
         };
         Rect {
-            x: clamp(centre.x, window.0).round(),
-            y: clamp(centre.y, window.1).round(),
+            x: clamp(centre.x, self.window.0).round(),
+            y: clamp(centre.y, self.window.1).round(),
             width: BUTTON,
             height: BUTTON,
         }
     }
 
-    /// Where a panel `height` units tall goes in a window of `window` units: below the button,
+    /// Where a panel `height` units tall goes in the window: below the button,
     /// or above it when there is no room below. With room on neither side it goes as low as fits,
     /// over the button, so all of it stays in reach.
-    pub fn panel_at(&self, window: (f32, f32), height: f32) -> Point {
-        let button = self.button(window);
+    pub fn panel_at(&self, height: f32) -> Point {
+        let button = self.button();
         let x = (button.x + BUTTON / 2.0 - WIDTH / 2.0)
-            .min(window.0 - EDGE - WIDTH)
+            .min(self.window.0 - EDGE - WIDTH)
             .max(EDGE);
         let below = button.y + BUTTON + EDGE;
         let above = button.y - EDGE - height;
-        let lowest = window.1 - EDGE - height;
+        let lowest = self.window.1 - EDGE - height;
         let y = if below <= lowest || above < EDGE {
             below.min(lowest).max(EDGE)
         } else {
@@ -659,47 +648,79 @@ impl Menu {
         }
     }
 
-    /// Where to paint `layout`: by the button as if its list were closed, moved up only as far
-    /// as the open list needs, so the list unrolls in place.
-    pub fn place_panel(&self, window: (f32, f32), layout: &Layout) -> Point {
-        let closed = self.panel_at(window, layout.height - layout.list);
+    /// Resizing and dragging move the panel without changing its rows.
+    pub fn resize(&mut self, window: (f32, f32)) {
+        self.window = window;
+        self.reposition();
+    }
+
+    pub fn set_status(&mut self, status: Status) {
+        if *self.status == status {
+            return;
+        }
+        self.status = Arc::new(status);
+        if self.is_open() {
+            self.layout(self.list_open());
+        }
+    }
+
+    fn layout(&mut self, list: bool) {
+        let layout = Layout::new(&self.status, list);
+        if let Some(focus) = self.focus
+            && !layout.items().iter().any(|&(item, _)| item == focus)
+        {
+            self.focus = None;
+        }
+        let at = self.place_panel(&layout);
+        self.placed = Some((at, Arc::new(layout)));
+    }
+
+    fn reposition(&mut self) {
+        if let Some((_, layout)) = self.placed.take() {
+            self.placed = Some((self.place_panel(&layout), layout));
+        }
+    }
+
+    // Anchor as if the list were closed, then move up only as far as the list needs.
+    fn place_panel(&self, layout: &Layout) -> Point {
+        let closed = self.panel_at(layout.height - layout.list);
         Point {
             x: closed.x,
             y: closed
                 .y
-                .min(window.1 - EDGE - layout.height)
+                .min(self.window.1 - EDGE - layout.height)
                 .max(EDGE)
                 .round(),
         }
     }
 
-    /// Notes the panel the render thread painted, at `at`, for the pointer to find.
-    pub fn painted(&mut self, at: Point, layout: Layout) {
-        self.placed = Some((at, layout));
+    /// Shares the exact rows used for input without holding the menu lock during painting.
+    pub fn view(&self) -> Option<View> {
+        self.shows().then(|| View {
+            button: self.button(),
+            looks: self.looks(),
+            panel: self
+                .placed
+                .as_ref()
+                .map(|(at, layout)| (*at, Arc::clone(layout), Arc::clone(&self.status))),
+        })
     }
 
     /// The button's state for painting: hovered, pressed or dragged, and open.
-    pub fn looks(&self, window: (f32, f32)) -> Looks {
-        let over = self
-            .pointer
-            .is_some_and(|pointer| self.on_button(pointer, window));
+    pub fn looks(&self) -> Looks {
+        let over = self.pointer.is_some_and(|pointer| self.on_button(pointer));
         Looks {
             hover: over && self.press.is_none(),
             dragging: self.press.is_some_and(|press| press.dragging),
-            open: self.open,
-            hovered_item: if self.open {
-                self.pointer.and_then(|pointer| self.item_at(pointer))
-            } else {
-                None
-            },
-            focus: self.focus.filter(|_| self.open),
-            list: self.list && self.open,
+            open: self.is_open(),
+            hovered_item: self.pointer.and_then(|pointer| self.item_at(pointer)),
+            focus: self.focus,
         }
     }
 
     /// What the window shows of the menu, to tell whether an event changed it.
-    pub fn seen(&self, window: (f32, f32)) -> (Rect, Looks, f32) {
-        (self.button(window), self.looks(window), self.fade.to)
+    pub fn seen(&self) -> (Option<View>, f32) {
+        (self.view(), self.fade.to)
     }
 
     /// The button's opacity at `now`.
@@ -731,21 +752,20 @@ impl Menu {
     }
 
     fn over_panel(&self, point: Point) -> bool {
-        self.open
-            && self.placed.as_ref().is_some_and(|(at, layout)| {
-                Rect {
-                    x: at.x,
-                    y: at.y,
-                    width: WIDTH,
-                    height: layout.height,
-                }
-                .contains(point)
-            })
+        self.placed.as_ref().is_some_and(|(at, layout)| {
+            Rect {
+                x: at.x,
+                y: at.y,
+                width: WIDTH,
+                height: layout.height,
+            }
+            .contains(point)
+        })
     }
 
     /// Brings the button to full strength while it is near the pointer, pressed or open, and
     /// back to rest otherwise. The window calls it after every change.
-    pub fn refade(&mut self, window: (f32, f32), now: Instant) {
+    pub fn refade(&mut self, now: Instant) {
         // A hidden button has nothing to fade.
         if !self.shows() {
             self.fade = Fade {
@@ -755,11 +775,11 @@ impl Menu {
             };
             return;
         }
-        let near = self.open
+        let near = self.is_open()
             || self.press.is_some()
             || self
                 .pointer
-                .is_some_and(|pointer| self.button(window).distance(pointer) <= NEAR);
+                .is_some_and(|pointer| self.button().distance(pointer) <= NEAR);
         let to = if near { 1.0 } else { REST };
         if to != self.fade.to {
             self.fade = Fade {
@@ -770,8 +790,8 @@ impl Menu {
         }
     }
 
-    /// The pointer moved to `point` in a window of `window` units.
-    pub fn moved(&mut self, point: Point, window: (f32, f32), now: Instant) -> Outcome {
+    /// The pointer moved to `point` in window units.
+    pub fn moved(&mut self, point: Point, now: Instant) -> Outcome {
         self.pointer = Some(point);
         let outcome = match &mut self.press {
             Some(press) => {
@@ -782,29 +802,30 @@ impl Menu {
                         x: press.centre.x + point.x - press.from.x,
                         y: press.centre.y + point.y - press.from.y,
                     });
+                    self.reposition();
                 }
                 Outcome::Taken
             }
-            None if self.open => Outcome::Taken,
+            None if self.placed.is_some() => Outcome::Taken,
             None => Outcome::Host,
         };
-        self.refade(window, now);
+        self.refade(now);
         outcome
     }
 
     /// The pointer left the window.
-    pub fn left(&mut self, window: (f32, f32), now: Instant) {
+    pub fn left(&mut self, now: Instant) {
         self.pointer = None;
-        self.refade(window, now);
+        self.refade(now);
     }
 
     /// The main button went down or up at `point`. Other buttons and the wheel go through
     /// [`Menu::other`].
-    pub fn click(&mut self, point: Point, down: bool, window: (f32, f32), now: Instant) -> Outcome {
+    pub fn click(&mut self, point: Point, down: bool, now: Instant) -> Outcome {
         self.pointer = Some(point);
-        let button = self.button(window);
+        let button = self.button();
         let outcome = if down {
-            if self.on_button(point, window) {
+            if self.on_button(point) {
                 self.press = Some(Press {
                     from: point,
                     centre: Point {
@@ -814,7 +835,7 @@ impl Menu {
                     dragging: false,
                 });
                 Outcome::Taken
-            } else if self.open {
+            } else if self.is_open() {
                 if !self.over_panel(point) {
                     self.close();
                 }
@@ -824,19 +845,20 @@ impl Menu {
             }
         } else if let Some(press) = self.press.take() {
             if press.dragging {
-                let centre = self.button(window);
+                let centre = self.button();
                 self.dragged = None;
                 let at = (
-                    (centre.x + BUTTON / 2.0) / window.0,
-                    (centre.y + BUTTON / 2.0) / window.1,
+                    (centre.x + BUTTON / 2.0) / self.window.0,
+                    (centre.y + BUTTON / 2.0) / self.window.1,
                 );
                 self.at = Some(at);
+                self.reposition();
                 Outcome::Placed(at)
             } else {
                 self.toggle();
                 Outcome::Taken
             }
-        } else if self.open {
+        } else if self.is_open() {
             match self.item_at(point) {
                 Some(item) => self.act(item),
                 None => Outcome::Taken,
@@ -844,13 +866,13 @@ impl Menu {
         } else {
             Outcome::Host
         };
-        self.refade(window, now);
+        self.refade(now);
         outcome
     }
 
     /// Another button or the wheel at `point`: the menu's over the button or while it is open.
-    pub fn other(&self, point: Point, window: (f32, f32)) -> Outcome {
-        if self.open || self.press.is_some() || self.on_button(point, window) {
+    pub fn other(&self, point: Point) -> Outcome {
+        if self.is_open() || self.press.is_some() || self.on_button(point) {
             Outcome::Taken
         } else {
             Outcome::Host
@@ -858,27 +880,23 @@ impl Menu {
     }
 
     /// Whether the pointer at `point` shows as this machine's arrow rather than the host's.
-    pub fn arrow(&self, point: Point, window: (f32, f32)) -> bool {
-        self.open || self.press.is_some() || self.on_button(point, window)
+    pub fn arrow(&self, point: Point) -> bool {
+        self.is_open() || self.press.is_some() || self.on_button(point)
     }
 
     /// Opens the menu, or closes it.
     pub fn toggle(&mut self) {
-        if self.open {
+        if self.is_open() {
             self.close();
         } else {
-            self.open = true;
-            self.focus = None;
-            // Placed afresh by the button, once painted.
-            self.placed = None;
+            self.layout(false);
         }
     }
 
     /// Closes the menu and lets go of the button, whose release may never come once the window
     /// loses focus.
     pub fn close(&mut self) {
-        self.open = false;
-        self.list = false;
+        self.placed = None;
         self.focus = None;
         self.press = None;
         self.dragged = None;
@@ -886,32 +904,32 @@ impl Menu {
 
     /// Closes the display list, giving the keyboard back to its field when it was in the list.
     fn close_list(&mut self) {
-        self.list = false;
+        if !self.list_open() {
+            return;
+        }
         if matches!(
             self.focus,
             Some(Item::Display(_) | Item::OpenWindow(_) | Item::Remove(_) | Item::NewDisplay)
         ) {
             self.focus = Some(Item::Displays);
         }
+        self.layout(false);
     }
 
     /// A key while the menu is open.
     pub fn key(&mut self, key: Key) -> Outcome {
-        if !self.open {
+        let Some((_, layout)) = &self.placed else {
             return Outcome::Host;
-        }
+        };
         if key == Key::Close {
             // The list closes first, then the menu.
-            if self.list {
+            if self.list_open() {
                 self.close_list();
             } else {
                 self.close();
             }
             return Outcome::Taken;
         }
-        let Some((_, layout)) = &self.placed else {
-            return Outcome::Taken;
-        };
         let items = layout.items();
         let at = self
             .focus
@@ -951,10 +969,10 @@ impl Menu {
     fn act(&mut self, item: Item) -> Outcome {
         match item {
             Item::Displays => {
-                if self.list {
+                if self.list_open() {
                     self.close_list();
                 } else {
-                    self.list = true;
+                    self.layout(true);
                 }
                 return Outcome::Taken;
             }
@@ -965,6 +983,14 @@ impl Menu {
     }
 }
 
+/// An immutable snapshot for the bitmap painter.
+#[derive(Debug, PartialEq)]
+pub struct View {
+    pub button: Rect,
+    pub looks: Looks,
+    pub panel: Option<(Point, Arc<Layout>, Arc<Status>)>,
+}
+
 /// How the button and panel look now.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Looks {
@@ -973,8 +999,6 @@ pub struct Looks {
     pub open: bool,
     pub hovered_item: Option<Item>,
     pub focus: Option<Item>,
-    /// Whether the display dropdown's list is open.
-    pub list: bool,
 }
 
 #[cfg(test)]
@@ -1000,25 +1024,18 @@ mod tests {
         }
     }
 
-    /// What the render thread does with the menu on each frame.
-    fn paint(menu: &mut Menu, status: &Status, window: (f32, f32)) {
-        let layout = Layout::new(status, menu.list_open());
-        let at = menu.place_panel(window, &layout);
-        menu.painted(at, layout);
-    }
-
-    /// A menu as the render thread leaves it after painting `status`.
-    fn painted(status: &Status) -> Menu {
-        let mut menu = Menu::new(None, true, true);
-        paint(&mut menu, status, WINDOW);
+    fn menu_at(at: Option<(f32, f32)>) -> Menu {
+        let mut menu = Menu::new(at, true, true);
+        menu.resize(WINDOW);
+        menu.set_status(status());
         menu
     }
 
     /// A click at `point`, pressed and let go.
     fn click(menu: &mut Menu, point: Point) -> Outcome {
         let now = Instant::now();
-        assert_eq!(menu.click(point, true, WINDOW, now), Outcome::Taken);
-        menu.click(point, false, WINDOW, now)
+        assert_eq!(menu.click(point, true, now), Outcome::Taken);
+        menu.click(point, false, now)
     }
 
     fn centre(rect: Rect) -> Point {
@@ -1054,55 +1071,96 @@ mod tests {
 
     #[test]
     fn the_button_starts_at_the_top_centre_and_stays_in_the_window() {
-        let menu = Menu::new(None, true, true);
-        let button = menu.button(WINDOW);
+        let menu = menu_at(None);
+        let button = menu.button();
         assert_eq!((button.x, button.y), (626.0, 8.0));
-        let menu = Menu::new(Some((1.0, 1.0)), true, true);
-        let button = menu.button(WINDOW);
+        let menu = menu_at(Some((1.0, 1.0)));
+        let button = menu.button();
         assert_eq!(
             (button.x + BUTTON, button.y + BUTTON),
             (1280.0 - EDGE, 720.0 - EDGE)
         );
         // A stored place out of range is the default.
-        assert_eq!(
-            Menu::new(Some((3.0, 0.5)), true, true).button(WINDOW).y,
-            8.0
-        );
+        assert_eq!(menu_at(Some((3.0, 0.5))).button().y, 8.0);
     }
 
     #[test]
     fn a_click_opens_and_closes_and_never_reaches_the_host() {
         let now = Instant::now();
-        let mut menu = painted(&status());
-        let button = centre(menu.button(WINDOW));
-        assert_eq!(menu.click(button, true, WINDOW, now), Outcome::Taken);
-        assert_eq!(menu.click(button, false, WINDOW, now), Outcome::Taken);
+        let mut menu = menu_at(None);
+        let button = centre(menu.button());
+        assert_eq!(menu.click(button, true, now), Outcome::Taken);
+        assert_eq!(menu.click(button, false, now), Outcome::Taken);
         assert!(menu.is_open());
-        assert_eq!(menu.click(button, true, WINDOW, now), Outcome::Taken);
-        assert_eq!(menu.click(button, false, WINDOW, now), Outcome::Taken);
+        assert_eq!(menu.click(button, true, now), Outcome::Taken);
+        assert_eq!(menu.click(button, false, now), Outcome::Taken);
         assert!(!menu.is_open());
 
         let away = Point { x: 40.0, y: 600.0 };
-        assert_eq!(menu.click(away, true, WINDOW, now), Outcome::Host);
-        assert_eq!(menu.other(button, WINDOW), Outcome::Taken);
-        assert_eq!(menu.other(away, WINDOW), Outcome::Host);
+        assert_eq!(menu.click(away, true, now), Outcome::Host);
+        assert_eq!(menu.other(button), Outcome::Taken);
+        assert_eq!(menu.other(away), Outcome::Host);
 
         menu.toggle();
         assert_eq!(
-            menu.click(away, true, WINDOW, now),
+            menu.click(away, true, now),
             Outcome::Taken,
             "a click outside closes it"
         );
         assert!(!menu.is_open());
-        assert_eq!(menu.click(away, false, WINDOW, now), Outcome::Host);
+        assert_eq!(menu.click(away, false, now), Outcome::Host);
+    }
+
+    #[test]
+    fn opening_then_clicking_the_display_field_needs_no_paint() {
+        let mut menu = menu_at(None);
+        let button = menu.button();
+        assert_eq!(click(&mut menu, centre(button)), Outcome::Taken);
+        let field = Point {
+            x: centre(button).x,
+            y: button.y + BUTTON + EDGE + PAD + TITLE + RULE + LABEL + FIELD / 2.0,
+        };
+        assert_eq!(click(&mut menu, field), Outcome::Taken);
+        assert!(menu.list_open());
+    }
+
+    #[test]
+    fn expanding_then_navigating_displays_needs_no_paint() {
+        let mut menu = menu_at(None);
+        menu.toggle();
+        menu.key(Key::Down);
+        assert_eq!(menu.key(Key::Act), Outcome::Taken);
+        assert!(menu.list_open());
+        menu.key(Key::Down);
+        menu.key(Key::Down);
+        menu.key(Key::Right);
+        assert_eq!(
+            menu.key(Key::Act),
+            Outcome::Act(Item::OpenWindow(DisplayId(2)))
+        );
+    }
+
+    #[test]
+    fn status_changes_replace_the_open_list_before_the_next_click() {
+        let mut menu = menu_at(None);
+        menu.toggle();
+        let field = centre(rect_of(&menu, Item::Displays));
+        click(&mut menu, field);
+        let second = centre(rect_of(&menu, Item::Display(DisplayId(2))));
+        let mut changed = status();
+        changed.displays.swap(0, 1);
+        menu.set_status(changed);
+        assert_eq!(
+            click(&mut menu, second),
+            Outcome::Act(Item::Display(DisplayId(1)))
+        );
+        assert!(!menu.over_panel(second));
     }
 
     #[test]
     fn items_act_where_they_are_painted() {
-        let status = status();
-        let mut menu = Menu::new(None, true, true);
+        let mut menu = menu_at(None);
         menu.toggle();
-        paint(&mut menu, &status, WINDOW);
         let stats = centre(rect_of(&menu, Item::Toggle(Toggle::Stats)));
         assert_eq!(
             click(&mut menu, stats),
@@ -1115,7 +1173,6 @@ mod tests {
             menu.is_open() && menu.list_open(),
             "the field opens its list"
         );
-        paint(&mut menu, &status, WINDOW);
         let other = centre(rect_of(&menu, Item::Display(DisplayId(2))));
         assert_eq!(
             click(&mut menu, other),
@@ -1131,9 +1188,9 @@ mod tests {
         status.displays = (1..=4)
             .map(|id| (DisplayId(id), format!("Display {id}")))
             .collect();
-        let mut menu = Menu::new(None, true, true);
+        let mut menu = menu_at(None);
+        menu.set_status(status.clone());
         menu.toggle();
-        paint(&mut menu, &status, WINDOW);
         let (closed_at, closed) = menu.placed.clone().unwrap();
         let options = |layout: &Layout| {
             layout
@@ -1146,7 +1203,6 @@ mod tests {
         assert!(options(&closed).is_empty());
         let field = centre(rect_of(&menu, Item::Displays));
         assert_eq!(click(&mut menu, field), Outcome::Taken);
-        paint(&mut menu, &status, WINDOW);
         let (open_at, open) = menu.placed.clone().unwrap();
         assert_eq!(open_at, closed_at, "the panel stays put");
         let mut listed: Vec<_> = (1..=4).map(|id| Item::Display(DisplayId(id))).collect();
@@ -1156,13 +1212,12 @@ mod tests {
 
         // Near the bottom the panel opens above the button, and moves up only as far as the
         // list needs to stay in the window.
-        let mut low = Menu::new(Some((0.5, 0.95)), true, true);
+        let mut low = menu_at(Some((0.5, 0.95)));
+        low.set_status(status);
         low.toggle();
-        paint(&mut low, &status, WINDOW);
         let closed_at = low.placed.as_ref().unwrap().0;
         low.key(Key::Down);
         assert_eq!(low.key(Key::Act), Outcome::Taken);
-        paint(&mut low, &status, WINDOW);
         let (at, layout) = low.placed.as_ref().unwrap();
         assert_eq!(
             at.y,
@@ -1174,47 +1229,40 @@ mod tests {
     #[test]
     fn dragging_the_button_moves_it_and_keeps_its_place() {
         let now = Instant::now();
-        let mut menu = Menu::new(None, true, true);
-        let start = centre(menu.button(WINDOW));
-        menu.click(start, true, WINDOW, now);
+        let mut menu = menu_at(None);
+        let start = centre(menu.button());
+        menu.click(start, true, now);
         let a_little = Point {
             x: start.x + 2.0,
             y: start.y,
         };
-        assert_eq!(menu.moved(a_little, WINDOW, now), Outcome::Taken);
-        assert_eq!(menu.button(WINDOW).x, 626.0, "not yet a drag");
+        assert_eq!(menu.moved(a_little, now), Outcome::Taken);
+        assert_eq!(menu.button().x, 626.0, "not yet a drag");
         let there = Point { x: 320.0, y: 360.0 };
-        menu.moved(there, WINDOW, now);
-        assert!(menu.looks(WINDOW).dragging);
-        assert_eq!(
-            menu.click(there, false, WINDOW, now),
-            Outcome::Placed((0.25, 0.5))
-        );
+        menu.moved(there, now);
+        assert!(menu.looks().dragging);
+        assert_eq!(menu.click(there, false, now), Outcome::Placed((0.25, 0.5)));
         assert!(!menu.is_open(), "a drag does not open it");
-        assert_eq!(centre(menu.button(WINDOW)), there);
+        assert_eq!(centre(menu.button()), there);
     }
 
     #[test]
     fn the_open_panel_follows_its_button() {
-        let status = status();
-        let mut menu = Menu::new(Some((0.5, 0.95)), true, true);
+        let mut menu = menu_at(Some((0.5, 0.95)));
         menu.toggle();
-        paint(&mut menu, &status, WINDOW);
         // The window grows, as when the menu turns full screen on.
         let tall = (1600.0, 1000.0);
-        paint(&mut menu, &status, tall);
+        menu.resize(tall);
         let (at, layout) = menu.placed.as_ref().unwrap();
-        let button = menu.button(tall);
+        let button = menu.button();
         assert_eq!(at.y + layout.height + EDGE, button.y, "still just above it");
     }
 
     #[test]
     fn keys_move_by_line_and_act() {
-        let status = status();
-        let mut menu = painted(&status);
+        let mut menu = menu_at(None);
         assert_eq!(menu.key(Key::Down), Outcome::Host, "closed");
         menu.toggle();
-        paint(&mut menu, &status, WINDOW);
         menu.key(Key::Down);
         assert_eq!(menu.focus, Some(Item::Displays));
         menu.key(Key::Down);
@@ -1239,7 +1287,6 @@ mod tests {
         menu.key(Key::Up);
         assert_eq!(menu.key(Key::Act), Outcome::Taken);
         assert!(menu.list_open());
-        paint(&mut menu, &status, WINDOW);
         menu.key(Key::Down);
         menu.key(Key::Down);
         menu.key(Key::Down);
@@ -1250,9 +1297,7 @@ mod tests {
             "Esc closes the list first"
         );
         assert_eq!(menu.focus, Some(Item::Displays));
-        paint(&mut menu, &status, WINDOW);
         menu.key(Key::Act);
-        paint(&mut menu, &status, WINDOW);
         menu.key(Key::Down);
         menu.key(Key::Down);
         assert_eq!(
@@ -1269,72 +1314,73 @@ mod tests {
     fn the_button_fades_in_near_the_pointer() {
         let start = Instant::now();
         let mut menu = Menu::new(None, true, false);
+        menu.resize(WINDOW);
         assert_eq!(menu.opacity(start), REST);
         let near = Point { x: 640.0, y: 100.0 };
-        menu.moved(near, WINDOW, start);
+        menu.moved(near, start);
         assert!(menu.fading_until(start).is_some());
         let half = menu.opacity(start + FADE / 2);
         assert!(REST < half && half < 1.0, "{half}");
         let done = start + FADE;
         assert_eq!(menu.opacity(done), 1.0);
         assert_eq!(menu.fading_until(done), None);
-        menu.moved(Point { x: 640.0, y: 400.0 }, WINDOW, done);
+        menu.moved(Point { x: 640.0, y: 400.0 }, done);
         assert_eq!(menu.opacity(done + FADE), REST);
 
-        let mut still = Menu::new(None, true, true);
-        still.moved(near, WINDOW, start);
+        let mut still = menu_at(None);
+        still.moved(near, start);
         assert_eq!(still.opacity(start), 1.0, "no fade with less motion");
     }
 
     #[test]
     fn the_panel_opens_above_the_button_near_the_bottom() {
         let layout = Layout::new(&status(), false);
-        let low = Menu::new(Some((0.5, 0.95)), true, true);
-        let at = low.panel_at(WINDOW, layout.height);
-        assert!(at.y + layout.height <= low.button(WINDOW).y);
-        let top = Menu::new(None, true, true);
-        assert!(top.panel_at(WINDOW, layout.height).y > top.button(WINDOW).y);
+        let low = menu_at(Some((0.5, 0.95)));
+        let at = low.panel_at(layout.height);
+        assert!(at.y + layout.height <= low.button().y);
+        let top = menu_at(None);
+        assert!(top.panel_at(layout.height).y > top.button().y);
         // Room on neither side: it stays whole in the window.
         let short = (1280.0, 500.0);
-        let middle = Menu::new(Some((0.5, 0.5)), true, true);
-        let at = middle.panel_at(short, 400.0);
+        let mut middle = menu_at(Some((0.5, 0.5)));
+        middle.resize(short);
+        let at = middle.panel_at(400.0);
         assert!(at.y >= EDGE && at.y + 400.0 <= short.1 - EDGE, "{at:?}");
     }
 
     #[test]
     fn a_panel_over_the_button_takes_its_clicks() {
         let short = (1280.0, 400.0);
-        let mut menu = Menu::new(Some((0.5, 0.5)), true, true);
+        let mut menu = menu_at(Some((0.5, 0.5)));
         menu.toggle();
-        let layout = Layout::new(&status(), false);
-        let at = menu.panel_at(short, layout.height);
-        menu.painted(at, layout);
-        let button = menu.button(short);
+        menu.resize(short);
+        let button = menu.button();
         let on = Point {
             x: button.x + 4.0,
             y: button.y + 4.0,
         };
         assert!(menu.over_panel(on), "the panel covers the button");
         let now = Instant::now();
-        menu.click(on, true, short, now);
-        menu.click(on, false, short, now);
+        menu.click(on, true, now);
+        menu.click(on, false, now);
         assert!(menu.is_open(), "the click was the panel's");
     }
 
     #[test]
     fn a_hidden_button_shows_only_with_the_menu_open() {
         let mut menu = Menu::new(None, false, true);
-        let button = menu.button(WINDOW);
+        menu.resize(WINDOW);
+        let button = menu.button();
         let on = Point {
             x: button.x + 4.0,
             y: button.y + 4.0,
         };
         let now = Instant::now();
         assert!(!menu.shows());
-        assert_eq!(menu.click(on, true, WINDOW, now), Outcome::Host);
-        assert!(!menu.arrow(on, WINDOW));
+        assert_eq!(menu.click(on, true, now), Outcome::Host);
+        assert!(!menu.arrow(on));
         menu.toggle();
-        assert!(menu.shows() && menu.arrow(on, WINDOW));
+        assert!(menu.shows() && menu.arrow(on));
         menu.close();
         assert!(!menu.shows());
     }

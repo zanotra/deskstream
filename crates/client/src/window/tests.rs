@@ -38,6 +38,10 @@ fn controller(sound: Option<Sound>) -> Controller {
         (1600, 800),
         Menu::new(None, true, true),
         Videos::new(decoding, &view, screen),
+        |_| menu::Status {
+            toggles: vec![(menu::Toggle::Fullscreen, false)],
+            ..Default::default()
+        },
     ));
     shared.set_window((1600, 1200), 2.0);
     Controller::new(shared, true, sound)
@@ -338,14 +342,6 @@ fn menu_keys_and_shortcuts_request_the_same_window_operations() {
         c.handle(menu_button(false)).input,
         Some(InputEvent::ReleaseAll)
     );
-    c.shared.with_menu(|menu, window| {
-        let status = menu::Status {
-            toggles: vec![(menu::Toggle::Fullscreen, false)],
-            ..Default::default()
-        };
-        let layout = menu::Layout::new(&status, false);
-        menu.painted(menu.place_panel(window, &layout), layout);
-    });
     let down = 0x51;
     let enter = 0x28;
     assert_eq!(c.handle(key(down, true)).input, None);

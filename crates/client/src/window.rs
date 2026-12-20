@@ -146,9 +146,7 @@ impl Controller {
             Event::Key { usage, down } => self.key(usage, down, &mut effects),
             Event::Button { button, down, at } => self.button(button, down, at, &mut effects),
             Event::Move(at) => {
-                let outcome = self.menu(&mut effects, |menu, window| {
-                    menu.moved(at.point, window, Instant::now())
-                });
+                let outcome = self.menu(&mut effects, |menu| menu.moved(at.point, Instant::now()));
                 if outcome == Outcome::Host {
                     let (x, y) = self.position(at);
                     if self.last_pointer.replace((x, y)) != Some((x, y)) {
@@ -156,13 +154,11 @@ impl Controller {
                     }
                 }
             }
-            Event::Leave => self
-                .shared
-                .with_menu(|menu, window| menu.left(window, Instant::now())),
+            Event::Leave => self.shared.with_menu(|menu| menu.left(Instant::now())),
             Event::Scroll { at, delta } => {
                 let taken = at.is_some_and(|point| {
                     self.shared
-                        .with_menu(|menu, window| menu.other(point, window) != Outcome::Host)
+                        .with_menu(|menu| menu.other(point) != Outcome::Host)
                 });
                 if !taken {
                     let scroll = match delta {
@@ -173,7 +169,7 @@ impl Controller {
                 }
             }
             Event::LostFocus => {
-                self.menu(&mut effects, |menu, _| menu.close());
+                self.menu(&mut effects, |menu| menu.close());
                 self.held.clear();
                 self.wheel.reset();
                 self.last_pointer = None;
@@ -184,16 +180,12 @@ impl Controller {
         effects
     }
 
-    fn menu<R>(
-        &mut self,
-        effects: &mut Effects,
-        change: impl FnOnce(&mut Menu, (f32, f32)) -> R,
-    ) -> R {
-        let arrow = |menu: &Menu, window| (menu.is_open(), menu.pressed(), menu.button(window));
-        let (before, result, after) = self.shared.with_menu(|menu, window| {
-            let before = arrow(menu, window);
-            let result = change(menu, window);
-            (before, result, arrow(menu, window))
+    fn menu<R>(&mut self, effects: &mut Effects, change: impl FnOnce(&mut Menu) -> R) -> R {
+        let arrow = |menu: &Menu| (menu.is_open(), menu.pressed(), menu.button());
+        let (before, result, after) = self.shared.with_menu(|menu| {
+            let before = arrow(menu);
+            let result = change(menu);
+            (before, result, arrow(menu))
         });
         effects.cursor_dirty = before != after;
         if before.0 != after.0 {
@@ -215,7 +207,7 @@ impl Controller {
             KeyUse::Ignore => return,
             KeyUse::Host => {}
         }
-        let outcome = self.menu(effects, |menu, _| {
+        let outcome = self.menu(effects, |menu| {
             if !menu.is_open() {
                 return Outcome::Host;
             }
@@ -242,9 +234,9 @@ impl Controller {
         let outcome = if release {
             Outcome::Host
         } else {
-            self.menu(effects, |menu, window| match button {
-                MouseButton::Left => menu.click(at.point, down, window, Instant::now()),
-                _ => menu.other(at.point, window),
+            self.menu(effects, |menu| match button {
+                MouseButton::Left => menu.click(at.point, down, Instant::now()),
+                _ => menu.other(at.point),
             })
         };
         match outcome {
@@ -259,7 +251,7 @@ impl Controller {
             Outcome::Placed(at) => effects.action = Some(Action::SaveMenuButton(at)),
         }
         effects.capture =
-            Some(self.held.any_button() || self.shared.with_menu(|menu, _| menu.pressed()));
+            Some(self.held.any_button() || self.shared.with_menu(|menu| menu.pressed()));
     }
 
     fn act(&mut self, item: Item, effects: &mut Effects) {
@@ -299,7 +291,7 @@ impl Controller {
             Shortcut::ShowDisplay(n) => Action::Window(Command::Show(Show::Number(n))),
             Shortcut::MadeDisplay => Action::Window(Command::MakeDisplay),
             Shortcut::NewWindow => Action::Window(Command::OpenWindow(None)),
-            Shortcut::Menu => return self.menu(effects, |menu, _| menu.toggle()),
+            Shortcut::Menu => return self.menu(effects, |menu| menu.toggle()),
         });
     }
 }

@@ -192,44 +192,28 @@ pub fn connect(
             monitor.screen.refresh,
         )
     });
-    let feed = Feed {
-        host_name: session.host_name.clone(),
-        frames: incoming.frames,
-        input: session.input.clone(),
-        clock: Arc::clone(&session.clock),
-        video_bytes: Arc::clone(&session.video_bytes),
-        stream: session.stream.clone(),
-        displays: session.displays.clone(),
+    let shown = Arc::new(crate::windows::Windows::new(session.stream.clone()));
+    let feed = Feed::primary(
+        &session,
+        incoming.frames,
         startup,
-        audio: Audio {
-            sound: sound.clone(),
-            microphone: mic.clone(),
-            syncs: true,
+        Audio {
+            sound,
+            microphone: mic,
         },
-        sharing: Some(session.sharing.watch()),
-        tells_sharing: true,
-        overlay: settings.overlay,
-        notice: crate::displays::made_notice(asked, session.makes_displays, &session.made),
-        offers: crate::menu::Offers {
-            displays: true,
-            new_display: made.is_some(),
-            windows: true,
-            remove: true,
-        },
-        refused: session.refused.clone(),
-        moved: session.moved.clone(),
-        windows: Arc::new(crate::windows::Windows::new(session.stream.clone())),
-    };
+        settings.overlay,
+        Some(Arc::clone(&shown)),
+        crate::displays::made_notice(asked, session.makes_displays, &session.made),
+    );
     let outcome = window::run(
         &runtime,
         window::Start {
             session: Arc::clone(&session),
             device,
             feed,
+            shown,
             view,
             work_area: monitor.work_area,
-            sound,
-            microphone: mic,
             made,
             videos,
             free_monitors: monitors[1..].to_vec(),

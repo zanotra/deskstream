@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use deskstream_net::client::InputSender;
+use deskstream_net::client::{ClientSession, ClientStream};
 use deskstream_net::{Frames, SessionClock, ShareStatus, VideoFrame};
 use deskstream_proto::control::{Codec, Display, StreamInfo};
 use tokio::sync::{Notify, watch};
@@ -64,8 +64,6 @@ pub struct Audio {
     pub sound: Option<Sound>,
     #[cfg(windows)]
     pub microphone: Option<crate::win::Microphone>,
-    /// Only stream 0 keeps the session's sound in step with its picture.
-    pub syncs: bool,
 }
 
 impl Audio {
@@ -100,13 +98,28 @@ pub struct Shared {
     /// What each video mode in the menu asks for.
     videos: Videos,
     menu: Mutex<Menu>,
+    menu_status: Box<dyn Fn(&Shared) -> menu::Status + Send + Sync>,
     /// A notice from the window, waiting for the render thread.
     notice: Mutex<Option<String>>,
     pub wake: Notify,
 }
 
+/// Sample geometry and menu content together so a DPI change cannot split a frame.
+struct Snapshot {
+    window: (u32, u32),
+    scale: f32,
+    menu: Option<menu::View>,
+    opacity: f32,
+    fading: Option<Instant>,
+}
+
 impl Shared {
-    pub fn new(video_size: (u32, u32), menu: Menu, videos: Videos) -> Self {
+    pub(crate) fn new(
+        video_size: (u32, u32),
+        menu: Menu,
+        videos: Videos,
+        menu_status: impl Fn(&Shared) -> menu::Status + Send + Sync + 'static,
+    ) -> Self {
         Self {
             sizes: Mutex::new(Sizes {
                 video: video_size,
@@ -117,20 +130,24 @@ impl Shared {
             fullscreen: AtomicBool::new(false),
             videos,
             menu: Mutex::new(menu),
+            menu_status: Box::new(menu_status),
             notice: Mutex::new(None),
             wake: Notify::new(),
         }
     }
 
-    /// Runs `change` on the menu with the window's size in units, then fades the button to
-    /// suit, and wakes the render thread when what the menu shows changed.
-    pub fn with_menu<R>(&self, change: impl FnOnce(&mut Menu, (f32, f32)) -> R) -> R {
-        let window = self.window_units();
+    /// Keep input current even if a display changed since the last frame.
+    pub fn with_menu<R>(&self, change: impl FnOnce(&mut Menu) -> R) -> R {
         let mut menu = self.menu();
-        let before = menu.seen(window);
-        let result = change(&mut menu, window);
-        menu.refade(window, Instant::now());
-        let changed = menu.seen(window) != before;
+        let before = menu.seen();
+        let open = menu.is_open();
+        self.refresh_menu(&mut menu);
+        let result = change(&mut menu);
+        if !open {
+            self.refresh_menu(&mut menu);
+        }
+        menu.refade(Instant::now());
+        let changed = menu.seen() != before;
         drop(menu);
         if changed {
             self.wake.notify_one();
@@ -139,18 +156,27 @@ impl Shared {
     }
 
     fn menu(&self) -> std::sync::MutexGuard<'_, Menu> {
-        self.menu
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        self.menu.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The window's size in units: Windows DIPs or Mac points.
-    fn window_units(&self) -> (f32, f32) {
+    fn refresh_menu(&self, menu: &mut Menu) {
+        if menu.is_open() {
+            menu.set_status((self.menu_status)(self));
+        }
+    }
+
+    fn snapshot(&self) -> Snapshot {
+        let mut menu = self.menu();
+        self.refresh_menu(&mut menu);
+        let now = Instant::now();
         let sizes = self.sizes();
-        (
-            sizes.window.0 as f32 / sizes.scale,
-            sizes.window.1 as f32 / sizes.scale,
-        )
+        Snapshot {
+            window: sizes.window,
+            scale: sizes.scale,
+            menu: menu.view(),
+            opacity: menu.opacity(now),
+            fading: menu.fading_until(now),
+        }
     }
 
     /// A point in the window's pixels, in units.
@@ -191,19 +217,18 @@ impl Shared {
 
     /// The window's drawable size, in pixels, and its pixels per Windows DIP or Mac point.
     pub fn set_window(&self, size: (u32, u32), scale: f32) {
+        let mut menu = self.menu();
         let mut sizes = self.sizes();
         sizes.window = size;
         sizes.scale = scale;
+        menu.resize((size.0 as f32 / scale, size.1 as f32 / scale));
         drop(sizes);
+        drop(menu);
         self.wake.notify_one();
     }
 
     pub fn window_size(&self) -> (u32, u32) {
         self.sizes().window
-    }
-
-    fn scale(&self) -> f32 {
-        self.sizes().scale
     }
 
     pub fn video_size(&self) -> (u32, u32) {
@@ -229,39 +254,90 @@ impl Shared {
     }
 }
 
-/// What the render thread needs from the session.
-pub struct Feed {
-    /// The host's name, for notices about it.
-    pub host_name: String,
-    pub frames: Frames,
-    pub input: InputSender,
-    pub clock: Arc<SessionClock>,
-    pub video_bytes: Arc<AtomicU64>,
-    /// The stream the host sends now, which it can change mid-session.
-    pub stream: watch::Receiver<StreamInfo>,
-    /// The host's displays, to name the one shown.
-    pub displays: watch::Receiver<Vec<Display>>,
-    /// The connect steps so far, which this thread completes.
-    pub startup: Startup,
-    pub audio: Audio,
-    /// What the session shares, for the overlay and notices, or None when this platform shares
-    /// no clipboard.
-    pub sharing: Option<watch::Receiver<ShareStatus>>,
-    /// Whether this window tells when what the session shares changes. One window tells it for
-    /// the session.
-    pub tells_sharing: bool,
-    /// What the overlay shows, and whether warnings show without it.
-    pub overlay: settings::Overlay,
-    /// A notice to show as the session starts.
-    pub notice: Option<String>,
-    /// The displays the session menu offers.
-    pub offers: menu::Offers,
-    /// Why the host last could not switch the display or the video.
-    pub refused: watch::Receiver<Option<String>>,
-    /// The display that went away when the host last moved the stream to its main display.
-    pub moved: watch::Receiver<Option<String>>,
-    /// What the session's windows show, for the menu to offer the displays they do not.
-    pub windows: Arc<Windows>,
+/// Every window observes the same session, including which displays are in use.
+pub struct Session {
+    host_name: String,
+    clock: Arc<SessionClock>,
+    video_bytes: Arc<AtomicU64>,
+    displays: watch::Receiver<Vec<Display>>,
+    pub(crate) audio: Audio,
+    sharing: watch::Receiver<ShareStatus>,
+    overlay: settings::Overlay,
+    windows: Option<Arc<Windows>>,
+    new_display: bool,
+}
+
+/// Each renderer owns one stream and requests keyframes only for that stream.
+pub struct Feed<F = Frames> {
+    pub session: Arc<Session>,
+    frames: F,
+    request_keyframe: Box<dyn Fn() + Send>,
+    stream: watch::Receiver<StreamInfo>,
+    startup: Startup,
+    notice: Option<String>,
+    refused: watch::Receiver<Option<String>>,
+    /// Only stream 0 moves when its display goes away. Other streams close.
+    moved: Option<watch::Receiver<Option<String>>>,
+}
+
+impl Feed {
+    pub fn primary(
+        client: &ClientSession,
+        frames: Frames,
+        startup: Startup,
+        audio: Audio,
+        overlay: settings::Overlay,
+        windows: Option<Arc<Windows>>,
+        notice: Option<String>,
+    ) -> Self {
+        let input = client.input.clone();
+        Self {
+            session: Arc::new(Session {
+                host_name: client.host_name.clone(),
+                clock: Arc::clone(&client.clock),
+                video_bytes: Arc::clone(&client.video_bytes),
+                displays: client.displays.clone(),
+                audio,
+                sharing: client.sharing.watch(),
+                overlay,
+                new_display: windows.is_some() && client.makes_displays,
+                windows,
+            }),
+            frames,
+            request_keyframe: Box::new(move || input.request_keyframe()),
+            stream: client.stream.clone(),
+            startup,
+            notice,
+            refused: client.refused.clone(),
+            moved: Some(client.moved.clone()),
+        }
+    }
+
+    pub fn secondary(session: Arc<Session>, stream: &ClientStream, frames: Frames) -> Self {
+        let input = stream.input.clone();
+        Self {
+            session,
+            frames,
+            request_keyframe: Box::new(move || input.request_keyframe()),
+            stream: stream.info.clone(),
+            startup: Startup::new(Instant::now()),
+            notice: None,
+            refused: stream.refused.clone(),
+            moved: None,
+        }
+    }
+}
+
+impl<F> Feed<F> {
+    pub fn shared(&self, menu: Menu, videos: Videos) -> Shared {
+        let session = Arc::clone(&self.session);
+        let stream = self.stream.clone();
+        let info = *stream.borrow();
+        Shared::new((info.width, info.height), menu, videos, move |shared| {
+            let info = *stream.borrow();
+            session.menu_status(info, shared)
+        })
+    }
 }
 
 /// Starts the render thread, which makes its pipeline with `make` and ends with the session's
@@ -279,8 +355,8 @@ pub fn spawn<P: Pipeline>(
         .name("deskstream-render".into())
         .spawn(move || {
             crate::raise_thread_priority();
-            let clock = Arc::clone(&feed.clock);
-            let video_bytes = Arc::clone(&feed.video_bytes);
+            let clock = Arc::clone(&feed.session.clock);
+            let video_bytes = Arc::clone(&feed.session.video_bytes);
             let mut stats = Stats::new(feed.startup);
             let codec = feed.stream.borrow().format.codec();
             let rendered = make(codec).and_then(|pipeline| {
@@ -308,12 +384,13 @@ enum Wake {
 }
 
 /// The next change `receiver` sees, or never when there is nothing to follow.
-async fn changed<T>(
-    receiver: &mut Option<watch::Receiver<T>>,
-) -> Result<(), watch::error::RecvError> {
-    match receiver {
-        Some(receiver) => receiver.changed().await,
-        None => std::future::pending().await,
+async fn changed<T>(receiver: &mut Option<watch::Receiver<T>>) {
+    let Some(active) = receiver else {
+        return std::future::pending().await;
+    };
+    // A closed watch would otherwise win every select while video is idle.
+    if active.changed().await.is_err() {
+        *receiver = None;
     }
 }
 
@@ -321,15 +398,12 @@ async fn changed<T>(
 /// which also drops it. Read as it wakes: waiting marks the value seen, so a later look cannot
 /// tell it is new.
 async fn next_notice(receiver: &mut Option<watch::Receiver<Option<String>>>) -> Option<String> {
-    if changed(receiver).await.is_err() {
-        *receiver = None;
-        return None;
-    }
+    changed(receiver).await;
     receiver.as_ref()?.borrow().clone()
 }
 
 /// Source of decoded-ready frames for the render loop, abstracted so unit tests can drive
-/// [`render_with`] deterministically without a QUIC connection.
+/// [`render`] deterministically without a QUIC connection.
 trait FrameStream {
     async fn recv(&mut self) -> Option<VideoFrame>;
     fn newer_waiting(&self) -> bool;
@@ -345,89 +419,46 @@ impl FrameStream for Frames {
     }
 }
 
-fn render<P: Pipeline>(
-    pipeline: P,
-    runtime: &tokio::runtime::Handle,
-    feed: Feed,
-    shared: &Shared,
-    resized: &dyn Fn(),
-    stats: &mut Stats,
-) -> Result<()> {
-    let frames = feed.frames;
-    let input = feed.input;
-    let feed = RenderFeed {
-        host_name: feed.host_name,
-        request_keyframe: Box::new(move || input.request_keyframe()),
-        clock: feed.clock,
-        video_bytes: feed.video_bytes,
-        stream: feed.stream,
-        displays: feed.displays,
-        audio: feed.audio,
-        sharing: feed.sharing,
-        tells_sharing: feed.tells_sharing,
-        overlay: feed.overlay,
-        notice: feed.notice,
-        offers: feed.offers,
-        refused: feed.refused,
-        moved: feed.moved,
-        windows: feed.windows,
-    };
-    render_with(pipeline, runtime, frames, feed, shared, resized, stats)
-}
-
-struct RenderFeed {
-    host_name: String,
-    request_keyframe: Box<dyn Fn()>,
-    clock: Arc<SessionClock>,
-    video_bytes: Arc<AtomicU64>,
-    stream: watch::Receiver<StreamInfo>,
-    displays: watch::Receiver<Vec<Display>>,
-    audio: Audio,
-    sharing: Option<watch::Receiver<ShareStatus>>,
-    tells_sharing: bool,
-    overlay: settings::Overlay,
-    notice: Option<String>,
-    offers: menu::Offers,
-    refused: watch::Receiver<Option<String>>,
-    moved: watch::Receiver<Option<String>>,
-    windows: Arc<Windows>,
-}
-
-fn render_with<P: Pipeline, F: FrameStream>(
+fn render<P: Pipeline, F: FrameStream>(
     mut pipeline: P,
     runtime: &tokio::runtime::Handle,
-    mut frames: F,
-    feed: RenderFeed,
+    feed: Feed<F>,
     shared: &Shared,
     resized: &dyn Fn(),
     stats: &mut Stats,
 ) -> Result<()> {
-    let RenderFeed {
-        host_name,
+    let Feed {
+        session,
+        mut frames,
         request_keyframe,
+        stream,
+        notice: opening,
+        refused,
+        mut moved,
+        ..
+    } = feed;
+    // A closed notice channel must not change which window owns session duties.
+    let primary = moved.is_some();
+    let Session {
+        host_name,
         clock,
         video_bytes,
-        stream,
         displays,
         audio,
-        mut sharing,
-        tells_sharing,
         overlay: shown,
-        notice: opening,
-        offers,
-        refused,
-        moved,
-        windows,
-    } = feed;
+        ..
+    } = &*session;
+    let mut display_changes = Some(displays.clone());
+    let mut stream_changes = Some(stream.clone());
+    let mut sharing = Some(session.sharing.clone());
     let mut refused = Some(refused);
-    let mut moved = Some(moved);
     let mut painter = Painter::new();
     let mut content = overlay::Content::default();
     // The overlay drawn from `content`, and the window size and scale it was drawn for; None
     // after the content changed.
     let mut image: Option<overlay::Image> = None;
     let mut painted_for = None;
-    let mut menu_painted: Option<MenuPainted> = None;
+    let mut menu_painted = MenuPainted::default();
     // When the button's fade under way ends.
     let mut fading: Option<Instant> = None;
     let mut overlay_written = None;
@@ -440,10 +471,10 @@ fn render_with<P: Pipeline, F: FrameStream>(
     let mut presented = 0u64;
     let mut synced_us = 0;
     // Counted from zero, so a copy found too large as the session started gets its notice too.
-    let mut share_status = sharing.as_mut().map(|sharing| ShareStatus {
+    let mut share_status = ShareStatus {
         too_large: 0,
-        ..*sharing.borrow_and_update()
-    });
+        ..*session.sharing.borrow()
+    };
     // A notice and when it goes, on the session clock.
     let mut notice: Option<(String, u64)> =
         opening.map(|text| (text, clock.now_us() + NOTICE_TIME.as_micros() as u64));
@@ -459,12 +490,10 @@ fn render_with<P: Pipeline, F: FrameStream>(
                 biased;
                 frame = frames.recv() => Wake::Frame(frame),
                 () = shared.wake.notified() => Wake::Poke,
-                changed = changed(&mut sharing) => {
-                    if changed.is_err() {
-                        sharing = None;
-                    }
-                    Wake::Poke
-                }
+                () = changed(&mut sharing) => Wake::Poke,
+                // A still desktop can change displays without sending a video frame.
+                () = changed(&mut display_changes), if menu_painted.open() => Wake::Poke,
+                () = changed(&mut stream_changes), if menu_painted.open() => Wake::Poke,
                 reason = next_notice(&mut refused) => reason.map_or(Wake::Poke, |reason| {
                     Wake::Notice(format!("{host_name} could not switch: {reason}"))
                 }),
@@ -559,14 +588,13 @@ fn render_with<P: Pipeline, F: FrameStream>(
             }
         }
         let now = clock.now_us();
-        if let (Some(sharing), Some(before)) = (&mut sharing, &mut share_status) {
+        if let Some(sharing) = &mut sharing {
             let status = *sharing.borrow_and_update();
-            let change = sharing::notice(before, &status, &host_name).filter(|_| tells_sharing);
-            if let Some(text) = change {
+            if primary && let Some(text) = sharing::notice(&share_status, &status, host_name) {
                 notice = Some((text, now + NOTICE_TIME.as_micros() as u64));
                 overlay_written = None;
             }
-            *before = status;
+            share_status = status;
         }
         if let Some(text) = told.or_else(|| shared.take_notice()) {
             notice = Some((text, now + NOTICE_TIME.as_micros() as u64));
@@ -588,7 +616,7 @@ fn render_with<P: Pipeline, F: FrameStream>(
         if stale && (was_visible || shown.warnings) {
             // Refresh display and GPU timings only before an overlay or warning update needs them;
             // on all other frames, poll after present so stats queries stay off the critical path.
-            pipeline.collect(&clock, stats);
+            pipeline.collect(clock, stats);
             collected = true;
             let info = *stream.borrow();
             let round_trip_us = clock.round_trip_us();
@@ -605,10 +633,8 @@ fn render_with<P: Pipeline, F: FrameStream>(
                         round_trip_us,
                         &info,
                         &displays.borrow(),
-                        &audio,
-                        share_status
-                            .as_ref()
-                            .map(|status| (status, host_name.as_str())),
+                        audio,
+                        (&share_status, host_name),
                         shown.detail,
                     )
                 }),
@@ -620,42 +646,20 @@ fn render_with<P: Pipeline, F: FrameStream>(
             }
             overlay_written = Some(now);
         }
-        let window = shared.window_size();
-        let scale = shared.scale();
+        let snapshot = shared.snapshot();
+        let (window, scale) = (snapshot.window, snapshot.scale);
         if painted_for != Some((window, scale.to_bits())) {
             image = painter.paint(&content, shown.corner, window, scale);
             painted_for = Some((window, scale.to_bits()));
         }
         let visible = image.is_some() && (was_visible || warning.showing());
-        let menu_before = menu_painted.as_ref().map(MenuPainted::shown);
-        {
-            let menu = &mut *shared.menu();
-            let status = || {
-                menu_status(
-                    &host_name,
-                    &stream.borrow(),
-                    &displays.borrow(),
-                    offers,
-                    &windows,
-                    shared,
-                    &audio,
-                    share_status.as_ref(),
-                )
-            };
-            let painted = MenuPainted::paint(
-                menu_painted.take(),
-                menu,
-                status,
-                &mut painter,
-                (window, scale),
-            );
-            fading = menu.fading_until(Instant::now());
-            menu_painted = Some(painted);
-        }
-        let menu_changed = menu_painted.as_ref().map(MenuPainted::shown) != menu_before;
+        let menu_before = menu_painted.shown();
+        fading = snapshot.fading;
+        menu_painted.paint(snapshot.menu, snapshot.opacity, &mut painter, scale);
+        let menu_changed = menu_painted.shown() != menu_before;
         if refresh && !visible && !overlay_drawn && !menu_changed {
             if !collected {
-                pipeline.collect(&clock, stats);
+                pipeline.collect(clock, stats);
             }
             // Nothing to draw over a picture that has not changed.
             continue;
@@ -665,7 +669,7 @@ fn render_with<P: Pipeline, F: FrameStream>(
             .as_ref()
             .filter(|_| visible)
             .into_iter()
-            .chain(menu_painted.as_ref().and_then(|menu| menu.image.as_ref()))
+            .chain(menu_painted.image.as_ref())
             .collect();
         if pipeline.present(window, last.as_ref(), &overlays)? {
             presented += 1;
@@ -679,7 +683,7 @@ fn render_with<P: Pipeline, F: FrameStream>(
                 pipeline.presented(shown);
                 // A picture standing still keeps the last delay rather than none, which would
                 // move the sound for nothing.
-                if audio.syncs
+                if primary
                     && let Some(sound) = &audio.sound
                     && shown.presented_us >= synced_us + OVERLAY_REFRESH.as_micros() as u64
                     && let Some(total_us) = stats.recent_total_us(shown.presented_us)
@@ -693,7 +697,7 @@ fn render_with<P: Pipeline, F: FrameStream>(
             stats.hidden();
         }
         if !collected {
-            pipeline.collect(&clock, stats);
+            pipeline.collect(clock, stats);
         }
     }
     stats.display_hz = pipeline.refresh_hz();
@@ -705,68 +709,35 @@ fn render_with<P: Pipeline, F: FrameStream>(
 const FADE_STEP: Duration = Duration::from_millis(16);
 
 /// The menu as last painted, to paint it again only when it changes.
+#[derive(Default)]
 struct MenuPainted {
-    view: (
-        menu::Rect,
-        menu::Looks,
-        Option<(menu::Point, menu::Layout, menu::Status)>,
-    ),
-    window: ((u32, u32), u32),
+    view: Option<overlay::MenuView>,
+    scale: f32,
     image: Option<overlay::Image>,
 }
 
 impl MenuPainted {
-    /// Paints `menu` in a window of `window` pixels at `scale` pixels per unit, unless `last`
-    /// painted the same, or nothing while it shows nothing. Tells the menu where its panel is,
-    /// for the pointer to find.
+    fn open(&self) -> bool {
+        self.view.as_ref().is_some_and(|view| view.looks.open)
+    }
+
     fn paint(
-        last: Option<Self>,
-        menu: &mut Menu,
-        status: impl FnOnce() -> menu::Status,
+        &mut self,
+        view: Option<overlay::MenuView>,
+        opacity: f32,
         painter: &mut Painter,
-        (window, scale): ((u32, u32), f32),
-    ) -> Self {
-        let units = (window.0 as f32 / scale, window.1 as f32 / scale);
-        let button = menu.button(units);
-        let panel = menu.is_open().then(|| {
-            let status = status();
-            let layout = menu::Layout::new(&status, menu.list_open());
-            let at = menu.place_panel(units, &layout);
-            menu.painted(at, layout.clone());
-            (at, layout, status)
-        });
-        let view = (button, menu.looks(units), panel);
-        let window = (window, scale.to_bits());
-        let mut painted = match last {
-            Some(last) if last.view == view && last.window == window => last,
-            _ => {
-                let (button, looks, panel) = &view;
-                let image = menu
-                    .shows()
-                    .then(|| {
-                        painter.paint_menu(
-                            &overlay::MenuView {
-                                button: *button,
-                                looks: *looks,
-                                panel: panel
-                                    .as_ref()
-                                    .map(|(at, layout, status)| (*at, layout, status)),
-                            },
-                            scale,
-                        )
-                    })
-                    .flatten();
-                Self {
-                    view,
-                    window,
-                    image,
-                }
-            }
-        };
-        if let Some(image) = &mut painted.image {
-            image.opacity = menu.opacity(Instant::now());
+        scale: f32,
+    ) {
+        if self.view != view || self.scale != scale {
+            self.image = view
+                .as_ref()
+                .and_then(|view| painter.paint_menu(view, scale));
+            self.view = view;
+            self.scale = scale;
         }
-        painted
+        if let Some(image) = &mut self.image {
+            image.opacity = opacity;
+        }
     }
 
     /// What the window shows of the menu: the drawing and its opacity, to tell a change.
@@ -777,98 +748,90 @@ impl MenuPainted {
     }
 }
 
-/// What the menu offers now: the device, its stream and displays, the video choice, and the
-/// toggles the session has.
-#[allow(clippy::too_many_arguments)]
-fn menu_status(
-    host: &str,
-    info: &StreamInfo,
-    displays: &[Display],
-    offers: menu::Offers,
-    windows: &Windows,
-    shared: &Shared,
-    audio: &Audio,
-    sharing: Option<&ShareStatus>,
-) -> menu::Status {
-    use menu::Toggle;
-    let mut toggles = vec![
-        (
-            Toggle::Fullscreen,
-            shared.fullscreen.load(Ordering::Acquire),
-        ),
-        (Toggle::Stats, shared.stats_visible()),
-    ];
-    match audio.sound() {
-        SoundState::Off => {}
-        sound => toggles.push((Toggle::Sound, !matches!(sound, SoundState::Muted))),
-    }
-    match audio.microphone() {
-        MicrophoneState::Off => {}
-        microphone => toggles.push((
-            Toggle::Microphone,
-            !matches!(microphone, MicrophoneState::Muted),
-        )),
-    }
-    if let Some(status) = sharing {
-        toggles.push((Toggle::Clipboard, status.mine.clipboard));
-    }
-    // One display and none to make leave nothing to choose.
-    let choose = offers.displays && (displays.len() > 1 || offers.new_display);
-    menu::Status {
-        host: host.to_owned(),
-        stream: format!(
-            "{} \u{b7} {}\u{d7}{} \u{b7} {} fps",
-            info.format.name(),
-            info.width,
-            info.height,
-            info.fps
-        ),
-        displays: if choose {
-            displays
-                .iter()
-                .map(|display| (display.id, display.name.clone()))
-                .collect()
-        } else {
-            Vec::new()
-        },
-        shown: Some(info.display),
-        open_new: if offers.windows && windows.room() {
-            let shown = windows.shown();
-            displays
-                .iter()
-                .map(|display| display.id)
-                .filter(|id| !shown.contains(id))
-                .collect()
-        } else {
-            Vec::new()
-        },
-        removable: if offers.remove {
-            displays
-                .iter()
-                .filter(|display| display.yours)
-                .map(|display| display.id)
-                .collect()
-        } else {
-            Vec::new()
-        },
-        new_display: offers.new_display,
-        video: shared
-            .videos
-            .offers_choice()
-            .then(|| shared.videos.in_use(info)),
-        toggles,
+impl Session {
+    fn menu_status(&self, info: StreamInfo, shared: &Shared) -> menu::Status {
+        use menu::Toggle;
+        let displays = self.displays.borrow();
+        let audio = &self.audio;
+        let mut toggles = vec![
+            (
+                Toggle::Fullscreen,
+                shared.fullscreen.load(Ordering::Acquire),
+            ),
+            (Toggle::Stats, shared.stats_visible()),
+        ];
+        match audio.sound() {
+            SoundState::Off => {}
+            sound => toggles.push((Toggle::Sound, !matches!(sound, SoundState::Muted))),
+        }
+        match audio.microphone() {
+            MicrophoneState::Off => {}
+            microphone => toggles.push((
+                Toggle::Microphone,
+                !matches!(microphone, MicrophoneState::Muted),
+            )),
+        }
+        toggles.push((Toggle::Clipboard, self.sharing.borrow().mine.clipboard));
+        // One display and none to make leave nothing to choose.
+        let choose = displays.len() > 1 || self.new_display;
+        menu::Status {
+            host: self.host_name.clone(),
+            stream: format!(
+                "{} \u{b7} {}\u{d7}{} \u{b7} {} fps",
+                info.format.name(),
+                info.width,
+                info.height,
+                info.fps
+            ),
+            displays: if choose {
+                displays
+                    .iter()
+                    .map(|display| (display.id, display.name.clone()))
+                    .collect()
+            } else {
+                Vec::new()
+            },
+            shown: Some(info.display),
+            open_new: if let Some(windows) = &self.windows
+                && windows.room()
+            {
+                let shown = windows.shown();
+                displays
+                    .iter()
+                    .map(|display| display.id)
+                    .filter(|id| !shown.contains(id))
+                    .collect()
+            } else {
+                Vec::new()
+            },
+            removable: if self.windows.is_some() {
+                displays
+                    .iter()
+                    .filter(|display| display.yours)
+                    .map(|display| display.id)
+                    .collect()
+            } else {
+                Vec::new()
+            },
+            new_display: self.new_display,
+            video: shared
+                .videos
+                .offers_choice()
+                .then(|| shared.videos.in_use(&info)),
+            toggles,
+        }
     }
 }
 
 /// The overlay's stats: the last second's `reading`, the stream and the display it shows, sound,
-/// the microphone and, when it is shared, the clipboard with the host it is shared with.
+/// the microphone and the clipboard shared with the host.
 fn overlay_stats(
     reading: crate::stats::Reading,
     round_trip_us: Option<u64>,
     info: &StreamInfo,
     displays: &[Display],
     audio: &Audio,
-    sharing: Option<(&ShareStatus, &str)>,
+    (status, host): (&ShareStatus, &str),
     detail: settings::Detail,
 ) -> overlay::Stats {
     let display = displays
@@ -884,8 +847,7 @@ fn overlay_stats(
         round_trip_ms: round_trip_us.map(|us| us as f64 / 1000.0),
         sound: audio.sound(),
         microphone: audio.microphone(),
-        clipboard: sharing
-            .map(|(status, host)| (status.shared().clipboard, sharing::line(status, host))),
+        clipboard: Some((status.shared().clipboard, sharing::line(status, host))),
     }
 }
 
@@ -917,6 +879,7 @@ mod tests {
     struct RecordingPipeline {
         codec: Codec,
         events: Arc<Mutex<Vec<&'static str>>>,
+        second: Option<(mpsc::Sender<VideoFrame>, Arc<Shared>)>,
     }
 
     impl Pipeline for RecordingPipeline {
@@ -933,10 +896,13 @@ mod tests {
 
         fn decode(&mut self, data: &[u8], _keyframe: bool) -> Result<Option<Self::Picture>> {
             self.events.lock().unwrap().push("decode");
-            Ok(Some(u64::from(data.first().copied().unwrap_or(0))))
+            anyhow::ensure!(!data.is_empty(), "empty test frame");
+            Ok(Some(u64::from(data[0])))
         }
 
-        fn flush(&mut self) {}
+        fn flush(&mut self) {
+            self.events.lock().unwrap().push("flush");
+        }
 
         fn size(_picture: &Self::Picture) -> (u32, u32) {
             (1920, 1080)
@@ -957,6 +923,10 @@ mod tests {
 
         fn presented(&mut self, _shown: Shown) {
             self.events.lock().unwrap().push("presented");
+            if let Some((tx, shared)) = self.second.take() {
+                tx.try_send(video_frame(1, false)).unwrap();
+                shared.wake.notify_one();
+            }
         }
 
         fn collect(&mut self, _clock: &SessionClock, _stats: &mut Stats) {
@@ -968,7 +938,7 @@ mod tests {
         }
     }
 
-    fn test_setup(warnings: bool) -> (Arc<Shared>, RenderFeed) {
+    fn test_setup(warnings: bool, frames: TestFrames) -> (Arc<Shared>, Feed<TestFrames>) {
         let decoding = Decoding {
             gpu: "test".into(),
             screen: (1920, 1080),
@@ -991,16 +961,6 @@ mod tests {
                 refresh: 120,
             },
         );
-        let shared = Arc::new(Shared::new(
-            (1920, 1080),
-            Menu::new(
-                view.settings.window.menu_button_at,
-                view.settings.window.menu_button,
-                true,
-            ),
-            videos,
-        ));
-        shared.set_window((1920, 1080), 1.0);
         let info = StreamInfo {
             format: VideoFormat::HevcMain,
             width: 1920,
@@ -1012,26 +972,30 @@ mod tests {
         let (_, stream) = watch::channel(info);
         let (_, displays) = watch::channel(Vec::new());
         let (_, refused) = watch::channel(None);
-        let (_, moved) = watch::channel(None);
         let mut overlay = view.settings.overlay;
         overlay.warnings = warnings;
-        let feed = RenderFeed {
-            host_name: "Mac".into(),
+        let feed = Feed {
+            session: Arc::new(Session {
+                host_name: "Mac".into(),
+                clock: Arc::new(SessionClock::new()),
+                video_bytes: Arc::new(AtomicU64::new(0)),
+                displays,
+                audio: Audio::default(),
+                sharing: watch::channel(ShareStatus::default()).1,
+                overlay,
+                windows: None,
+                new_display: false,
+            }),
+            frames,
             request_keyframe: Box::new(|| {}),
-            clock: Arc::new(SessionClock::new()),
-            video_bytes: Arc::new(AtomicU64::new(0)),
-            stream: stream.clone(),
-            displays,
-            audio: Audio::default(),
-            sharing: None,
-            tells_sharing: false,
-            overlay,
+            stream,
+            startup: Startup::new(Instant::now()),
             notice: None,
-            offers: menu::Offers::default(),
             refused,
-            moved,
-            windows: Arc::new(Windows::new(stream.clone())),
+            moved: None,
         };
+        let shared = Arc::new(feed.shared(Menu::new(None, true, true), videos));
+        shared.set_window((1920, 1080), 1.0);
         (shared, feed)
     }
 
@@ -1044,6 +1008,26 @@ mod tests {
             timing: FrameTiming::default(),
             dropped_behind: 0,
         }
+    }
+
+    #[test]
+    fn menu_bitmaps_change_only_with_the_view_or_scale() {
+        let mut painter = Painter::new();
+        let mut painted = MenuPainted::default();
+        let (_, rx) = mpsc::channel(1);
+        let (shared, _feed) = test_setup(false, TestFrames(rx));
+        shared.with_menu(Menu::toggle);
+        let mut draw = |opacity, scale| {
+            let view = shared.snapshot().menu;
+            painted.paint(view, opacity, &mut painter, scale);
+            painted.shown().unwrap()
+        };
+        let (version, _) = draw(1.0, 1.0);
+        assert_eq!(draw(0.5, 1.0), (version, 0.5f32.to_bits()));
+        shared.toggle_stats();
+        let (updated, _) = draw(1.0, 1.0);
+        assert_ne!(updated, version);
+        assert_ne!(draw(1.0, 2.0).0, updated);
     }
 
     #[tokio::test]
@@ -1063,8 +1047,8 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let (shared, feed) = test_setup(true);
         let (tx, rx) = mpsc::channel(4);
+        let (shared, feed) = test_setup(true, TestFrames(rx));
         // Frame 0 runs the initial overlay/warnings check (`stale == true`), then Frame 1 runs
         // inside the 500 ms refresh window (`stale == false`), where `collect` must be deferred
         // until after `present`.
@@ -1075,77 +1059,16 @@ mod tests {
 
         // Use a pipeline that sends Frame 1 right after Frame 0 is presented, together with a
         // wake notification, to test steady-state frame priority over a pending poke.
-        struct TwoFramePipeline {
-            codec: Codec,
-            events: Arc<Mutex<Vec<&'static str>>>,
-            second: Option<(mpsc::Sender<VideoFrame>, Arc<Shared>)>,
-        }
-
-        impl Pipeline for TwoFramePipeline {
-            type Picture = u64;
-
-            fn codec(&self) -> Codec {
-                self.codec
-            }
-
-            fn restart(&mut self, codec: Codec) -> Result<()> {
-                self.codec = codec;
-                Ok(())
-            }
-
-            fn decode(&mut self, data: &[u8], _keyframe: bool) -> Result<Option<Self::Picture>> {
-                self.events.lock().unwrap().push("decode");
-                Ok(Some(u64::from(data.first().copied().unwrap_or(0))))
-            }
-
-            fn flush(&mut self) {}
-
-            fn size(_picture: &Self::Picture) -> (u32, u32) {
-                (1920, 1080)
-            }
-
-            fn present(
-                &mut self,
-                _window: (u32, u32),
-                picture: Option<&Self::Picture>,
-                _overlays: &[&overlay::Image],
-            ) -> Result<bool> {
-                let Some(_) = picture else {
-                    return Ok(false);
-                };
-                self.events.lock().unwrap().push("present");
-                Ok(true)
-            }
-
-            fn presented(&mut self, _shown: Shown) {
-                self.events.lock().unwrap().push("presented");
-                if let Some((tx, shared)) = self.second.take() {
-                    tx.try_send(video_frame(1, false)).unwrap();
-                    drop(tx);
-                    shared.wake.notify_one();
-                }
-            }
-
-            fn collect(&mut self, _clock: &SessionClock, _stats: &mut Stats) {
-                self.events.lock().unwrap().push("collect");
-            }
-
-            fn refresh_hz(&self) -> Option<f64> {
-                Some(120.0)
-            }
-        }
-
         let events = Arc::new(Mutex::new(Vec::new()));
-        let pipeline = TwoFramePipeline {
+        let pipeline = RecordingPipeline {
             codec: Codec::Hevc,
             events: Arc::clone(&events),
             second: Some((tx, Arc::clone(&shared))),
         };
-        let mut stats = Stats::new(Startup::new(Instant::now()));
-        render_with(
+        let mut stats = Stats::new(feed.startup);
+        render(
             pipeline,
             runtime.handle(),
-            TestFrames(rx),
             feed,
             &shared,
             &|| {},
@@ -1171,13 +1094,48 @@ mod tests {
     }
 
     #[test]
+    fn decoder_failure_requests_a_keyframe_from_its_feed() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (tx, rx) = mpsc::channel(2);
+        let (shared, mut feed) = test_setup(false, TestFrames(rx));
+        let mut broken = video_frame(0, true);
+        broken.data = Bytes::new();
+        tx.try_send(broken).unwrap();
+        tx.try_send(video_frame(1, false)).unwrap();
+        drop(tx);
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let pipeline = RecordingPipeline {
+            codec: Codec::Hevc,
+            events: Arc::clone(&events),
+            second: None,
+        };
+        let requests = Arc::clone(&events);
+        feed.request_keyframe = Box::new(move || requests.lock().unwrap().push("request"));
+        let mut stats = Stats::new(feed.startup);
+        render(
+            pipeline,
+            runtime.handle(),
+            feed,
+            &shared,
+            &|| {},
+            &mut stats,
+        )
+        .unwrap();
+        assert_eq!(*events.lock().unwrap(), ["decode", "flush", "request"]);
+    }
+
+    #[test]
     fn quit_exits_promptly_even_when_frames_are_queued() {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
-        let (shared, feed) = test_setup(false);
         let (tx, rx) = mpsc::channel(4);
+        let (shared, feed) = test_setup(false, TestFrames(rx));
         tx.try_send(video_frame(0, true)).unwrap();
         tx.try_send(video_frame(1, false)).unwrap();
         shared.quit();
@@ -1186,12 +1144,12 @@ mod tests {
         let pipeline = RecordingPipeline {
             codec: Codec::Hevc,
             events: Arc::clone(&events),
+            second: None,
         };
-        let mut stats = Stats::new(Startup::new(Instant::now()));
-        render_with(
+        let mut stats = Stats::new(feed.startup);
+        render(
             pipeline,
             runtime.handle(),
-            TestFrames(rx),
             feed,
             &shared,
             &|| {},

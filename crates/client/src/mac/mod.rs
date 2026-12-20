@@ -131,34 +131,17 @@ pub fn connect(
         })
         .transpose()?;
     let sound = speaker.as_ref().map(|speaker| speaker.sound().clone());
-    let feed = Feed {
-        host_name: opened.session.host_name.clone(),
-        frames: opened.incoming.frames,
-        input: opened.session.input.clone(),
-        clock: Arc::clone(&opened.session.clock),
-        video_bytes: Arc::clone(&opened.session.video_bytes),
-        stream: opened.session.stream.clone(),
-        displays: opened.session.displays.clone(),
-        startup: opened.startup,
-        audio: Audio {
+    let feed = Feed::primary(
+        &opened.session,
+        opened.incoming.frames,
+        opened.startup,
+        Audio {
             sound: sound.clone(),
-            syncs: true,
         },
-        sharing: Some(opened.session.sharing.watch()),
-        tells_sharing: true,
-        overlay: settings.overlay,
-        notice: None,
-        offers: crate::menu::Offers {
-            displays: true,
-            // A Mac session neither asks for a made display nor removes one.
-            new_display: false,
-            windows: false,
-            remove: false,
-        },
-        refused: opened.session.refused.clone(),
-        moved: opened.session.moved.clone(),
-        windows: Arc::new(crate::windows::Windows::new(opened.session.stream.clone())),
-    };
+        settings.overlay,
+        None,
+        None,
+    );
     let outcome = window::run(
         mtm,
         &runtime,

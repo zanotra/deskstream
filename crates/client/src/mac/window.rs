@@ -45,7 +45,7 @@ use crate::data::Data;
 use crate::geometry::{Rect, nearest};
 use crate::keymap::{FlagChange, from_mac_flags};
 use crate::menu::{self, Menu};
-use crate::render::{self, Feed, Shared};
+use crate::render::{self, Feed};
 use crate::session::{Screen, Videos};
 use crate::sound::Sound;
 use crate::window::{Command, Delta, Ending, Event, Position, Window};
@@ -214,9 +214,9 @@ define_class!(
         #[unsafe(method(resetCursorRects))]
         fn reset_cursor_rects(&self) {
             let found = self.with_state(|state| {
-                let menu = state.controls.shared.with_menu(|menu, window| {
+                let menu = state.controls.shared.with_menu(|menu| {
                     let arrow = menu.is_open() || menu.pressed();
-                    (arrow, menu.shows().then(|| menu.button(window)))
+                    (arrow, menu.shows().then(|| menu.button()))
                 });
                 (state.cursor.clone(), menu)
             });
@@ -514,12 +514,9 @@ impl SessionView {
                 x: inside.x as f32,
                 y: inside.y as f32,
             };
-            let arrow = self.with_state(|state| {
-                state
-                    .controls
-                    .shared
-                    .with_menu(|menu, window| menu.arrow(point, window))
-            }) == Some(true);
+            let arrow = self
+                .with_state(|state| state.controls.shared.with_menu(|menu| menu.arrow(point)))
+                == Some(true);
             if window.isKeyWindow() && over_video && !arrow {
                 cursor.set();
             }
@@ -553,14 +550,13 @@ pub fn run(
 ) -> Result<Ended> {
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
-    let stream = *feed.stream.borrow();
     let window_settings = view.settings.window;
     let menu = Menu::new(
         window_settings.menu_button_at,
         window_settings.menu_button,
         NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion(),
     );
-    let shared = Arc::new(Shared::new((stream.width, stream.height), menu, videos));
+    let shared = Arc::new(feed.shared(menu, videos));
     if view.settings.overlay.at_start {
         shared.toggle_stats();
     }

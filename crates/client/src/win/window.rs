@@ -54,18 +54,16 @@ use others::{Event, Place, close_window, handle_events, open_window, tell_main};
 
 use super::cursor::OwnedCursor;
 use super::d3d::Device;
-use super::microphone::Microphone;
 use super::monitor::Monitor;
 use super::render::{WinPipeline, WindowHandle};
 use crate::data::Data;
 use crate::displays;
 use crate::geometry::Rect;
-use crate::menu::{self, Menu};
+use crate::menu::Menu;
 use crate::pointer;
 use crate::render::{self, Feed, Shared};
 use crate::session::Videos;
 use crate::settings::{SessionSettings, Window as WindowSettings};
-use crate::sound::Sound;
 use crate::stats::Summary;
 use crate::window::{Command, Delta, Ending, Event as WindowEvent, Position, Show, Window};
 use crate::windows::Windows;
@@ -137,18 +135,14 @@ pub fn enable_dpi_awareness() {
 /// One window and the stream it shows.
 struct State {
     hwnd: HWND,
-    slot: Slot,
     controls: Rc<Window>,
     windowed: Option<WINDOWPLACEMENT>,
     host_pointer: watch::Receiver<Option<CursorImage>>,
     /// The host's pointer at `pointer_scale` window pixels per video pixel.
     shown_pointer: HostPointer,
     pointer_scale: f64,
-    microphone: Option<Microphone>,
     /// The stream, for switching from the display it shows.
     stream: watch::Receiver<StreamInfo>,
-    /// The display Ctrl+Alt+Shift+0 asks the host to make, when it can make one.
-    made: Option<VirtualMode>,
     /// Whether Windows will say when the pointer leaves the window, which the menu's button
     /// fades on.
     leave_tracked: bool,
@@ -184,19 +178,24 @@ impl HostPointer {
     }
 }
 
-/// The session's windows, and what a new one needs.
-struct App {
+/// Window creation can re-enter Win32. Keep its inputs alive outside the App borrow.
+struct Common {
     session: Arc<ClientSession>,
+    render: Arc<render::Session>,
     runtime: tokio::runtime::Handle,
-    /// The session's window, showing stream 0.
     main: HWND,
-    windows: Vec<State>,
-    shown: Arc<Windows>,
     events: Arc<Mutex<Vec<Event>>>,
     settings: SessionSettings,
+    made: Option<VirtualMode>,
+    data: Data,
+}
+
+struct App {
+    common: Rc<Common>,
+    windows: Vec<State>,
+    shown: Arc<Windows>,
     /// What each video mode asks for on the session's screen.
     videos: Videos,
-    offers: menu::Offers,
     /// The window that asked to remove a display last, which hears if the host would not.
     removing: Option<HWND>,
     /// Render threads of windows that closed, joined once the session ends.
@@ -225,8 +224,7 @@ pub struct Start {
     pub feed: Feed,
     pub view: View,
     pub work_area: Rect,
-    pub sound: Option<Sound>,
-    pub microphone: Option<Microphone>,
+    pub shown: Arc<Windows>,
     pub made: Option<VirtualMode>,
     pub videos: Videos,
     /// The monitors other than the one the session's window opens on, which displays made at
@@ -271,20 +269,13 @@ pub fn run(runtime: &tokio::runtime::Runtime, start: Start, data: &Data) -> Resu
         feed,
         view,
         work_area,
-        sound,
-        microphone,
+        shown,
         made,
         videos,
         free_monitors,
     } = start;
-    let offers = feed.offers;
-    let shown = Arc::clone(&feed.windows);
-    let stream = *feed.stream.borrow();
-    let shared = Arc::new(new_shared(
-        &view.settings,
-        (stream.width, stream.height),
-        videos.clone(),
-    ));
+    let stream = *session.stream.borrow();
+    let shared = Arc::new(new_shared(&view.settings, &feed, videos.clone()));
     let hwnd = create(&title(&session.host_name), work_area.centered(1280, 720))?;
     // Enter borderless fullscreen before creating the swap chain so DXGI allocates at the full
     // monitor size on a WS_POPUP window without an initial ResizeBuffers.
@@ -296,37 +287,39 @@ pub fn run(runtime: &tokio::runtime::Runtime, start: Start, data: &Data) -> Resu
     shared.set_window((client.right as u32, client.bottom as u32), scale(hwnd));
     let window = handle(hwnd);
     let events = Arc::new(Mutex::new(Vec::new()));
+    let controls = Window::new(
+        Arc::clone(&shared),
+        &view.settings,
+        session.input.clone(),
+        &session,
+        feed.session.audio.sound.clone(),
+        data.clone(),
+    );
     APP.with(|app| {
         *app.borrow_mut() = Some(App {
-            session: Arc::clone(&session),
-            runtime: runtime.handle().clone(),
-            main: hwnd,
+            common: Rc::new(Common {
+                session: Arc::clone(&session),
+                render: Arc::clone(&feed.session),
+                runtime: runtime.handle().clone(),
+                main: hwnd,
+                events: Arc::clone(&events),
+                settings: view.settings.clone(),
+                made,
+                data: data.clone(),
+            }),
             windows: vec![State {
                 hwnd,
-                slot: 0,
-                controls: Window::new(
-                    Arc::clone(&shared),
-                    &view.settings,
-                    session.input.clone(),
-                    &session,
-                    sound.clone(),
-                    data.clone(),
-                ),
+                controls: Rc::clone(&controls),
                 windowed,
                 host_pointer: session.cursor.clone(),
                 shown_pointer: HostPointer::Hidden,
                 pointer_scale: 0.0,
-                microphone,
                 stream: session.stream.clone(),
-                made,
                 leave_tracked: false,
                 own: None,
             }],
             shown,
-            events: Arc::clone(&events),
-            settings: view.settings.clone(),
             videos,
-            offers,
             removing: None,
             closed: Vec::new(),
         })
@@ -416,7 +409,7 @@ pub fn run(runtime: &tokio::runtime::Runtime, start: Start, data: &Data) -> Resu
     }
     let renderer = renderer.join();
     APP.with(|app| app.borrow_mut().take());
-    Ok(ending.finish(&session, sound.as_ref(), renderer))
+    Ok(ending.finish(&session, controls.sound().as_ref(), renderer))
 }
 
 fn title(host: &str) -> String {
@@ -424,13 +417,12 @@ fn title(host: &str) -> String {
 }
 
 /// A window's render state, with the menu and stats as the settings start them.
-fn new_shared(settings: &SessionSettings, video: (u32, u32), videos: Videos) -> Shared {
+fn new_shared(settings: &SessionSettings, feed: &Feed, videos: Videos) -> Shared {
     let WindowSettings {
         menu_button,
         menu_button_at,
     } = settings.window;
-    let shared = Shared::new(
-        video,
+    let shared = feed.shared(
         Menu::new(menu_button_at, menu_button, reduced_motion()),
         videos,
     );
@@ -600,7 +592,7 @@ fn dispatch(hwnd: HWND, event: impl FnOnce(&Window) -> WindowEvent) -> bool {
     match effects.command {
         Some(Command::ToggleFullscreen) => toggle_fullscreen(hwnd),
         Some(Command::ToggleMicrophone) => {
-            match with_state(hwnd, |state| state.microphone.clone()).flatten() {
+            match with_app(|app| app.common.render.audio.microphone.clone()).flatten() {
                 Some(microphone) => {
                     let muted = microphone.toggle_mute();
                     controls.shared.wake.notify_one();
@@ -612,7 +604,7 @@ fn dispatch(hwnd: HWND, event: impl FnOnce(&Window) -> WindowEvent) -> bool {
         Some(Command::Show(show)) => {
             with_app(|app| app.show(hwnd, show));
         }
-        Some(Command::MakeDisplay) => match with_state(hwnd, |state| state.made).flatten() {
+        Some(Command::MakeDisplay) => match with_app(|app| app.common.made).flatten() {
             Some(mode) => controls.input.show(Target::Virtual(mode)),
             None => debug!("the host cannot make a display for the session"),
         },
@@ -622,7 +614,7 @@ fn dispatch(hwnd: HWND, event: impl FnOnce(&Window) -> WindowEvent) -> bool {
         Some(Command::RemoveDisplay(display)) => {
             with_app(|app| {
                 app.removing = Some(hwnd);
-                app.session.input.remove(display);
+                app.common.session.input.remove(display);
             });
         }
         Some(Command::Video(mode)) => {
@@ -634,7 +626,7 @@ fn dispatch(hwnd: HWND, event: impl FnOnce(&Window) -> WindowEvent) -> bool {
             });
         }
         Some(Command::Disconnect) => {
-            if let Some(main) = with_app(|app| app.main) {
+            if let Some(main) = with_app(|app| app.common.main) {
                 post(handle(main), WM_CLOSE);
             }
         }
@@ -664,12 +656,12 @@ impl App {
     fn show(&mut self, hwnd: HWND, show: Show) {
         let Some((slot, current)) = self
             .window(hwnd)
-            .map(|state| (state.slot, state.stream.borrow().display))
+            .map(|state| (state.slot(), state.stream.borrow().display))
         else {
             return;
         };
         let elsewhere = self.shown.shown_by_others(slot);
-        let chosen = show.choose(&self.session.displays.borrow(), current, &elsewhere);
+        let chosen = show.choose(&self.common.session.displays.borrow(), current, &elsewhere);
         match chosen {
             Some(display) if elsewhere.contains(&display) => {
                 let text = format!("{} already has a window", self.name(display));
@@ -686,6 +678,10 @@ impl App {
 }
 
 impl State {
+    fn slot(&self) -> Slot {
+        self.own.as_ref().map_or(0, |own| own.stream.slot)
+    }
+
     /// Where the pointer is now, in the window's pixels.
     fn cursor_in_window(&self) -> Option<(i32, i32)> {
         let mut point = POINT::default();
@@ -702,9 +698,7 @@ impl State {
         let at = self.cursor_in_window();
         let on_menu = at.is_some_and(|at| {
             let point = self.controls.shared.units(at);
-            self.controls
-                .shared
-                .with_menu(|menu, window| menu.arrow(point, window))
+            self.controls.shared.with_menu(|menu| menu.arrow(point))
         });
         // SAFETY: plain query.
         let dragging = unsafe { GetCapture() } == self.hwnd && !self.held_menu_press();
@@ -712,7 +706,7 @@ impl State {
     }
 
     fn held_menu_press(&self) -> bool {
-        self.controls.shared.with_menu(|menu, _| menu.pressed())
+        self.controls.shared.with_menu(|menu| menu.pressed())
     }
 
     fn track_leave(&mut self) {
@@ -939,7 +933,7 @@ unsafe extern "system" fn window_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
-            if with_app(|app| app.main) == Some(hwnd) {
+            if with_app(|app| app.common.main) == Some(hwnd) {
                 dispatch(hwnd, |_| WindowEvent::LostFocus);
                 // SAFETY: plain call ending the message loop.
                 unsafe { PostQuitMessage(0) };

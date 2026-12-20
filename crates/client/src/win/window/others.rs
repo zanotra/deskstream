@@ -1,14 +1,13 @@
 //! The session's windows other than its first: opening one for a stream the host opens, and
 //! closing it, with what other threads tell the window thread about them.
 
+use std::rc::Rc;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Instant;
 
 use anyhow::{Context, Result};
 use deskstream_net::Frames;
-use deskstream_net::client::{ClientSession, ClientStream};
-use deskstream_proto::control::{DisplayId, MAX_STREAMS, Slot, Target, VirtualMode};
-use tokio::sync::watch;
+use deskstream_net::client::ClientStream;
+use deskstream_proto::control::{DisplayId, MAX_STREAMS, Slot, Target};
 use tracing::{info, warn};
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -16,24 +15,19 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::{
-    App, CASCADE, HostPointer, Own, State, WM_EVENTS, WM_POINTER_CHANGED, create, enter_fullscreen,
-    handle, new_shared, post, scale, title, with_app, with_state,
+    App, CASCADE, Common, HostPointer, Own, State, WM_EVENTS, WM_POINTER_CHANGED, create,
+    enter_fullscreen, handle, new_shared, post, scale, title, with_app, with_state,
 };
-use crate::data::Data;
 use crate::displays;
 use crate::geometry::Rect;
-use crate::menu;
-use crate::render::{self, Audio, Feed, Shared};
+use crate::render::{self, Feed, Shared};
 use crate::session::{Screen, Videos};
-use crate::settings::{Mode, SessionSettings};
-use crate::sound::Sound;
-use crate::stats::{Startup, Summary};
+use crate::settings::Mode;
+use crate::stats::Summary;
 use crate::win::d3d::Device;
-use crate::win::microphone::Microphone;
 use crate::win::monitor::{self, Monitor};
 use crate::win::render::{WinPipeline, WindowHandle};
 use crate::window::{Event as WindowEvent, Window};
-use crate::windows::Windows;
 
 /// Where a new window goes.
 #[derive(Clone, Copy)]
@@ -103,8 +97,8 @@ pub(super) fn open_window(asked: HWND, display: Option<DisplayId>, place: Place)
                 return app.tell(asked, "This PC's monitors could not be read".to_owned());
             }
         };
-        let host = app.session.host_name.clone();
-        let listed = app.session.displays.borrow().clone();
+        let host = app.common.session.host_name.clone();
+        let listed = app.common.session.displays.borrow().clone();
         let shown = app.shown.shown();
         let id = match display {
             Some(id) if shown.contains(&id) => {
@@ -138,12 +132,12 @@ pub(super) fn open_window(asked: HWND, display: Option<DisplayId>, place: Place)
         app.menus_changed();
         info!(slot, display = id.0, "opening a display in a new window");
         let (session, events, main) = (
-            Arc::clone(&app.session),
-            Arc::clone(&app.events),
-            handle(app.main),
+            Arc::clone(&app.common.session),
+            Arc::clone(&app.common.events),
+            handle(app.common.main),
         );
         let asked = handle(asked);
-        app.runtime.spawn(async move {
+        app.common.runtime.spawn(async move {
             let opened = session.open(slot, Some(Target::Display(id)), fit).await;
             let event = Event::Opened {
                 slot,
@@ -162,7 +156,13 @@ pub(super) fn open_window(asked: HWND, display: Option<DisplayId>, place: Place)
 /// Handles what other threads queued for the window thread.
 pub(super) fn handle_events() {
     let events = with_app(|app| {
-        std::mem::take(&mut *app.events.lock().unwrap_or_else(PoisonError::into_inner))
+        std::mem::take(
+            &mut *app
+                .common
+                .events
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        )
     })
     .unwrap_or_default();
     for event in events {
@@ -178,15 +178,16 @@ pub(super) fn handle_events() {
             } => {
                 let asked = HWND(asked.0 as *mut _);
                 let added = opened.and_then(|(stream, frames)| {
-                    add_window(slot, stream, frames, place, videos, mode)
+                    add_window(stream, frames, place, videos, mode)
                         .map_err(|error| format!("{error:#}"))
                 });
                 if let Err(reason) = added {
                     warn!(slot, display = id.0, %reason, "could not open a window");
                     with_app(|app| {
                         app.shown.release(slot);
+                        app.menus_changed();
                         let name = app.name(id);
-                        let host = app.session.host_name.clone();
+                        let host = app.common.session.host_name.clone();
                         app.tell(asked, format!("{host} could not open {name}: {reason}"));
                     });
                 }
@@ -198,7 +199,7 @@ pub(super) fn handle_events() {
                     info!(%reason, "a window's stream ended");
                     with_app(|app| {
                         let name = app.name(display);
-                        let main = app.main;
+                        let main = app.common.main;
                         app.tell(main, format!("The window of {name} closed: {reason}"));
                     });
                     close_window(window);
@@ -206,9 +207,9 @@ pub(super) fn handle_events() {
             }
             Event::RemoveRefused(display, reason) => {
                 with_app(|app| {
-                    let asked = app.removing.take().unwrap_or(app.main);
+                    let asked = app.removing.take().unwrap_or(app.common.main);
                     let name = app.name(display);
-                    let host = app.session.host_name.clone();
+                    let host = app.common.session.host_name.clone();
                     app.tell(asked, format!("{host} did not remove {name}: {reason}"));
                 });
             }
@@ -216,32 +217,16 @@ pub(super) fn handle_events() {
     }
 }
 
-/// What a new window shares with the session's.
-struct Common {
-    session: Arc<ClientSession>,
-    settings: SessionSettings,
-    offers: menu::Offers,
-    shown: Arc<Windows>,
-    events: Arc<Mutex<Vec<Event>>>,
-    main: WindowHandle,
-    runtime: tokio::runtime::Handle,
-    sound: Option<Sound>,
-    microphone: Option<Microphone>,
-    made: Option<VirtualMode>,
-    data: Data,
-}
-
-/// Makes a window for stream `slot`, which the host opened in the hello's formats at the fit of
+/// Makes a window for `stream`, which the host opened in the hello's formats at the fit of
 /// `mode`, with `videos` for its monitor.
 fn add_window(
-    slot: Slot,
     stream: ClientStream,
     frames: Frames,
     place: Place,
     videos: Videos,
     mode: Mode,
 ) -> Result<()> {
-    let Some(common) = with_app(|app| app.common()) else {
+    let Some(common) = with_app(|app| Rc::clone(&app.common)) else {
         anyhow::bail!("the session is ending");
     };
     // Read before the new window exists, which makes it the one in front.
@@ -268,18 +253,14 @@ fn add_window(
         stream.input.video(choice.formats, choice.fit);
     }
     let device = Device::new().context("could not make a GPU device for the window")?;
-    let info = *stream.info.borrow();
-    let shared = Arc::new(new_shared(
-        &common.settings,
-        (info.width, info.height),
-        videos,
-    ));
+    let feed = Feed::secondary(Arc::clone(&common.render), &stream, frames);
+    let shared = Arc::new(new_shared(&common.settings, &feed, videos));
     let hwnd = create(&title(&common.session.host_name), placed)?;
     let windowed = matches!(place, Place::Fill { .. })
         .then(|| enter_fullscreen(hwnd))
         .flatten();
     shared.set_fullscreen(windowed.is_some());
-    let (renderer, closed) = match start_window(hwnd, &stream, frames, &shared, device, &common) {
+    let (renderer, closed) = match start_window(hwnd, &stream, feed, &shared, device, &common) {
         Ok(started) => started,
         Err(error) => {
             // SAFETY: our own window, never shown.
@@ -289,22 +270,19 @@ fn add_window(
     };
     let mut state = State {
         hwnd,
-        slot,
         controls: Window::new(
             shared,
             &common.settings,
             stream.input.clone(),
             &common.session,
-            common.sound,
-            common.data,
+            common.render.audio.sound.clone(),
+            common.data.clone(),
         ),
         windowed,
         host_pointer: common.session.cursor.clone(),
         shown_pointer: HostPointer::Hidden,
         pointer_scale: 0.0,
-        microphone: common.microphone,
         stream: stream.info.clone(),
-        made: common.made,
         leave_tracked: false,
         // Last, since it takes the stream the fields above read.
         own: Some(Own {
@@ -315,8 +293,8 @@ fn add_window(
     };
     // The window was sized before it had a state, so its pointer was never made.
     state.update_pointer();
-    common.shown.opened(slot, state.stream.clone());
     with_app(|app| {
+        app.shown.opened(state.slot(), state.stream.clone());
         app.windows.push(state);
         app.menus_changed();
     });
@@ -330,7 +308,7 @@ fn add_window(
 fn start_window(
     hwnd: HWND,
     stream: &ClientStream,
-    frames: Frames,
+    feed: Feed,
     shared: &Arc<Shared>,
     device: Device,
     common: &Common,
@@ -342,33 +320,7 @@ fn start_window(
     // SAFETY: valid window and out pointer.
     unsafe { GetClientRect(hwnd, &mut client) }.context("could not size the window")?;
     shared.set_window((client.right as u32, client.bottom as u32), scale(hwnd));
-    let (window, main) = (handle(hwnd), common.main);
-    let feed = Feed {
-        host_name: common.session.host_name.clone(),
-        frames,
-        input: stream.input.clone(),
-        clock: Arc::clone(&common.session.clock),
-        video_bytes: Arc::clone(&common.session.video_bytes),
-        stream: stream.info.clone(),
-        displays: common.session.displays.clone(),
-        startup: Startup::new(Instant::now()),
-        audio: Audio {
-            sound: common.sound.clone(),
-            microphone: common.microphone.clone(),
-            // The session's window keeps the sound in step with its own picture.
-            syncs: false,
-        },
-        sharing: Some(common.session.sharing.watch()),
-        // The session's window tells what the clipboard does.
-        tells_sharing: false,
-        overlay: common.settings.overlay,
-        notice: None,
-        offers: common.offers,
-        refused: stream.refused.clone(),
-        // Only stream 0 moves when its display goes; another closes.
-        moved: watch::channel(None).1,
-        windows: Arc::clone(&common.shown),
-    };
+    let (window, main) = (handle(hwnd), handle(common.main));
     let failed = {
         let events = Arc::clone(&common.events);
         move |reason: String| tell_main(&events, main, Event::Closed { window, reason })
@@ -400,7 +352,7 @@ fn start_window(
 
 /// Closes window `hwnd`. The session's window ends the session, closing every other first.
 pub(super) fn close_window(hwnd: HWND) {
-    let main = with_app(|app| app.main);
+    let main = with_app(|app| app.common.main);
     if main == Some(hwnd) {
         let others: Vec<HWND> = with_app(|app| {
             app.windows
@@ -417,7 +369,6 @@ pub(super) fn close_window(hwnd: HWND) {
         let Some(Some(state)) = with_app(|app| app.take(hwnd)) else {
             return;
         };
-        with_app(|app| app.menus_changed());
         drop(state);
     }
     // SAFETY: destroying our own window.
@@ -439,25 +390,8 @@ impl App {
 
     /// `display`'s name for a notice.
     pub(super) fn name(&self, display: DisplayId) -> String {
-        displays::label(&self.session.displays.borrow(), display)
+        displays::label(&self.common.session.displays.borrow(), display)
             .unwrap_or_else(|| format!("display {}", display.0))
-    }
-
-    fn common(&self) -> Common {
-        let first = &self.windows[0];
-        Common {
-            session: Arc::clone(&self.session),
-            settings: self.settings.clone(),
-            offers: self.offers,
-            shown: Arc::clone(&self.shown),
-            events: Arc::clone(&self.events),
-            main: handle(self.main),
-            runtime: self.runtime.clone(),
-            sound: first.controls.sound(),
-            microphone: first.microphone.clone(),
-            made: first.made,
-            data: first.controls.data.clone(),
-        }
     }
 
     /// Takes window `hwnd` out, releasing what its host stream holds and its slot. Dropping what
@@ -468,8 +402,9 @@ impl App {
         // Destruction takes care of capture and the cursor.
         let _ = state.controls.dispatch(WindowEvent::LostFocus);
         state.controls.shared.quit();
-        self.shown.release(state.slot);
         if let Some(own) = state.own.take() {
+            self.shown.release(own.stream.slot);
+            self.menus_changed();
             own.closed.abort();
             // Its frames end with the stream, which ends the render thread.
             drop(own.stream);

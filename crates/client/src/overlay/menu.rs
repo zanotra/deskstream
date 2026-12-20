@@ -30,12 +30,7 @@ const NOTE: &str = if cfg!(target_os = "macos") {
     "Ctrl+Alt+Shift with a key"
 };
 
-/// What to paint: the button in its window, and the open panel with what it offers.
-pub struct View<'a> {
-    pub button: Rect,
-    pub looks: Looks,
-    pub panel: Option<(Point, &'a Layout, &'a Status)>,
-}
+pub use crate::menu::View;
 
 /// Draws in a pixmap whose top left is `origin` in the window, at `scale` pixels per unit.
 struct Canvas<'a> {
@@ -169,7 +164,7 @@ impl Painter {
     pub fn paint_menu(&mut self, view: &View, scale: f32) -> Option<Image> {
         let scale = scale.max(0.5);
         let mut bounds = view.button;
-        if let Some((at, layout, _)) = view.panel {
+        if let Some((at, layout, _)) = &view.panel {
             let (left, top) = (bounds.x.min(at.x), bounds.y.min(at.y));
             let right = (bounds.x + bounds.width).max(at.x + WIDTH);
             let bottom = (bounds.y + bounds.height).max(at.y + layout.height);
@@ -191,8 +186,8 @@ impl Painter {
             scale,
         };
         button(&mut canvas, view.button, view.looks);
-        if let Some((at, layout, status)) = view.panel {
-            panel(&mut canvas, at, layout, status, view.looks);
+        if let Some((at, layout, status)) = &view.panel {
+            panel(&mut canvas, *at, layout, status, view.looks);
         }
         self.version += 1;
         Some(Image {
