@@ -8,7 +8,7 @@ Both apps can connect and host. The examples use a Windows PC to control a Mac u
 
 Needs macOS 14.2 or later.
 
-From [GitHub Releases](https://github.com/zanotra/macstream/releases/latest), download `deskstream-<version>-macos-arm64.dmg`, open it, and drag
+From [GitHub Releases](https://github.com/zanotra/deskstream/releases/latest), download `deskstream-<version>-macos-arm64.dmg`, open it, and drag
 `deskstream.app` to `Applications`.
 
 To build from a checkout, install Rust (`rustup`), the Xcode command line tools and CMake
@@ -50,7 +50,7 @@ Windows ships as a single standalone portable `deskstream.exe` with no installer
 `deskstream.exe` anywhere and run it. It includes the tray icon, the device window, optional
 in-app hosting, and all CLI subcommands (`connect`, `pair`, `bench`, `host`).
 
-Download `deskstream-<version>-windows-x86_64.exe` from [GitHub Releases](https://github.com/zanotra/macstream/releases/latest) (or the
+Download `deskstream-<version>-windows-x86_64.exe` from [GitHub Releases](https://github.com/zanotra/deskstream/releases/latest) (or the
 `deskstream-windows` artifact of the latest CI run), or cross-build it on Linux:
 
 ```sh

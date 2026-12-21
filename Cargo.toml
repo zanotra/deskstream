@@ -7,7 +7,7 @@ version = "0.3.0"
 edition = "2024"
 rust-version = "1.100"
 publish = false
-license = "GPL-3.0-only"
+license = "GPL-3.0-or-later"
 
 [workspace.dependencies]
 deskstream-app-icon = { path = "crates/app-icon" }

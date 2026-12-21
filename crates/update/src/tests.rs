@@ -60,11 +60,11 @@ fn signed_sums_name_the_version_and_digest_of_this_computers_download() {
     assert_eq!(release.sha256, [3; 32]);
     assert_eq!(
         release.download_url(),
-        "https://github.com/zanotra/macstream/releases/download/v0.4.0/deskstream-0.4.0-windows-x86_64.exe"
+        "https://github.com/zanotra/deskstream/releases/download/v0.4.0/deskstream-0.4.0-windows-x86_64.exe"
     );
     assert_eq!(
         notes_url(&release.version),
-        "https://github.com/zanotra/macstream/releases/tag/v0.4.0"
+        "https://github.com/zanotra/deskstream/releases/tag/v0.4.0"
     );
     let mac = Release::from_signed(
         &sums,

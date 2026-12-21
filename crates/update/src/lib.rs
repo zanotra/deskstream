@@ -27,7 +27,7 @@ mod win;
 #[cfg(windows)]
 pub use win::{Staged, Swapped, cleanup, stage, wait_for_exit};
 
-const RELEASES: &str = "https://github.com/zanotra/macstream/releases";
+const RELEASES: &str = "https://github.com/zanotra/deskstream/releases";
 const SUMS: &str = "SHA256SUMS.txt";
 const RELEASE_KEY: &str = include_str!("../release-key.pub");
 /// The end of this computer's download's name, after `deskstream-<version>`.

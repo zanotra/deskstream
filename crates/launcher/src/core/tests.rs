@@ -866,7 +866,7 @@ fn automatic_checks_follow_the_setting_and_show_only_a_newer_release() {
     assert_eq!(view.action, "Update");
     assert_eq!(
         app.release_notes().as_deref(),
-        Some("https://github.com/zanotra/macstream/releases/tag/v9.0.0")
+        Some("https://github.com/zanotra/deskstream/releases/tag/v9.0.0")
     );
 
     app.change("check-for-updates", Change::Toggled(false));

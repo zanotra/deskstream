@@ -4,7 +4,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        For vulnerabilities, use [private reporting](https://github.com/zanotra/macstream/security/advisories/new).
+        For vulnerabilities, use [private reporting](https://github.com/zanotra/deskstream/security/advisories/new).
         Remove PINs, device names, addresses, clipboard contents and private paths from logs and screenshots.
   - type: input
     id: version

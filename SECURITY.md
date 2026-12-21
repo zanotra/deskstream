@@ -2,7 +2,7 @@
 
 ## Report a vulnerability privately
 
-Use [GitHub private vulnerability reporting](https://github.com/zanotra/macstream/security/advisories/new). You can also open the repository’s **Security** tab and choose **Report a vulnerability** when available. If the option is missing, please keep the details private until reporting is available.
+Use [GitHub private vulnerability reporting](https://github.com/zanotra/deskstream/security/advisories/new). You can also open the repository’s **Security** tab and choose **Report a vulnerability** when available. If the option is missing, please keep the details private until reporting is available.
 
 Do not post a suspected vulnerability in an issue, discussion or pull request. This includes unexpected access to a desktop, input, files or clipboard, connections that survive unpairing, and an update that installs a build deskstream did not publish.
 
