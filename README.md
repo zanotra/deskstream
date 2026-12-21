@@ -384,10 +384,11 @@ and always prefers `avcodec-63.dll` and `avutil-61.dll` placed beside `deskstrea
 bundled copies, so you can rebuild them, or build them with other options, and drop them next to
 `deskstream.exe`, as long as they keep the same major versions.
 
-The launcher embeds the Inter and JetBrains Mono fonts under the SIL Open Font License; their
-license texts are in `assets/fonts/`.
+The launcher and session overlay use system fonts. Windows uses Segoe UI Variable (Segoe UI
+on older versions) and Consolas. macOS uses San Francisco and SF Mono. The deskstream wordmark
+is an outline drawn from Syne, with its [license](assets/fonts/Syne-OFL.txt) in the repository.
 
-Its icons are drawn from [Lucide](https://lucide.dev): Copyright (c) 2026 Lucide Icons and
+The launcher’s icons are drawn from [Lucide](https://lucide.dev): Copyright (c) 2026 Lucide Icons and
 Contributors, under the ISC License, with the icons Lucide derived from Feather Copyright (c)
 2013-present Cole Bemis, under the MIT License. Both notices are in full in
 `crates/launcher/ui/Lucide-LICENSE.txt`.

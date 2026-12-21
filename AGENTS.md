@@ -7,6 +7,8 @@ changing the protocol, pairing, or how frames and input flow.
 
 - Before building or testing, check `$(git rev-parse --absolute-git-dir)/worktree-setup`: wait for
   `ready` if it says `running`; run `bash tools/prepare-checkout.sh` if it is missing or `failed`.
+- Linux UI tests and snapshots use DejaVu Sans and DejaVu Sans Mono. On Ubuntu install
+  `fonts-dejavu-core` and, where packaged separately, `fonts-dejavu-mono`.
 - Linux, any change: `cargo fmt --all --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings`
   and `cargo test --locked --workspace`. Protocol behaviour is tested in `crates/net/tests/session.rs`
   on loopback; add a case there when a session or pairing rule changes.

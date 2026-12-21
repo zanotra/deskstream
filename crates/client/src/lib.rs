@@ -30,6 +30,7 @@ pub mod sharing;
 pub mod sound;
 pub mod stats;
 pub mod stop;
+pub mod text;
 pub mod wheel;
 #[cfg(windows)]
 mod win;
@@ -489,6 +490,7 @@ pub fn save_pairing(
 /// event loop: the main thread on a Mac.
 #[cfg(any(windows, target_os = "macos"))]
 fn session(data: &Data, host: KnownHost, view: View) -> Result<Ended> {
+    text::check_system_fonts()?;
     platform::connect(data, host, runtime()?, view)
 }
 

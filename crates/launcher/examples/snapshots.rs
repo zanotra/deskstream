@@ -51,6 +51,7 @@ impl Camera {
     }
 }
 fn main() -> Result<()> {
+    deskstream_client::text::check_system_fonts()?;
     let mut args = std::env::args().skip(1);
     let dir = PathBuf::from(
         args.next()

@@ -6,7 +6,7 @@
 
 mod icons;
 mod menu;
-mod text;
+use crate::text::{Face, Run, TextEngine};
 
 pub use menu::View as MenuView;
 
@@ -15,7 +15,6 @@ use tiny_skia::{Paint, PathBuilder, Pixmap, Rect, Stroke, Transform};
 use crate::settings::{Corner, Detail};
 use crate::stats::{MicrophoneState, Reading, SoundState, Stage};
 use icons::Icon;
-use text::{Face, Text};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Color {
@@ -26,6 +25,10 @@ pub struct Color {
 }
 
 impl Color {
+    fn packed(self) -> u32 {
+        u32::from_be_bytes([0, self.r, self.g, self.b])
+    }
+
     const fn rgb(r: u8, g: u8, b: u8) -> Self {
         Self { r, g, b, a: 255 }
     }
@@ -96,7 +99,7 @@ pub struct Image {
 
 /// Draws the overlay, keeping the glyphs it rasterized for the next refresh.
 pub struct Painter {
-    text: Text,
+    text: TextEngine,
     version: u64,
 }
 
@@ -109,7 +112,7 @@ impl Default for Painter {
 impl Painter {
     pub fn new() -> Self {
         Self {
-            text: Text::new(),
+            text: TextEngine::default(),
             version: 0,
         }
     }
@@ -420,8 +423,13 @@ impl Painter {
                 color,
             } => {
                 let Placed::Left(x) = x else { return };
-                self.text
-                    .draw(pixmap, run, left + x.round(), top + baseline, *color);
+                self.text.draw(
+                    pixmap,
+                    run,
+                    left + x.round(),
+                    top + baseline,
+                    color.packed(),
+                );
             }
             Op::Icon { icon, x, y, size } => {
                 icon.0
@@ -458,7 +466,7 @@ enum Op {
         color: Color,
     },
     Text {
-        run: text::Run,
+        run: Run,
         x: Placed,
         baseline: f32,
         color: Color,
@@ -507,21 +515,21 @@ impl Line {
         self.x += units * self.scale;
     }
 
-    fn text(&mut self, text: &mut Text, face: Face, words: &str, color: Color) {
+    fn text(&mut self, text: &mut TextEngine, face: Face, words: &str, color: Color) {
         let size = self.size * self.scale;
         let run = text.shape(face, size, words);
         let width = run.width;
         self.ops.push(Op::Text {
+            baseline: self.middle + run.cap_height / 2.0,
             run,
             x: Placed::Left(self.x),
-            baseline: self.middle + Text::cap_height(face, size) / 2.0,
             color,
         });
         self.x += width;
     }
 
     /// A figure in mono followed by its unit in words, 3 units apart.
-    fn reading(&mut self, text: &mut Text, figure: &str, unit: &str, color: Color) {
+    fn reading(&mut self, text: &mut TextEngine, figure: &str, unit: &str, color: Color) {
         self.text(text, Face::MonoSemiBold, figure, color);
         self.gap(3.0);
         self.text(text, Face::Regular, unit, MUTED_FG);
@@ -590,7 +598,7 @@ impl Column {
     /// A label at the left and a value against the right edge.
     fn pair(
         &mut self,
-        text: &mut Text,
+        text: &mut TextEngine,
         height: f32,
         (face, label, color): (Face, &str, Color),
         (value_face, value, value_color): (Face, &str, Color),
@@ -603,16 +611,16 @@ impl Column {
             // At least 16 units between the label and its value.
             line.x += 16.0 * scale + run.width;
             line.ops.push(Op::Text {
+                baseline: line.middle + run.cap_height / 2.0,
                 run,
                 x: Placed::Right(pad),
-                baseline: line.middle + Text::cap_height(value_face, size) / 2.0,
                 color: value_color,
             });
         });
     }
 
     /// An icon and a sentence in Chalk Dust, for sound, the microphone and the clipboard.
-    fn state(&mut self, text: &mut Text, height: f32, icon: Icon, words: &str) {
+    fn state(&mut self, text: &mut TextEngine, height: f32, icon: Icon, words: &str) {
         self.row(height, |line| {
             line.icon(icon, MUTED_FG);
             line.gap(6.0);

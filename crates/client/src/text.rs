@@ -1,43 +1,14 @@
+//! Software text shared by the launcher and session overlay.
+
 use std::collections::HashMap;
 
-use swash::FontRef;
 use swash::scale::{Render, ScaleContext, Source};
 use swash::shape::ShapeContext;
 use swash::zeno::{Format, Vector};
 use tiny_skia::{Pixmap, PremultipliedColorU8};
 
-use super::Color;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Face {
-    Regular,
-    Medium,
-    SemiBold,
-    Mono,
-    MonoSemiBold,
-}
-
-impl Face {
-    fn data(self) -> &'static [u8] {
-        match self {
-            Self::Regular => include_bytes!("../../../../assets/fonts/Inter-Regular.ttf"),
-            Self::Medium => include_bytes!("../../../../assets/fonts/Inter-Medium.ttf"),
-            Self::SemiBold => include_bytes!("../../../../assets/fonts/Inter-SemiBold.ttf"),
-            Self::Mono => include_bytes!("../../../../assets/fonts/JetBrainsMono-Regular.ttf"),
-            Self::MonoSemiBold => {
-                include_bytes!("../../../../assets/fonts/JetBrainsMono-SemiBold.ttf")
-            }
-        }
-    }
-
-    fn font(self) -> FontRef<'static> {
-        // Stable font keys let swash reuse its shaping and scaler caches across draws.
-        static FONTS: [std::sync::OnceLock<FontRef<'static>>; 5] =
-            [const { std::sync::OnceLock::new() }; 5];
-        *FONTS[self as usize]
-            .get_or_init(|| FontRef::from_index(self.data(), 0).expect("a bundled font"))
-    }
-}
+mod fonts;
+pub use fonts::{Face, check_system_fonts};
 
 /// A line of shaped glyphs: each glyph and its pen position from the line's start.
 pub struct Run {
@@ -45,6 +16,7 @@ pub struct Run {
     size: f32,
     glyphs: Vec<(u16, f32)>,
     pub width: f32,
+    pub cap_height: f32,
 }
 
 /// A glyph's coverage mask, placed against its pen position and baseline.
@@ -72,18 +44,28 @@ pub struct TextEngine {
     masks: HashMap<GlyphKey, Option<Mask>>,
 }
 
-impl TextEngine {
-    pub fn new() -> Self {
+impl Default for TextEngine {
+    fn default() -> Self {
         Self {
             shaper: ShapeContext::new(),
             scaler: ScaleContext::new(),
             masks: HashMap::new(),
         }
     }
+}
 
+impl TextEngine {
     /// Shapes `text` in `face` at `size` pixels, kerning included.
     pub fn shape(&mut self, face: Face, size: f32, text: &str) -> Run {
-        let mut shaper = self.shaper.builder(face.font()).size(size).build();
+        let font = face.font();
+        let size = face.pixels(size);
+        let mut shaper = self
+            .shaper
+            .builder(font.face)
+            .normalized_coords(&font.coords)
+            .size(size)
+            .build();
+        let cap_height = shaper.metrics().cap_height;
         shaper.add_str(text);
         let mut glyphs = Vec::new();
         let mut pen = 0.0;
@@ -98,17 +80,17 @@ impl TextEngine {
             size,
             glyphs,
             width: pen,
+            // Older fonts may omit the cap height in OS/2.
+            cap_height: if cap_height > 0. {
+                cap_height
+            } else {
+                size * 0.7
+            },
         }
     }
 
-    /// How far a capital rises above the baseline in `face` at `size` pixels, to centre a line on
-    /// its capitals rather than on space kept for accents.
-    pub fn cap_height(face: Face, size: f32) -> f32 {
-        face.font().metrics(&[]).scale(size).cap_height
-    }
-
-    /// Draws `run` with its pen starting at `x` on the `baseline`, in `color`.
-    pub fn draw(&mut self, pixmap: &mut Pixmap, run: &Run, x: f32, baseline: f32, color: Color) {
+    /// Draws `run` with its pen starting at `x` on the `baseline`, in `0xRRGGBB`.
+    pub fn draw(&mut self, pixmap: &mut Pixmap, run: &Run, x: f32, baseline: f32, color: u32) {
         let baseline = baseline.round() as i32;
         for &(glyph, offset) in &run.glyphs {
             let pen = x + offset;
@@ -129,8 +111,10 @@ impl TextEngine {
             }
             let scaler = &mut self.scaler;
             let mask = self.masks.entry(key).or_insert_with(|| {
+                let font = run.face.font();
                 let mut scaler = scaler
-                    .builder(run.face.font())
+                    .builder(font.face)
+                    .normalized_coords(&font.coords)
                     .size(run.size)
                     .hint(true)
                     .build();
@@ -160,7 +144,7 @@ impl TextEngine {
 }
 
 /// Lays `mask` over the pixmap at `(left, top)` in `color`, clipped to the pixmap.
-fn blend(pixmap: &mut Pixmap, mask: &Mask, left: i32, top: i32, color: Color) {
+fn blend(pixmap: &mut Pixmap, mask: &Mask, left: i32, top: i32, color: u32) {
     let (width, height) = (pixmap.width() as i32, pixmap.height() as i32);
     let pixels = pixmap.pixels_mut();
     for row in 0..mask.height as i32 {
@@ -173,11 +157,10 @@ fn blend(pixmap: &mut Pixmap, mask: &Mask, left: i32, top: i32, color: Color) {
             if !(0..width).contains(&x) {
                 continue;
             }
-            let coverage = u32::from(mask.alpha[(row * mask.width as i32 + column) as usize]);
-            if coverage == 0 {
+            let alpha = u32::from(mask.alpha[(row * mask.width as i32 + column) as usize]);
+            if alpha == 0 {
                 continue;
             }
-            let alpha = coverage;
             let index = (y * width + x) as usize;
             let under = pixels[index];
             let over = |source: u8, below: u8| {
@@ -195,6 +178,7 @@ fn blend(pixmap: &mut Pixmap, mask: &Mask, left: i32, top: i32, color: Color) {
         }
     }
 }
+
 impl TextEngine {
     pub fn width(&mut self, face: Face, size: f32, text: &str) -> f32 {
         self.shape(face, size, text).width
@@ -259,18 +243,38 @@ impl TextEngine {
         lines
     }
 }
-impl TextEngine {
-    pub fn field_start(&mut self, edit: &super::TextEditState, rect: super::Rect) -> f32 {
-        let face = if matches!(edit.field, super::Field::Number(_)) {
-            Face::Mono
-        } else {
-            Face::Regular
-        };
-        let pen = self.width(face, 14., &edit.text[..edit.cursor]);
-        if face == Face::Mono {
-            return (rect.right() - 10. - self.width(face, 14., &edit.text))
-                .max(rect.x + 10. - (pen - rect.w + 22.).max(0.));
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn measurements_follow_the_rendered_face_at_fractional_and_double_scale() {
+        check_system_fonts().unwrap();
+        let mut text = TextEngine::default();
+        for face in [
+            Face::Regular,
+            Face::Medium,
+            Face::SemiBold,
+            Face::Mono,
+            Face::MonoSemiBold,
+        ] {
+            let label = "Mac 12.3";
+            let width = text.width(face, 14., label);
+            for scale in [1., 1.25, 2.] {
+                let run = text.shape(face, 14. * scale, label);
+                assert!((run.width - width * scale).abs() < 0.1);
+                assert!(run.glyphs.iter().all(|g| g.0 != 0));
+                let mut pixels = Pixmap::new(320, 64).unwrap();
+                text.draw(&mut pixels, &run, 4., 32. + run.cap_height / 2., 0xffffff);
+                let ink = |pixel: &PremultipliedColorU8| pixel.alpha() > 0;
+                let top = pixels.pixels().iter().position(ink).unwrap() / 320;
+                let bottom = pixels.pixels().iter().rposition(ink).unwrap() / 320;
+                assert!(
+                    ((top + bottom) as f32 / 2. - 32.).abs() < 2.,
+                    "{face:?} at {scale}x"
+                );
+            }
         }
-        rect.x + 10. - (pen - rect.w + 22.).max(0.)
     }
 }

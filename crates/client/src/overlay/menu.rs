@@ -3,8 +3,8 @@
 use tiny_skia::{Pixmap, Rect as Pixels, Transform};
 
 use super::icons::{self, Icon};
-use super::text::{Face, Text};
 use super::{BORDER, BORDER_STRONG, CARD, Color, FG, Image, MUTED_FG, Painter, paint, rounded};
+use crate::text::{Face, TextEngine};
 use deskstream_proto::control::DisplayId;
 
 use crate::menu::{
@@ -35,7 +35,7 @@ pub use crate::menu::View;
 /// Draws in a pixmap whose top left is `origin` in the window, at `scale` pixels per unit.
 struct Canvas<'a> {
     pixmap: &'a mut Pixmap,
-    text: &'a mut Text,
+    text: &'a mut TextEngine,
     origin: (f32, f32),
     scale: f32,
 }
@@ -136,8 +136,9 @@ impl Canvas<'_> {
                 ..Rect::default()
             },
         );
-        let baseline = (middle + Text::cap_height(face, size) / 2.0).round();
-        self.text.draw(self.pixmap, &run, x, baseline, color);
+        let baseline = (middle + run.cap_height / 2.0).round();
+        self.text
+            .draw(self.pixmap, &run, x, baseline, color.packed());
         run.width / self.scale
     }
 

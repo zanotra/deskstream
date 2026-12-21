@@ -1,4 +1,4 @@
-use super::{Key, UiAction, ViewState};
+use super::{Face, Key, Rect, TextEngine, UiAction, ViewState};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Field {
@@ -133,5 +133,19 @@ impl TextEditState {
             Field::Number(id) => UiAction::SettingEntered(id.clone(), self.text.clone()),
             _ => return,
         });
+    }
+
+    pub fn field_start(&self, text: &mut TextEngine, rect: Rect) -> f32 {
+        let face = if matches!(self.field, Field::Number(_)) {
+            Face::Mono
+        } else {
+            Face::Regular
+        };
+        let pen = text.width(face, 14., &self.text[..self.cursor]);
+        if face == Face::Mono {
+            return (rect.right() - 10. - text.width(face, 14., &self.text))
+                .max(rect.x + 10. - (pen - rect.w + 22.).max(0.));
+        }
+        rect.x + 10. - (pen - rect.w + 22.).max(0.)
     }
 }

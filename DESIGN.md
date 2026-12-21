@@ -29,40 +29,40 @@ colors:
   error-border: "#6a1f1b"
 typography:
   headline:
-    fontFamily: "Inter, Segoe UI, sans-serif"
+    fontFamily: "system-ui, sans-serif"
     fontSize: "16px"
     fontWeight: 600
   title:
-    fontFamily: "Inter, Segoe UI, sans-serif"
+    fontFamily: "system-ui, sans-serif"
     fontSize: "14px"
     fontWeight: 600
   body:
-    fontFamily: "Inter, Segoe UI, sans-serif"
+    fontFamily: "system-ui, sans-serif"
     fontSize: "14px"
     fontWeight: 400
   label:
-    fontFamily: "Inter, Segoe UI, sans-serif"
+    fontFamily: "system-ui, sans-serif"
     fontSize: "14px"
     fontWeight: 500
   caption:
-    fontFamily: "Inter, Segoe UI, sans-serif"
+    fontFamily: "system-ui, sans-serif"
     fontSize: "12px"
     fontWeight: 400
   status:
-    fontFamily: "Inter, Segoe UI, sans-serif"
+    fontFamily: "system-ui, sans-serif"
     fontSize: "11px"
     fontWeight: 600
     letterSpacing: "0.5px"
   reading:
-    fontFamily: "JetBrains Mono, Consolas, monospace"
+    fontFamily: "SF Mono, Consolas, monospace"
     fontSize: "18px"
     fontWeight: 600
   address:
-    fontFamily: "JetBrains Mono, Consolas, monospace"
+    fontFamily: "SF Mono, Consolas, monospace"
     fontSize: "12px"
     fontWeight: 400
   field-mono:
-    fontFamily: "JetBrains Mono, Consolas, monospace"
+    fontFamily: "SF Mono, Consolas, monospace"
     fontSize: "14px"
     fontWeight: 400
 rounded:
@@ -193,7 +193,7 @@ The system refuses the default device list: icon tiles, status dots and a Connec
 
 **Key Characteristics:**
 - Graphite and chalk on near-black, flat, with 1px hairlines doing all separation.
-- The round trip is the headline of every answering card: JetBrains Mono, 18px, semibold, right-aligned in a fixed column, in the tone of its health.
+- Each answering card highlights the round trip in 18px semibold monospace, right-aligned in a fixed column and coloured by connection health.
 - Three signal hues, each with a matched surface, border and text: green for a healthy reading, amber for in use, streaming or update, coral for refusals and failures.
 - Statuses are small tracked capitals in outlined chips; everything else is sentence case.
 - Progressive disclosure inside the card: selection reveals the second line; Forget confirms inline.
@@ -242,26 +242,33 @@ The light theme inverts the ramp rather than adding hues: a paper ground (`bg` #
 
 ## Typography
 
-**Body Font:** Inter (Regular 400, Medium 500, SemiBold 600, bundled in `assets/fonts/` under the OFL)
-**Reading Font:** JetBrains Mono (Regular 400, SemiBold 600, bundled likewise)
+Windows uses Segoe UI Variable for labels and prose, with Segoe UI as a fallback. Consolas
+renders addresses and uses its Bold weight for readings. macOS uses San Francisco and SF Mono. The wordmark
+keeps its own outline.
 
-**Character:** Inter carries every word at a calm 14px; JetBrains Mono carries every measurement and every address, so anything a person might compare digit by digit sits on a fixed grid. Both are embedded in the binary; the app never falls back to a system face. Line heights are the fonts' own metrics; the build sets none.
+The sizes below are logical pixels. Windows uses 6% larger interface text and 10% larger
+monospaced text to keep captions and readings legible at the same row height. The launcher
+and session overlay both measure and draw with these adjustments.
 
 ### Hierarchy
-- **Headline** (Inter 600, 16px): the empty state's title.
-- **Bar title** (Inter 600, 13px): the page's title in the title bar ("Pair a device", "Settings", a section's name, a device's name), cut short with an ellipsis when the window is narrow.
-- **Wordmark** (Syne 700 at 18px, drawn as one Slint path in `wordmark.slint`): the app's name in the list page's title bar. `tools/wordmark.py` generates it from the font, so only the name's shapes ship, never the font; changing the name or the font is one run of the script. Its lowercase centres on the app mark, and it fades with the title when the window is inactive.
-- **Title** (Inter 600, 14px): a device's name on its card (its nickname when it has one), elided when long.
-- **Body** (Inter 400, 14px): the window default. Instructions, notices, empty-state text, wrapped to the window width.
-- **Label** (Inter 500, 14px): button text, field labels, setting labels, section titles on the settings index.
-- **Caption** (Inter 400, 12px): detail lines under a name, the selected card's "Last used" footnote and its own-settings line, the Forget confirmation, setting explanations, a section's summary on the index, the version line, a number field's unit, and the "ms" unit beside a reading.
-- **Status** (Inter 600, 11px, 0.5px tracking, upper case): chip text only. The upper case comes from the copy (`to_uppercase` in `rows.rs`), not from a text transform.
-- **Reading** (JetBrains Mono 600, 18px): the round trip, right-aligned in a 46px minimum column so every card's sparkline starts at the same x. Fixed-width figures keep its width steady while it rolls.
-- **Address** (JetBrains Mono 400, 12px): a device's address when it is the detail line, and the last stream line ("HEVC 4:4:4 10-bit · 2560×1440 · 60 Hz") under "Last used".
-- **Field Mono** (JetBrains Mono 400, 14px): the Address and PIN fields and their placeholders, and a number field's digits.
+
+| Role | Face | Size | Use |
+| --- | --- | --- | --- |
+| Headline | System UI 600 | 16px | Empty state title |
+| Bar title | System UI 600 | 13px | Page title, elided in narrow windows |
+| Title | System UI 600 | 14px | Device name or nickname, elided when long |
+| Body | System UI 400 | 14px | Instructions, notices and empty states that wrap to fit |
+| Label | System UI 500 | 14px | Buttons, fields, settings and section titles |
+| Caption | System UI 400 | 12px | Card details, confirmations, setting descriptions, version and units |
+| Status | System UI 600 | 11px | Uppercase chip text from `rows.rs` |
+| Reading | Monospace 600 | 18px | Round trip, right-aligned in a column at least 46px wide |
+| Address | Monospace 400 | 12px | Host address and last stream format |
+| Field Mono | Monospace 400 | 14px | Numeric setting values |
+
+The wordmark uses the Syne 700 outline in `crates/launcher/src/ui/icons.rs`. It fades with the title when the window is inactive.
 
 ### Named Rules
-**The Mono Means Measured Rule.** JetBrains Mono is for numbers and addresses only: readings, host addresses, stream formats, the address and PIN a person types. Names, statuses and sentences stay in Inter.
+**The Mono Means Measured Rule.** Use monospace for readings, host addresses, stream formats and numeric settings. Names, statuses and sentences use the system UI font.
 
 **The Capitals Are For Status Rule.** Tracked capitals appear only inside a status chip. Headings, buttons and labels are sentence case.
 
@@ -379,7 +386,7 @@ A Label over an optional Caption explanation at left, and one control. Each row 
 A native Windows system tray icon with the app icon and the tooltip "deskstream". A left click opens the window. The menu is the operating system's own: Open deskstream, a separator, one entry per device by its name or nickname ("Connect to Mac Studio" when it answers or is still being checked, "Mac Studio (connected)" when streaming here, "Mac Studio (offline)" greyed out otherwise), a separator, Quit. The menu is not themed; it follows Windows.
 
 ### Session Overlay
-Cards over the picture in the corner Settings name, always dark whatever the theme, since they sit on someone's screen. Each is an opaque Graphite Card with a 1px `border-strong` hairline, 10px radius, 8px from the window's edges and 6px apart; sizes are in points on the Mac and DIPs on Windows, so both clients draw them the same size to the eye. Words are Inter at 12px, measurements JetBrains Mono, with the round trip in its health hue.
+Cards over the picture in the corner Settings name, always dark whatever the theme, since they sit on someone's screen. Each is an opaque Graphite Card with a 1px `border-strong` hairline, 10px radius, 8px from the window's edges and 6px apart. Sizes are in points on the Mac and DIPs on Windows, so both clients draw them the same size to the eye. Use the 12px system UI font for words and monospace for measurements. Colour the round trip by connection health.
 - **Compact:** one 30px strip: the display (Medium) and "1 of 2" in Chalk Dust, the format in Mono, then fps, Mb/s, total and round trip as a figure and its unit, and a clipboard glyph while sharing.
 - **Full:** a 268px card: the display line, format and size, the rates, then a rule, the stages as label and right-aligned figure (Total and Glass to glass in Medium and Mono SemiBold), the dropped counts and the estimate's footnote, then a rule, the sound, microphone and clipboard.
 - **Notices:** one 32px line at 13px with a 14px glyph. A warning is the amber triple; a clipboard notice is a Graphite Card and names the device ("Clipboard shared with Mac Studio").
@@ -388,13 +395,13 @@ The stats card stays nearest its corner, with notices stacked away from it.
 ### Session Menu
 The session's controls over the picture, always dark like the overlay and drawn by the same code on both clients, in the same units.
 - **Button:** a 28px Graphite Card square, 10px radius, `border-strong` hairline, holding the app mark at 18px. It sits top centre, 8px from the edges, until dragged. It rests at 30% opacity and comes to full within 96px of the pointer over 120ms, easing out; at once under reduced motion. Hover or drag fills it `muted`; dragging or open turns its hairline `selected-border`.
-- **Panel:** 312px wide, 14px radius, 8px from the button (below it, or above when there is no room). The device's name in Inter SemiBold 14px and the stream in JetBrains Mono 12px Chalk Dust, a rule, then labelled groups. Display is the launcher's select at full width: a 32px `field-surface` field with a 10px radius, a `border-strong` hairline (`focus` while open or focused), a 16px monitor glyph, the display's name at 14px, its place ("1 of 3") in JetBrains Mono 12px Chalk Dust and a chevron. It unrolls its list inline below, pushing the rows down: a `card` box with a `border-strong` hairline and a 10px radius, padded 4px, 32px options with a 7px radius, a check in the shown display's glyph slot, and, after a rule, New display with a plus when the device makes displays. Each option leaves its right end free for an action of its own. Video is Quality or Low latency as two segments in a `field-surface` well, the chosen one filled `muted`. Then the toggles as 32px rows: a 16px Lucide glyph, the label at 14px, the shortcut's key in Chalk Dust and a 36px switch (on is `primary` with a `primary-fg` knob). Hovered rows take a `chip-neutral-surface` fill inset 4px; the keyboard's place is a `focus` hairline. Disconnect is an outlined 10px-radius button beside a one-line note of the shortcut chord.
+- The **panel** is 312px wide with a 14px radius, 8px from the button (below it, or above when there is no room). The device's name in system UI SemiBold 14px and the stream in monospace 12px Chalk Dust, a rule, then labelled groups. The full-width display selector uses a 32px `field-surface` field with a 10px radius, a `border-strong` hairline (`focus` while open or focused), a 16px monitor glyph, the display's name at 14px, its place ("1 of 3") in monospace 12px Chalk Dust and a chevron. It unrolls its list inline below, pushing the rows down. The list uses a `card` box with a `border-strong` hairline and a 10px radius, padded 4px, 32px options with a 7px radius, a check in the shown display's glyph slot, and, after a rule, New display with a plus when the device makes displays. Each option leaves its right end free for an action of its own. Video is Quality or Low latency as two segments in a `field-surface` well, the chosen one filled `muted`. Each 32px toggle row has a 16px Lucide glyph, the label at 14px, the shortcut's key in Chalk Dust and a 36px switch (on is `primary` with a `primary-fg` knob). Hovered rows take a `chip-neutral-surface` fill inset 4px. The keyboard's place is a `focus` hairline. Disconnect is an outlined 10px-radius button beside a one-line note of the shortcut chord.
 
 ## Do's and Don'ts
 
 ### Do:
 - **Do** take colors from the `Theme` global and add a token there before using a new value. The neutral chip, field, placeholder and selection grays are still written inline in their components.
-- **Do** lead an answering card with its reading (JetBrains Mono 600, 18px) and the eight-sample sparkline, both in the tone of the latest round trip.
+- **Do** lead an answering card with its reading (monospace 600, 18px) and the eight-sample sparkline, both in the tone of the latest round trip.
 - **Do** keep one primary (Chalk Key) button per view, and keep a disabled primary visible when it explains what the card would do.
 - **Do** show keyboard focus as a 2px Focus Gray ring (or border swap on cards and fields) and only after Tab, except in text fields, which show focus on any focus.
 - **Do** give every interactive element an accessible role and label, and Enter or Space activation.
@@ -408,7 +415,7 @@ The session's controls over the picture, always dark like the overlay and drawn 
 - **Don't** add shadows, gradients, blur or glass; separate surfaces with a gray step and a 1px hairline.
 - **Don't** show both a reading and a status chip on one card, or put a Connect button on every card; actions appear on the selected card only.
 - **Don't** use a signal hue for decoration or outside its meaning, and don't use status dots or icon tiles to show state; icons sit bare, in the color of the text they lead.
-- **Don't** use JetBrains Mono for names or sentences, or tracked capitals outside a chip.
+- **Don't** use monospace for names or sentences, or tracked capitals outside a chip.
 - **Don't** open dialogs, sheets or tabs; pairing and settings are pages behind a back arrow.
 - **Don't** add motion that only decorates, or any loop but the loader; keep every transition under half a second, easing out, and zero when Windows' Animation effects is off.
 - **Don't** use font glyphs for icons or draw new ones freehand; add Lucide's path data to the `Icon` component, or draw a missing shape in its 24-unit, 2-unit-stroke style.

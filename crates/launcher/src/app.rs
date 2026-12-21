@@ -554,6 +554,13 @@ impl App {
             Theme::Dark => false,
             Theme::System => self.system_light,
         };
+        if updates.show_window
+            && self.window.is_none()
+            && let Err(error) = deskstream_client::text::check_system_fonts()
+        {
+            system::tell(&format!("Cannot display deskstream. {error}"), true);
+            updates.show_window = false;
+        }
         if updates.show_window {
             self.minimized = false;
             self.occluded = false;

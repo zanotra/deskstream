@@ -186,7 +186,7 @@ impl<'a> Frame<'a> {
             self.pixels,
             &run,
             x * self.scale,
-            y * self.scale + TextEngine::cap_height(face, size) / 2.,
+            y * self.scale + run.cap_height / 2.,
             c,
         );
     }

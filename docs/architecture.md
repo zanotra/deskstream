@@ -33,6 +33,11 @@ platform notes); the RTX 4090 decodes all of them through D3D11 (DXVA HEVC Main 
    software by code both clients share, with the launcher's fonts, only when what it says changes,
    and each client lays the bitmap over the picture: Direct2D on Windows, a Core Animation layer
    on the Mac. The [session menu](#session-menu) is painted and laid over the same way.
+   The launcher and overlay share the client’s text renderer. It maps system font files on
+   first use, keeping a single mapping for all weights of a variable font. Each window owns
+   its glyph cache. On Windows, the renderer scales interface text by 1.06 and monospaced
+   text by 1.10 before shaping, so wrapping, hit testing and drawing agree. Linux headless
+   snapshots use DejaVu Sans and DejaVu Sans Mono from `fonts-dejavu-core`.
 5. Browser client: WebTransport and WebCodecs, Chromium first, as the nothing-to-install option.
    It starts with a spike on how a browser can trust the host over HTTPS on a LAN, which decides
    how smooth this can be. The native client stays the fast path.

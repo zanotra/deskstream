@@ -53,7 +53,7 @@ impl Frame<'_> {
             self.line((r.x + 10. + offset, r.cy()), r.w - 19., t, font, 14., c);
         }
         if let Some(edit) = edit {
-            let start = self.text.field_start(edit, r);
+            let start = edit.field_start(self.text, r);
             let cursor = start + self.text.width(face, 14., &value[..edit.cursor]);
             let anchor = (start + self.text.width(face, 14., &value[..edit.anchor]))
                 .clamp(r.x + 9., r.right() - 9.);

@@ -125,7 +125,7 @@ impl LauncherView {
         Self {
             state,
             input: Interaction::default(),
-            text: TextEngine::new(),
+            text: TextEngine::default(),
             pixels: None,
             scale: 1.,
             bar: Bar::default(),
@@ -456,7 +456,7 @@ impl LauncherView {
         else {
             return;
         };
-        let start = self.text.field_start(edit, hit.rect);
+        let start = edit.field_start(&mut self.text, hit.rect);
         let offset = (x - start).max(0.);
         let pos = self.text.fit(
             if matches!(edit.field, Field::Number(_)) {
