@@ -71,7 +71,7 @@ jobs:
       - name: Check warnings
         run: >-
           bash tools/cross.sh ${{ matrix.platform }} clippy --locked
-          ${{ matrix.packages }} -p deskstream-clipboard -p deskstream-net -p deskstream-proto --all-targets -- -D warnings
+          ${{ matrix.packages }} -p deskstream-clipboard -p deskstream-net -p deskstream-proto -p deskstream-update --all-targets -- -D warnings
       - name: Build the release binaries
         run: bash tools/cross.sh ${{ matrix.platform }} build --locked --release ${{ matrix.packages }}
       # deskstream.exe embeds FFmpeg's DLLs and extracts them to %LOCALAPPDATA% on first use; the

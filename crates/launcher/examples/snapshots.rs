@@ -9,6 +9,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result};
 use deskstream_client::settings::Settings;
+use deskstream_launcher::core::{Update, update_view};
 use deskstream_launcher::host_ui::HostViewState;
 use deskstream_launcher::pages::{self, Change, Section, System, Target};
 use deskstream_launcher::rows::{HostEntry, Observation};
@@ -20,6 +21,9 @@ use deskstream_net::identity::Fingerprint;
 use deskstream_net::store::{KnownHost, PairedClient};
 use deskstream_proto::PROTOCOL_VERSION;
 use deskstream_proto::control::{Machine, Os, Presence, Streaming, VideoFormat};
+use deskstream_update::Version;
+/// Where General's Check now button is, found by looking at its snapshot.
+const CHECK_NOW_Y: f32 = 434.;
 struct Camera {
     dir: PathBuf,
     width: f32,
@@ -27,22 +31,17 @@ struct Camera {
 }
 impl Camera {
     fn save(&self, ui: &ViewState, name: &str) -> Result<()> {
-        self.capture(ui, name, self.width, None)
+        self.capture(ui, name, self.width, &[])
     }
-    fn capture(
-        &self,
-        ui: &ViewState,
-        name: &str,
-        width: f32,
-        event: Option<InputEvent>,
-    ) -> Result<()> {
+    /// Draws the window after each event in turn.
+    fn capture(&self, ui: &ViewState, name: &str, width: f32, events: &[InputEvent]) -> Result<()> {
         let mut view = LauncherView::new(ui.clone());
         let w = (width * self.scale).round() as u32;
         let h = (DEFAULT_HEIGHT * self.scale).round() as u32;
         let now = Instant::now();
-        if let Some(event) = event {
+        for event in events {
             view.render(w, h, self.scale, now);
-            view.input(event);
+            view.input(event.clone());
         }
         let snapshot = view
             .render(w, h, self.scale, now)
@@ -197,6 +196,7 @@ fn main() -> Result<()> {
 
     settings_pages(ui, &camera, &list, now)?;
     title_bar(ui, &camera, rows(&list))?;
+    updates(ui, &camera, rows(&list))?;
     Ok(())
 }
 
@@ -216,14 +216,103 @@ fn title_bar(ui: &mut ViewState, camera: &Camera, hosts: Vec<HostRow>) -> Result
             ui,
             &format!("{theme}-bar-close-hover"),
             camera.width,
-            Some(InputEvent::PointerMoved {
+            &[InputEvent::PointerMoved {
                 x: camera.width - 23.,
                 y: 20.,
-            }),
+            }],
         )?;
     }
     ui.light_theme = false;
-    camera.capture(ui, "dark-wide", 1000., None)
+    camera.capture(ui, "dark-wide", 1000., &[])
+}
+/// A click at a point, in the window's logical pixels.
+fn click(x: f32, y: f32) -> [InputEvent; 2] {
+    [
+        InputEvent::PointerDown { x, y },
+        InputEvent::PointerUp { x, y },
+    ]
+}
+/// The update icon beside the version, and its popup in each state, opened from the icon and
+/// from Check now in General, in both themes.
+fn updates(ui: &mut ViewState, camera: &Camera, hosts: Vec<HostRow>) -> Result<()> {
+    let next = Version::new(0, 4, 0);
+    let states = [
+        ("checking", Update::Checking, false),
+        ("latest", Update::Latest, false),
+        ("available", Update::Available(next.clone()), false),
+        ("available-blocked", Update::Available(next.clone()), true),
+        (
+            "downloading",
+            Update::Downloading {
+                version: next.clone(),
+                done: 12_400_000,
+                total: Some(31_000_000),
+            },
+            false,
+        ),
+        ("ready-blocked", Update::Ready(next.clone()), true),
+        ("installing", Update::Installing(next.clone()), false),
+        ("installed", Update::Installed(next.clone()), false),
+        (
+            "failed",
+            Update::Failed {
+                version: Some(next.clone()),
+                error: "Cannot write to C:\\Program Files\\deskstream. Download the new version \
+                        from the release page: Access is denied. (os error 5)."
+                    .into(),
+            },
+            false,
+        ),
+        (
+            "check-failed",
+            Update::Failed {
+                version: None,
+                error: "Could not fetch https://github.com/zanotra/macstream/releases/latest/\
+                        download/SHA256SUMS.txt: timeout."
+                    .into(),
+            },
+            false,
+        ),
+    ];
+    // The icon left of the version in the footer, 56 pixels tall.
+    let icon = click(
+        (camera.width - (camera.width.min(640.) - 32.)) / 2. + 8.,
+        DEFAULT_HEIGHT - 56. + 28.,
+    );
+    for (theme, light) in [("dark", false), ("light", true)] {
+        ui.light_theme = light;
+        ui.page = Page::Hosts;
+        ui.hosts = hosts.clone();
+        ui.selected = -1;
+        ui.update = update_view(&Update::Available(next.clone()), false);
+        camera.save(ui, &format!("{theme}-update-badge"))?;
+        for (slug, update, blocked) in &states {
+            ui.update = update_view(update, *blocked);
+            // A check's answer has no icon: Check now opens it.
+            if ui.update.badge {
+                ui.page = Page::Hosts;
+                camera.capture(ui, &format!("{theme}-update-{slug}"), camera.width, &icon)?;
+            }
+        }
+        ui.page = Page::Section;
+        ui.section_title = Section::General.title().into();
+        ui.section_purpose = Section::General.purpose().into();
+        ui.section_rows = pages::rows(Section::General, &Settings::default(), &System::default());
+        for (slug, update, blocked) in &states {
+            ui.update = update_view(update, *blocked);
+            if !ui.update.badge || *slug == "available" {
+                camera.capture(
+                    ui,
+                    &format!("{theme}-general-update-{slug}"),
+                    camera.width,
+                    &click(camera.width - 60., CHECK_NOW_Y),
+                )?;
+            }
+        }
+    }
+    ui.light_theme = false;
+    ui.update = Default::default();
+    Ok(())
 }
 /// The settings index, each section, a select open, a device's own page and its card, in both
 /// themes, from the same rows the app builds.
@@ -338,7 +427,7 @@ fn settings_pages(
         widest[1].overrides = pages::overrides(&settings, studio);
         ui.hosts = widest;
         for width in [360.0, 420.0, 480.0, DEFAULT_WIDTH] {
-            camera.capture(ui, &format!("{theme}-card-{width}"), width, None)?;
+            camera.capture(ui, &format!("{theme}-card-{width}"), width, &[])?;
         }
 
         ui.page = Page::Device;

@@ -20,6 +20,9 @@ use crate::ui::{Page, SetupStep};
 mod devices;
 #[cfg(test)]
 mod tests;
+mod updates;
+
+pub use updates::{Update, view as update_view};
 
 pub trait HostControl {
     fn sync(&mut self, settings: &Settings);
@@ -64,6 +67,19 @@ pub trait Connections {
     fn start(&self, address: &str) -> Result<Box<dyn FnOnce()>>;
 }
 
+/// Finding and installing a newer release, each in the background.
+pub trait Updater {
+    /// Asks for the latest release, answered through `Launcher::checked`.
+    fn check(&self);
+    /// Downloads and checks `version` beside this copy, reporting through `Launcher::downloading`
+    /// and answered through `Launcher::downloaded`.
+    fn download(&self, version: &deskstream_update::Version);
+    /// Puts the downloaded copy in this one's place, answered through `Launcher::installed`.
+    fn install(&self);
+    /// Starts the installed copy, for this one to quit.
+    fn relaunch(&self) -> Result<()>;
+}
+
 pub trait System {
     fn is_mac(&self) -> bool;
     fn permissions(&self) -> MacPermissions;
@@ -86,6 +102,8 @@ pub struct Updates {
     pub selected: Option<i32>,
     pub pair_address: Option<String>,
     pub pair_error: Option<String>,
+    /// The updated copy has started, so this one quits.
+    pub quit: bool,
 }
 
 struct Watched<W> {
@@ -102,11 +120,12 @@ struct Session {
     disconnect: Option<Box<dyn FnOnce()>>,
 }
 
-pub struct Launcher<H, C: Connections, O> {
+pub struct Launcher<H, C: Connections, O, U> {
     data: Data,
     host: H,
     connections: C,
     os: O,
+    updater: U,
     store: Store,
     remembered: Remembered,
     settings: Settings,
@@ -128,16 +147,20 @@ pub struct Launcher<H, C: Connections, O> {
     step: SetupStep,
     first_run: bool,
     visible: bool,
+    update: Update,
+    /// A check is on its way, whether from the window or the schedule.
+    checking: bool,
     updates: Updates,
 }
 
-impl<H: HostControl, C: Connections, O: System> Launcher<H, C, O> {
+impl<H: HostControl, C: Connections, O: System, U: Updater> Launcher<H, C, O, U> {
     pub fn new(
         data: Data,
         settings: Result<Settings>,
         host: H,
         connections: C,
         os: O,
+        updater: U,
     ) -> Result<Self> {
         let known = data.known_hosts()?;
         let store = Store::new(data.dir());
@@ -163,6 +186,7 @@ impl<H: HostControl, C: Connections, O: System> Launcher<H, C, O> {
             host,
             connections,
             os,
+            updater,
             store,
             remembered,
             settings,
@@ -184,6 +208,8 @@ impl<H: HostControl, C: Connections, O: System> Launcher<H, C, O> {
             step: SetupStep::Role,
             first_run: false,
             visible: false,
+            update: Update::Unknown,
+            checking: false,
             updates: Updates::default(),
         };
         if app.system.start_at_sign_in {
@@ -198,6 +224,7 @@ impl<H: HostControl, C: Connections, O: System> Launcher<H, C, O> {
         }
         app.host.sync(&app.settings);
         app.refresh_host();
+        app.check_for_updates(false);
         app.updates.settings = true;
         app.updates.cards = true;
         if !errors.is_empty() {
@@ -604,7 +631,10 @@ impl<H: HostControl, C: Connections, O: System> Launcher<H, C, O> {
         let mut settings = self.settings.clone();
         match pages::apply(&mut settings, &self.system, target, id, change) {
             Ok(Outcome::Changed) => {
-                self.save_settings(settings);
+                let checks = self.settings.general.check_for_updates;
+                if self.save_settings(settings) && !checks {
+                    self.check_for_updates(false);
+                }
             }
             Ok(Outcome::StartAtSignIn(enabled)) => self.start_at_sign_in(enabled),
             Ok(Outcome::Unchanged) => {}

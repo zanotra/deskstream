@@ -74,6 +74,10 @@ In a separate [4K120 encoding test](docs/benchmarks.md#mac-4k120-encoding), an M
 
 Computers connect directly over QUIC with TLS 1.3. Pairing pins each computer’s identity and works in both directions. Each computer decides whether to allow incoming connections.
 
+deskstream checks GitHub for a newer release when it starts and once a day, and installs one only
+when you choose **Update** and its signature checks out. Turn the check off under
+**Settings > General**. [Updates](docs/guide.md#updates)
+
 **Only pair devices you trust.** Clipboard sharing is on by default and can send the current clipboard when you connect. Turn it off under **Settings > Clipboard and files** before connecting, or disable it for a paired device under **Host**. [Manage paired devices](docs/guide.md#manage-pairings)
 
 ## Project

@@ -155,6 +155,20 @@ impl Frame<'_> {
                 self.rule(y + 12.);
                 y += 25.;
             }
+            if row.control == Control::Update {
+                let w = self.button_width("Check now", Glyph::None);
+                let start = y;
+                y = self.label(y, self.room - w - 12., &row.label, &row.explanation, 32.);
+                self.button(
+                    self.x + self.room,
+                    (start + y) / 2. - 16.,
+                    "Check now",
+                    Glyph::None,
+                    Style::Normal,
+                    A::CheckForUpdates,
+                );
+                continue;
+            }
             if row.control == Control::Toggle {
                 y = self.toggle(
                     y,

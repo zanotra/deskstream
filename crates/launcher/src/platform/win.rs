@@ -259,12 +259,13 @@ fn system_light(fallback: bool) -> bool {
     if status.is_ok() { value != 0 } else { fallback }
 }
 
-const TIMERS: [TimerKind; 5] = [
+const TIMERS: [TimerKind; 6] = [
     TimerKind::Retell,
     TimerKind::Pin,
     TimerKind::Permissions,
     TimerKind::HostCopied,
     TimerKind::Animation,
+    TimerKind::Updates,
 ];
 
 unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {

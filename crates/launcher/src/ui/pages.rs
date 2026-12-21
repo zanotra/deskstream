@@ -75,8 +75,9 @@ impl Frame<'_> {
                     );
                 }
             } else {
+                let x = self.update_badge(y);
                 self.line(
-                    (self.x, y + 16.),
+                    (x, y + 16.),
                     100.,
                     &format!("v{}", s.version),
                     Face::Regular,
@@ -98,6 +99,15 @@ impl Frame<'_> {
         let body = self.hits.len();
         let bar = self.title();
         self.hits.rotate_left(body);
+        if let Some((id, last)) = &self.input.popup {
+            // Beside its anchor as drawn in this frame, or where it last was once it is gone.
+            let anchor = self
+                .hits
+                .iter()
+                .find(|h| h.id == *id)
+                .map_or(*last, |h| h.rect);
+            self.update_popup(anchor);
+        }
         if self.input.keyboard
             && let Some(hit) = self
                 .hits

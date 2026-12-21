@@ -404,3 +404,130 @@ fn card_confirmation_is_required_to_forget() {
     assert_eq!(click(&mut v, A::Forget(0)), [A::Forget(0)]);
     assert!(!v.state().confirming_forget);
 }
+
+fn available() -> UpdateView {
+    UpdateView {
+        badge: true,
+        stage: UpdateStage::Available,
+        title: "deskstream 9.0.0 is available".into(),
+        detail: "You have 0.3.0. deskstream restarts to finish.".into(),
+        action: "Update".into(),
+        can_act: true,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn the_update_icon_opens_its_popup_above_it_and_a_press_outside_closes_it() {
+    let mut v = ready(ViewState {
+        hosts: vec![host()],
+        version: "0.3.0".into(),
+        // Each click here is its own, however soon after the last.
+        double_click_ms: 0,
+        ..Default::default()
+    });
+    assert!(v.hits.iter().all(|h| h.id != FocusId::UpdateIcon));
+    let mut s = v.state().clone();
+    s.update = available();
+    v.set_state(s);
+    render(&mut v);
+    let icon = bounds(&v, FocusId::UpdateIcon);
+    assert!(click(&mut v, FocusId::UpdateIcon).is_empty());
+    render(&mut v);
+    let popup = bounds(&v, FocusId::Popup);
+    assert!(
+        popup.y + popup.h < icon.y && popup.x >= 8.,
+        "{popup:?} {icon:?}"
+    );
+    assert_eq!(click(&mut v, A::Update), [A::Update]);
+    assert_eq!(click(&mut v, A::OpenReleaseNotes), [A::OpenReleaseNotes]);
+    // A press on the popup's own panel keeps it, as does nothing reaching the card beneath.
+    let (x, y) = (popup.x + 4., popup.y + 4.);
+    assert!(v.input(PointerDown { x, y }).is_empty());
+    v.input(PointerUp { x, y });
+    render(&mut v);
+    assert!(v.input.popup.is_some());
+    // The icon toggles it shut, and Escape closes it before leaving anything.
+    click(&mut v, FocusId::UpdateIcon);
+    render(&mut v);
+    assert!(v.input.popup.is_none());
+    click(&mut v, FocusId::UpdateIcon);
+    render(&mut v);
+    assert!(v.input(key(Key::Escape)).is_empty());
+    assert!(v.input.popup.is_none());
+    click(&mut v, FocusId::UpdateIcon);
+    render(&mut v);
+    v.input(PointerDown { x: 270., y: 60. });
+    assert!(v.input.popup.is_none());
+}
+
+#[test]
+fn check_now_opens_the_popup_beside_it_and_a_blocked_update_cannot_be_pressed() {
+    let mut v = ready(ViewState {
+        page: Page::Section,
+        section_rows: vec![setting(Control::Update, "version")],
+        update: UpdateView {
+            stage: UpdateStage::Checking,
+            title: "Checking for updates…".into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let button = bounds(&v, A::CheckForUpdates);
+    assert_eq!(click(&mut v, A::CheckForUpdates), [A::CheckForUpdates]);
+    render(&mut v);
+    let popup = bounds(&v, FocusId::Popup);
+    // The button sits near the top, so the popup opens below it, its right edge on the button's.
+    assert!(popup.y > button.y + button.h, "{popup:?} {button:?}");
+    assert_eq!(popup.x + popup.w, button.x + button.w);
+    assert!(v.hits.iter().all(|h| h.id != A::Update.into()));
+
+    let mut s = v.state().clone();
+    s.update = UpdateView {
+        can_act: false,
+        detail: "Updating restarts deskstream. End the session first.".into(),
+        ..available()
+    };
+    v.set_state(s);
+    render(&mut v);
+    assert!(v.input.popup.is_some(), "the popup follows the answer");
+    assert!(v.hits.iter().all(|h| h.id != A::Update.into()));
+}
+
+#[test]
+fn every_update_stage_draws_in_both_themes() {
+    for light in [false, true] {
+        for stage in [
+            UpdateStage::Checking,
+            UpdateStage::Latest,
+            UpdateStage::Available,
+            UpdateStage::Downloading,
+            UpdateStage::Ready,
+            UpdateStage::Installing,
+            UpdateStage::Installed,
+            UpdateStage::Failed,
+        ] {
+            let mut v = ready(ViewState {
+                light_theme: light,
+                update: UpdateView {
+                    stage,
+                    progress: Some(0.4),
+                    ..available()
+                },
+                ..Default::default()
+            });
+            click(&mut v, FocusId::UpdateIcon);
+            let frame = v.render(360, 440, 2., Instant::now()).expect("frame");
+            assert!(frame.pixels().iter().all(|c| c.alpha() == 255));
+            let popup = bounds(&v, FocusId::Popup);
+            assert!(
+                popup.x >= 8. && popup.x + popup.w <= 352.,
+                "{stage:?} {popup:?}"
+            );
+            assert!(
+                popup.y >= 0. && popup.y + popup.h <= 440.,
+                "{stage:?} {popup:?}"
+            );
+        }
+    }
+}

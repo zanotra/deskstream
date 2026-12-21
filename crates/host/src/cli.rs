@@ -174,6 +174,9 @@ pub enum ServiceCommand {
     Start,
     /// Stop the DeskstreamHost Windows Service. Requires Administrator.
     Stop,
+    /// Stop the DeskstreamHost Windows Service if it runs, then start it, as after updating
+    /// deskstream. Refuses while it hosts a session. Requires Administrator.
+    Restart,
     /// Print the DeskstreamHost Windows Service status.
     Status,
     /// Run as the Windows Service Control Manager process (started by Windows, not directly).
@@ -512,6 +515,17 @@ mod service {
                 }
                 Ok(())
             }
+            ServiceCommand::Restart => {
+                if let Some(client) = service::session()? {
+                    anyhow::bail!(
+                        "Windows Service {SERVICE_NAME} has a session with {client}. End it first"
+                    );
+                }
+                service::stop()?;
+                service::start()?;
+                println!("Restarted Windows Service {SERVICE_NAME}.");
+                Ok(())
+            }
             ServiceCommand::Status => {
                 let info = service::query_status()?;
                 println!("Service: {SERVICE_NAME}");
@@ -650,6 +664,9 @@ mod tests {
             }),
             (vec!["service", "stop"], |c| {
                 matches!(c, ServiceCommand::Stop)
+            }),
+            (vec!["service", "restart"], |c| {
+                matches!(c, ServiceCommand::Restart)
             }),
             (vec!["service", "status"], |c| {
                 matches!(c, ServiceCommand::Status)

@@ -160,6 +160,24 @@ fn path_arg(path: &std::path::Path, label: &str) -> Result<String, String> {
         .ok_or_else(|| format!("{label} is not valid UTF-8: {}", path.display()))
 }
 
+/// The program an SCM command line runs: its first argument, quoted or not.
+pub fn program(binary_path: &str) -> Option<PathBuf> {
+    let path = binary_path.trim_start();
+    let program = match path.strip_prefix('"') {
+        Some(rest) => rest.split_once('"')?.0,
+        None => path.split_whitespace().next()?,
+    };
+    (!program.is_empty()).then(|| PathBuf::from(program))
+}
+
+/// The account an SCM command line lets open the worker's control pipe, as `command_line` writes
+/// it. A SID has no spaces, so it is one word.
+pub fn owner_sid(binary_path: &str) -> Option<&str> {
+    let mut words = binary_path.split_whitespace();
+    words.find(|word| *word == "--owner-sid")?;
+    words.next()
+}
+
 /// Builds the `lpBinaryPathName` command line stored in SCM for `DeskstreamHost`.
 pub fn service_binary_path(config: &ServiceConfig) -> Result<String, String> {
     command_line(config, &["service", "run"])
@@ -231,6 +249,18 @@ mod tests {
             bitrate_mbps: Some(150),
         };
         let service_cmd = service_binary_path(&config).unwrap();
+        assert_eq!(program(&service_cmd), Some(config.exe.clone()));
+        assert_eq!(
+            program(r"C:\deskstream\deskstream.exe host service run"),
+            Some(PathBuf::from(r"C:\deskstream\deskstream.exe"))
+        );
+        assert_eq!(program(r#""C:\unterminated"#), None);
+        assert_eq!(program(""), None);
+        assert_eq!(owner_sid(&service_cmd), Some("S-1-5-21-1-2-3-1001"));
+        assert_eq!(
+            owner_sid(r"C:\deskstream\deskstream.exe host service run"),
+            None
+        );
         assert_eq!(
             service_cmd,
             r#""C:\Program Files\deskstream\deskstream.exe" --data-dir "C:\Users\Jane Doe\AppData\Roaming\zanotra\deskstream\data" host service run --port 7420 --owner-sid S-1-5-21-1-2-3-1001 --name "Studio PC" --bitrate-mbps 150"#

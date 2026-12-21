@@ -1,6 +1,7 @@
 #!/bin/sh
-# Builds deskstream.app, signs it and packages it as a drag-to-Applications .dmg in dist/.
-# Run it on the Mac; it does not stop or modify any installed copy of deskstream.
+# Builds deskstream.app, signs it and packages it as a drag-to-Applications .dmg in dist/, and as
+# the .zip the app's updater installs from. Run it on the Mac; it does not stop or modify any
+# installed copy of deskstream.
 #
 # Uses the shared signing keychain from tools/mac-bundle.sh so macOS keeps permissions across
 # builds signed with the same certificate.
@@ -65,7 +66,14 @@ hdiutil create \
 	"$dmg_stage" >/dev/null || fail "hdiutil create failed for $dmg_name"
 hdiutil verify "$dmg_stage" >/dev/null || fail "hdiutil verify failed for $dmg_name"
 
+zip_name="$app_name-$version-macos-$arch.zip"
+echo "$tool: creating $zip_name"
+# ditto keeps the bundle's signature, symlinks and extended attributes, which zip would not.
+ditto -c -k --sequesterRsrc --keepParent "$app" "$stage/$zip_name" ||
+	fail "ditto failed for $zip_name"
+
 mkdir -p "$out_dir"
 mv -f "$dmg_stage" "$out_dir/$dmg_name"
-echo "$tool: packaged $out_dir/$dmg_name"
+mv -f "$stage/$zip_name" "$out_dir/$zip_name"
+echo "$tool: packaged $out_dir/$dmg_name and $out_dir/$zip_name"
 print_designated_requirement

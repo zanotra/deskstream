@@ -1,5 +1,5 @@
 //! What the launcher asks of the OS: one copy running, starting at sign-in, whether to animate,
-//! opening a file, and a last word when it cannot start.
+//! opening a file or a web page, and a last word when it cannot start.
 
 #[cfg(target_os = "macos")]
 mod mac;
@@ -8,13 +8,13 @@ mod win;
 
 #[cfg(target_os = "macos")]
 pub use mac::{
-    Instance, animates, carry_over_sign_in, copy_text, double_click_time, open_file,
+    Instance, animates, carry_over_sign_in, copy_text, double_click_time, open_file, open_url,
     start_at_sign_in, starts_at_sign_in, tell,
 };
 #[cfg(windows)]
 pub use win::{
     Instance, animates, attach_parent_console, carry_over_sign_in, copy_text, double_click_time,
-    open_file, start_at_sign_in, starts_at_sign_in, tell,
+    open_file, open_url, run_elevated, start_at_sign_in, starts_at_sign_in, tell,
 };
 
 /// Builds the macOS LaunchAgent property list for `exe` starting in the background at sign-in.

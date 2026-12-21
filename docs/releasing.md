@@ -5,15 +5,19 @@ GitHub Actions builds, verifies and publishes release assets through
 
 ## Release assets
 
-Each new release publishes five files.
+Each new release publishes seven files.
 
 - `deskstream-<version>-macos-arm64.dmg`: Apple Silicon macOS drag-to-Applications disk image
   containing `deskstream.app`.
+- `deskstream-<version>-macos-arm64.zip`: the same `deskstream.app`, which installed Macs
+  [download to update](architecture.md#updates).
 - `deskstream-<version>-windows-x86_64.exe`: single-file portable Windows binary with a statically
   linked CRT and embedded FFmpeg DLLs and license texts, smoke-tested on `windows-latest`.
 - `LICENSE.txt` contains the GPLv3 license.
 - `THIRD-PARTY-NOTICES.txt` contains [dependency notices](third-party.md) for both builds.
-- `SHA256SUMS.txt` covers both downloads and both license files.
+- `SHA256SUMS.txt` covers the three downloads and both license files.
+- `SHA256SUMS.txt.minisig` is the minisign signature of `SHA256SUMS.txt` that installed copies
+  check before they offer or install an update.
 
 ## Write the release notes
 
@@ -55,10 +59,10 @@ so a rerun preserves them. Artifact-only builds do not require notes.
    If the tag does not match `Cargo.toml`'s workspace version, the `Verify version` job fails
    immediately before building.
 4. Watch the **Release** workflow in GitHub Actions. Once the Windows cross-build, Windows smoke
-   test, and macOS build finish, the `Publish release` job generates `SHA256SUMS.txt` and creates
-   the GitHub Release with the reviewed release notes.
-5. Verify the published GitHub Release page lists `deskstream-<version>-macos-arm64.dmg`,
-   `deskstream-<version>-windows-x86_64.exe`, `LICENSE.txt`, `THIRD-PARTY-NOTICES.txt` and `SHA256SUMS.txt`.
+   test, and macOS build finish, the `Publish release` job generates and signs `SHA256SUMS.txt`
+   and creates the GitHub Release with the reviewed release notes.
+5. Verify the published GitHub Release page lists all seven assets. Installed copies see a stable
+   release as soon as it is published; a prerelease is never offered.
 6. After publishing a stable release, update the version badge, download URLs and alt text in [the README](../README.md) and verify both links.
 
 ## Test and draft builds (`workflow_dispatch`)
@@ -69,9 +73,32 @@ You can run the **Release** workflow manually from the Actions tab or with `gh w
   platforms, runs the smoke tests and signature checks, generates `SHA256SUMS.txt`, and uploads
   `deskstream-release-<version>` as a workflow artifact without creating a GitHub Release.
 - **Draft release** (set `tag` matching `Cargo.toml`, e.g. `v0.1.0`, leave `publish` unchecked):
-  creates or updates a draft GitHub Release with all five assets.
+  creates or updates a draft GitHub Release with all seven assets.
 - **Published release** (set `tag` matching `Cargo.toml` and check `publish`): creates or updates
   a published GitHub Release for that tag.
+
+## Update signing key
+
+Installed copies update only to a release whose `SHA256SUMS.txt` verifies against
+[`crates/update/release-key.pub`](../crates/update/release-key.pub), so the release workflow signs
+it with the matching secret key from the `UPDATE_SIGNING_KEY` repository secret. A tagged or
+draft release fails without it; an artifact-only test run leaves the sums unsigned.
+
+- Store the whole secret key file (both lines, unencrypted, since CI cannot answer a password
+  prompt) as `UPDATE_SIGNING_KEY` under **Settings > Secrets and variables > Actions**, and keep
+  an offline copy, such as in a password manager. Delete any other copy.
+- Anyone with the key can make installed copies download their build. Windows copies would run
+  it; Macs still refuse a bundle that is not signed by the running copy's certificate. Revoke a
+  leaked key by publishing, while the old key still signs, a release whose app carries the new
+  public key, then switch the secret. The workflow checks the signature against the committed
+  public key, so for that one release point its `minisign -V` step at the old key.
+- A lost key cannot be replaced for copies already installed: they stop finding updates, and
+  their users have to download the next release by hand. Rotate keys the same way as after a leak,
+  before the old key is gone.
+- To make a key pair, run `minisign -G -W -p release-key.pub -s deskstream-release.key` outside
+  the repository and commit only the public key.
+
+Check a signature by hand with `minisign -V -H -p crates/update/release-key.pub -m SHA256SUMS.txt`.
 
 ## macOS signing in CI
 
@@ -90,6 +117,11 @@ The release workflow selects one of three macOS signing modes from repository se
 
 The temporary keychain and decoded `.p12` file are always deleted in an `if: always()` cleanup
 step.
+
+Installed Macs accept an update only if it meets their own signature's designated requirement.
+Keep every release on the same mode and certificate: an ad-hoc copy cannot update itself at all,
+and moving from the shared certificate to a Developer ID, or to another certificate, means each
+Mac downloads that release by hand once.
 
 ### Export `deskstream local signing` into GitHub Secrets
 

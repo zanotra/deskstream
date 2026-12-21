@@ -304,6 +304,18 @@ pub fn rows(section: Section, settings: &Settings, system: &System) -> Vec<Setti
                 ON_OPEN,
                 settings.general.on_open,
             ),
+            toggle(
+                "check-for-updates",
+                "Check for updates",
+                "Asks GitHub for a newer version at start and once a day.",
+                settings.general.check_for_updates,
+            ),
+            SettingRow {
+                id: "version".into(),
+                control: Control::Update,
+                label: concat!("Version ", env!("CARGO_PKG_VERSION")).into(),
+                ..SettingRow::default()
+            },
         ],
         Section::Video => {
             let video = &settings.video;
@@ -689,6 +701,7 @@ fn apply_every(
         ("close", Change::Chosen(index)) => settings.general.close = chosen(index, CLOSE)?,
         ("theme", Change::Chosen(index)) => settings.general.theme = chosen(index, THEMES)?,
         ("on-open", Change::Chosen(index)) => settings.general.on_open = chosen(index, ON_OPEN)?,
+        ("check-for-updates", Change::Toggled(on)) => settings.general.check_for_updates = on,
         ("mode", Change::Chosen(index)) => settings.video.mode = chosen(index, MODES)?,
         ("format", Change::Chosen(index)) => settings.video.format = format_at(index)?,
         ("bitrate", Change::Entered(text)) => {
@@ -1215,6 +1228,8 @@ mod tests {
                         let again = rows(section, &settings, &system);
                         assert_eq!(row(&again, &id).value, "45", "{id}");
                     }
+                    // Its button asks for a check and changes no setting.
+                    Control::Update => {}
                 }
             }
         }

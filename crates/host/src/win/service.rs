@@ -64,7 +64,7 @@ use windows_core::{HSTRING, PCWSTR, PWSTR};
 use crate::supervisor::{self, Platform};
 use crate::windows_service::{
     SERVICE_DESCRIPTION, SERVICE_DISPLAY_NAME, SERVICE_NAME, ServiceConfig, ServiceState,
-    service_binary_path, stop_event_name, stop_event_sddl, worker_command_line,
+    owner_sid, service_binary_path, stop_event_name, stop_event_sddl, worker_command_line,
 };
 
 /// How long CLI `start`, `stop`, and `uninstall` wait for SCM to finish a state transition.
@@ -473,6 +473,30 @@ pub fn query_status() -> Result<ServiceStatusInfo> {
         pid,
         binary_path,
     })
+}
+
+/// The client of a session the service hosts, asked over its worker's control pipe. Restarting
+/// the service ends that session.
+pub fn session() -> Result<Option<String>> {
+    use crate::control::{self, Reply, Request};
+
+    let info = query_status()?;
+    if !info.state.is_active() {
+        return Ok(None);
+    }
+    let path = info
+        .binary_path
+        .context("could not read the service's command line")?;
+    // A service installed without an owner runs its worker's pipe for SYSTEM.
+    let owner = owner_sid(&path).unwrap_or("S-1-5-18");
+    // No answer is not idle: a worker started before the service was reinstalled for another
+    // owner listens on that owner's pipe.
+    match control::request_service(&control::pipe_name_for_owner(Some(owner))?, Request::Status)
+        .context("could not ask the service whether it has a session")?
+    {
+        Reply::Status(report) => Ok(report.session),
+        reply => bail!("the service answered a status request with {reply:?}"),
+    }
 }
 
 /// Lightweight non-privileged query used to detect whether the service already owns hosting.

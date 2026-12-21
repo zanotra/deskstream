@@ -1,12 +1,15 @@
 #![allow(clippy::unwrap_used)]
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::fs;
 use std::rc::Rc;
 
 use deskstream_client::Report;
 use deskstream_proto::control::{DisplayId, StreamInfo, VideoFormat};
 use deskstream_proto::share::Sharing;
+use deskstream_update::Version;
+
+use crate::ui::UpdateStage;
 use tempfile::TempDir;
 
 use super::*;
@@ -137,7 +140,35 @@ impl System for Os {
     }
 }
 
-type App = Launcher<Host, Network, Os>;
+#[derive(Default)]
+struct Releases {
+    checks: Cell<u32>,
+    downloads: RefCell<Vec<Version>>,
+    installs: Cell<u32>,
+    relaunches: Cell<u32>,
+    cannot_relaunch: Cell<bool>,
+}
+
+impl Updater for Releases {
+    fn check(&self) {
+        self.checks.set(self.checks.get() + 1);
+    }
+    fn download(&self, version: &Version) {
+        self.downloads.borrow_mut().push(version.clone());
+    }
+    fn install(&self) {
+        self.installs.set(self.installs.get() + 1);
+    }
+    fn relaunch(&self) -> Result<()> {
+        self.relaunches.set(self.relaunches.get() + 1);
+        if self.cannot_relaunch.get() {
+            anyhow::bail!("open failed");
+        }
+        Ok(())
+    }
+}
+
+type App = Launcher<Host, Network, Os, Releases>;
 
 fn data(dir: &TempDir) -> Data {
     Data::open(Some(dir.path().to_owned())).unwrap()
@@ -164,6 +195,7 @@ fn launch(dir: &TempDir, mac: bool) -> App {
             mac,
             ..Default::default()
         },
+        Releases::default(),
     )
     .unwrap()
 }
@@ -794,4 +826,191 @@ fn only_visible_idle_cards_receive_round_trip_updates() {
     app.act(0);
     assert!(app.busy());
     assert!(!sample(&mut app));
+}
+
+fn report() -> Report {
+    Report {
+        reason: None,
+        summary: None,
+        stream: StreamInfo {
+            format: VideoFormat::HevcMain,
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            display: DisplayId(1),
+            bitrate: 1000,
+        },
+    }
+}
+
+#[test]
+fn automatic_checks_follow_the_setting_and_show_only_a_newer_release() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = launch(&dir, false);
+    assert_eq!(app.updater.checks.get(), 1, "checks at start");
+    // One check at a time.
+    app.check_for_updates(false);
+    assert_eq!(app.updater.checks.get(), 1);
+    app.checked(Err(anyhow::anyhow!("offline")));
+    assert_eq!(
+        app.update,
+        Update::Unknown,
+        "a failed daily check stays quiet"
+    );
+    assert!(!app.update_view().badge);
+    app.check_for_updates(false);
+    app.checked(Ok(Some(Version::new(9, 0, 0))));
+    assert_eq!(app.update, Update::Available(Version::new(9, 0, 0)));
+    let view = app.update_view();
+    assert!(view.badge && view.can_act);
+    assert_eq!(view.action, "Update");
+    assert_eq!(
+        app.release_notes().as_deref(),
+        Some("https://github.com/zanotra/macstream/releases/tag/v9.0.0")
+    );
+
+    app.change("check-for-updates", Change::Toggled(false));
+    assert!(!app.data.settings().unwrap().general.check_for_updates);
+    app.check_for_updates(false);
+    assert_eq!(app.updater.checks.get(), 2);
+    // Check now works with the schedule off, and turning it back on checks straight away.
+    app.check_for_updates(true);
+    assert_eq!(app.updater.checks.get(), 3);
+    app.checked(Ok(None));
+    assert_eq!(app.update_view().stage, UpdateStage::Latest);
+    app.change("check-for-updates", Change::Toggled(true));
+    assert_eq!(app.updater.checks.get(), 4);
+}
+
+#[test]
+fn a_manual_check_shows_its_failure_and_tries_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = launch(&dir, false);
+    app.checked(Ok(None));
+    app.check_for_updates(true);
+    assert_eq!(app.update_view().stage, UpdateStage::Checking);
+    app.checked(Err(anyhow::anyhow!("could not fetch the release")));
+    let view = app.update_view();
+    assert_eq!(view.stage, UpdateStage::Failed);
+    assert_eq!(view.title, "Could not check for updates");
+    assert_eq!(view.detail, "Could not fetch the release.");
+    assert!(view.can_act && !view.badge);
+    app.update_now();
+    assert_eq!(app.update, Update::Checking);
+    assert_eq!(app.updater.checks.get(), 3);
+}
+
+#[test]
+fn updating_downloads_installs_and_restarts_only_between_sessions() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = launch(&dir, false);
+    let version = Version::new(9, 0, 0);
+    app.checked(Ok(Some(version.clone())));
+    app.paired("first", Ok(peer("first", 1)));
+    app.act(0);
+    assert!(app.busy());
+    assert!(
+        !app.update_view().can_act,
+        "a session holds the update back"
+    );
+    app.update_now();
+    assert!(app.updater.downloads.borrow().is_empty());
+    app.ended(Ok(report()));
+
+    app.update_now();
+    assert_eq!(
+        *app.updater.downloads.borrow(),
+        std::slice::from_ref(&version)
+    );
+    app.downloading(5_000_000, Some(20_000_000));
+    let view = app.update_view();
+    assert_eq!(view.progress, Some(0.25));
+    assert_eq!(view.detail, "5.0 MB of 20.0 MB");
+    // A check while downloading leaves it alone.
+    app.check_for_updates(true);
+    app.checked(Ok(None));
+    assert_eq!(app.update_view().stage, UpdateStage::Downloading);
+
+    // A session started during the download waits for its end.
+    app.act(0);
+    app.downloaded(Ok(()));
+    assert_eq!(app.update, Update::Ready(version.clone()));
+    assert_eq!(app.updater.installs.get(), 0);
+    app.ended(Ok(report()));
+    app.update_now();
+    assert_eq!(app.updater.installs.get(), 1);
+    assert_eq!(app.update, Update::Installing(version.clone()));
+    app.take_updates();
+    app.installed(Ok(()));
+    assert_eq!(app.updater.relaunches.get(), 1);
+    assert!(app.take_updates().quit);
+    assert_eq!(app.update, Update::Restarting(version));
+}
+
+#[test]
+fn an_update_that_cannot_restart_stays_installed_for_the_next_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = launch(&dir, false);
+    let version = Version::new(9, 0, 0);
+    app.checked(Ok(Some(version.clone())));
+    app.update_now();
+    app.downloaded(Ok(()));
+    app.updater.cannot_relaunch.set(true);
+    app.take_updates();
+    app.installed(Ok(()));
+    assert!(!app.take_updates().quit);
+    assert_eq!(app.update_view().stage, UpdateStage::Installed);
+    app.check_for_updates(true);
+    assert_eq!(app.update, Update::Installed(version.clone()));
+    // Restart tries again.
+    app.updater.cannot_relaunch.set(false);
+    app.update_now();
+    assert!(app.take_updates().quit);
+    assert_eq!(app.update, Update::Restarting(version));
+}
+
+#[test]
+fn a_session_started_while_installing_holds_the_restart_until_it_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = launch(&dir, false);
+    let version = Version::new(9, 0, 0);
+    app.checked(Ok(Some(version.clone())));
+    app.update_now();
+    app.downloaded(Ok(()));
+    assert_eq!(app.update, Update::Installing(version.clone()));
+    app.paired("first", Ok(peer("first", 1)));
+    app.act(0);
+    app.take_updates();
+    app.installed(Ok(()));
+    assert_eq!(app.updater.relaunches.get(), 0);
+    assert!(!app.take_updates().quit);
+    assert_eq!(app.update, Update::Installed(version.clone()));
+    assert!(!app.update_view().can_act);
+    app.update_now();
+    assert_eq!(app.updater.relaunches.get(), 0);
+    app.ended(Ok(report()));
+    assert!(app.update_view().can_act);
+    app.update_now();
+    assert_eq!(app.updater.relaunches.get(), 1);
+    assert_eq!(app.update, Update::Restarting(version));
+}
+
+#[test]
+fn a_failed_download_or_install_offers_the_same_version_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = launch(&dir, false);
+    let version = Version::new(9, 0, 0);
+    app.checked(Ok(Some(version.clone())));
+    app.update_now();
+    app.downloaded(Err(anyhow::anyhow!("the download does not match")));
+    let view = app.update_view();
+    assert_eq!(view.title, "Could not update to 9.0.0");
+    assert_eq!(view.detail, "The download does not match.");
+    assert!(view.badge && view.can_act);
+    app.update_now();
+    app.downloaded(Ok(()));
+    app.installed(Err(anyhow::anyhow!("could not rename")));
+    assert_eq!(app.update_view().stage, UpdateStage::Failed);
+    app.update_now();
+    assert_eq!(app.updater.downloads.borrow().len(), 3);
 }

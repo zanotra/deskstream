@@ -23,11 +23,11 @@ run = "bash tools/notices.sh > /dev/null"
 
 [[check]]
 job = "Cross: macos"
-run = "tools/cross.sh macos clippy --locked -p deskstream-launcher -p deskstream-client -p deskstream-host -p deskstream-clipboard -p deskstream-net -p deskstream-proto --all-targets -- -D warnings && tools/cross.sh macos build --locked --release -p deskstream-launcher -p deskstream-client -p deskstream-host"
+run = "tools/cross.sh macos clippy --locked -p deskstream-launcher -p deskstream-client -p deskstream-host -p deskstream-clipboard -p deskstream-net -p deskstream-proto -p deskstream-update --all-targets -- -D warnings && tools/cross.sh macos build --locked --release -p deskstream-launcher -p deskstream-client -p deskstream-host"
 
 [[check]]
 job = "Cross: windows"
-run = "tools/cross.sh windows clippy --locked -p deskstream-launcher -p deskstream-client -p deskstream-host -p deskstream-ffmpeg -p deskstream-clipboard -p deskstream-net -p deskstream-proto --all-targets -- -D warnings && tools/cross.sh windows build --locked --release -p deskstream-launcher -p deskstream-client -p deskstream-host -p deskstream-ffmpeg"
+run = "tools/cross.sh windows clippy --locked -p deskstream-launcher -p deskstream-client -p deskstream-host -p deskstream-ffmpeg -p deskstream-clipboard -p deskstream-net -p deskstream-proto -p deskstream-update --all-targets -- -D warnings && tools/cross.sh windows build --locked --release -p deskstream-launcher -p deskstream-client -p deskstream-host -p deskstream-ffmpeg"
 
 [[check]]
 job = "Windows: Test"

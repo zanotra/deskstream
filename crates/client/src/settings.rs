@@ -59,7 +59,7 @@ impl Settings {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct General {
     pub close: Close,
@@ -69,6 +69,21 @@ pub struct General {
     pub setup_completed: bool,
     /// Persisted before macOS restarts deskstream to apply Screen Recording permission.
     pub resume_mac_permissions: bool,
+    /// Ask GitHub for a newer release at start and once a day.
+    pub check_for_updates: bool,
+}
+
+impl Default for General {
+    fn default() -> Self {
+        Self {
+            close: Close::default(),
+            theme: Theme::default(),
+            on_open: OnOpen::default(),
+            setup_completed: false,
+            resume_mac_permissions: false,
+            check_for_updates: true,
+        }
+    }
 }
 
 /// Hosting on this computer: whether it accepts incoming connections and how it advertises and

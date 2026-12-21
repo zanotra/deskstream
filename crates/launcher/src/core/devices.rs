@@ -9,12 +9,12 @@ use deskstream_net::identity::Fingerprint;
 use deskstream_net::store::KnownHost;
 use deskstream_net::{NetError, Pin};
 
-use super::{Connections, HostControl, Launcher, Session, System, Watched, own_settings};
+use super::{Connections, HostControl, Launcher, Session, System, Updater, Watched, own_settings};
 use crate::rows::{self, Action, HostEntry, Observation};
 use crate::state::Format;
 use crate::ui::Page;
 
-impl<H: HostControl, C: Connections, O: System> Launcher<H, C, O> {
+impl<H: HostControl, C: Connections, O: System, U: Updater> Launcher<H, C, O, U> {
     pub fn entries(&self) -> impl Iterator<Item = &HostEntry> {
         self.hosts.iter().map(|watch| &watch.entry)
     }

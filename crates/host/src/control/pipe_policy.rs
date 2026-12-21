@@ -1,7 +1,7 @@
 //! Control pipe names, trusted owners and protected access lists.
 
 /// Well-known string SID of `NT AUTHORITY\SYSTEM`.
-const SYSTEM_SID: &str = "S-1-5-18";
+pub(super) const SYSTEM_SID: &str = "S-1-5-18";
 
 /// Validates a canonical Windows string SID (for example `S-1-5-18` or `S-1-5-21-...-1001`).
 /// Rejects empty, malformed, or SDDL-metacharacter input before it reaches a pipe name or SDDL.

@@ -77,6 +77,9 @@ pub(super) enum FocusId {
     Dismiss,
     Thumb,
     Drag,
+    UpdateIcon,
+    /// The update popup's panel, under its buttons.
+    Popup,
 }
 impl From<UiAction> for FocusId {
     fn from(value: UiAction) -> Self {
@@ -99,6 +102,8 @@ pub(super) struct Interaction {
     pub keyboard: bool,
     pub edit: Option<TextEditState>,
     pub scroll: f32,
+    /// The open update popup: what it is beside, and where that was last drawn.
+    pub popup: Option<(FocusId, Rect)>,
 }
 
 pub struct LauncherView {
@@ -223,7 +228,7 @@ impl LauncherView {
     pub fn cursor(&self) -> CursorKind {
         match self.input.hover {
             Some(FocusId::Field(_)) => CursorKind::Text,
-            None | Some(FocusId::Drag | FocusId::Thumb) => CursorKind::Default,
+            None | Some(FocusId::Drag | FocusId::Thumb | FocusId::Popup) => CursorKind::Default,
             _ => CursorKind::Pointer,
         }
     }
@@ -280,6 +285,12 @@ impl LauncherView {
             self.bar = frame.chrome(self.max_scroll);
             self.hits = frame.hits;
             self.spinning = frame.spinning;
+            // Keep where the popup's anchor was drawn, for when it is gone.
+            if let Some((id, rect)) = &mut self.input.popup
+                && let Some(hit) = self.hits.iter().find(|h| h.id == *id)
+            {
+                *rect = hit.rect;
+            }
             let hover = self
                 .pointer
                 .and_then(|(x, y)| self.hit(x, y))
@@ -333,7 +344,7 @@ impl LauncherView {
         let order: Vec<_> = self
             .hits
             .iter()
-            .filter(|h| !matches!(h.id, FocusId::Thumb | FocusId::Drag))
+            .filter(|h| !matches!(h.id, FocusId::Thumb | FocusId::Drag | FocusId::Popup))
             .collect();
         let n = order.len();
         if n == 0 {
@@ -388,7 +399,17 @@ impl LauncherView {
                     id
                 }
             }
+            UpdateIcon => {
+                self.input.popup = match self.input.popup {
+                    Some(_) => None,
+                    None => self.rect_of(&UpdateIcon).map(|r| (UpdateIcon, r)),
+                };
+            }
             Action(a) => {
+                if a == UiAction::CheckForUpdates && self.input.popup.is_none() {
+                    let id = Action(a.clone());
+                    self.input.popup = self.rect_of(&id).map(|r| (id, r));
+                }
                 match &a {
                     UiAction::SettingChosen(id, _) if !self.state.open_select.is_empty() => {
                         self.state.open_select.clear();
@@ -442,8 +463,11 @@ impl LauncherView {
                 self.state.confirming_unpair = -1;
                 self.reset_page();
             }
-            Field(_) | Thumb | Drag => {}
+            Field(_) | Thumb | Drag | Popup => {}
         }
+    }
+    fn rect_of(&self, id: &FocusId) -> Option<Rect> {
+        self.hits.iter().find(|h| h.id == *id).map(|h| h.rect)
     }
     fn position_caret(&mut self, x: f32, selecting: bool) {
         let Some(edit) = &mut self.input.edit else {
@@ -476,6 +500,16 @@ impl LauncherView {
     }
     fn down(&mut self, x: f32, y: f32, double: bool, actions: &mut Vec<UiAction>) {
         self.hover(Some((x, y)));
+        // A press outside the popup closes it, except on the icon, which toggles it.
+        if self.input.popup.is_some()
+            && self.input.hover != Some(FocusId::UpdateIcon)
+            && !self
+                .rect_of(&FocusId::Popup)
+                .is_some_and(|r| r.contains(x, y))
+        {
+            self.input.popup = None;
+            self.dirty = true;
+        }
         let now = Instant::now();
         let last = self.last_press.take();
         // Expansion may move another card's button under the second press.
@@ -569,7 +603,9 @@ impl LauncherView {
             KeyDown {
                 key: Key::Escape, ..
             } => {
-                if !self.state.open_select.is_empty() {
+                if self.input.popup.take().is_some() {
+                    self.dirty = true;
+                } else if !self.state.open_select.is_empty() {
                     self.state.open_select.clear();
                     self.dirty = true;
                 } else if self.state.page != Page::Hosts {

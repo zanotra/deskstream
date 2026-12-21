@@ -27,7 +27,9 @@ use windows::Win32::Storage::FileSystem::SECURITY_IDENTIFICATION;
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows_core::{HSTRING, PWSTR};
 
-use super::pipe_policy::{is_trusted_pipe_owner, pipe_name_for_sid, pipe_sddl, validate_sid};
+use super::pipe_policy::{
+    SYSTEM_SID, is_trusted_pipe_owner, pipe_name_for_sid, pipe_sddl, validate_sid,
+};
 use super::{ControlError, HostInfo, Reply, Request, answer, exchange, io_error};
 
 /// How long a request waits while the host is busy answering another.
@@ -254,9 +256,32 @@ pub fn request(name: &str, request: Request) -> Result<Reply, ControlError> {
     exchange(pipe, &request, name)
 }
 
+/// Sends one request to the Windows Service's worker, refusing a pipe a signed-in user's host
+/// made under the same name.
+pub fn request_service(name: &str, request: Request) -> Result<Reply, ControlError> {
+    let pipe = open(name)?;
+    if owner(&pipe).map_err(io_error(name))? != SYSTEM_SID {
+        return Err(ControlError::Impostor(name.to_owned()));
+    }
+    exchange(pipe, &request, name)
+}
+
 /// Opens the host's pipe, waiting while the host answers someone else, and verifies its owner is
 /// either the owning user or `NT AUTHORITY\SYSTEM`.
 fn connect_trusted(name: &str, expected_user_sid: Option<&str>) -> Result<File, ControlError> {
+    let pipe = open(name)?;
+    let current = user_sid().map_err(io_error("the user's SID"))?;
+    let expected = expected_user_sid.unwrap_or(&current);
+    let actual_owner = owner(&pipe).map_err(io_error(name))?;
+    if is_trusted_pipe_owner(&actual_owner, expected, &current) {
+        Ok(pipe)
+    } else {
+        Err(ControlError::Impostor(name.to_owned()))
+    }
+}
+
+/// Opens a host's pipe, waiting while the host answers someone else.
+fn open(name: &str) -> Result<File, ControlError> {
     let started = Instant::now();
     let pipe = loop {
         match std::fs::OpenOptions::new()
@@ -284,14 +309,7 @@ fn connect_trusted(name: &str, expected_user_sid: Option<&str>) -> Result<File, 
             Err(error) => return Err(io_error(name)(error)),
         }
     };
-    let current = user_sid().map_err(io_error("the user's SID"))?;
-    let expected = expected_user_sid.unwrap_or(&current);
-    let actual_owner = owner(&pipe).map_err(io_error(name))?;
-    if is_trusted_pipe_owner(&actual_owner, expected, &current) {
-        Ok(pipe)
-    } else {
-        Err(ControlError::Impostor(name.to_owned()))
-    }
+    Ok(pipe)
 }
 
 #[cfg(test)]

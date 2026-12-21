@@ -6,7 +6,8 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 use windows::Win32::Foundation::{
-    ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, GetLastError, HANDLE,
+    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_CANCELLED, ERROR_FILE_NOT_FOUND, GetLastError, HANDLE,
+    WAIT_OBJECT_0,
 };
 use windows::Win32::System::Console::{
     ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE,
@@ -19,14 +20,19 @@ use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, Glo
 use windows::Win32::System::Registry::{
     HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW,
 };
-use windows::Win32::System::Threading::{CreateEventW, INFINITE, SetEvent, WaitForSingleObject};
+use windows::Win32::System::Threading::{
+    CreateEventW, GetExitCodeProcess, INFINITE, SetEvent, WaitForSingleObject,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
-use windows::Win32::UI::Shell::{SE_ERR_NOASSOC, ShellExecuteW};
+use windows::Win32::UI::Shell::{
+    SE_ERR_NOASSOC, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
+    ShellExecuteW,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MessageBoxW, SPI_GETCLIENTAREAANIMATION,
+    MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MessageBoxW, SPI_GETCLIENTAREAANIMATION, SW_HIDE,
     SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
 };
-use windows_core::{HSTRING, w};
+use windows_core::{HSTRING, PCWSTR, w};
 
 const RUN_KEY: windows_core::PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
 const RUN_VALUE: windows_core::PCWSTR = w!("deskstream");
@@ -218,6 +224,71 @@ pub fn open_file(path: &Path) -> Result<()> {
         return Ok(());
     }
     anyhow::bail!("could not open {} (Windows error {code})", path.display())
+}
+
+/// Opens a web page in the default browser.
+pub fn open_url(url: &str) -> Result<()> {
+    // SAFETY: plain call with owned wide strings that outlive it.
+    let opened = unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            &HSTRING::from(url),
+            None,
+            None,
+            SW_SHOWNORMAL,
+        )
+    };
+    // The result is an error code when at most 32.
+    let code = opened.0 as usize;
+    if code <= 32 {
+        anyhow::bail!("could not open {url} (Windows error {code})");
+    }
+    Ok(())
+}
+
+/// Runs `exe` with `parameters` as an administrator once the UAC prompt is accepted, and returns
+/// its exit code, or None when the prompt is declined.
+pub fn run_elevated(exe: &Path, parameters: &str) -> Result<Option<u32>> {
+    let file = HSTRING::from(exe.as_os_str());
+    let parameters = HSTRING::from(parameters);
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        // The calling thread has no message loop, so the call must finish before it returns.
+        fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
+        lpVerb: w!("runas"),
+        lpFile: PCWSTR(file.as_ptr()),
+        lpParameters: PCWSTR(parameters.as_ptr()),
+        nShow: SW_HIDE.0,
+        ..Default::default()
+    };
+    // SAFETY: `info` and the strings it points to outlive the call.
+    if let Err(error) = unsafe { ShellExecuteExW(&mut info) } {
+        if error.code() == ERROR_CANCELLED.to_hresult() {
+            return Ok(None);
+        }
+        return Err(error).with_context(|| format!("could not run {}", exe.display()));
+    }
+    let process = info.hProcess;
+    anyhow::ensure!(
+        !process.is_invalid(),
+        "Windows did not say whether {} ran",
+        exe.display()
+    );
+    // SAFETY: SEE_MASK_NOCLOSEPROCESS hands over the process handle, closed below.
+    let waited = unsafe { WaitForSingleObject(process, INFINITE) };
+    let mut code = 0;
+    // SAFETY: as above; `code` is a valid out parameter.
+    let status = unsafe { GetExitCodeProcess(process, &mut code) };
+    // SAFETY: as above.
+    let _ = unsafe { CloseHandle(process) };
+    anyhow::ensure!(
+        waited == WAIT_OBJECT_0,
+        "could not wait for {} to finish",
+        exe.display()
+    );
+    status.with_context(|| format!("could not read how {} exited", exe.display()))?;
+    Ok(Some(code))
 }
 
 /// Copies plain text to the Windows clipboard as Unicode text.

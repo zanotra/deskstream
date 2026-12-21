@@ -1,0 +1,2 @@
+# The test signature covers these bytes exactly.
+crates/update/src/testdata/** -text

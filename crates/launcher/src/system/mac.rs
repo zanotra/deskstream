@@ -123,6 +123,15 @@ pub fn open_file(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Opens a web page in the default browser.
+pub fn open_url(url: &str) -> Result<()> {
+    std::process::Command::new("/usr/bin/open")
+        .arg(url)
+        .spawn()
+        .with_context(|| format!("could not open {url}"))?;
+    Ok(())
+}
+
 /// Copies plain text to the Mac's general pasteboard.
 pub fn copy_text(text: &str) -> Result<()> {
     let pasteboard = NSPasteboard::generalPasteboard();

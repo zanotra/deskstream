@@ -109,6 +109,7 @@ platform notes); the RTX 4090 decodes all of them through D3D11 (DXVA HEVC Main 
 | `deskstream-ffmpeg` | Windows | Loading FFmpeg's DLLs at run time, and bindings to the parts of avcodec and avutil the client decodes and the host encodes with. |
 | `deskstream-client` | Windows, macOS | Client library. Shared: connecting, the render loop over each platform's decoder and presenter, stats, shortcuts, settings and key mapping. On Windows: FFmpeg decoding on D3D11VA, presentation through DXGI, sound through WASAPI, keyboard and mouse capture. On a Mac: VideoToolbox decoding, Metal presentation, the AppKit window and its keyboard and mouse; no sound, shared clipboard or display switching yet. |
 | `deskstream-app-icon` | build hosts | Renders the Shared pixel artwork into the Windows icon resource, the Mac `.icns` and the menu bar template. |
+| `deskstream-update` | Windows, macOS | Finding a newer release, checking its signed checksum, downloading it and putting it in place of the running copy. |
 | `deskstream-launcher` | Windows, macOS | The unified `deskstream` binary: a native tray or menu bar icon and lazy native window listing paired devices, optional in-app hosting (`RunningHost`), guided first-run and macOS permissions setup, and CLI subcommands (`connect`, `pair`, `bench`, `host`). Outgoing sessions run one at a time, each as a child `deskstream connect` process of the same executable. |
 
 `deskstream-net` is where protocol behaviour lives and is tested, on loopback with a fake platform
@@ -836,6 +837,43 @@ pages and the command line (`deskstream sound`, `deskstream microphone`, `deskst
   (shared only if every paired device had it on), then deletes `audio.json`. Opening the paired
   devices makes the settings file first, since writing them drops their old per-device field.
 - Starting at sign-in stays in Windows' Run key, which is what Windows reads.
+- Whether to check for updates (`check_for_updates`, on unless turned off) is a general value the
+  launcher reads; sessions ignore it.
+
+## Updates
+
+The launcher asks GitHub for the latest release at start and every 24 hours while
+`check_for_updates` is on, and whenever someone presses Check now. The requests carry nothing
+about the machine beyond the user agent `deskstream/<version>`. The core (`core::updates`) holds what the popup shows and an `Updater` does
+the network and file work on its own threads (`updater.rs` over `deskstream-update`), so the
+states and their order have unit tests with a fake updater.
+
+- The check downloads the latest release's `SHA256SUMS.txt` and its minisign signature from
+  `releases/latest/download/`, which needs no API and has no rate limit. The signature must verify
+  against `crates/update/release-key.pub`, built into the app, and the sums must name exactly one
+  asset for this platform, whose name gives the version. A version newer than this one by semver
+  is offered; prereleases are never the latest release, so they are never offered.
+- The download streams to a file beside the running copy while it is hashed, and is used only if
+  its SHA-256 is the signed one. On a Mac it is `deskstream-<version>-macos-arm64.zip`, unpacked
+  with `ditto` into `.deskstream.app-update/` and accepted only if `codesign --verify --deep
+  --strict` says it meets the running bundle's designated requirement, which keeps Screen
+  Recording and Accessibility granted. An ad-hoc signed copy names only its own hash there, so it
+  cannot update itself. On Windows it is the portable `.exe`, written to `<exe>.new`.
+- Installing waits until no session runs in either direction: the popup's button is off while one
+  does. On a Mac the bundle is moved into the update folder and the new one renamed into its
+  place, two renames on one volume. On Windows the running `.exe` is renamed to `<exe>.old`,
+  which Windows allows, and `<exe>.new` takes its name. When the `DeskstreamHost` service runs that
+  file, the launcher runs `deskstream host service restart` elevated; declining the prompt puts the
+  old file back and the popup shows the failure.
+- The new copy starts with `--updated-from <pid>` and the same data directory, and waits up to
+  30 seconds for the old one to quit before taking the single-instance lock. Every start removes
+  what an update left behind: the Mac's update folder, or `<exe>.old` and `<exe>.new`.
+- A copy that cannot write beside itself says so and points at the release page. On a Mac that
+  includes one opened from the disk image or translocated by Gatekeeper, which is asked to move to
+  Applications first.
+- The signing key is the trust root: anyone with it can make every installed copy fetch their
+  build, though a Mac still refuses one signed by another certificate. Losing it means installed
+  copies can no longer update, so a new key ships only with a release signed by the old one.
 
 ## Session menu
 

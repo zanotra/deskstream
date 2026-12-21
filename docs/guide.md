@@ -1,6 +1,6 @@
 # Using deskstream
 
-[Mac installation](#install-on-a-mac) · [Windows installation](#get-the-app-on-windows) · [Pairing](#pair-and-connect) · [Shortcuts](#keyboard-shortcuts) · [Displays](#displays) · [Settings](#settings) · [Sound](#sound) · [Microphone](#microphone) · [Clipboard and files](#clipboard) · [Latency](#measure-latency) · [Unpairing](#manage-pairings) · [Windows hosting](#host-on-windows-and-connect-from-a-mac)
+[Mac installation](#install-on-a-mac) · [Windows installation](#get-the-app-on-windows) · [Updates](#updates) · [Pairing](#pair-and-connect) · [Shortcuts](#keyboard-shortcuts) · [Displays](#displays) · [Settings](#settings) · [Sound](#sound) · [Microphone](#microphone) · [Clipboard and files](#clipboard) · [Latency](#measure-latency) · [Unpairing](#manage-pairings) · [Windows hosting](#host-on-windows-and-connect-from-a-mac)
 
 Both apps can connect and host. The examples use a Windows PC to control a Mac unless specified. For a first connection, follow the [quick start](../README.md#get-started).
 
@@ -33,7 +33,8 @@ To build a signed drag-to-Applications `.dmg` instead (without touching an exist
 tools/package-mac.sh
 ```
 
-That writes `dist/deskstream-<version>-macos-arm64.dmg` using the same signing keychain.
+That writes `dist/deskstream-<version>-macos-arm64.dmg` using the same signing keychain, and the
+`.zip` of the app that [updates](#updates) install from.
 
 An install from before deskstream was renamed from macstream keeps its pairings: the first start
 moves the old data folder to the new name's, and existing paired hosts keep hosting enabled.
@@ -65,6 +66,26 @@ license texts (`FFmpeg-COPYING.LGPLv2.1.txt` and `nv-codec-headers-LICENSE.txt`)
 once into `%LOCALAPPDATA%\zanotra\deskstream\cache\ffmpeg\` on first use. To use your own FFmpeg
 build instead, place `avcodec-63.dll` and `avutil-61.dll` beside `deskstream.exe`; adjacent DLLs
 always take precedence over the bundled ones.
+
+## Updates
+
+deskstream asks GitHub for a newer release when it starts and once a day after that. When one is
+out, an arrow in a circle appears left of the version at the bottom of the window. Click it for
+the new version's notes and **Update**, which downloads it, checks it and restarts deskstream into
+it. **Check now** under **Settings > General** asks straight away, and **Check for updates** there
+turns the daily check off. Each check fetches the latest release's `SHA256SUMS.txt` and its
+signature from GitHub and sends nothing else.
+
+An update installs only when the release key signed its checksums, and on a Mac only when the new
+app is signed by the same certificate as the one running, which also keeps its Screen Recording
+and Accessibility permissions. Updating restarts deskstream, so it waits for sessions in either
+direction to end.
+
+deskstream updates itself where it is, so it needs to be able to write to its folder: a copy in
+`/Applications` or a user folder on a Mac, or anywhere your account can write to on Windows. A Mac
+copy opened straight from the disk image or from Downloads asks to be moved to Applications first.
+When the `DeskstreamHost` Windows Service runs the copy being updated, Windows asks for an
+administrator to restart the service on the new version; declining keeps the old version.
 
 ## Pair and connect
 
@@ -182,10 +203,10 @@ This guide follows the main branch. Release builds may have different labels or 
 
 The gear in the launcher's title bar opens Settings, in sections:
 
-- General: start at sign-in, what closing the window does, light or dark or following the OS, and
+- General: start at sign-in, what closing the window does, light or dark or following the OS,
   whether starting the app connects to the device used last once it answers (starting it
   again while it waits in the tray counts; starting at sign-in and opening it from the tray do
-  not).
+  not), and whether to [check for updates](#updates) daily, with Check now beside the version.
 - Host: turn hosting on or off on this computer, copy this computer's LAN address, generate a
   6-digit pairing PIN, manage paired devices (clipboard sharing and unpair), set the advertised
   device name, UDP port and maximum bitrate, and on macOS keep made displays and review permissions.
@@ -356,6 +377,7 @@ deskstream.exe host service install       # registers DeskstreamHost (starts aut
 deskstream.exe host service start         # starts the service right away
 deskstream.exe host service status        # shows service state and PID (no elevation needed)
 deskstream.exe host service stop          # stops the service
+deskstream.exe host service restart       # stops it if it runs, then starts it (not during a session)
 deskstream.exe host service uninstall     # stops and removes the service
 ```
 

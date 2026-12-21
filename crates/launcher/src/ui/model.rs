@@ -24,6 +24,8 @@ pub enum Control {
     Choice,
     Select,
     Number,
+    /// The Check now button, which opens the update popup beside it.
+    Update,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SetupStep {
@@ -64,6 +66,34 @@ pub enum Glyph {
     Power,
     External,
     Copy,
+    Update,
+    Download,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UpdateStage {
+    #[default]
+    Checking,
+    Latest,
+    Available,
+    Downloading,
+    Ready,
+    Installing,
+    Installed,
+    Failed,
+}
+/// What the update popup shows, and whether the version carries its icon.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct UpdateView {
+    /// A newer version is known or on its way in.
+    pub badge: bool,
+    pub stage: UpdateStage,
+    pub title: String,
+    pub detail: String,
+    /// The share downloaded, when the size is known.
+    pub progress: Option<f32>,
+    /// The button's label, or empty for none.
+    pub action: String,
+    pub can_act: bool,
 }
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct PairedClientRow {
@@ -127,6 +157,7 @@ pub struct ViewState {
     pub pairing: bool,
     pub pair_error: String,
     pub version: String,
+    pub update: UpdateView,
     pub sections: Vec<SectionLink>,
     pub section_title: String,
     pub section_purpose: String,
@@ -182,6 +213,7 @@ impl Default for ViewState {
             pairing: Default::default(),
             pair_error: Default::default(),
             version: Default::default(),
+            update: Default::default(),
             sections: Default::default(),
             section_title: Default::default(),
             section_purpose: Default::default(),
@@ -259,6 +291,9 @@ pub enum UiAction {
     NicknameEntered(String),
     OpenSettings,
     OpenSettingsFile,
+    CheckForUpdates,
+    Update,
+    OpenReleaseNotes,
     Minimize,
     CloseWindow,
     DragWindow,

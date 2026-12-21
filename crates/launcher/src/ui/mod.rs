@@ -6,6 +6,7 @@ mod pages;
 mod settings;
 mod sharing;
 mod theme;
+mod update;
 mod view;
 mod widgets;
 

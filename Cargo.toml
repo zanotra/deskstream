@@ -16,6 +16,7 @@ deskstream-clipboard = { path = "crates/clipboard" }
 deskstream-ffmpeg = { path = "crates/ffmpeg" }
 deskstream-net = { path = "crates/net" }
 deskstream-proto = { path = "crates/proto" }
+deskstream-update = { path = "crates/update" }
 
 anyhow = "1.0.105"
 bytes = "1.12"

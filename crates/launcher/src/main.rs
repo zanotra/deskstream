@@ -30,6 +30,9 @@ struct Cli {
     /// the per-user default.
     #[arg(long, global = true, value_name = "DIR")]
     data_dir: Option<PathBuf>,
+    /// The process of the copy an update replaced, for this one to wait for.
+    #[arg(long, hide = true, value_name = "PID")]
+    updated_from: Option<u32>,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -77,7 +80,7 @@ fn main() -> ExitCode {
                 }
             }
         }
-        None => run_app(cli.background, cli.data_dir),
+        None => run_app(cli.background, cli.data_dir, cli.updated_from),
     }
 }
 
@@ -126,10 +129,11 @@ fn init_client_logging() {
 }
 
 #[cfg(any(windows, target_os = "macos"))]
-fn run_app(background: bool, data_dir: Option<PathBuf>) -> ExitCode {
+fn run_app(background: bool, data_dir: Option<PathBuf>, updated_from: Option<u32>) -> ExitCode {
     match app::run(app::Options {
         background,
         data_dir,
+        updated_from,
     }) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -141,7 +145,7 @@ fn run_app(background: bool, data_dir: Option<PathBuf>) -> ExitCode {
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
-fn run_app(_background: bool, _data_dir: Option<PathBuf>) -> ExitCode {
+fn run_app(_background: bool, _data_dir: Option<PathBuf>, _updated_from: Option<u32>) -> ExitCode {
     eprintln!(
         "deskstream: the desktop app runs on Windows and macOS; pass a subcommand such as `pair` or `hosts`"
     );

@@ -30,10 +30,18 @@ use crate::platform::{self, PlatformControl, PlatformEvent, PlatformProxy, Timer
 use crate::session;
 use crate::system::{self, Instance};
 
+mod updater;
+
+use updater::Releases;
+
 /// How often "Last seen" and "Last used" catch up while nothing else changes.
 const RETELL: Duration = Duration::from_secs(30);
 /// How often macOS permission status polls while the Permissions checklist is open.
 const PERMS_POLL: Duration = Duration::from_millis(750);
+/// How often to look for a newer release while the setting is on, besides at start.
+const UPDATE_CHECK: Duration = Duration::from_secs(24 * 60 * 60);
+/// How long a copy started by an update waits for the one it replaces to quit.
+const UPDATE_HANDOVER: Duration = Duration::from_secs(30);
 
 /// Options for the desktop app window and tray.
 pub struct Options {
@@ -42,6 +50,8 @@ pub struct Options {
     /// Where to keep this computer's client identity, paired devices and settings, instead of the
     /// per-user default.
     pub data_dir: Option<PathBuf>,
+    /// The process of the copy this one updated, which must quit before this one starts.
+    pub updated_from: Option<u32>,
 }
 
 pub fn run(mut options: Options) -> Result<()> {
@@ -52,6 +62,9 @@ pub fn run(mut options: Options) -> Result<()> {
         .transpose()
         .context("could not resolve the data directory")?;
     let data = Data::open(options.data_dir.clone())?;
+    let handed_over = options
+        .updated_from
+        .map(|pid| (pid, deskstream_update::wait_for_exit(pid, UPDATE_HANDOVER)));
     let Some(instance) = Instance::claim(data.dir())? else {
         return Ok(());
     };
@@ -61,6 +74,10 @@ pub fn run(mut options: Options) -> Result<()> {
         env!("CARGO_PKG_VERSION"),
         data.dir().display()
     );
+    if let Some((pid, false)) = handed_over {
+        tracing::warn!("the copy this one updated (process {pid}) had not quit");
+    }
+    deskstream_update::cleanup();
     if let Err(error) = system::carry_over_sign_in(options.data_dir.as_deref()) {
         tracing::warn!("{error:#}");
     }
@@ -109,7 +126,7 @@ fn log_to(data: &Data) -> Result<()> {
     Ok(())
 }
 
-type Core = core::Launcher<HostController, Network, Desktop>;
+type Core = core::Launcher<HostController, Network, Desktop, Releases>;
 type Work = Box<dyn FnOnce(&mut Core) + Send>;
 
 #[derive(Clone)]
@@ -246,10 +263,11 @@ impl App {
             identity,
             data_dir: data_dir.clone(),
         };
+        let updater = Releases::new(post.clone(), data_dir.clone());
         let host = HostController::new(data_dir.clone(), runtime.handle().clone(), move |paired| {
             post.send(move |core| core.host_changed(paired))
         });
-        let core = Core::new(data, settings, host, network, Desktop(data_dir))?;
+        let core = Core::new(data, settings, host, network, Desktop(data_dir), updater)?;
         Ok(Self {
             core,
             _runtime: runtime,
@@ -321,6 +339,7 @@ impl App {
             Timer(TimerKind::Retell) => self.core.retell(),
             Timer(TimerKind::Pin | TimerKind::Permissions) => self.core.refresh_host(),
             Timer(TimerKind::HostCopied) => self.copied(false),
+            Timer(TimerKind::Updates) => self.core.check_for_updates(false),
             Timer(TimerKind::Animation) => {
                 if self.visible()
                     && self
@@ -441,6 +460,15 @@ impl App {
                     core.failed(error);
                 }
             }
+            CheckForUpdates => core.check_for_updates(true),
+            Update => core.update_now(),
+            OpenReleaseNotes => {
+                if let Some(url) = core.release_notes()
+                    && let Err(error) = system::open_url(&url)
+                {
+                    core.failed(error);
+                }
+            }
             Minimize => shell.minimize_window(),
             CloseWindow => self.close(shell),
             DragWindow => shell.start_window_drag(),
@@ -546,6 +574,15 @@ impl App {
     }
     fn apply(&mut self, shell: &mut dyn PlatformControl) {
         let mut updates = self.core.take_updates();
+        if updates.quit {
+            shell.quit();
+        }
+        self.timer(
+            shell,
+            TimerKind::Updates,
+            self.core.settings().general.check_for_updates,
+            UPDATE_CHECK,
+        );
         if updates.cards || updates.host || updates.settings {
             self.tray(shell);
         }
@@ -653,6 +690,8 @@ impl App {
             s.pair_error = error;
         }
         s.pairing = core.pairing();
+        // Sessions starting and ending change whether updating may restart.
+        s.update = core.update_view();
         let perms = core.permissions();
         s.perm_screen_recording = perms.screen_recording;
         s.perm_accessibility = perms.accessibility;

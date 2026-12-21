@@ -400,6 +400,23 @@ jobs:
               ;;
           esac
           "$app/Contents/MacOS/deskstream" --help >/dev/null
+      - name: Verify the updater's .zip
+        run: |
+          set -euo pipefail
+          zip="dist/deskstream-${VERSION}-macos-arm64.zip"
+          if [ ! -s "$zip" ]; then
+            echo "::error::Expected .zip missing or empty: $zip"
+            exit 1
+          fi
+          unpacked=$(mktemp -d "$RUNNER_TEMP/zip-verify.XXXXXX")
+          trap 'rm -rf "$unpacked"' EXIT
+          ditto -x -k "$zip" "$unpacked"
+          # The updater unpacks deskstream.app and requires the running copy's signature of it.
+          app="$unpacked/deskstream.app"
+          codesign --verify --deep --strict --verbose=2 "$app"
+          requirement=$(codesign -d -r- "$app" 2>/dev/null | sed -n 's/^designated => //p')
+          codesign --verify --deep --strict -R "=$requirement" "$app"
+          "$app/Contents/MacOS/deskstream" --version | grep -F "$VERSION"
       - name: Sign, notarize and staple .dmg
         if: steps.signing.outputs.notarize == 'true'
         env:
@@ -446,7 +463,9 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: deskstream-macos
-          path: dist/deskstream-${{ needs.check.outputs.version }}-macos-arm64.dmg
+          path: |
+            dist/deskstream-${{ needs.check.outputs.version }}-macos-arm64.dmg
+            dist/deskstream-${{ needs.check.outputs.version }}-macos-arm64.zip
           if-no-files-found: error
           retention-days: 14
 
@@ -478,8 +497,9 @@ jobs:
         run: |
           set -euo pipefail
           mac_asset="deskstream-${VERSION}-macos-arm64.dmg"
+          mac_update="deskstream-${VERSION}-macos-arm64.zip"
           win_asset="deskstream-${VERSION}-windows-x86_64.exe"
-          for asset in "$mac_asset" "$win_asset" LICENSE.txt THIRD-PARTY-NOTICES.txt; do
+          for asset in "$mac_asset" "$mac_update" "$win_asset" LICENSE.txt THIRD-PARTY-NOTICES.txt; do
             if [ ! -s "release-assets/$asset" ]; then
               echo "::error::Missing or empty release asset: release-assets/$asset"
               exit 1
@@ -487,9 +507,39 @@ jobs:
           done
           (
             cd release-assets
-            sha256sum "$mac_asset" "$win_asset" LICENSE.txt THIRD-PARTY-NOTICES.txt > SHA256SUMS.txt
+            sha256sum "$mac_asset" "$mac_update" "$win_asset" LICENSE.txt THIRD-PARTY-NOTICES.txt \
+              > SHA256SUMS.txt
           )
           cat release-assets/SHA256SUMS.txt
+      - name: Check out the release key
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          path: key
+          sparse-checkout: crates/update/release-key.pub
+          sparse-checkout-cone-mode: false
+      - name: Sign SHA256SUMS.txt for the updater
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          # Installed copies update only to releases whose sums this key signed.
+          if [ -z "$UPDATE_SIGNING_KEY" ]; then
+            if [ "$SHOULD_RELEASE" = "true" ]; then
+              echo "::error::UPDATE_SIGNING_KEY is not set; see docs/releasing.md."
+              exit 1
+            fi
+            echo "Artifact-only build: SHA256SUMS.txt left unsigned without UPDATE_SIGNING_KEY." \
+              >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends minisign >/dev/null
+          key="$RUNNER_TEMP/update-signing.key"
+          trap 'rm -f "$key"' EXIT
+          (umask 077 && printf '%s\n' "$UPDATE_SIGNING_KEY" > "$key")
+          minisign -S -s "$key" -m release-assets/SHA256SUMS.txt -t "deskstream v${VERSION}"
+          minisign -V -H -p key/crates/update/release-key.pub -m release-assets/SHA256SUMS.txt
       - name: Upload combined release bundle
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -524,10 +574,12 @@ jobs:
           notes="source/docs/releases/$TAG.md"
           assets=(
             "release-assets/deskstream-${VERSION}-macos-arm64.dmg"
+            "release-assets/deskstream-${VERSION}-macos-arm64.zip"
             "release-assets/deskstream-${VERSION}-windows-x86_64.exe"
             "release-assets/LICENSE.txt"
             "release-assets/THIRD-PARTY-NOTICES.txt"
             "release-assets/SHA256SUMS.txt"
+            "release-assets/SHA256SUMS.txt.minisig"
           )
 
           if gh release view "$TAG" >/dev/null 2>&1; then

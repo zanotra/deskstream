@@ -33,6 +33,7 @@ pub enum TimerKind {
     Permissions,
     HostCopied,
     Animation,
+    Updates,
 }
 
 /// Obtain before run. The initial Wake drains work posted before loop startup.
