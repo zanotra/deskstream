@@ -1,6 +1,6 @@
 # Contributing to deskstream
 
-[Report a bug or propose a feature](https://github.com/zanotra/macstream/issues/new/choose). For a suspected vulnerability, use [private reporting](SECURITY.md).
+[Report a bug or propose a feature](https://github.com/zanotra/deskstream/issues/new/choose). For a suspected vulnerability, use [private reporting](SECURITY.md).
 
 For a change to pairing, the protocol or the media and input paths, read the [architecture](docs/architecture.md) first. For launcher changes, see the [design guide](DESIGN.md).
 

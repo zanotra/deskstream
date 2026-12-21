@@ -267,7 +267,7 @@ fn updates(ui: &mut ViewState, camera: &Camera, hosts: Vec<HostRow>) -> Result<(
             "check-failed",
             Update::Failed {
                 version: None,
-                error: "Could not fetch https://github.com/zanotra/macstream/releases/latest/\
+                error: "Could not fetch https://github.com/zanotra/deskstream/releases/latest/\
                         download/SHA256SUMS.txt: timeout."
                     .into(),
             },
