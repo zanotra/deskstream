@@ -66,6 +66,8 @@ On a wired LAN, a Windows PC sent a 256 MiB file to a Mac at **27.5 MB/s** while
 
 In a separate test, sending 1,024 small files took **2.30 seconds**, down from 3.92 seconds. A headless HEVC replay also delivered **4K at 120 fps** over the LAN. That test measures transport only.
 
+In a separate [4K120 encoding test](docs/benchmarks.md#mac-4k120-encoding), an M5 Pro Mac encoded generated frames in H.264 while streaming to a Windows PC. The PC decoded all 16,200 frames at 120 fps. The test excluded live capture and display.
+
 [See the measurements, limitations and how to benchmark your setup](docs/benchmarks.md).
 
 ## Privacy and control

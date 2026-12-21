@@ -105,7 +105,7 @@ platform notes); the RTX 4090 decodes all of them through D3D11 (DXVA HEVC Main 
 | `deskstream-net` | anywhere | QUIC endpoints, identities, pairing, the paired-peer stores, and both sides of a session. Platform work plugs in through `HostPlatform`, its per-client `PlatformSession` and each stream's `PlatformStream` on the host, and the frame channel and `InputSender` on the client. |
 | `deskstream-clipboard` | macOS, Windows | The machine's clipboard as sessions share it: the Mac's pasteboard and the Windows clipboard, watched for copies and written with the other machine's, for hosts and clients alike. |
 | `deskstream-audio` | anywhere | Opus encoding from a device at any rate, the playout that turns packets back into sound for a device on its own clock, and keeping a device's stream open as devices come and go. |
-| `deskstream-host` | macOS 14.2 or later, Windows 10 or later | Host library and embeddable engine (`RunningHost`) plus `deskstream host` CLI. On the Mac: ScreenCaptureKit capture of the screen, a Core Audio process tap for the sound, VideoToolbox encoding, CGEvent input, macOS permission checks and the local control socket. On Windows: Desktop Duplication capture, NVENC encoding through FFmpeg, SendInput, and the local control pipe. |
+| `deskstream-host` | macOS 14.2 or later, Windows 10 or later | Host library and embeddable engine (`RunningHost`) plus `deskstream host` CLI. On the Mac: ScreenCaptureKit capture of the screen, a Core Audio process tap for the sound, VideoToolbox and x264 encoding, CGEvent input, macOS permission checks and the local control socket. On Windows: Desktop Duplication capture, NVENC encoding through FFmpeg, SendInput, and the local control pipe. |
 | `deskstream-ffmpeg` | Windows | Loading FFmpeg's DLLs at run time, and bindings to the parts of avcodec and avutil the client decodes and the host encodes with. |
 | `deskstream-client` | Windows, macOS | Client library. Shared: connecting, the render loop over each platform's decoder and presenter, stats, shortcuts, settings and key mapping. On Windows: FFmpeg decoding on D3D11VA, presentation through DXGI, sound through WASAPI, keyboard and mouse capture. On a Mac: VideoToolbox decoding, Metal presentation, the AppKit window and its keyboard and mouse; no sound, shared clipboard or display switching yet. |
 | `deskstream-app-icon` | build hosts | Renders the Shared pixel artwork into the Windows icon resource, the Mac `.icns` and the menu bar template. |
@@ -708,7 +708,8 @@ from 1 in that order, which `deskstream displays`, `--display` and Ctrl+Alt+Shif
 ## Video formats
 
 A `VideoFormat` names the codec, profile, chroma and bit depth together: HEVC Main 4:4:4 10, HEVC
-Main 4:4:4, HEVC Main (4:2:0) and H.264 High (4:2:0).
+Main 4:4:4, HEVC Main (4:2:0) and H.264 (4:2:0). H.264 clients that support High can
+also decode the Constrained Baseline stream produced by the Mac's x264 preset.
 
 - The client offers what its GPU decodes in hardware and its video processor can draw, full
   chroma first: `decodable_formats` checks the DXVA profile, its texture format (Y410, AYUV or
@@ -736,7 +737,16 @@ Main 4:4:4, HEVC Main (4:2:0) and H.264 High (4:2:0).
   it lost two frames of three of a busy 4K60 picture. At 200 Mbps it kept them all.
   A client's `max_bitrate` caps it, and the host's own override too; the restarts
   for frames too large halve from the capped rate.
-- The Mac's encoder takes time in proportion to the pixels, whatever the format or rate control:
+- The Apple silicon host uses x264 for H.264 above 60 fps when the fitted pixel rate
+  exceeds 3840×2160 at 60 fps. The automatic bitrate then tops out at 200 Mbps.
+  The normal host override, client cap and restart divisor still apply. ScreenCaptureKit
+  supplies video-range NV12 with the BT.709 matrix, also signalled in the stream.
+  The capture callback checks the size and format, locks both planes for reading and
+  feeds them directly to at most eight CPU workers encoding slices of the same frame.
+  With no lookahead or frame reordering, each call returns one Annex B access unit.
+  The host copies it before the next call and uses the same frame queue, keyframe
+  requests and display clock as VideoToolbox. HEVC and ordinary H.264 stay on hardware.
+- The Mac's hardware encoder takes time in proportion to the pixels:
   about 16 ms for a 3840x2160 frame on an M5 Pro, 8 to 9 ms for 2560x1440, one engine shared by
   every stream. A side that is not a multiple of 16 costs about 2 ms more (2400x1350 took 10.5 ms,
   2304x1296 8.2 ms). So the client asks for multiples of 16 when it scales the monitor's size
@@ -768,7 +778,7 @@ of dense coloured text reached 1.66, which no picture of that size could decode.
   bitrate, which raises the keyframe's quantiser (at 2560x1440 a 6.1 MB keyframe at QP 24 became
   4.7 MB at QP 30, about 6 dB less PSNR); then, for a full-chroma stream, in the client's favourite
   4:2:0 format at its full bitrate, sent to the client as `HostMessage::StreamChanged`; after that,
-  halving again down to a quarter, below which the Mac's encoder drops frames instead. With no
+  halving again down to a quarter, below which the Mac's hardware encoder drops frames instead. With no
   setting left, or when a restart fails, it asks for another keyframe each second in case the
   picture got simpler. The session never ends over it.
 - A restart stops the capture, finishes the old encoder so its frames come first, and captures
@@ -795,7 +805,7 @@ pages and the command line (`deskstream sound`, `deskstream microphone`, `deskst
   format, the maximum bitrate, whether to play its sound and which displays it makes. They are keyed by the device's certificate fingerprint, so
   pairing it again at another address keeps them; forgetting it deletes them. A device that
   follows every setting keeps no entry.
-- The video mode spends the host encoder's frame time, which follows pixels. Highest quality asks
+- Video modes limit pixel count and frame rate. Highest quality asks
   for the sharpest format both can do, up to 3840x2160 worth of pixels. Auto limits that
   mode to 60 fps. An explicit rate can raise it to 120 fps. Lowest latency asks for HEVC
   4:2:0, up to 2304x1296 worth of pixels at up to 120 fps. Both respect the display

@@ -325,6 +325,13 @@ pub fn rows(section: Section, settings: &Settings, system: &System) -> Vec<Setti
                     "mode",
                     "Mode",
                     match video.mode {
+                        Mode::Quality if video.frame_rate == FrameRate::Limit(120) => {
+                            if video.format == Format::Only(VideoFormat::H264) {
+                                "At 4K120, a Mac host uses more CPU."
+                            } else {
+                                "For 4K120 from a Mac, choose H.264. Uses more CPU."
+                            }
+                        }
                         Mode::Quality => "Up to 4K at 120 fps. Auto uses 60 fps.",
                         Mode::Latency => "Up to 1296p at 120 fps. Text may look softer.",
                     },

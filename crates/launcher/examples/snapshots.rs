@@ -284,8 +284,13 @@ fn settings_pages(
         host_pages(ui, camera, &settings, &system, theme)?;
         ui.section_title = Section::Video.title().into();
         ui.section_purpose = Section::Video.purpose().into();
-        ui.section_rows = pages::rows(Section::Video, &settings, &system);
         ui.page = Page::Section;
+        let mut fast = settings.clone();
+        fast.video.frame_rate = deskstream_client::settings::FrameRate::Limit(120);
+        fast.video.format = deskstream_client::settings::Format::Only(VideoFormat::H264);
+        ui.section_rows = pages::rows(Section::Video, &fast, &system);
+        camera.save(ui, &format!("{theme}-video-120"))?;
+        ui.section_rows = pages::rows(Section::Video, &settings, &system);
         ui.open_select = "format".into();
         camera.save(ui, &format!("{theme}-video-format-open"))?;
         ui.open_select = "".into();

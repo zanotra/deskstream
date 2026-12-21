@@ -6,7 +6,7 @@ deskstream’s own code uses [GPLv3](../LICENSE). Third-party components retain 
 
 The v0.2.1 downloads predate the addition of the GPL and combined notices to release assets.
 New releases include `THIRD-PARTY-NOTICES.txt` alongside the app downloads. The same file
-ships in both CI artifacts. It covers Rust dependencies for both platforms, libopus, Lucide
+ships in both CI artifacts. It covers Rust dependencies for both platforms, x264, libopus, Lucide
 and Syne. To regenerate it from [Cargo.lock](../Cargo.lock) on x86-64 Linux with Cargo,
 curl and jq installed, run the following command from the repository root.
 
@@ -15,6 +15,13 @@ bash tools/notices.sh > THIRD-PARTY-NOTICES.txt
 ```
 
 ## Video
+
+The Mac host statically links [x264](https://code.videolan.org/videolan/x264/-/tree/b35605ace3ddf7c1a5d67a2eb553f034aef41d55)
+for high-rate H.264. Copyright © 2003-2025 x264 project. The
+[upstream license](https://code.videolan.org/videolan/x264/-/blob/b35605ace3ddf7c1a5d67a2eb553f034aef41d55/x264.h)
+is GPL version 2 or later. The [build script](../tools/build-x264.sh) compiles
+the unmodified 8-bit 4:2:0 library from the source archive and checksum pinned
+in [toolchain.env](../tools/toolchain.env).
 
 The Windows client decodes video with [FFmpeg](https://ffmpeg.org) 9.1, licensed under the GNU
 Lesser General Public License, version 2.1 or later, whose text ships in the `deskstream-windows`

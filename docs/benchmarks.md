@@ -75,6 +75,32 @@ Stop the host with Ctrl+C after each run. Delete its temporary folder (`$bench_d
 cargo run --release --locked -p deskstream-clipboard --example files_bench -- loopback 256 1
 ```
 
+## Mac 4K120 encoding
+
+With [Highest quality, 120 fps and H.264](guide.md#4k-at-120-hz), an M5 Pro Mac
+encoded 3840 × 2160 frames as they were sent over a wired LAN to a Windows PC
+with an RTX 4090. The Windows hardware decoder returned all 16,200 pictures with
+zero sequence gaps. Each scene ran three times for 1,800 frames per run.
+
+| Generated scene | Encode p50 | p95 | p99 | Over 8.33 ms out of 5,400 | Mac CPU cores |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Scrolling pattern | 3.29 ms | 7.88 ms | 9.62 ms | 231 | 2.5 |
+| Coloured text and moving bar | 3.52 ms | 4.24 ms | 4.91 ms | 0 | 2.6 |
+| Rapidly changing detail | 4.94 ms | 5.96 ms | 6.15 ms | 3 | 4.0 |
+
+Times are medians of the three runs' percentiles, from handing the host encoder
+a video-range NV12 buffer through queueing the encoded packet. The test cycled
+through 16 pre-generated buffers at 120 Hz. CPU estimates use process CPU time
+sampled about every half second during streaming, including networking. A few
+frames finished late even when the stream averaged 120 fps. The slowest took
+11.91 ms. These tests excluded live screen capture, rendering and scanout.
+
+The automatic x264 target tops out at 200 Mbps. On the busy pattern, an earlier
+368 Mbps trial delivered only 87 fps. Individual trials at 120, 160, 200 and
+240 Mbps all delivered 120 fps. The tradeoff is CPU use and 4:2:0 chroma, which
+can soften coloured text. In a separate hardware-only HEVC 4:2:0 test on the
+same Mac, VideoToolbox encoded about 64 fps at 4K with a median of 15.46 ms.
+
 ## HEVC replay at 60 and 120 fps
 
 Can the LAN carry a busy 4K stream? We replayed pre-encoded video from the Mac to

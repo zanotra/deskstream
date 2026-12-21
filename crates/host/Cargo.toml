@@ -76,6 +76,7 @@ windows = { version = "0.101", features = [
 windows-core = "0.101"
 
 [build-dependencies]
+cc = "1"
 deskstream-app-icon.workspace = true
 
 [dev-dependencies]

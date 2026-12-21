@@ -1,7 +1,8 @@
-//! Hardware HEVC or H.264 encoding with VideoToolbox, tuned for latency: real time, no frame
-//! reordering, and keyframes only when the session asks for one. The session sets no colours of
-//! its own, so streams carry the colours the captured frames carry: colours that differ from the
-//! frames' make VideoToolbox convert every frame, which cost about 2.4 ms at 2560x1440.
+//! VideoToolbox handles HEVC and ordinary H.264. High-rate H.264 uses CPU slices
+//! when a single stream exceeds the hardware pixel budget. Both deliver Annex B
+//! without reordering and start a new prediction chain on request.
+
+mod software;
 
 use std::ffi::{c_int, c_void};
 use std::ptr::{self, NonNull};
@@ -205,7 +206,35 @@ fn stream_shape(format: &CMFormatDescription) -> Option<StreamShape> {
     })
 }
 
-pub struct Encoder {
+pub enum Encoder {
+    Hardware(VideoToolbox),
+    Software(software::X264),
+}
+
+impl Encoder {
+    pub fn new(config: &EncoderConfig, frames: FrameSink) -> Result<Self, String> {
+        if crate::sizing::mac_uses_x264((config.width, config.height), config.fps, config.format) {
+            return software::X264::new(config, frames).map(Self::Software);
+        }
+        VideoToolbox::new(config, frames).map(Self::Hardware)
+    }
+
+    pub fn encode(&self, image: &CVImageBuffer, presentation: CMTime) {
+        match self {
+            Self::Hardware(encoder) => encoder.encode(image, presentation),
+            Self::Software(encoder) => encoder.encode(image, presentation),
+        }
+    }
+
+    pub fn finish(&self) {
+        // Software slices finish before encode returns.
+        if let Self::Hardware(encoder) = self {
+            encoder.finish();
+        }
+    }
+}
+
+pub struct VideoToolbox {
     session: CFRetained<VTCompressionSession>,
     output: Arc<Output>,
     /// The pixel format every picture handed to the session has.
@@ -218,10 +247,10 @@ fn fourcc(code: u32) -> String {
 
 // SAFETY: a compression session may be used from any thread; frames are submitted from the
 // capture's serial queue only, and the session is torn down after capture stops.
-unsafe impl Send for Encoder {}
-unsafe impl Sync for Encoder {}
+unsafe impl Send for VideoToolbox {}
+unsafe impl Sync for VideoToolbox {}
 
-impl Encoder {
+impl VideoToolbox {
     /// Creates a hardware encoder, with low-latency rate control where the encoder supports it.
     pub fn new(config: &EncoderConfig, frames: FrameSink) -> Result<Self, String> {
         let profile = profile_name(config.format)
@@ -398,7 +427,7 @@ impl Encoder {
     }
 }
 
-impl Encoder {
+impl VideoToolbox {
     /// Hands every frame still being encoded to the sink, so they arrive before any frame of an
     /// encoder that replaces this one.
     pub fn finish(&self) {
@@ -407,7 +436,7 @@ impl Encoder {
     }
 }
 
-impl Drop for Encoder {
+impl Drop for VideoToolbox {
     fn drop(&mut self) {
         // SAFETY: the session is valid; completing first delivers frames still in flight while
         // `output` is alive.
@@ -488,26 +517,31 @@ fn frame_from(output: &Output, sample: &CMSampleBuffer) -> Result<EncodedFrame, 
             .map_err(|error| error.to_string())?;
         annex_b
     };
-    // Captured frames are stamped on the host time clock with when the Mac's screen shows them,
-    // so now on that clock less the stamp is how far encoding finished behind the Mac's own
-    // screen. A frame can be encoded before its display time, which makes this negative.
-    // SAFETY: the sample is valid; the clock calls and conversions are pure.
-    let age = unsafe {
-        CMClock::host_time_clock().time().seconds() - sample.presentation_time_stamp().seconds()
-    };
-    Ok(EncodedFrame {
+    // SAFETY: the sample is valid throughout the callback.
+    let presentation = unsafe { sample.presentation_time_stamp() };
+    Ok(encoded_frame(
         codec,
-        data: Bytes::from(annex_b),
+        Bytes::from(annex_b),
         keyframe,
-        // A stamp that is missing or absurd reads as no time at all.
+        presentation,
+    ))
+}
+
+fn encoded_frame(codec: Codec, data: Bytes, keyframe: bool, presentation: CMTime) -> EncodedFrame {
+    // The display stamp can be in the future. Both backends use the same host clock.
+    // SAFETY: clock access and time conversions have no preconditions.
+    let age = unsafe { CMClock::host_time_clock().time().seconds() - presentation.seconds() };
+    EncodedFrame {
+        codec,
+        data,
+        keyframe,
         encode_us: if age.is_finite() {
-            // The cast saturates at i32's range.
             (age * 1e6) as i32
         } else {
             0
         },
         encoded_at: std::time::Instant::now(),
-    })
+    }
 }
 
 /// Appends `len` bytes from `block` directly into `out`'s spare capacity without zero-filling.
@@ -768,7 +802,7 @@ mod tests {
             fps: 60,
             bitrate: crate::sizing::bitrate((width, height), 60, format),
         };
-        let encoder = Encoder::new(&config, sink.clone()).unwrap();
+        let encoder = VideoToolbox::new(&config, sink.clone()).unwrap();
         for index in 0..FRAMES {
             if index as usize == REQUESTED_KEYFRAME {
                 sink.request_keyframe();
@@ -866,6 +900,48 @@ mod tests {
                 bit_depth: 8
             })
         );
+    }
+
+    #[test]
+    fn high_rate_h264_delivers_each_frame_and_recovers_with_headers() {
+        let (width, height, fps) = (3840, 2160, 120);
+        let format = VideoFormat::H264;
+        let (sink, mut received) = FrameSink::new(2);
+        sink.begin_stream(width, height);
+        let config = EncoderConfig {
+            width,
+            height,
+            fps,
+            format,
+            bitrate: crate::sizing::bitrate((width, height), fps, format),
+        };
+        let encoder = Encoder::new(&config, sink).unwrap();
+        let image = captured(format, (width as usize, height as usize), 0);
+        let wrong = captured(format, SMALL, 0);
+        for index in 0..4 {
+            // An unexpected capture size must never be read at the configured dimensions.
+            encoder.encode(if index == 2 { &wrong } else { &image }, unsafe {
+                CMTime::new(index, 120)
+            });
+            if index == 2 {
+                assert!(received.try_recv().is_err());
+                continue;
+            }
+            let frame = received.try_recv().unwrap();
+            assert_eq!(frame.codec, Codec::H264);
+            assert_eq!(frame.keyframe, index != 1);
+            let types = nal_types(frame.codec, &frame.data);
+            if frame.keyframe {
+                assert!(
+                    types.starts_with(&[7, 8]) && types.contains(&5),
+                    "{types:?}"
+                );
+            } else {
+                assert!(types.contains(&1), "{types:?}");
+            }
+        }
+        encoder.finish();
+        assert!(received.try_recv().is_err());
     }
 
     #[test]

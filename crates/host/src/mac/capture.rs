@@ -221,6 +221,9 @@ pub fn start(
         config.setWidth(width as usize);
         config.setHeight(height as usize);
         config.setPixelFormat(pixel_format);
+        if matches!(&*encoder, Encoder::Software(_)) {
+            config.setColorMatrix(objc2_core_graphics::kCGDisplayStreamYCbCrMatrix_ITU_R_709_2);
+        }
         // Left in the display's own colour space: converting it to sRGB here cost about 1.9 ms a
         // frame at 2560x1440.
         let (value, timescale) = crate::sizing::capture_interval(fps, refresh_hz);

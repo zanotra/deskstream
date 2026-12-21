@@ -669,6 +669,7 @@ dependencies = [
  "anyhow",
  "block2",
  "bytes",
+ "cc",
  "clap",
  "cpal",
  "deskstream-app-icon",

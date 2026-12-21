@@ -12,7 +12,9 @@ From [GitHub Releases](https://github.com/zanotra/macstream/releases/latest), do
 `deskstream.app` to `Applications`.
 
 To build from a checkout, install Rust (`rustup`), the Xcode command line tools and CMake
-(`brew install cmake`), which builds the Opus codec. In Terminal:
+(`brew install cmake`), which builds the Opus codec. Each fresh Mac build directory downloads a
+pinned copy of x264. The build verifies it and links it into the app. The packaged
+app needs no separate codec install. In Terminal:
 
 ```sh
 tools/install-mac.sh
@@ -214,22 +216,27 @@ opens. `deskstream settings` prints where it is and every value, defaults includ
 ### 4K at 120 Hz
 
 In **Settings → Video**, choose **Highest quality** and set **Frame rate limit** to
-**120**. Connect again. Leave **Format** on **Auto** for the sharpest supported format.
-For full 3840×2160 at 120 fps, both displays must be running at 4K and 120 Hz or higher.
-A virtual display on the host also needs a matching size and refresh rate. Check the
-stats overlay during motion. A still desktop sends few frames.
+**120**. For a **Mac host**, set **Format** to **H.264 4:2:0**. Connect again.
 
-Auto limits Highest quality to 60 fps. On our M5 Pro host, 4K encoding took about
-16 ms per frame, twice the 8.33 ms budget for 120 fps. For smoother motion on
-that host, choose **Lowest latency**. It uses HEVC 4:2:0 and up to 2304×1296 pixels
-at 120 fps. Both modes preserve the monitor's aspect ratio.
+Both displays need to run at 3840×2160 and 120 Hz or higher for full 4K120.
+A virtual display on the host also needs a matching size and refresh rate. Check
+the stats overlay during motion. A still desktop sends few frames.
+
+The Mac uses the CPU for H.264 above 60 fps when the stream exceeds the pixel
+rate of 4K60. That uses more power and can soften fine coloured text. Automatic
+bitrate tops out at 200 Mbps on this path. See the [Mac measurements](benchmarks.md#mac-4k120-encoding).
+
+For sharper text or lower CPU use, leave **Format** and **Frame rate limit** on
+**Auto**. Highest quality then requests up to 60 fps. With HEVC, the M5 Pro took
+about 15 ms to encode a 4K frame, exceeding the 8.33 ms interval at 120 Hz.
+**Lowest latency** keeps hardware encoding with Auto format and requests up to
+2304×1296 at 120 fps. Both modes preserve the monitor's aspect ratio.
 For example, a 3440×1440 monitor gets up to 2656×1104 in Lowest latency. When scaling
-down, the Mac can encode about 2 ms faster if both dimensions are multiples of 16.
+down, the Mac's hardware encoder can save about 2 ms with both dimensions divisible by 16.
 
-A busy 4K120 stream can request about 398 Mbps in HEVC 4:4:4, leaving little of the
-400 Mbps session budget. Opening more windows can also lower the frame rate. A USB 2.0
-Ethernet adapter can bottleneck even a busy 4K60 stream at 200 Mbps. For a slower
-link, try HEVC 4:2:0 or set a lower bitrate. If motion still stutters, try 60 fps.
+Opening more windows can lower the frame rate. A USB 2.0 Ethernet adapter can
+bottleneck even a busy 4K60 stream at 200 Mbps. On a slower link, try
+a lower bitrate. If motion still stutters, try 60 fps.
 Start with VSync off for low latency and turn it on if you see tearing.
 
 ## Sound
@@ -302,7 +309,7 @@ each step of connecting took. A run that ends early, because the window was clos
 away or deskstream was stopped with Ctrl+C or SIGTERM, still prints and saves what it measured, says
 why in the report's `ended_early`, and exits with an error.
 Benchmarks use default settings unless you pass an option. Add `--fps 120` to request
-the higher rate. In JSON, `requested_fps` is the configured ceiling and `fps` counts
+the higher rate and `--format h264` for the Mac CPU path at 4K120. In JSON, `requested_fps` is the configured ceiling and `fps` counts
 software presentations per second. Add `--display-sync` to wait
 for display refresh and compare the same scene with sync off and on. JSON records the
 choice in `display_sync`. The `present_call` timing is part of draw+present. It measures

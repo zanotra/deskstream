@@ -71,7 +71,14 @@ pub fn bitrate(size: (u32, u32), fps: u32, format: VideoFormat) -> u32 {
         VideoFormat::HevcMain => 0.27,
         VideoFormat::HevcMain444 | VideoFormat::HevcMain444_10 => 0.4,
     };
-    (pixels_per_second * bits_per_pixel).clamp(8e6, 400e6) as u32
+    // A busy 4K120 x264 stream outran the LAN at 368 Mbps. Leave headroom
+    // below the highest rate that delivered every frame (240 Mbps).
+    let ceiling = if cfg!(target_os = "macos") && mac_uses_x264(size, fps, format) {
+        200e6
+    } else {
+        400e6
+    };
+    (pixels_per_second * bits_per_pixel).clamp(8e6, ceiling) as u32
 }
 
 /// The most pixels a second one session's streams capture and encode together, so that each
@@ -85,6 +92,12 @@ pub const MAX_PIXEL_RATE: u64 = 3840 * 2160 * 60;
 /// The pixels a second a stream of `size` at `fps` captures and encodes.
 pub fn pixel_rate(size: (u32, u32), fps: u32) -> u64 {
     u64::from(size.0) * u64::from(size.1) * u64::from(fps)
+}
+
+/// Keep ordinary H.264 and all HEVC streams on VideoToolbox. A single
+/// high-refresh stream may exceed the pixel budget shared by hardware streams.
+pub(crate) fn mac_uses_x264(size: (u32, u32), fps: u32, format: VideoFormat) -> bool {
+    format == VideoFormat::H264 && fps > 60 && pixel_rate(size, fps) > MAX_PIXEL_RATE
 }
 
 /// The lowest frame rate streams share [`MAX_PIXEL_RATE`] down to. A stream that would take
@@ -279,6 +292,26 @@ mod tests {
             capture_interval(120, 144.0),
             (1, 120),
             "above the stream's top rate"
+        );
+    }
+
+    #[test]
+    fn mac_software_encoding_is_limited_to_high_rate_h264() {
+        use VideoFormat::*;
+        let uhd = (3840, 2160);
+        assert!(mac_uses_x264(uhd, 120, H264));
+        assert!(!mac_uses_x264(uhd, 60, H264));
+        assert!(!mac_uses_x264((5120, 2880), 60, H264));
+        assert!(!mac_uses_x264((2560, 1440), 120, H264));
+        assert!(!mac_uses_x264(uhd, 120, HevcMain));
+        assert!(!mac_uses_x264(uhd, 120, HevcMain444_10));
+        assert_eq!(
+            bitrate(uhd, 120, H264),
+            if cfg!(target_os = "macos") {
+                200_000_000
+            } else {
+                368_271_360
+            }
         );
     }
 
