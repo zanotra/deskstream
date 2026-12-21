@@ -9,7 +9,7 @@ impl Frame<'_> {
         let mut y = self.toggle(
             y,
             "Allow connections to this device",
-            "Share this computer's screen, sound and input with paired devices.",
+            "Paired devices can see and control this screen and hear audio.",
             s.host_enabled,
             A::HostToggled(!s.host_enabled),
         );
@@ -25,21 +25,13 @@ impl Frame<'_> {
                 14.,
                 p.fg,
             );
-            self.line(
-                (self.x, y + 48.),
-                self.room,
-                "Devices allowed to connect to this computer.",
-                Face::Regular,
-                12.,
-                p.muted_fg,
-            );
-            y += 56.;
+            y += 35.;
             if s.paired_clients.is_empty() {
                 y = self.paragraph(
                     self.x,
                     y + 8.,
                     self.room,
-                    "No devices paired with this computer yet.",
+                    "No paired devices yet.",
                     13.,
                     p.muted_fg,
                 );
@@ -51,17 +43,17 @@ impl Frame<'_> {
         if !s.host_enabled {
             return y;
         }
-        self.rule(y + 16.);
+        self.rule(y + 12.);
         y = self.field(
-            y + 33.,
+            y + 25.,
             "Device name",
             &s.host_default_name,
             Field::HostName,
         );
         y = self.rows(y, &s.host_rows, true);
         if s.is_macos {
-            self.rule(y + 16.);
-            y += 33.;
+            self.rule(y + 12.);
+            y += 25.;
             let granted = s.perm_screen_recording && s.perm_accessibility;
             let (label, icon, tone) = if granted {
                 ("ALL GRANTED", Glyph::Check, Tone::Ok)
@@ -79,7 +71,7 @@ impl Frame<'_> {
             self.line(
                 (self.x, y + 10.),
                 148.,
-                "macOS permissions",
+                "Permissions",
                 Face::SemiBold,
                 14.,
                 p.fg,
@@ -96,7 +88,7 @@ impl Frame<'_> {
                 self.x,
                 y + if narrow { 54. } else { 24. },
                 left - self.x - 10.,
-                "Screen Recording and Accessibility for sharing this Mac.",
+                "Screen Recording and Accessibility.",
                 12.,
                 p.muted_fg,
             );

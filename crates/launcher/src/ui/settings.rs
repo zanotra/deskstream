@@ -83,7 +83,7 @@ impl Frame<'_> {
             (&s.section_purpose, &s.section_rows)
         };
         if !purpose.is_empty() {
-            y = self.paragraph(self.x, y, self.room, purpose, 14., self.p.muted_fg) + 16.;
+            y = self.paragraph(self.x, y, self.room, purpose, 13., self.p.muted_fg) + 12.;
         }
         y = self.notice(y, &s.page_notice);
         if device {
@@ -91,9 +91,14 @@ impl Frame<'_> {
         }
         self.rows(y, rows, device)
     }
-    fn label(&mut self, y: f32, w: f32, label: &str, description: &str) -> f32 {
-        let mut top = y;
-        for line in self.text.wrap(Face::Medium, 14., label, w) {
+    fn label(&mut self, y: f32, w: f32, label: &str, description: &str, min_height: f32) -> f32 {
+        let lines = self.text.wrap(Face::Medium, 14., label, w);
+        let mut top = if description.is_empty() && lines.len() == 1 {
+            y + ((min_height - 17.) / 2.).max(0.)
+        } else {
+            y
+        };
+        for line in lines {
             self.line((self.x, top + 8.), w, line, Face::Medium, 14., self.p.fg);
             top += 17.;
         }
@@ -111,7 +116,7 @@ impl Frame<'_> {
                 top += 14.;
             }
         }
-        top.max(y + 32.)
+        top.max(y + min_height)
     }
     pub fn toggle(
         &mut self,
@@ -121,7 +126,7 @@ impl Frame<'_> {
         checked: bool,
         action: A,
     ) -> f32 {
-        let end = self.label(y, self.room - 52., label, description);
+        let end = self.label(y, self.room - 52., label, description, 32.);
         let cy = (end + y) / 2.;
         let x = self.x + self.room - 36.;
         let p = self.p;
@@ -147,8 +152,8 @@ impl Frame<'_> {
     pub fn rows(&mut self, mut y: f32, rows: &[SettingRow], separator: bool) -> f32 {
         for (i, row) in rows.iter().enumerate() {
             if separator || i > 0 {
-                self.rule(y + 16.);
-                y += 33.;
+                self.rule(y + 12.);
+                y += 25.;
             }
             if row.control == Control::Toggle {
                 y = self.toggle(
@@ -162,14 +167,21 @@ impl Frame<'_> {
             }
             let right = self.x + self.room;
             let reset = if row.overridden { 44. } else { 0. };
-            let control_width = (self.room - reset - 142.).clamp(120., 200.);
-            let (w, label_width) = match row.control {
-                Control::Select => (control_width, self.room - reset - control_width - 12.),
-                Control::Number => (116., self.room - reset - control_width - 12.),
-                _ => (0., self.room - reset),
+            let w = match row.control {
+                Control::Select => (self.room - reset - 142.).clamp(120., 200.),
+                Control::Number => 116.,
+                _ => 0.,
+            };
+            let label_width = self.room - reset - if w > 0. { w + 12. } else { 0. };
+            let min_height = if w > 0. || row.overridden { 32. } else { 0. };
+            let segment = self.segment_width(row);
+            // A collapsed override hides the default that the reset arrow restores.
+            let description = match (row.control, row.overridden, segment, row.options.first()) {
+                (Control::Choice, true, None, Some(default)) => default,
+                _ => &row.explanation,
             };
             let start = y;
-            y = self.label(y, label_width, &row.label, &row.explanation);
+            y = self.label(y, label_width, &row.label, description, min_height);
             let top = (start + y) / 2. - 16.;
             if row.overridden {
                 self.tool(
@@ -197,13 +209,7 @@ impl Frame<'_> {
             }
             let r = if row.control == Control::Choice {
                 y += 10.;
-                let segment = (self.room - 6. - 2. * (row.options.len() as f32 - 1.))
-                    / row.options.len().max(1) as f32;
-                if row
-                    .options
-                    .iter()
-                    .all(|t| self.text.width(Face::Medium, 14., t) + 16. <= segment)
-                {
+                if let Some(segment) = segment {
                     self.segmented(row, y, segment);
                     y += 34.;
                     continue;
@@ -216,6 +222,17 @@ impl Frame<'_> {
             y = self.select(row, r, y);
         }
         y
+    }
+    fn segment_width(&mut self, row: &SettingRow) -> Option<f32> {
+        if row.control != Control::Choice || row.options.is_empty() {
+            return None;
+        }
+        let count = row.options.len() as f32;
+        let width = (self.room - 6. - 2. * (count - 1.)) / count;
+        row.options
+            .iter()
+            .all(|t| self.text.width(Face::Medium, 14., t) + 16. <= width)
+            .then_some(width)
     }
     fn segmented(&mut self, row: &SettingRow, y: f32, w: f32) {
         let p = self.p;

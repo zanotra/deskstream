@@ -53,25 +53,11 @@ impl Section {
 
     pub fn purpose(self) -> &'static str {
         match self {
-            Self::General => "How deskstream starts, where it waits and how it looks.",
-            Self::Host => "Share this computer's screen, sound and input with paired devices.",
-            Self::Video => "What the device sends. Changes apply from the next session.",
-            Self::Sound => {
-                "The device's sound on this PC, and this PC's microphone on the device. Changes \
-                 apply from the next session."
+            Self::General | Self::Host | Self::Session => "",
+            Self::Video | Self::Sound | Self::Input | Self::Displays | Self::Sharing => {
+                "Changes apply next session."
             }
-            Self::Input => {
-                "How this PC's keys reach the device. Changes apply from the next session."
-            }
-            Self::Session => "What the device does around a session.",
-            Self::Displays => {
-                "Desktops a Mac makes for each session, which go when it ends, and the windows a \
-                 session opens. Changes apply from the next session."
-            }
-            Self::Overlay => {
-                "Latency and frame rate over the picture. Ctrl+Alt+Shift+S shows or hides it."
-            }
-            Self::Sharing => "What crosses between this PC and the device while a session runs.",
+            Self::Overlay => "Ctrl+Alt+Shift+S toggles the overlay.",
         }
     }
 }
@@ -116,20 +102,17 @@ pub enum Outcome {
 /// A choice's options in the order shown, each with the value it stands for.
 type Options<T> = &'static [(T, &'static str)];
 
-const EVERY: &str = "Same as every device";
+const EVERY: &str = "Default";
 const FRAME_RATES: [u32; 3] = [60, 120, 240];
-const CLOSE: Options<Close> = &[
-    (Close::Tray, "Keeps it in the tray"),
-    (Close::Quit, "Quits deskstream"),
-];
+const CLOSE: Options<Close> = &[(Close::Tray, "Keep running"), (Close::Quit, "Quit")];
 const THEMES: Options<Theme> = &[
-    (Theme::System, "Follow Windows"),
+    (Theme::System, "System"),
     (Theme::Light, "Light"),
     (Theme::Dark, "Dark"),
 ];
 const ON_OPEN: Options<OnOpen> = &[
-    (OnOpen::ShowDevices, "Show your devices"),
-    (OnOpen::ConnectLast, "Connect to the last device"),
+    (OnOpen::ShowDevices, "Show devices"),
+    (OnOpen::ConnectLast, "Connect to last device"),
 ];
 const MODES: Options<Mode> = &[
     (Mode::Quality, "Highest quality"),
@@ -209,22 +192,12 @@ fn summary(section: Section, settings: &Settings, system: &System) -> String {
     let parts: Vec<String> = match section {
         Section::General => vec![
             if system.start_at_sign_in {
-                "Starts at sign-in"
+                "Start at sign-in"
             } else {
-                "Starts when opened"
+                "Manual start"
             }
             .into(),
-            match settings.general.close {
-                Close::Tray => "Stays in the tray",
-                Close::Quit => "Quits when closed",
-            }
-            .into(),
-            match settings.general.theme {
-                Theme::System => "Follows Windows",
-                Theme::Light => "Light",
-                Theme::Dark => "Dark",
-            }
-            .into(),
+            format!("{} theme", label(THEMES, settings.general.theme)),
         ],
         Section::Host => vec![if !system.host_summary.is_empty() {
             system.host_summary.clone()
@@ -242,28 +215,22 @@ fn summary(section: Section, settings: &Settings, system: &System) -> String {
             if video.bitrate != Bitrate::Auto {
                 parts.push(bitrate_name(video.bitrate));
             }
-            parts.push(match video.frame_rate {
-                FrameRate::Display => "Display's rate".into(),
-                FrameRate::Limit(fps) => format!("Up to {fps} fps"),
-            });
+            if let FrameRate::Limit(fps) = video.frame_rate {
+                parts.push(format!("Up to {fps} fps"));
+            }
             parts
         }
         Section::Sound => vec![
             if settings.sound.play {
-                "Device's sound on"
+                "Audio on"
             } else {
-                "Device's sound off"
+                "Audio off"
             }
             .into(),
             if settings.sound.microphone {
-                "Microphone on"
+                "Mic on"
             } else {
-                "Microphone off"
-            }
-            .into(),
-            match settings.sound.delay {
-                SoundDelay::Lowest => "Lowest delay",
-                SoundDelay::Steadier => "Steadier",
+                "Mic off"
             }
             .into(),
         ],
@@ -271,49 +238,36 @@ fn summary(section: Section, settings: &Settings, system: &System) -> String {
             if settings.input.swap_command_control {
                 "Command and Control swapped"
             } else {
-                "Keys as they sit"
+                "Standard layout"
             }
             .into(),
         ],
-        Section::Session => vec![
-            if settings.session.lock_when_ended {
-                "Locks when it ends"
-            } else {
-                "Stays unlocked"
-            }
-            .into(),
-            match settings.session.idle_timeout_minutes {
+        Section::Session => {
+            let mut parts = vec![match settings.session.idle_timeout_minutes {
                 None => "No idle timeout".into(),
-                Some(minutes) => format!("Ends after {} idle", minutes_name(minutes)),
-            },
-            if settings.window.menu_button {
-                "Menu button"
-            } else {
-                "No menu button"
+                Some(minutes) => format!("{} idle timeout", minutes_name(minutes)),
+            }];
+            if settings.session.lock_when_ended {
+                parts.push("Lock Mac on disconnect".into());
             }
-            .into(),
-        ],
+            parts
+        }
         Section::Displays => {
             let mut parts = vec![made_name(settings.displays.made, settings)];
             match settings.displays.windows {
                 ConnectWindows::One => {}
-                ConnectWindows::Each => parts.push("A window for each display".into()),
+                ConnectWindows::Each => parts.push("One window per display".into()),
                 ConnectWindows::Count => {
                     parts.push(format!("{} windows", settings.displays.window_count));
                 }
             }
             parts
         }
-        Section::Overlay => vec![
-            if settings.overlay.at_start {
-                "Shown at start"
-            } else {
-                "Hidden at start"
-            }
-            .into(),
-            label(CORNERS, settings.overlay.corner).into(),
+        Section::Overlay if settings.overlay.at_start => vec![
             label(DETAILS, settings.overlay.detail).into(),
+            label(CORNERS, settings.overlay.corner).into(),
         ],
+        Section::Overlay => vec!["Hidden at start".into()],
         Section::Sharing => vec![
             if settings.sharing.clipboard {
                 "Clipboard shared"
@@ -333,22 +287,20 @@ pub fn rows(section: Section, settings: &Settings, system: &System) -> Vec<Setti
         Section::General => vec![
             toggle(
                 "start-at-sign-in",
-                "Start when you sign in",
-                "Keep deskstream in the tray so your devices are a click away.",
+                "Start at sign-in",
+                "",
                 system.start_at_sign_in,
             ),
-            choose(
-                "close",
-                "Closing the window",
-                "",
-                CLOSE,
-                settings.general.close,
-            ),
+            choose("close", "On close", "", CLOSE, settings.general.close),
             choose("theme", "Theme", "", THEMES, settings.general.theme),
             choose(
                 "on-open",
-                "When deskstream opens",
-                "Connecting waits until the last device answers.",
+                "On launch",
+                if settings.general.on_open == OnOpen::ConnectLast {
+                    "Waits for the device to come online."
+                } else {
+                    ""
+                },
                 ON_OPEN,
                 settings.general.on_open,
             ),
@@ -372,40 +324,37 @@ pub fn rows(section: Section, settings: &Settings, system: &System) -> Vec<Setti
                 choose(
                     "mode",
                     "Mode",
-                    "Highest quality streams up to 3840×2160 at 60 fps. Lowest latency streams \
-                     up to 2304×1296 at the display's rate in HEVC 4:2:0, with softer coloured \
-                     text.",
+                    match video.mode {
+                        Mode::Quality => "Up to 4K at 60 fps.",
+                        Mode::Latency => {
+                            "Up to 1296p at the display's refresh rate. Text may look softer."
+                        }
+                    },
                     MODES,
                     video.mode,
                 ),
                 select(
                     "format",
                     "Format",
-                    "Auto sends what the video mode does.",
+                    "",
                     format_options(),
                     format_index(video.format),
                 ),
                 number(
                     "bitrate",
                     "Maximum bitrate",
-                    "Empty sends what the device picks for the size and frame rate.",
+                    "",
                     match video.bitrate {
                         Bitrate::Auto => String::new(),
                         Bitrate::Limit(mbps) => mbps.to_string(),
                     },
                     "Auto",
                 ),
-                choice(
-                    "fps",
-                    "Frame rate limit",
-                    "The device never sends faster than this display shows.",
-                    &frame_rates,
-                    fps,
-                ),
+                choice("fps", "Frame rate limit", "", &frame_rates, fps),
                 toggle(
                     "vsync",
-                    "Wait for the display's refresh",
-                    "Stops tearing, but adds up to one refresh of delay.",
+                    "VSync",
+                    "Prevents tearing. Adds up to one frame of delay.",
                     video.vsync,
                 ),
             ]
@@ -417,16 +366,15 @@ pub fn rows(section: Section, settings: &Settings, system: &System) -> Vec<Setti
             vec![
                 toggle(
                     "sound",
-                    "Play the device's sound",
-                    "Ctrl+Alt+Shift+M mutes it during a session.",
+                    "Play remote audio",
+                    "Ctrl+Alt+Shift+M to mute.",
                     sound.play,
                 ),
                 select("speaker", "Speaker", "", speakers, speaker),
                 toggle(
                     "microphone",
-                    "Send this PC's microphone",
-                    "On a Mac, apps hear it as BlackHole 2ch. Ctrl+Alt+Shift+N mutes it during a \
-                     session.",
+                    "Share microphone",
+                    "Ctrl+Alt+Shift+N to mute. Remote Mac apps receive audio via BlackHole 2ch.",
                     sound.microphone,
                 ),
                 select(
@@ -439,7 +387,7 @@ pub fn rows(section: Section, settings: &Settings, system: &System) -> Vec<Setti
                 choose(
                     "delay",
                     "Sound delay",
-                    "Steadier queues 20 ms more, for Wi-Fi or a busy network.",
+                    "Steadier adds 20 ms to reduce dropouts.",
                     DELAYS,
                     sound.delay,
                 ),
@@ -448,28 +396,27 @@ pub fn rows(section: Section, settings: &Settings, system: &System) -> Vec<Setti
         Section::Input => vec![toggle(
             "swap",
             "Swap Command and Control",
-            "On a Mac, Ctrl then acts as Command and the Windows key as Control.",
+            "Only between Windows and Mac.",
             settings.input.swap_command_control,
         )],
         Section::Session => vec![
             toggle(
                 "lock",
-                "Lock the device when a session ends",
-                "A Mac locks its screen. A Windows device stays as it is for now.",
+                "Lock remote Mac on disconnect",
+                "",
                 settings.session.lock_when_ended,
             ),
             choose(
                 "idle",
-                "End an idle session",
-                "After this long without a key press, click or pointer move.",
+                "End session when idle",
+                "",
                 IDLE_MINUTES,
                 settings.session.idle_timeout_minutes,
             ),
             toggle(
                 "menu",
-                "Session menu button",
-                "A small button at the top of the session window opens its controls. \
-                 Ctrl+Alt+Shift+Space opens them too.",
+                "Show session menu button",
+                "Ctrl+Alt+Shift+Space always opens the menu.",
                 settings.window.menu_button,
             ),
         ],
@@ -477,10 +424,8 @@ pub fn rows(section: Section, settings: &Settings, system: &System) -> Vec<Setti
             let displays = &settings.displays;
             let mut rows = vec![choose(
                 "made",
-                "Make displays at connect",
-                "One for each monitor matches each monitor's size and refresh rate. A Windows \
-                 device cannot make displays. Ctrl+Alt+Shift+0 makes one for this monitor \
-                 during a session.",
+                "Create displays on connect",
+                "Mac only. Ctrl+Alt+Shift+0 adds a display during a session.",
                 MADE,
                 displays.made,
             )];
@@ -507,23 +452,15 @@ pub fn rows(section: Section, settings: &Settings, system: &System) -> Vec<Setti
                     displays.count.to_string(),
                 );
                 rows.extend([
-                    choice("made-count", "How many", "", &counts, count),
-                    choice(
-                        "made-size",
-                        "Size",
-                        "In points: at two pixels per point when the Mac can, for sharp text.",
-                        &sizes,
-                        size,
-                    ),
+                    choice("made-count", "Count", "", &counts, count),
+                    choice("made-size", "Size (points)", "", &sizes, size),
                     choice("made-refresh", "Refresh rate", "", &rates, rate),
                 ]);
             }
             rows.push(choose(
                 "windows",
                 "Windows at connect",
-                "Each shows a display made at connect, or the device's own when none are made, \
-                 filling this PC's other monitors first. Up to 4. Ctrl+Alt+Shift+W, or the window \
-                 icon by a display in the session menu, opens another.",
+                "Ctrl+Alt+Shift+W opens another window. Up to 4.",
                 WINDOWS,
                 displays.windows,
             ));
@@ -535,13 +472,7 @@ pub fn rows(section: Section, settings: &Settings, system: &System) -> Vec<Setti
                         .position(|count| *count == displays.window_count),
                     displays.window_count.to_string(),
                 );
-                rows.push(choice(
-                    "window-count",
-                    "How many windows",
-                    "The session's own included.",
-                    &counts,
-                    count,
-                ));
+                rows.push(choice("window-count", "Total windows", "", &counts, count));
             }
             rows
         }
@@ -553,111 +484,113 @@ pub fn rows(section: Section, settings: &Settings, system: &System) -> Vec<Setti
                 settings.overlay.at_start,
             ),
             choose("corner", "Corner", "", CORNERS, settings.overlay.corner),
-            choose(
-                "detail",
-                "Detail",
-                "Compact is one line: frame rate, bitrate, latency and round trip.",
-                DETAILS,
-                settings.overlay.detail,
-            ),
+            choose("detail", "Detail", "", DETAILS, settings.overlay.detail),
             toggle(
                 "warnings",
-                "Warn about trouble",
-                "Names network or performance trouble over the picture, even with the overlay \
-                 hidden.",
+                "Network and performance warnings",
+                "Shown even when the overlay is hidden.",
                 settings.overlay.warnings,
             ),
         ],
         Section::Sharing => vec![toggle(
             "clipboard",
-            "Share the clipboard",
-            "Copy on one machine and paste on the other, from the next session. \
-             Ctrl+Alt+Shift+C turns it off or on in a session, and the device can refuse it.",
+            "Share clipboard",
+            "Requires host permission. Ctrl+Alt+Shift+C toggles sharing.",
             settings.sharing.clipboard,
         )],
     }
 }
 
-/// A device's own rows: each says what every device has, and whether this one differs.
+fn device_choice<T: PartialEq>(
+    id: &str,
+    title: &str,
+    default: &str,
+    options: Options<Option<T>>,
+    value: Option<T>,
+) -> SettingRow {
+    let mut row = choose(id, title, "", options, value);
+    row.options[0] = format!("Default ({default})");
+    row.overridden = row.chosen != 0;
+    row
+}
+
 pub fn device_rows(settings: &Settings, fingerprint: Fingerprint) -> Vec<SettingRow> {
     let own = settings.device(fingerprint);
-    let every = |value: String| format!("Every device: {value}");
-    let mut mode = choose(
+    let mode = device_choice(
         "device-mode",
         "Mode",
-        &every(label(MODES, settings.video.mode).to_lowercase()),
+        label(MODES, settings.video.mode),
         DEVICE_MODES,
         own.mode,
     );
-    mode.overridden = own.mode.is_some();
-    // The device's own Auto differs from following every device, which may name a format.
-    let mut formats = vec![EVERY.to_owned()];
-    formats.extend(format_options());
-    let mut format = select(
+    // An explicit Auto differs from following a default that can change.
+    let mut formats = format_options();
+    let default = format!("Default ({})", formats[format_index(settings.video.format)]);
+    formats.insert(0, default);
+    let mut format = choice(
         "device-format",
         "Format",
-        &every(format_name(settings.video.format)),
-        formats,
+        "",
+        &formats,
         own.format.map_or(0, |format| format_index(format) + 1),
     );
     format.overridden = own.format.is_some();
+    let placeholder = match settings.video.bitrate {
+        Bitrate::Auto => "Auto".into(),
+        Bitrate::Limit(mbps) => mbps.to_string(),
+    };
+    let hint = match (own.bitrate, settings.video.bitrate) {
+        (Some(_), default) => format!("Default ({})", bitrate_name(default)),
+        (None, Bitrate::Limit(_)) => "Type Auto for automatic bitrate.".into(),
+        (None, Bitrate::Auto) => String::new(),
+    };
     let mut bitrate = number(
         "device-bitrate",
         "Maximum bitrate",
-        &match settings.video.bitrate {
-            Bitrate::Auto => every(bitrate_name(Bitrate::Auto)),
-            limit => format!(
-                "{}. Auto lets the device choose.",
-                every(bitrate_name(limit))
-            ),
-        },
+        &hint,
         match own.bitrate {
             None => String::new(),
             Some(Bitrate::Auto) => "Auto".into(),
             Some(Bitrate::Limit(mbps)) => mbps.to_string(),
         },
-        "Same",
+        &placeholder,
     );
     bitrate.overridden = own.bitrate.is_some();
-    let mut sound = choose(
+    let on_off = |on: bool| if on { "On" } else { "Off" };
+    let sound = device_choice(
         "device-sound",
-        "Device's sound",
-        &every(if settings.sound.play { "on" } else { "off" }.into()),
+        "Play remote audio",
+        on_off(settings.sound.play),
         DEVICE_ON_OFF,
         own.sound,
     );
-    sound.overridden = own.sound.is_some();
-    let mut swap = choose(
+    let swap = device_choice(
         "device-swap",
         "Swap Command and Control",
-        &every(
-            if settings.input.swap_command_control {
-                "on"
-            } else {
-                "off"
-            }
-            .into(),
-        ),
+        on_off(settings.input.swap_command_control),
         DEVICE_ON_OFF,
         own.swap_command_control,
     );
-    swap.overridden = own.swap_command_control.is_some();
-    let mut made = choose(
+    let made = device_choice(
         "device-made",
-        "Make displays at connect",
-        &every(made_name(settings.displays.made, settings)),
+        "Create displays on connect",
+        &match settings.displays.made {
+            Made::Count => made_name(Made::Count, settings),
+            made => label(MADE, made).into(),
+        },
         DEVICE_MADE,
         own.made,
     );
-    made.overridden = own.made.is_some();
-    let mut windows = choose(
+    let windows = device_choice(
         "device-windows",
         "Windows at connect",
-        &every(windows_name(settings.displays.windows, settings)),
+        &match settings.displays.windows {
+            ConnectWindows::Count => windows_name(ConnectWindows::Count, settings),
+            windows => label(WINDOWS, windows).into(),
+        },
         DEVICE_WINDOWS,
         own.windows,
     );
-    windows.overridden = own.windows.is_some();
     vec![mode, format, bitrate, sound, swap, made, windows]
 }
 
@@ -867,7 +800,7 @@ fn apply_device(own: &mut DeviceSettings, id: &str, change: Change) -> Result<()
                 text if text.eq_ignore_ascii_case("auto") => Some(Bitrate::Auto),
                 text => Some(Bitrate::Limit(bitrate(
                     text,
-                    "Auto, or leave it empty for every device's",
+                    "Auto, or leave it empty for the default",
                 )?)),
             };
         }
@@ -916,7 +849,7 @@ pub fn host_rows(settings: &Settings, mac_keep_displays: bool) -> Vec<SettingRow
         number_with_unit(
             "host-port",
             "Port",
-            "UDP port this computer listens on.",
+            "",
             settings.host.port.to_string(),
             &deskstream_proto::DEFAULT_PORT.to_string(),
             "UDP",
@@ -924,7 +857,7 @@ pub fn host_rows(settings: &Settings, mac_keep_displays: bool) -> Vec<SettingRow
         number_with_unit(
             "host-bitrate",
             "Maximum bitrate",
-            "Cap on video sent from this computer. Leave empty for automatic.",
+            "",
             settings
                 .host
                 .bitrate_mbps
@@ -938,7 +871,7 @@ pub fn host_rows(settings: &Settings, mac_keep_displays: bool) -> Vec<SettingRow
         rows.push(toggle(
             "host-keep-displays",
             "Keep made displays",
-            "Displays made for sessions stay after they end, until removed or deskstream quits.",
+            "Until you remove them or quit deskstream.",
             settings.host.keep_made_displays,
         ));
     }
@@ -1025,7 +958,7 @@ fn bitrate_name(bitrate: Bitrate) -> String {
 fn made_name(made: Made, settings: &Settings) -> String {
     let displays = &settings.displays;
     match made {
-        Made::Off => "No made displays".into(),
+        Made::Off => "Use existing displays".into(),
         Made::PerMonitor => "One for each monitor".into(),
         Made::Count => format!(
             "{} at {}x{}, {} Hz",
@@ -1057,9 +990,9 @@ fn minutes_name(minutes: u32) -> String {
     }
 }
 
-/// The default, then each device Windows has, then a chosen device Windows does not have now.
+/// The system default, available devices and any saved device currently unavailable.
 fn devices(available: &[(String, String)], chosen: &AudioDevice) -> (Vec<String>, usize) {
-    let mut options = vec!["Windows default".to_owned()];
+    let mut options = vec!["System default".to_owned()];
     options.extend(available.iter().map(|(_, name)| name.clone()));
     let index = match chosen {
         AudioDevice::Default => 0,
@@ -1372,7 +1305,7 @@ mod tests {
         assert_eq!(
             options(speaker),
             [
-                "Windows default",
+                "System default",
                 "Speakers (Realtek Audio)",
                 "Headphones (USB Audio) (not connected)"
             ]
@@ -1467,36 +1400,30 @@ mod tests {
             "Own settings: lowest latency, H.264 4:2:0, 40 Mb/s, sound off, Command and Control \
              swapped, 2 made displays, a window for each display"
         );
-        assert_eq!(
-            row(&device_rows(&settings, STUDIO), "device-mode").explanation,
-            "Every device: highest quality"
-        );
         assert!(settings.for_device(STUDIO).swap_command_control);
         let rows = device_rows(&settings, STUDIO);
         assert!(rows.iter().all(|row| row.overridden));
         assert_eq!(
-            row(&rows, "device-format").explanation,
-            "Every device: Auto format"
+            row(&rows, "device-bitrate").explanation,
+            "Default (Auto bitrate)"
         );
-        assert_eq!(row(&rows, "device-sound").explanation, "Every device: on");
-        // Every device's default is the client's own: on for a Mac, off for a PC.
-        let every_swap = if settings.input.swap_command_control {
-            "on"
+        let swap = if settings.input.swap_command_control {
+            "On"
         } else {
-            "off"
+            "Off"
         };
-        assert_eq!(
-            row(&rows, "device-swap").explanation,
-            format!("Every device: {every_swap}")
-        );
-        assert_eq!(
-            row(&rows, "device-made").explanation,
-            "Every device: No made displays"
-        );
-        assert_eq!(
-            row(&rows, "device-windows").explanation,
-            "Every device: one window"
-        );
+        for (id, default) in [
+            ("device-mode", "Highest quality"),
+            ("device-format", "Auto"),
+            ("device-sound", "On"),
+            ("device-swap", swap),
+            ("device-made", "None"),
+            ("device-windows", "One"),
+        ] {
+            assert!(row(&rows, id).explanation.is_empty());
+            assert_eq!(row(&rows, id).options[0], format!("Default ({default})"));
+        }
+        assert_eq!(row(&rows, "device-bitrate").placeholder, "Auto");
         assert_eq!(rename(&mut settings, STUDIO, " Studio "), Outcome::Changed);
         assert_eq!(settings.display_name(STUDIO, "Mac Studio"), "Studio");
         for id in [
@@ -1539,6 +1466,11 @@ mod tests {
             overrides(&settings, STUDIO),
             "Own settings: Auto format, Auto bitrate"
         );
+        let rows = device_rows(&settings, STUDIO);
+        let format = row(&rows, "device-format");
+        assert_eq!(format.options[0], "Default (H.264 4:2:0)");
+        assert_eq!(format.options[format.chosen as usize], "Auto");
+        assert_eq!(row(&rows, "device-bitrate").placeholder, "20");
         for id in ["device-format", "device-bitrate"] {
             apply(&mut settings, &system, device, id, Change::Reset).unwrap();
         }
@@ -1567,20 +1499,14 @@ mod tests {
         assert_eq!(
             summaries,
             [
-                (
-                    "General",
-                    "Starts at sign-in · Stays in the tray · Follows Windows"
-                ),
+                ("General", "Start at sign-in · System theme"),
                 ("Host", "Off"),
-                ("Video", "Highest quality · 80 Mb/s · Display's rate"),
-                ("Sound", "Device's sound on · Microphone off · Lowest delay"),
-                ("Keyboard", "Keys as they sit"),
-                (
-                    "Session",
-                    "Stays unlocked · Ends after 1 hour idle · Menu button"
-                ),
-                ("Displays", "No made displays"),
-                ("Stats overlay", "Hidden at start · Top left · Full"),
+                ("Video", "Highest quality · 80 Mb/s"),
+                ("Sound", "Audio on · Mic off"),
+                ("Keyboard", "Standard layout"),
+                ("Session", "1 hour idle timeout"),
+                ("Displays", "Use existing displays"),
+                ("Stats overlay", "Hidden at start"),
                 ("Clipboard and files", "Clipboard shared"),
             ]
             .map(|(title, summary)| (title.to_owned(), summary.to_owned()))
@@ -1667,7 +1593,7 @@ mod tests {
         assert_eq!(settings.for_device(STUDIO).connect_windows, MAX_STREAMS);
         assert_eq!(
             summary(Section::Displays, &settings, &system),
-            "No made displays · A window for each display"
+            "Use existing displays · One window per display"
         );
 
         apply(&mut settings, &system, every, "windows", Change::Chosen(2)).unwrap();
@@ -1688,7 +1614,7 @@ mod tests {
         assert_eq!(settings.for_device(STUDIO).connect_windows, 3);
         assert_eq!(
             summary(Section::Displays, &settings, &system),
-            "No made displays · 3 windows"
+            "Use existing displays · 3 windows"
         );
 
         // A device can follow the set number while every other opens one window.

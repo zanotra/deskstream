@@ -340,10 +340,7 @@ fn settings_pages(
         ui.device_title = "Studio".into();
         ui.device_name = "Mac Studio".into();
         ui.device_nickname = "Studio".into();
-        ui.device_purpose =
-            "Mac Studio at 192.168.1.31. What you set here replaces Settings for this device \
-             only. The arrow puts one back."
-                .into();
+        ui.device_purpose = "Mac Studio · 192.168.1.31".into();
         ui.device_rows = pages::device_rows(&settings, studio);
         camera.save(ui, &format!("{theme}-device"))?;
         // A choice too wide for its segments, shown as a select and opened.

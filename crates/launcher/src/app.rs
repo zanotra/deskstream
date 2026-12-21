@@ -705,11 +705,7 @@ fn show_settings(core: &Core, s: &mut ViewState) {
         && let Some(entry) = core.entries().find(|entry| entry.known.fingerprint == fp)
     {
         s.device_name = entry.given_name().into();
-        s.device_purpose = format!(
-            "{} at {}. What you set here replaces Settings for this device only. The arrow puts one back.",
-            entry.given_name(),
-            entry.known.address
-        );
+        s.device_purpose = format!("{} · {}", entry.given_name(), entry.known.address);
         s.device_title = settings.display_name(fp, entry.given_name()).into();
         s.device_nickname = settings.device(fp).nickname.unwrap_or_default();
         s.device_rows = pages::device_rows(settings, fp);
