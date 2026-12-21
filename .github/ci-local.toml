@@ -1,5 +1,5 @@
-# The command that runs each CI check locally, which the CI watcher prints beside a failing
-# step: an entry naming the step wins over one naming its job alone, and `*` matches any text.
+# The command that runs each CI check locally. For a failing step, an entry naming the step wins
+# over one naming its job alone, and `*` matches any text.
 
 [[check]]
 job = "Rust: Linux"
