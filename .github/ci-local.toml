@@ -1,4 +1,4 @@
-# The command that runs each CI check locally, which zanotra/ci's watcher prints beside a failing
+# The command that runs each CI check locally, which the CI watcher prints beside a failing
 # step: an entry naming the step wins over one naming its job alone, and `*` matches any text.
 
 [[check]]
@@ -15,6 +15,11 @@ run = "cargo clippy --locked --workspace --all-targets -- -D warnings"
 job = "Rust: Linux"
 step = "Test"
 run = "cargo test --locked --workspace"
+
+[[check]]
+job = "Cross: *"
+step = "Include license notices"
+run = "bash tools/notices.sh > /dev/null"
 
 [[check]]
 job = "Cross: macos"

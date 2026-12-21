@@ -26,9 +26,7 @@ permissions:
 jobs:
   check:
     name: 'Verify version'
-    runs-on: &linux >-
-      ${{ github.event.repository.private
-      && fromJSON('["self-hosted","Linux","X64"]') || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
       version: ${{ steps.version.outputs.version }}
@@ -37,10 +35,8 @@ jobs:
       should_release: ${{ steps.version.outputs.should_release }}
       draft: ${{ steps.version.outputs.draft }}
     steps:
-      - name: Empty the workspace
-        uses: zanotra/ci/actions/clean-up@d3d9726467c1c3551d2f923ead07046b071f4efc # main
       - name: Check out
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
       - name: Check tag against workspace version
@@ -131,29 +127,21 @@ jobs:
   windows-build:
     name: 'Build: Windows x86_64'
     needs: [check]
-    runs-on: *linux
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
       CARGO_TERM_COLOR: always
       VERSION: ${{ needs.check.outputs.version }}
     steps:
-      - name: Empty the workspace
-        uses: zanotra/ci/actions/clean-up@d3d9726467c1c3551d2f923ead07046b071f4efc # main
       - name: Check out
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - name: Give the job its own home and temp directory
-        uses: zanotra/ci/actions/isolate-job@d3d9726467c1c3551d2f923ead07046b071f4efc # main
-      - name: Install the Rust toolchain
-        uses: zanotra/ci/actions/rust-toolchain@d3d9726467c1c3551d2f923ead07046b071f4efc # main
-        with:
-          targets: x86_64-pc-windows-msvc
-      - name: Keep a compile cache
-        uses: zanotra/ci/actions/compile-cache@d3d9726467c1c3551d2f923ead07046b071f4efc # main
+      - name: Install the pinned toolchain
+        run: rustup toolchain install
       - name: Build single-file portable deskstream.exe
         run: >-
-          $CI_SLOT_VIEW bash tools/cross.sh windows build --locked --release
+          bash tools/cross.sh windows build --locked --release
           -p deskstream-launcher -p deskstream-client -p deskstream-host -p deskstream-ffmpeg
       - name: Stage Windows release binary
         run: |
@@ -170,12 +158,17 @@ jobs:
           mkdir -p dist
           asset="dist/deskstream-${VERSION}-windows-x86_64.exe"
           cp "$exe" "$asset"
+          cp LICENSE dist/LICENSE.txt
+          bash tools/notices.sh > dist/THIRD-PARTY-NOTICES.txt
           ls -lh "$asset"
       - name: Upload Windows release artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: deskstream-windows
-          path: dist/deskstream-${{ needs.check.outputs.version }}-windows-x86_64.exe
+          path: |
+            dist/deskstream-${{ needs.check.outputs.version }}-windows-x86_64.exe
+            dist/LICENSE.txt
+            dist/THIRD-PARTY-NOTICES.txt
           if-no-files-found: error
           retention-days: 14
 
@@ -188,7 +181,7 @@ jobs:
       VERSION: ${{ needs.check.outputs.version }}
     steps:
       - name: Download Windows release artifact
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: deskstream-windows
           path: dist
@@ -235,25 +228,13 @@ jobs:
       VERSION: ${{ needs.check.outputs.version }}
     steps:
       - name: Check out
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - name: Read Rust toolchain channel
-        id: rust-version
-        run: |
-          set -euo pipefail
-          channel=$(awk -F'"' '/^channel = "/ { print $2; exit }' rust-toolchain.toml)
-          if [ -z "$channel" ]; then
-            echo "::error::Could not read channel from rust-toolchain.toml"
-            exit 1
-          fi
-          echo "channel=$channel" >> "$GITHUB_OUTPUT"
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: ${{ steps.rust-version.outputs.channel }}
+      - name: Install the pinned toolchain
+        run: rustup toolchain install
       - name: Cache Cargo dependencies and build artifacts
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             ~/.cargo/registry/index/
@@ -399,6 +380,7 @@ jobs:
             echo "::error::Mounted .dmg does not contain deskstream.app"
             exit 1
           fi
+          cmp LICENSE "$app/Contents/Resources/LICENSE"
           codesign --verify --deep --strict --verbose=2 "$app"
           codesign -dvv "$app"
           codesign -d -r - "$app"
@@ -456,7 +438,7 @@ jobs:
           fi
           rm -rf "$RUNNER_TEMP/macos-signing"
       - name: Upload macOS release artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: deskstream-macos
           path: dist/deskstream-${{ needs.check.outputs.version }}-macos-arm64.dmg
@@ -478,12 +460,12 @@ jobs:
       DRAFT: ${{ needs.check.outputs.draft }}
     steps:
       - name: Download macOS artifact
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: deskstream-macos
           path: release-assets
       - name: Download Windows artifact
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: deskstream-windows
           path: release-assets
@@ -492,7 +474,7 @@ jobs:
           set -euo pipefail
           mac_asset="deskstream-${VERSION}-macos-arm64.dmg"
           win_asset="deskstream-${VERSION}-windows-x86_64.exe"
-          for asset in "$mac_asset" "$win_asset"; do
+          for asset in "$mac_asset" "$win_asset" LICENSE.txt THIRD-PARTY-NOTICES.txt; do
             if [ ! -s "release-assets/$asset" ]; then
               echo "::error::Missing or empty release asset: release-assets/$asset"
               exit 1
@@ -500,11 +482,11 @@ jobs:
           done
           (
             cd release-assets
-            sha256sum "$mac_asset" "$win_asset" > SHA256SUMS.txt
+            sha256sum "$mac_asset" "$win_asset" LICENSE.txt THIRD-PARTY-NOTICES.txt > SHA256SUMS.txt
           )
           cat release-assets/SHA256SUMS.txt
       - name: Upload combined release bundle
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: deskstream-release-${{ needs.check.outputs.version }}
           path: release-assets/
@@ -530,6 +512,8 @@ jobs:
           assets=(
             "release-assets/deskstream-${VERSION}-macos-arm64.dmg"
             "release-assets/deskstream-${VERSION}-windows-x86_64.exe"
+            "release-assets/LICENSE.txt"
+            "release-assets/THIRD-PARTY-NOTICES.txt"
             "release-assets/SHA256SUMS.txt"
           )
 

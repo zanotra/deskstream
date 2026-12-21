@@ -5,13 +5,15 @@ GitHub Actions builds, verifies and publishes release assets through
 
 ## Release assets
 
-Each release publishes three files:
+Each new release publishes five files.
 
 - `deskstream-<version>-macos-arm64.dmg`: Apple Silicon macOS drag-to-Applications disk image
   containing `deskstream.app`.
 - `deskstream-<version>-windows-x86_64.exe`: single-file portable Windows binary with a statically
   linked CRT and embedded FFmpeg DLLs and license texts, smoke-tested on `windows-latest`.
-- `SHA256SUMS.txt`: SHA-256 checksums for both release binaries.
+- `LICENSE.txt` contains the GPLv3 license.
+- `THIRD-PARTY-NOTICES.txt` contains [dependency notices](third-party.md) for both builds.
+- `SHA256SUMS.txt` covers both downloads and both license files.
 
 ## Cut a release
 
@@ -39,7 +41,8 @@ Each release publishes three files:
    test, and macOS build finish, the `Publish release` job generates `SHA256SUMS.txt` and creates
    the GitHub Release with auto-generated release notes.
 5. Verify the published GitHub Release page lists `deskstream-<version>-macos-arm64.dmg`,
-   `deskstream-<version>-windows-x86_64.exe`, and `SHA256SUMS.txt`.
+   `deskstream-<version>-windows-x86_64.exe`, `LICENSE.txt`, `THIRD-PARTY-NOTICES.txt` and `SHA256SUMS.txt`.
+6. After publishing a stable release, update the version badge, download URLs and alt text in [the README](../README.md) and verify both links.
 
 ## Test and draft builds (`workflow_dispatch`)
 
@@ -49,7 +52,7 @@ You can run the **Release** workflow manually from the Actions tab or with `gh w
   platforms, runs the smoke tests and signature checks, generates `SHA256SUMS.txt`, and uploads
   `deskstream-release-<version>` as a workflow artifact without creating a GitHub Release.
 - **Draft release** (set `tag` matching `Cargo.toml`, e.g. `v0.1.0`, leave `publish` unchecked):
-  creates or updates a draft GitHub Release with all three assets.
+  creates or updates a draft GitHub Release with all five assets.
 - **Published release** (set `tag` matching `Cargo.toml` and check `publish`): creates or updates
   a published GitHub Release for that tag.
 

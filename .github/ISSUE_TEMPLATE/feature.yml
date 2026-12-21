@@ -1,0 +1,17 @@
+name: Feature request
+description: Suggest a change to deskstream.
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to do?
+      description: Include which computer you control and which one you connect from.
+    validations:
+      required: true
+  - type: textarea
+    id: solution
+    attributes:
+      label: What would help?
+      description: Describe the behavior you want and any workaround you use today.
+    validations:
+      required: true

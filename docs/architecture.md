@@ -1,7 +1,8 @@
 # Architecture
 
-deskstream streams a Mac's screen to a Windows PC and sends the PC's keyboard and mouse back,
-over a LAN or a VPN, with no browser, account or relay in between.
+deskstream streams a desktop and returns keyboard and mouse input over a direct LAN or VPN
+connection. Macs and Windows PCs can both connect and host. The examples below focus on
+viewing a Mac from Windows.
 
 ## Goal
 

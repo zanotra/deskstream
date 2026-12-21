@@ -6,7 +6,7 @@ on:
   pull_request:
   workflow_dispatch:
 
-# Superseded runs waste the pool's slots. Pull request runs group by PR number, pushes to main by
+# Superseded runs waste runner time. Pull request runs group by PR number, pushes to main by
 # ref, and a run by hand keeps a group of its own.
 concurrency:
   group: >-
@@ -19,44 +19,33 @@ permissions:
   contents: read
 
 jobs:
-  # The protocol crates' tests and every crate's portable code, on Linux. The pool serves the org's
-  # private repositories only, since a public one would run a fork's code on it; anything else
-  # goes to a hosted runner.
   rust:
     name: 'Rust: Linux'
-    runs-on: &linux >-
-      ${{ github.event.repository.private
-      && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-      && fromJSON('["self-hosted","Linux","X64"]') || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
       CARGO_TERM_COLOR: always
     steps:
-      - name: Empty the workspace
-        uses: zanotra/ci/actions/clean-up@d3d9726467c1c3551d2f923ead07046b071f4efc # main
       - name: Check out
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - name: Give the job its own home and temp directory
-        uses: zanotra/ci/actions/isolate-job@d3d9726467c1c3551d2f923ead07046b071f4efc # main
-      - name: Install the Rust toolchain
-        uses: zanotra/ci/actions/rust-toolchain@d3d9726467c1c3551d2f923ead07046b071f4efc # main
-      - name: Keep a compile cache
-        uses: zanotra/ci/actions/compile-cache@d3d9726467c1c3551d2f923ead07046b071f4efc # main
+      - name: Install the pinned toolchain
+        run: rustup toolchain install
+      - name: Install fonts for headless UI tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y fonts-dejavu-core fonts-dejavu-mono
       - name: Check formatting
         run: cargo fmt --all --check
       - name: Check warnings
-        run: $CI_SLOT_VIEW cargo clippy --locked --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Test
-        run: $CI_SLOT_VIEW cargo test --locked --workspace
+        run: cargo test --locked --workspace
 
-  # The app code Linux never compiles, linted and built with the pinned cross toolchain
-  # (tools/cross.sh). The toolchain lives in the runner's tool cache, shared with logicly's
-  # identical pins (see tools/toolchain.env).
   cross:
     name: 'Cross: ${{ matrix.platform }}'
-    runs-on: *linux
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -71,28 +60,20 @@ jobs:
     env:
       CARGO_TERM_COLOR: always
     steps:
-      - name: Empty the workspace
-        uses: zanotra/ci/actions/clean-up@d3d9726467c1c3551d2f923ead07046b071f4efc # main
       - name: Check out
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - name: Give the job its own home and temp directory
-        uses: zanotra/ci/actions/isolate-job@d3d9726467c1c3551d2f923ead07046b071f4efc # main
-      - name: Install the Rust toolchain
-        uses: zanotra/ci/actions/rust-toolchain@d3d9726467c1c3551d2f923ead07046b071f4efc # main
-        with:
-          targets: ${{ matrix.target }}
-      - name: Keep a compile cache
-        uses: zanotra/ci/actions/compile-cache@d3d9726467c1c3551d2f923ead07046b071f4efc # main
+      - name: Install the pinned toolchain
+        run: rustup toolchain install
       # The shared crates too: their platform-specific paths (sockets, file permissions, the
       # clipboard) compile differently there.
       - name: Check warnings
         run: >-
-          $CI_SLOT_VIEW bash tools/cross.sh ${{ matrix.platform }} clippy --locked
+          bash tools/cross.sh ${{ matrix.platform }} clippy --locked
           ${{ matrix.packages }} -p deskstream-clipboard -p deskstream-net -p deskstream-proto --all-targets -- -D warnings
       - name: Build the release binaries
-        run: $CI_SLOT_VIEW bash tools/cross.sh ${{ matrix.platform }} build --locked --release ${{ matrix.packages }}
+        run: bash tools/cross.sh ${{ matrix.platform }} build --locked --release ${{ matrix.packages }}
       # deskstream.exe embeds FFmpeg's DLLs and extracts them to %LOCALAPPDATA% on first use; the
       # license texts are also included beside it in the artifact for visibility.
       - name: Gather the Windows build
@@ -109,52 +90,32 @@ jobs:
         run: |
           mkdir -p dist
           cp "target/${{ matrix.target }}/release/deskstream" dist/
+      - name: Include license notices
+        run: |
+          cp LICENSE dist/
+          bash tools/notices.sh > dist/THIRD-PARTY-NOTICES.txt
       - name: Keep the binaries
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: deskstream-${{ matrix.platform }}
           path: dist/
           if-no-files-found: error
           retention-days: 7
 
-  # Every test on Windows: the client's Windows code and QUIC over Windows sockets. Only on pushes
-  # to main and runs by hand: the Windows runners are sometimes off, and a pull request must not
-  # wait for one. A failure here is fixed forward or reverted before other work.
   windows:
     name: 'Windows: Test'
-    if: github.event_name != 'pull_request' && github.event.repository.private
-    runs-on: [self-hosted, Windows, X64]
+    if: github.event_name != 'pull_request'
+    runs-on: windows-latest
     timeout-minutes: 45
     env:
       CARGO_TERM_COLOR: always
     steps:
       - name: Check out
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-          # A self-hosted runner keeps what the last job left in the workspace.
-          clean: true
-      # The toolchain and registry live in the runner's tool cache, so a run downloads Rust only
-      # when the pin moves.
-      - name: Keep the Rust toolchain in the runner's tool cache
-        shell: pwsh
-        run: |
-          $rust = Join-Path $env:RUNNER_TOOL_CACHE 'deskstream-rust'
-          "CARGO_HOME=$rust\cargo" >> $env:GITHUB_ENV
-          "RUSTUP_HOME=$rust\rustup" >> $env:GITHUB_ENV
-          "$rust\cargo\bin" >> $env:GITHUB_PATH
-      - name: Install the Rust toolchain
-        uses: zanotra/ci/actions/rust-toolchain@d3d9726467c1c3551d2f923ead07046b071f4efc # main
-      - name: Keep a compile cache
-        uses: zanotra/ci/actions/compile-cache@d3d9726467c1c3551d2f923ead07046b071f4efc # main
-      # libopus builds with CMake, which the runners have only inside Visual Studio's C++ tools.
-      - name: Put Visual Studio's CMake on the path
-        shell: pwsh
-        run: |
-          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
-          $cmake = Join-Path $vs 'Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin'
-          if (-not (Test-Path (Join-Path $cmake 'cmake.exe'))) { throw "Visual Studio at '$vs' has no CMake" }
-          $cmake >> $env:GITHUB_PATH
+      - name: Install the pinned toolchain
+        run: rustup toolchain install
       - name: Test
         run: cargo test --locked --workspace
 
@@ -162,20 +123,13 @@ jobs:
     name: CI result
     needs: [rust, cross, windows]
     if: always()
-    runs-on: *linux
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
-    permissions:
-      contents: read
-      # Reading the run's jobs, to name what failed.
-      actions: read
+    permissions: {}
     steps:
-      - name: Empty the workspace
-        uses: zanotra/ci/actions/clean-up@d3d9726467c1c3551d2f923ead07046b071f4efc # main
-      - name: Name what failed
-        uses: zanotra/ci/actions/name-failures@d3d9726467c1c3551d2f923ead07046b071f4efc # main
-      # Windows: Test is skipped on pull requests by design; every other job must pass.
       - name: Require every job
         env:
+          EVENT: ${{ github.event_name }}
           NEEDS: ${{ toJSON(needs) }}
         run: |
           python3 -I - <<'PY'
@@ -183,7 +137,7 @@ jobs:
           needs = json.loads(os.environ["NEEDS"])
           failed = [
               name for name, job in needs.items()
-              if job["result"] != "success" and not (name == "windows" and job["result"] == "skipped")
+              if job["result"] != "success" and not (name == "windows" and os.environ["EVENT"] == "pull_request" and job["result"] == "skipped")
           ]
           for name in failed:
               print(f"::error::{name} ended {needs[name]['result']}")

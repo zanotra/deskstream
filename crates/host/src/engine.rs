@@ -712,10 +712,7 @@ mod tests {
             display_address(Some("192.0.2.21"), deskstream_proto::DEFAULT_PORT),
             "192.0.2.21"
         );
-        assert_eq!(
-            display_address(Some("192.0.2.21"), 9000),
-            "192.0.2.21:9000"
-        );
+        assert_eq!(display_address(Some("192.0.2.21"), 9000), "192.0.2.21:9000");
         assert_eq!(
             display_address(None, deskstream_proto::DEFAULT_PORT),
             "Port 7420"

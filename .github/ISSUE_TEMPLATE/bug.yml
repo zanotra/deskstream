@@ -1,0 +1,34 @@
+name: Bug report
+description: Report a reproducible problem with deskstream.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        For vulnerabilities, use [private reporting](https://github.com/zanotra/macstream/security/advisories/new).
+        Remove PINs, device names, addresses, clipboard contents and private paths from logs and screenshots.
+  - type: input
+    id: version
+    attributes:
+      label: deskstream version or commit
+    validations:
+      required: true
+  - type: input
+    id: platforms
+    attributes:
+      label: Host and client systems
+      placeholder: macOS 15 on Apple silicon to Windows 11 on an RTX 4070
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Include relevant settings, display layout and whether you used a LAN or VPN.
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: Expected and actual behavior
+    validations:
+      required: true

@@ -1,6 +1,6 @@
 # deskstream
 
-Remote desktop from a Windows PC to a Mac. Read [the architecture](docs/architecture.md) before
+Remote desktop between Windows PCs and Macs. Read [the architecture](docs/architecture.md) before
 changing the protocol, pairing, or how frames and input flow.
 
 ## Verify changes
@@ -25,8 +25,8 @@ changing the protocol, pairing, or how frames and input flow.
 
 ## CI
 
-- Pull requests run Linux tests and both cross builds on the zanotra pool. Windows tests run only
-  on pushes to main, since the Windows runners are sometimes off.
+- Pull requests run Linux tests and both cross builds on GitHub-hosted runners. Windows tests
+  also run on pushes to main and manual CI runs.
 - After pushing, run `~/.agents/bin/ci-watch` in the background. After merging, watch the main run
   with `~/.agents/bin/ci-watch --sha <merge commit> --branch main`; fix forward or revert a main
   failure before other work.

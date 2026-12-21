@@ -102,6 +102,7 @@ build_app() {
 	mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 	(cd "$repo" && cargo run --locked --release -p deskstream-app-icon -- "$app/Contents/Resources/deskstream.icns")
 	cp "$target_dir/release/$executable" "$app/Contents/MacOS/$executable"
+	cp "$repo/LICENSE" "$repo/crates/audio/LICENSE-opus" "$repo/crates/launcher/ui/Lucide-LICENSE.txt" "$repo/crates/launcher/ui/Syne-OFL.txt" "$app/Contents/Resources/"
 }
 
 write_info_plist() {

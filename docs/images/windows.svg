@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="208" height="70" viewBox="0 -3 208 70">
+  <title>Download Windows</title>
+  <rect x=".5" y=".5" width="207" height="63" rx="12" fill="#171919" stroke="#454949"/>
+  <path d="M31 19v18m-7-7 7 7 7-7m-18 8v5h22v-5" fill="none" stroke="#65d39d" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.3"/>
+  <g font-family="system-ui, sans-serif">
+    <text x="58" y="29" fill="#f9fafa" font-size="18" font-weight="600">Windows</text>
+    <text x="58" y="47" fill="#c1c7c4" font-size="13">x64 · Portable EXE</text>
+  </g>
+</svg>

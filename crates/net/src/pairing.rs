@@ -376,7 +376,7 @@ mod tests {
         use std::net::{Ipv4Addr, Ipv6Addr};
 
         let default_port = deskstream_proto::DEFAULT_PORT;
-        let v4 = IpAddr::V4(Ipv4Addr::new(10, 70, 10, 200));
+        let v4 = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 20));
         assert_eq!(
             peer_address(v4, default_port).as_deref(),
             Some("192.0.2.20")
@@ -385,7 +385,7 @@ mod tests {
         assert_eq!(peer_address(v4, 0), None);
 
         // Dual-stack IPv6 sockets report IPv4 peers as IPv4-mapped IPv6 addresses.
-        let mapped = IpAddr::V6(Ipv4Addr::new(10, 70, 10, 200).to_ipv6_mapped());
+        let mapped = IpAddr::V6(Ipv4Addr::new(192, 0, 2, 20).to_ipv6_mapped());
         assert_eq!(
             peer_address(mapped, default_port).as_deref(),
             Some("192.0.2.20")

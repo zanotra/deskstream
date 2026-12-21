@@ -11,7 +11,7 @@
 #
 # Environment:
 #   DESKSTREAM_TOOLCHAIN_DIR  where the toolchain lives. Defaults to the runner's tool cache in CI
-#                            and ~/.cache/logicly-toolchain elsewhere; see toolchain.env on sharing.
+#                            and ~/.cache/deskstream-toolchain elsewhere.
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -35,9 +35,9 @@ shift 2
 if [ -n "${DESKSTREAM_TOOLCHAIN_DIR:-}" ]; then
 	toolchain="$DESKSTREAM_TOOLCHAIN_DIR"
 elif [ -n "${RUNNER_TOOL_CACHE:-}" ]; then
-	toolchain="$RUNNER_TOOL_CACHE/logicly-toolchain"
+	toolchain="$RUNNER_TOOL_CACHE/deskstream-toolchain"
 else
-	toolchain="$HOME/.cache/logicly-toolchain"
+	toolchain="$HOME/.cache/deskstream-toolchain"
 fi
 
 case "$platform" in

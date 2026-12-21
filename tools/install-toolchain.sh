@@ -6,10 +6,6 @@
 # Usage: install-toolchain.sh <dir> [piece…]
 #   pieces: zig cargo-zigbuild cargo-xwin macos-sdk xwin ffmpeg nv-codec-headers; all when none is named
 #
-# CI keeps <dir> in the runner's tool cache, which outlives the job and serves later jobs, a pull
-# request's included. So a piece is never trusted for being there: every run hashes each one whole
-# and refuses it unless the digest is the pinned one.
-#
 # Several jobs may run this at once: each piece is unpacked into a staging directory beside its
 # destination and renamed into place, so a job sees a piece whole or not at all.
 set -euo pipefail

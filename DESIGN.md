@@ -1,6 +1,6 @@
 ---
 name: deskstream
-description: The Windows launcher for deskstream, a graphite and chalk instrument panel in a small tray window.
+description: The desktop launcher for deskstream, a graphite and chalk instrument panel in a small tray window.
 colors:
   bg: "#0a0a0a"
   field-surface: "#121212"
@@ -179,13 +179,13 @@ components:
 
 # Design System: deskstream
 
-This system describes the deskstream desktop app as built on Windows and macOS: the window in `crates/launcher/ui/launcher.slint` with its plain controls in `controls.slint`, the settings rows in `settings.slint`, the start flow and permissions cards in `setup.slint`, the custom title bar in `titlebar.slint`, the tray/menu bar icon and menu in `crates/launcher/ui/app.slint`, the card copy and states produced by `crates/launcher/src/rows.rs`, the host view model in `crates/launcher/src/host_ui.rs`, and the settings pages' rows and copy produced by `crates/launcher/src/pages.rs`. It is a native desktop app written in Slint and drawn by Slint's software renderer, not a web page. Color tokens live in the Slint `Theme` global; values listed here that are not in `Theme` are written inline in their component and are recorded because they render.
+The native launcher renders on demand with tiny-skia and swash. Layout, controls, colors and icons live in [the launcher UI](crates/launcher/src/ui/). [Device rows](crates/launcher/src/rows.rs), [host status](crates/launcher/src/host_ui.rs) and [settings](crates/launcher/src/pages.rs) supply the content.
 
 ## Overview
 
 **Creative North Star: "The Pocket Instrument Panel"**
 
-A paired device is a live instrument, not a contact. Each card leads with the device's current round trip as a reading in large mono figures beside an eight-sample sparkline, so the list answers "which one is up, and how fast" before anything is clicked. The world is graphite and chalk: a near-black ground, graphite cards drawn with one-pixel hairlines, chalk text in two strengths, and three signal colors that each mean one thing. It is the same instrument-panel language as the developer's Plant Notice client, scaled down to a 540 by 860 tray window, in dark by default and in a light inversion when Windows or the person asks for it.
+A paired device is a live instrument, not a contact. Each card leads with the device's current round trip as a reading in large mono figures beside an eight-sample sparkline, so the list answers "which one is up, and how fast" before anything is clicked. The world is graphite and chalk: a near-black ground, graphite cards drawn with one-pixel hairlines, chalk text in two strengths, and three signal colors that each mean one thing. The window opens at 540 by 860 pixels and follows the system theme by default.
 
 The launcher is small and quiet. One window with its own title bar, one list, one footer; settings and pairing are pages that replace the list behind a back arrow rather than dialogs or tabs. Motion is short and explains a change: a page slides in from the side it lies on, the reading rolls to each new value, the selected card opens downward, a choice's pill slides to the option chosen, hover and selection fade their colors, and the toggle knob slides. Only the loader turns continuously, and only while something is in progress. Surfaces are flat; depth is a step in gray, never a shadow.
 
@@ -198,7 +198,7 @@ The system refuses the default device list: icon tiles, status dots and a Connec
 - Statuses are small tracked capitals in outlined chips; everything else is sentence case.
 - Progressive disclosure inside the card: selection reveals the second line; Forget confirms inline.
 - Keyboard focus is shown after Tab only, never after a click, except in text fields.
-- Two themes from one set of tokens: graphite and chalk, or its light inversion, following Windows unless Settings pick one.
+- Two themes from one set of tokens: graphite and chalk, or its light inversion, following the system unless Settings pick one.
 
 ## Colors
 
@@ -231,7 +231,7 @@ A monochrome graphite ramp carries the whole interface; color appears only as a 
 - **Chalk White** (`fg`): names, headings, labels, the selected card's machine icon, and the primary button's hover fill.
 
 ### Light theme
-The light theme inverts the ramp rather than adding hues: a paper ground (`bg` #f5f5f4), white cards (`card` #ffffff), inset wells at #fafafa, hairlines from #e3e3e1 (`border`) through #cfcfcc (`border-strong`) to #8f8f8c (`selected-border`), graphite ink (`fg` #0a0a0a, `muted-fg` #575757), and a graphite Chalk Key (`primary` #1c1c1c with `primary-fg` #fafafa). The signal hues darken to keep 4.5:1 on white: `ok` #17784a, `warn` #8a5a00, `error` #b42f28, each on a pale matched surface and border. Every component takes its colors from the same `Theme` tokens, so nothing is drawn differently in light, only in other values. "System" follows the OS theme, including the title bar.
+The light theme inverts the ramp rather than adding hues: a paper ground (`bg` #f5f5f4), white cards (`card` #ffffff), inset wells at #fafafa, hairlines from #e3e3e1 (`border`) through #cfcfcc (`border-strong`) to #8f8f8c (`selected-border`), graphite ink (`fg` #0a0a0a, `muted-fg` #575757), and a graphite Chalk Key (`primary` #1c1c1c with `primary-fg` #fafafa). The signal hues darken to keep 4.5:1 on white: `ok` #17784a, `warn` #8a5a00, `error` #b42f28, each on a pale matched surface and border. Every component takes its colors from the same palette, so nothing is drawn differently in light, only in other values. "System" follows the OS theme, including the title bar.
 
 ### Named Rules
 **The One Meaning Rule.** Green means a healthy reading, amber means in use or attention, coral means refused or failed. A reading takes the hue of its health by the same meaning: slow is attention, too slow is a failure of the link. A hue never decorates, and a state never borrows another state's hue. The app mark's shared green pixel is the one exception. It stays green regardless of device status.
@@ -299,7 +299,7 @@ Flat. There are no shadows, gradients, blurs or glass anywhere. Depth is tonal l
 
 Soft rectangles at three radii: chips at 4px (nearly square, like a stamped label), controls at 10px (buttons, icon buttons, fields, the notice, and the 20px-tall toggle track, which this makes a full pill), and cards at 14px. Focus rings sit outside their control at the control's radius plus 2px (12px). The toggle knob is a 14px circle. The scroll thumb is a 3px bar with 1.5px ends.
 
-Icons are Lucide's (ISC, path data taken from the lucide-icons repository, rects, circles and lines converted to path commands), drawn by one `Icon` component keyed by the `Glyph` enum as stroked Slint paths, never font glyphs: a 24-unit viewbox, a stroke of 2 units with round caps and joins, at 16px (1.33px stroke) on buttons and icon buttons and 12px (1px) in chips. The machine icon on a card is 20px at a 1.5px stroke, and the empty state's pair 32px at 1.5px. Shapes Lucide lacks are drawn in its style: the all-in-one (its monitor with an iMac's chin) and the compact Mac (a low box with a slot and a light). The sparkline is a 1.5px stroke with round caps and joins in a 56 by 20 box.
+Icons are Lucide's (ISC, path data taken from the lucide-icons repository, rects, circles and lines converted to path commands), drawn as strokes in [icons.rs](crates/launcher/src/ui/icons.rs) using a 24-unit viewbox, a stroke of 2 units with round caps and joins, at 16px (1.33px stroke) on buttons and icon buttons and 12px (1px) in chips. The machine icon on a card is 20px at a 1.5px stroke, and the empty state's pair 32px at 1.5px. Shapes Lucide lacks are drawn in its style: the all-in-one (its monitor with an iMac's chin) and the compact Mac (a low box with a slot and a light). The sparkline is a 1.5px stroke with round caps and joins in a 56 by 20 box.
 
 The app icon (`crates/launcher/ui/icon.svg`) shows two offset chalk screen frames around one green pixel on a graphite tile. The drawing aligned to the 16px grid (`icon-small.svg`) thickens the frames and drops the tile border. The title bar's 20px `AppMark`, the window icon and the tray use this small drawing in both themes. The Mac menu bar uses its foreground alone as a monochrome template. The Windows executables and Mac bundles use the small drawing below 32px and the full drawing from 32px up.
 
@@ -316,7 +316,7 @@ Every transition is short, eases out, and explains a change; none loops except t
 - **Toggle:** the knob slides and the track's color fades over 120ms.
 - **Choice:** the pill slides to the option chosen over 140ms.
 - **Select:** its options unroll over 160ms and roll up over 120ms, clipped.
-- **Theme:** changes at once; the tokens are a global the window reads, which Slint does not animate.
+- **Theme:** the palette changes immediately.
 - **Loader:** Lucide's loader-circle turns once a second in the CHECKING and CONNECTING chips and on the Pair button while pairing runs.
 - **Reduced motion:** when Windows' Animation effects setting is off (read each time the window opens), every duration is zero and the loader stands still.
 
@@ -400,7 +400,7 @@ The session's controls over the picture, always dark like the overlay and drawn 
 ## Do's and Don'ts
 
 ### Do:
-- **Do** take colors from the `Theme` global and add a token there before using a new value. The neutral chip, field, placeholder and selection grays are still written inline in their components.
+- **Do** take colors from [the palette](crates/launcher/src/ui/theme.rs) and add a token there before using a new value. The neutral chip, field, placeholder and selection grays are still written inline in their components.
 - **Do** lead an answering card with its reading (monospace 600, 18px) and the eight-sample sparkline, both in the tone of the latest round trip.
 - **Do** keep one primary (Chalk Key) button per view, and keep a disabled primary visible when it explains what the card would do.
 - **Do** show keyboard focus as a 2px Focus Gray ring (or border swap on cards and fields) and only after Tab, except in text fields, which show focus on any focus.

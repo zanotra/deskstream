@@ -1,3 +1,9 @@
 /target
 /dist
 /.claude/
+/.env
+/.env.local
+*.p12
+*.pfx
+*.keychain-db
+.DS_Store
