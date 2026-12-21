@@ -15,6 +15,23 @@ Each new release publishes five files.
 - `THIRD-PARTY-NOTICES.txt` contains [dependency notices](third-party.md) for both builds.
 - `SHA256SUMS.txt` covers both downloads and both license files.
 
+## Write the release notes
+
+Write `docs/releases/v<version>.md` alongside the version bump. Use [v0.3.0](releases/v0.3.0.md)
+as a model. The filename includes the full tag, including any prerelease suffix.
+The workflow checks for a nonempty file before building a tagged release. Creating
+or updating a release publishes that file as the release body. Keep edits in the file
+so a rerun preserves them. Artifact-only builds do not require notes.
+
+- Lead with the version, the most useful changes and direct download links.
+- Put breaking changes or changed defaults before the update steps. Mention pairing
+  and platform requirements when relevant.
+- Show how to use the highlights. Use sample data for screenshots and link to
+  images and documentation at the release tag. State what any measurements cover.
+- Group the remaining changes by category with links to merged pull requests.
+  Credit first-time contributors when applicable and close with a comparison link
+  from the previous release. Omit empty sections.
+
 ## Cut a release
 
 1. Bump `version` under `[workspace.package]` in [`Cargo.toml`](../Cargo.toml), then refresh
@@ -30,16 +47,16 @@ Each new release publishes five files.
    ```sh
    git switch main
    git pull --ff-only
-   git tag -a v0.2.0 -m "deskstream v0.2.0"
-   git push origin v0.2.0
+   git tag -a v0.3.0 -m "deskstream v0.3.0"
+   git push origin v0.3.0
    ```
 
-   Tags containing a hyphen (for example, `v0.2.0-rc.1`) are automatically marked as prereleases.
+   Tags containing a hyphen (for example, `v0.3.0-rc.1`) are automatically marked as prereleases.
    If the tag does not match `Cargo.toml`'s workspace version, the `Verify version` job fails
    immediately before building.
 4. Watch the **Release** workflow in GitHub Actions. Once the Windows cross-build, Windows smoke
    test, and macOS build finish, the `Publish release` job generates `SHA256SUMS.txt` and creates
-   the GitHub Release with auto-generated release notes.
+   the GitHub Release with the reviewed release notes.
 5. Verify the published GitHub Release page lists `deskstream-<version>-macos-arm64.dmg`,
    `deskstream-<version>-windows-x86_64.exe`, `LICENSE.txt`, `THIRD-PARTY-NOTICES.txt` and `SHA256SUMS.txt`.
 6. After publishing a stable release, update the version badge, download URLs and alt text in [the README](../README.md) and verify both links.

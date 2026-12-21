@@ -105,6 +105,11 @@ jobs:
             fi
           fi
 
+          if [ "$should_release" = "true" ] && [ ! -s "docs/releases/$tag.md" ]; then
+            echo "::error::Write release notes in docs/releases/$tag.md before publishing."
+            exit 1
+          fi
+
           prerelease="false"
           case "$tag" in
             *-*) prerelease="true" ;;
@@ -502,6 +507,13 @@ jobs:
             cat release-assets/SHA256SUMS.txt
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+      - name: Check out release notes
+        if: needs.check.outputs.should_release == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          path: source
+          sparse-checkout: docs/releases
       - name: Create or update GitHub Release
         if: needs.check.outputs.should_release == 'true'
         env:
@@ -509,6 +521,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
+          notes="source/docs/releases/$TAG.md"
           assets=(
             "release-assets/deskstream-${VERSION}-macos-arm64.dmg"
             "release-assets/deskstream-${VERSION}-windows-x86_64.exe"
@@ -519,7 +532,7 @@ jobs:
 
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" --clobber "${assets[@]}"
-            edit_args=()
+            edit_args=(--notes-file "$notes")
             if [ "$DRAFT" = "false" ]; then
               edit_args+=(--draft=false)
             fi
@@ -528,15 +541,13 @@ jobs:
             else
               edit_args+=(--prerelease=false)
             fi
-            if [ "${#edit_args[@]}" -gt 0 ]; then
-              gh release edit "$TAG" "${edit_args[@]}"
-            fi
+            gh release edit "$TAG" "${edit_args[@]}"
           else
             create_args=(
               "$TAG"
               "${assets[@]}"
               --title "deskstream $TAG"
-              --generate-notes
+              --notes-file "$notes"
               --target "$GITHUB_SHA"
             )
             if [ "$DRAFT" = "true" ]; then
