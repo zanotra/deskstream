@@ -293,6 +293,21 @@ fn settings_pages(
         camera.save(ui, &format!("{theme}-video-notice"))?;
         ui.page_notice = "".into();
 
+        // Windows at connect with no made displays: a set number of them.
+        let mut windows = settings.clone();
+        pages::apply(
+            &mut windows,
+            &system,
+            Target::Every,
+            "windows",
+            Change::Chosen(2),
+        )
+        .map_err(|error| anyhow::anyhow!(error))?;
+        ui.section_title = Section::Displays.title().into();
+        ui.section_purpose = Section::Displays.purpose().into();
+        ui.section_rows = pages::rows(Section::Displays, &windows, &system);
+        camera.save(ui, &format!("{theme}-displays-window-count"))?;
+
         // A device with a nickname and its own format, bitrate and sound.
         let rows: Vec<HostRow> = list
             .iter()

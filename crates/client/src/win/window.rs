@@ -227,8 +227,8 @@ pub struct Start {
     pub shown: Arc<Windows>,
     pub made: Option<VirtualMode>,
     pub videos: Videos,
-    /// The monitors other than the one the session's window opens on, which displays made at
-    /// connect fill.
+    /// The monitors other than the one the session's window opens on, which the windows opened
+    /// at connect fill.
     pub free_monitors: Vec<Monitor>,
 }
 
@@ -376,14 +376,16 @@ pub fn run(runtime: &tokio::runtime::Runtime, start: Start, data: &Data) -> Resu
         // SAFETY: plain calls on our own window.
         let _ = unsafe { ShowWindow(hwnd, SW_SHOW) };
         let _ = unsafe { SetForegroundWindow(hwnd) };
-        // The session's window shows the first; each other made display opens in its own.
-        if view.settings.made_windows == crate::settings::MadeWindows::Each {
-            let made = displays::placed(&session.made, stream.display, &free_monitors);
-            for (display, monitor) in made {
-                let place =
-                    monitor.map_or(Place::Beside(window), |monitor| Place::filling(&monitor));
-                open_window(hwnd, Some(display), place);
-            }
+        let others = displays::at_connect(
+            view.settings.connect_windows,
+            &session.made,
+            &session.displays.borrow(),
+            stream.display,
+            &free_monitors,
+        );
+        for (display, monitor) in others {
+            let place = monitor.map_or(Place::Beside(window), |monitor| Place::filling(&monitor));
+            open_window(hwnd, Some(display), place);
         }
         // SAFETY: standard message loop on the thread that owns the windows.
         unsafe {

@@ -1,5 +1,6 @@
 //! Choosing among a host's displays: by the number the host's order gives them, from 1, or by
-//! name, and stepping from one to the next; or a display the host makes for the session.
+//! name, and stepping from one to the next; or a display the host makes for the session; and
+//! which open in windows of their own at connect.
 
 use deskstream_proto::control::{
     Display, DisplayId, MAX_MADE_DISPLAYS, Target, VIRTUAL_PIXELS_MAX, VIRTUAL_REFRESH_HZ,
@@ -173,19 +174,28 @@ pub fn next_free(
     next(&free, current)
 }
 
-/// Where each display made at connect opens, apart from `shown`, the one the session's window
-/// shows: full screen on each of `free`, the monitors with no window, in turn, then beside the
-/// session's window, as None.
-pub fn placed<M: Copy>(
+/// The displays that open in windows of their own at connect, `windows` in all with the
+/// session's, which shows `shown`, and where each opens: full screen on each of `free`, the
+/// monitors with no window, in turn, then beside the session's window, as None. They are the
+/// displays `made` at connect, or `listed`, the host's own, when it made none.
+pub fn at_connect<M: Copy>(
+    windows: usize,
     made: &[Option<DisplayId>],
+    listed: &[Display],
     shown: DisplayId,
     free: &[M],
 ) -> Vec<(DisplayId, Option<M>)> {
+    let made: Vec<DisplayId> = made.iter().flatten().copied().collect();
+    let pool = if made.is_empty() {
+        listed.iter().map(|display| display.id).collect()
+    } else {
+        made
+    };
     let mut free = free.iter().copied();
-    made.iter()
-        .flatten()
-        .filter(|&&id| id != shown)
-        .map(|&id| (id, free.next()))
+    pool.into_iter()
+        .filter(|&id| id != shown)
+        .take(windows.saturating_sub(1))
+        .map(|id| (id, free.next()))
         .collect()
 }
 
@@ -322,20 +332,50 @@ mod tests {
             Some(DisplayId(4)),
             Some(DisplayId(5)),
         ];
+        let listed = displays();
         assert_eq!(
-            placed(&made, DisplayId(3), &["right"]),
+            at_connect(4, &made, &listed, DisplayId(3), &["right"]),
             [(DisplayId(4), Some("right")), (DisplayId(5), None)],
             "one that was not made leaves no monitor empty"
         );
         assert_eq!(
-            placed(&made, DisplayId(1), &["right", "left"]),
+            at_connect(4, &made, &listed, DisplayId(1), &["right", "left"]),
             [
                 (DisplayId(3), Some("right")),
                 (DisplayId(4), Some("left")),
                 (DisplayId(5), None)
             ]
         );
-        assert_eq!(placed::<()>(&[], DisplayId(1), &[]), []);
+        assert_eq!(
+            at_connect(2, &made, &listed, DisplayId(3), &["right"]),
+            [(DisplayId(4), Some("right"))],
+            "the set number counts the session's window"
+        );
+        assert_eq!(at_connect(1, &made, &listed, DisplayId(3), &["right"]), []);
+    }
+
+    #[test]
+    fn with_none_made_the_hosts_own_displays_open() {
+        let mut listed = displays();
+        listed.push(Display {
+            id: DisplayId(7),
+            ..listed[0].clone()
+        });
+        assert_eq!(
+            at_connect(2, &[], &listed, DisplayId(1), &["right", "left"]),
+            [(DisplayId(5), Some("right"))],
+            "two of three, the session's own first"
+        );
+        assert_eq!(
+            at_connect(4, &[None], &listed, DisplayId(5), &["right"]),
+            [(DisplayId(1), Some("right")), (DisplayId(7), None)],
+            "a host that made none of those asked shows its own"
+        );
+        assert_eq!(
+            at_connect(4, &[], &listed[..1], DisplayId(5), &["right"]),
+            []
+        );
+        assert_eq!(at_connect::<()>(4, &[], &[], DisplayId(1), &[]), []);
     }
 
     #[test]

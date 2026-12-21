@@ -321,9 +321,11 @@ host captured and encoded on its own, in the session's formats.
   it, or Disconnect in any window, ends the session; closing another closes its stream. A window
   opens for a display no window shows (Ctrl+Alt+Shift+W takes the next in the host's order, the
   menu's window icon a given one), on the monitor of the window that asked and sized to it, beside
-  that window; with Windows set to One for each made display, each display made at the start
-  other than stream 0's gets one, filling the PC's monitors other than the first window's in
-  turn, left to right, then beside the first window once each has one. No two windows show one
+  that window. Windows at connect opens more as the session starts: one for each display, or a
+  set number counting the first window, up to 4. They show the displays made at the start other
+  than stream 0's, or the host's own in its order when it made none, filling the PC's monitors
+  other than the first window's in turn, left to right, then beside the first window once each
+  has one. A Windows host refuses each, and its window says why. No two windows show one
   display: Ctrl+Alt+Shift+D steps past displays other windows show, and a number or a menu row
   naming one leaves the window as it is with a notice. The video choice applies to every window's stream. A stream the host closes, or one
   that cannot be shown, closes its window with a notice in the first. Only the first window's
@@ -790,8 +792,9 @@ pages and the command line (`deskstream sound`, `deskstream microphone`, `deskst
   3 ms margin queued), the stats overlay's corner and detail, the warnings, clipboard sharing,
   the lock and idle requests, the [displays to make](#displays) (`make`): none, one for each
   monitor, or a set number with the count and shape kept apart from that choice, so a device can
-  choose the set number and take every device's count and shape, the windows they open in (one,
-  or one for each made display, also per device), and whether the session menu's
+  choose the set number and take every device's count and shape, the windows to open at connect
+  (one, one for each display, or a set number, also per device, with the number kept apart as the
+  count is), and whether the session menu's
   button shows. The session writes one value itself: where its menu's button was dragged, as a
   fraction of the window, loading the file again first so nothing else changes. `--stats` and `--format` override the file for one run; a benchmark runs with the
   defaults so runs on any PC compare.

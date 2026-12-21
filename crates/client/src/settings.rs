@@ -9,7 +9,7 @@ use anyhow::{Context, Result};
 use deskstream_audio::MARGIN_US;
 use deskstream_net::identity::Fingerprint;
 use deskstream_net::store;
-use deskstream_proto::control::{SessionRequests, VideoFormat};
+use deskstream_proto::control::{MAX_STREAMS, SessionRequests, VideoFormat};
 use deskstream_proto::share;
 use serde::{Deserialize, Serialize};
 
@@ -336,13 +336,16 @@ pub struct Session {
     pub idle_timeout_minutes: Option<u32>,
 }
 
-/// Displays a device that can make them makes for a session.
+/// Displays a device that can make them makes for a session, and the windows a session opens.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Displays {
     pub made: Made,
-    /// How many windows the displays made at connect open in.
-    pub windows: MadeWindows,
+    /// How many windows a session opens at connect.
+    pub windows: ConnectWindows,
+    /// How many, the session's own included, with [`ConnectWindows::Count`]. Kept while
+    /// another choice is made, as `count` is.
+    pub window_count: u32,
     /// How many to make, and their shape, with [`Made::Count`]. Kept while another choice is
     /// made, so choosing it again brings them back.
     pub count: u32,
@@ -355,7 +358,8 @@ impl Default for Displays {
     fn default() -> Self {
         Self {
             made: Made::Off,
-            windows: MadeWindows::One,
+            windows: ConnectWindows::One,
+            window_count: 2,
             count: 2,
             width: 1920,
             height: 1080,
@@ -373,14 +377,17 @@ pub enum Made {
     Count,
 }
 
-/// The windows a session's made displays open in, on a client that opens several.
+/// The windows a session opens at connect, on a client that opens several: each shows one of
+/// the displays made at connect, or of the device's own when none were made.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum MadeWindows {
-    /// The session's window alone, showing the first.
+pub enum ConnectWindows {
+    /// The session's window alone.
     #[default]
     One,
-    /// A window for each, as many as a session streams.
+    /// A window for each display, as many as a session streams.
     Each,
+    /// The number in [`Displays::window_count`].
+    Count,
 }
 
 /// The displays to make as a session starts. Each is a desktop of its own on the device, which
@@ -484,7 +491,7 @@ pub struct DeviceSettings {
     pub sound: Option<bool>,
     pub swap_command_control: Option<bool>,
     pub made: Option<Made>,
-    pub windows: Option<MadeWindows>,
+    pub windows: Option<ConnectWindows>,
 }
 
 impl DeviceSettings {
@@ -508,7 +515,9 @@ pub struct SessionSettings {
     pub sharing: share::Sharing,
     pub requests: SessionRequests,
     pub made_displays: MadeDisplays,
-    pub made_windows: MadeWindows,
+    /// How many windows to open at connect, the session's own included: from 1 to
+    /// [`MAX_STREAMS`], fewer when there are fewer displays to show.
+    pub connect_windows: usize,
 }
 
 impl SessionSettings {
@@ -578,7 +587,14 @@ impl Settings {
                     refresh_hz: self.displays.refresh_hz,
                 },
             },
-            made_windows: device.windows.unwrap_or(self.displays.windows),
+            connect_windows: match device.windows.unwrap_or(self.displays.windows) {
+                ConnectWindows::One => 1,
+                ConnectWindows::Each => MAX_STREAMS,
+                // A hand-edited file can hold any number.
+                ConnectWindows::Count => {
+                    (self.displays.window_count as usize).clamp(1, MAX_STREAMS)
+                }
+            },
         }
     }
 
@@ -806,6 +822,31 @@ mod tests {
     }
 
     #[test]
+    fn windows_at_connect_open_the_set_number_within_what_a_session_streams() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(FILE),
+            r#"{ "displays": { "made": "PerMonitor", "windows": "Each" } }"#,
+        )
+        .unwrap();
+        let mut settings = load(dir.path()).unwrap();
+        assert_eq!(settings.displays.windows, ConnectWindows::Each);
+        assert_eq!(settings.displays.window_count, 2);
+        assert_eq!(settings.for_device(STUDIO).connect_windows, MAX_STREAMS);
+        settings.displays.windows = ConnectWindows::Count;
+        settings.displays.window_count = 3;
+        assert_eq!(settings.for_device(STUDIO).connect_windows, 3);
+        settings.displays.window_count = 9;
+        assert_eq!(
+            settings.for_device(STUDIO).connect_windows,
+            MAX_STREAMS,
+            "a hand-edited number past what a session streams"
+        );
+        settings.displays.window_count = 0;
+        assert_eq!(settings.for_device(STUDIO).connect_windows, 1);
+    }
+
+    #[test]
     fn a_device_follows_every_setting_but_what_it_overrides() {
         let mut settings = Settings::default();
         settings.video.bitrate = Bitrate::Limit(80);
@@ -821,11 +862,11 @@ mod tests {
                 sound: Some(false),
                 swap_command_control: Some(!settings.input.swap_command_control),
                 made: Some(Made::Count),
-                windows: Some(MadeWindows::Each),
+                windows: Some(ConnectWindows::Each),
             },
         );
         let studio = settings.for_device(STUDIO);
-        assert_eq!(studio.made_windows, MadeWindows::Each);
+        assert_eq!(studio.connect_windows, MAX_STREAMS);
         assert_eq!(studio.mode, Mode::Latency);
         assert_eq!(studio.format, Format::Only(VideoFormat::H264));
         assert_eq!(studio.max_bitrate(), Some(40_000_000));
@@ -857,7 +898,7 @@ mod tests {
             settings.input.swap_command_control
         );
         assert_eq!(other.made_displays, MadeDisplays::PerMonitor);
-        assert_eq!(other.made_windows, MadeWindows::One);
+        assert_eq!(other.connect_windows, 1);
         assert_eq!(settings.display_name(Fingerprint([4; 32]), "iMac"), "iMac");
     }
 

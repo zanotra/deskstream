@@ -3,11 +3,11 @@
 //! launcher starts at sign-in, and the sound devices to choose from.
 
 use deskstream_client::settings::{
-    self, AudioDevice, Bitrate, Close, Corner, Detail, DeviceList, DeviceSettings, Format,
-    FrameRate, Made, MadeWindows, Mode, OnOpen, Settings, SoundDelay, Theme,
+    self, AudioDevice, Bitrate, Close, ConnectWindows, Corner, Detail, DeviceList, DeviceSettings,
+    Format, FrameRate, Made, Mode, OnOpen, Settings, SoundDelay, Theme,
 };
 use deskstream_net::identity::Fingerprint;
-use deskstream_proto::control::VideoFormat;
+use deskstream_proto::control::{MAX_STREAMS, VideoFormat};
 
 use crate::ui::{Control, SectionLink, SettingRow};
 
@@ -65,8 +65,8 @@ impl Section {
             }
             Self::Session => "What the device does around a session.",
             Self::Displays => {
-                "Desktops a Mac makes for each session, which go when it ends. Changes apply from \
-                 the next session."
+                "Desktops a Mac makes for each session, which go when it ends, and the windows a \
+                 session opens. Changes apply from the next session."
             }
             Self::Overlay => {
                 "Latency and frame rate over the picture. Ctrl+Alt+Shift+S shows or hides it."
@@ -170,15 +170,20 @@ const DEVICE_MADE: Options<Option<Made>> = &[
     (Some(Made::PerMonitor), "One for each monitor"),
     (Some(Made::Count), "The set number in Displays"),
 ];
-const WINDOWS: Options<MadeWindows> = &[
-    (MadeWindows::One, "One"),
-    (MadeWindows::Each, "One for each made display"),
+const WINDOWS: Options<ConnectWindows> = &[
+    (ConnectWindows::One, "One"),
+    (ConnectWindows::Each, "One for each display"),
+    (ConnectWindows::Count, "A set number"),
 ];
-const DEVICE_WINDOWS: Options<Option<MadeWindows>> = &[
+const DEVICE_WINDOWS: Options<Option<ConnectWindows>> = &[
     (None, EVERY),
-    (Some(MadeWindows::One), "One"),
-    (Some(MadeWindows::Each), "One for each made display"),
+    (Some(ConnectWindows::One), "One"),
+    (Some(ConnectWindows::Each), "One for each display"),
+    (Some(ConnectWindows::Count), "The set number in Displays"),
 ];
+/// A set number of windows: more than the session's own, as many as a session streams.
+const WINDOW_COUNTS: [u32; 3] = [2, 3, 4];
+const _: () = assert!(WINDOW_COUNTS[WINDOW_COUNTS.len() - 1] as usize == MAX_STREAMS);
 const MADE_COUNTS: [u32; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
 const MADE_SIZES: [(u32, u32); 5] = [
     (1280, 720),
@@ -288,7 +293,17 @@ fn summary(section: Section, settings: &Settings, system: &System) -> String {
             }
             .into(),
         ],
-        Section::Displays => vec![made_name(settings.displays.made, settings)],
+        Section::Displays => {
+            let mut parts = vec![made_name(settings.displays.made, settings)];
+            match settings.displays.windows {
+                ConnectWindows::One => {}
+                ConnectWindows::Each => parts.push("A window for each display".into()),
+                ConnectWindows::Count => {
+                    parts.push(format!("{} windows", settings.displays.window_count));
+                }
+            }
+            parts
+        }
         Section::Overlay => vec![
             if settings.overlay.at_start {
                 "Shown at start"
@@ -503,14 +518,29 @@ pub fn rows(section: Section, settings: &Settings, system: &System) -> Vec<Setti
                     choice("made-refresh", "Refresh rate", "", &rates, rate),
                 ]);
             }
-            if displays.made != Made::Off {
-                rows.push(choose(
-                    "made-windows",
-                    "Windows",
-                    "Up to 4. Ctrl+Alt+Shift+W, or the window icon by a display in the session \
-                     menu, opens another in a new window.",
-                    WINDOWS,
-                    displays.windows,
+            rows.push(choose(
+                "windows",
+                "Windows at connect",
+                "Each shows a display made at connect, or the device's own when none are made, \
+                 filling this PC's other monitors first. Up to 4. Ctrl+Alt+Shift+W, or the window \
+                 icon by a display in the session menu, opens another.",
+                WINDOWS,
+                displays.windows,
+            ));
+            if displays.windows == ConnectWindows::Count {
+                let (counts, count) = offered(
+                    WINDOW_COUNTS.iter().map(u32::to_string),
+                    WINDOW_COUNTS
+                        .iter()
+                        .position(|count| *count == displays.window_count),
+                    displays.window_count.to_string(),
+                );
+                rows.push(choice(
+                    "window-count",
+                    "How many windows",
+                    "The session's own included.",
+                    &counts,
+                    count,
                 ));
             }
             rows
@@ -622,8 +652,8 @@ pub fn device_rows(settings: &Settings, fingerprint: Fingerprint) -> Vec<Setting
     made.overridden = own.made.is_some();
     let mut windows = choose(
         "device-windows",
-        "Windows",
-        &every(windows_name(settings.displays.windows).into()),
+        "Windows at connect",
+        &every(windows_name(settings.displays.windows, settings)),
         DEVICE_WINDOWS,
         own.windows,
     );
@@ -631,10 +661,11 @@ pub fn device_rows(settings: &Settings, fingerprint: Fingerprint) -> Vec<Setting
     vec![mode, format, bitrate, sound, swap, made, windows]
 }
 
-fn windows_name(windows: MadeWindows) -> &'static str {
+fn windows_name(windows: ConnectWindows, settings: &Settings) -> String {
     match windows {
-        MadeWindows::One => "one window",
-        MadeWindows::Each => "a window for each made display",
+        ConnectWindows::One => "one window".into(),
+        ConnectWindows::Each => "a window for each display".into(),
+        ConnectWindows::Count => format!("{} windows", settings.displays.window_count),
     }
 }
 
@@ -677,7 +708,7 @@ pub fn overrides(settings: &Settings, fingerprint: Fingerprint) -> String {
         });
     }
     if let Some(windows) = own.windows {
-        parts.push(windows_name(windows).into());
+        parts.push(windows_name(windows, settings));
     }
     if parts.is_empty() {
         return String::new();
@@ -765,8 +796,12 @@ fn apply_every(
         ("detail", Change::Chosen(index)) => settings.overlay.detail = chosen(index, DETAILS)?,
         ("warnings", Change::Toggled(on)) => settings.overlay.warnings = on,
         ("made", Change::Chosen(index)) => settings.displays.made = chosen(index, MADE)?,
-        ("made-windows", Change::Chosen(index)) => {
-            settings.displays.windows = chosen(index, WINDOWS)?;
+        ("windows", Change::Chosen(index)) => settings.displays.windows = chosen(index, WINDOWS)?,
+        // As with made-count, a number from the file stays as it is.
+        ("window-count", Change::Chosen(index)) => {
+            if let Ok(count) = pick(index, &WINDOW_COUNTS) {
+                settings.displays.window_count = count;
+            }
         }
         // The value from the file, listed last when it is not one offered, stays as it is.
         ("made-count", Change::Chosen(index)) => {
@@ -1430,7 +1465,7 @@ mod tests {
         assert_eq!(
             overrides(&settings, STUDIO),
             "Own settings: lowest latency, H.264 4:2:0, 40 Mb/s, sound off, Command and Control \
-             swapped, 2 made displays, a window for each made display"
+             swapped, 2 made displays, a window for each display"
         );
         assert_eq!(
             row(&device_rows(&settings, STUDIO), "device-mode").explanation,
@@ -1562,18 +1597,12 @@ mod tests {
                 .map(|row| row.id.to_string())
                 .collect()
         };
-        assert_eq!(ids(&settings), ["made"]);
+        assert_eq!(ids(&settings), ["made", "windows"]);
         let every = Target::Every;
         apply(&mut settings, &system, every, "made", Change::Chosen(2)).unwrap();
         assert_eq!(
             ids(&settings),
-            [
-                "made",
-                "made-count",
-                "made-size",
-                "made-refresh",
-                "made-windows"
-            ]
+            ["made", "made-count", "made-size", "made-refresh", "windows"]
         );
         apply(
             &mut settings,
@@ -1621,11 +1650,60 @@ mod tests {
         assert_eq!(settings.displays.width, 2000);
 
         apply(&mut settings, &system, every, "made", Change::Chosen(1)).unwrap();
-        assert_eq!(ids(&settings), ["made", "made-windows"]);
+        assert_eq!(ids(&settings), ["made", "windows"]);
         assert_eq!(
             summary(Section::Displays, &settings, &system),
             "One for each monitor"
         );
+    }
+
+    #[test]
+    fn windows_at_connect_need_no_made_displays_and_take_a_set_number() {
+        let system = system();
+        let mut settings = Settings::default();
+        let every = Target::Every;
+        apply(&mut settings, &system, every, "windows", Change::Chosen(1)).unwrap();
+        assert_eq!(settings.displays.made, Made::Off);
+        assert_eq!(settings.for_device(STUDIO).connect_windows, MAX_STREAMS);
+        assert_eq!(
+            summary(Section::Displays, &settings, &system),
+            "No made displays · A window for each display"
+        );
+
+        apply(&mut settings, &system, every, "windows", Change::Chosen(2)).unwrap();
+        let rows = rows(Section::Displays, &settings, &system);
+        let ids: Vec<&str> = rows.iter().map(|row| row.id.as_str()).collect();
+        assert_eq!(ids, ["made", "windows", "window-count"]);
+        assert_eq!(row(&rows, "window-count").options, ["2", "3", "4"]);
+        assert_eq!(row(&rows, "window-count").chosen, 0);
+        assert_eq!(settings.for_device(STUDIO).connect_windows, 2);
+        apply(
+            &mut settings,
+            &system,
+            every,
+            "window-count",
+            Change::Chosen(1),
+        )
+        .unwrap();
+        assert_eq!(settings.for_device(STUDIO).connect_windows, 3);
+        assert_eq!(
+            summary(Section::Displays, &settings, &system),
+            "No made displays · 3 windows"
+        );
+
+        // A device can follow the set number while every other opens one window.
+        apply(&mut settings, &system, every, "windows", Change::Chosen(0)).unwrap();
+        apply(
+            &mut settings,
+            &system,
+            Target::Device(STUDIO),
+            "device-windows",
+            Change::Chosen(3),
+        )
+        .unwrap();
+        assert_eq!(settings.for_device(STUDIO).connect_windows, 3);
+        assert_eq!(settings.for_device(Fingerprint([4; 32])).connect_windows, 1);
+        assert_eq!(overrides(&settings, STUDIO), "Own settings: 3 windows");
     }
 
     #[test]
