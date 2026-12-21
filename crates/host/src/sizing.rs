@@ -1,9 +1,6 @@
 //! How big, how fast and at what bitrate to stream, from the display and what the client asked for.
 
-use deskstream_proto::control::VideoFormat;
-
-/// Frame rates above this gain little on a desktop and cost encoder time.
-pub const MAX_FPS: u32 = 120;
+use deskstream_proto::control::{MAX_FPS, VideoFormat};
 
 /// The capture size: the display's pixel size scaled down to fit the client's monitor, keeping the
 /// aspect ratio, never scaled up. Even on both axes because 4:2:0 video needs it. A scaled side

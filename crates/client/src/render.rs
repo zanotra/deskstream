@@ -1,7 +1,7 @@
-//! The decode and present thread, the same on every platform: takes frames from the session as
-//! they arrive, decodes each and presents it at once, so the only queue is the session's own few
-//! frames. It also times each frame, keeps the stats overlay and any warning current and tells the
-//! sound how late the picture is. The platform's [`Pipeline`] does the decoding and drawing.
+//! Decode every reference frame and present the newest picture the display can take.
+//! Keep decoding during a synced presentation so waiting for a refresh does not build
+//! a queue. The platform's [`Pipeline`] decodes and draws. This thread also times each
+//! frame, updates overlays and tells the sound how late the picture is.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -32,6 +32,12 @@ const NOTICE_TIME: Duration = Duration::from_secs(3);
 pub trait Pipeline {
     type Picture;
 
+    /// Arm a fresh signal for subsequent presentations. Old callbacks keep their old
+    /// signal so a late report cannot release a more recent drawable.
+    /// Layers with native queue limits need no separate signal.
+    fn arm_display_release(&mut self) -> Option<Arc<Notify>> {
+        None
+    }
     /// The codec the decoder takes now.
     fn codec(&self) -> Codec;
     /// Replaces the decoder with one for `codec`, after the host changed streams.
@@ -391,7 +397,19 @@ pub fn spawn<P: Pipeline>(
         })
 }
 
+/// The display may stop reporting presentations, for example when hidden.
+/// Bound the wait from submission, even if new frames keep arriving.
+async fn released(pending: &Option<(Arc<Notify>, Instant)>) -> bool {
+    let Some((signal, deadline)) = pending else {
+        return std::future::pending().await;
+    };
+    tokio::time::timeout_at((*deadline).into(), signal.notified())
+        .await
+        .is_ok()
+}
+
 enum Wake {
+    Released(bool),
     Frame(Option<VideoFrame>),
     Poke,
     Fade,
@@ -488,6 +506,10 @@ fn render<P: Pipeline, F: FrameStream>(
     let mut last: Option<P::Picture> = None;
     let mut waiting_for_keyframe = true;
     let mut presented = 0u64;
+    let mut timed = None;
+    let mut pending = None;
+    let mut deferred = false;
+    let mut release = pipeline.arm_display_release();
     let mut synced_us = 0;
     // Counted from zero, so a copy found too large as the session started gets its notice too.
     let mut share_status = ShareStatus {
@@ -508,6 +530,7 @@ fn render<P: Pipeline, F: FrameStream>(
             tokio::select! {
                 biased;
                 frame = frames.recv() => Wake::Frame(frame),
+                reported = released(&pending), if deferred => Wake::Released(reported),
                 () = shared.wake.notified() => Wake::Poke,
                 () = changed(&mut sharing) => Wake::Poke,
                 // A still desktop can change displays without sending a video frame.
@@ -532,12 +555,19 @@ fn render<P: Pipeline, F: FrameStream>(
         if shared.sizes().quit {
             break;
         }
-        let mut timed = None;
         let refresh = matches!(wake, Wake::Refresh);
         let poke = matches!(wake, Wake::Poke);
         let mut told = None;
         match wake {
             Wake::Frame(None) => break,
+            Wake::Released(reported) => {
+                pending = None;
+                deferred = false;
+                if !reported {
+                    debug!("display feedback timed out, rearming for the next drawable");
+                    release = pipeline.arm_display_release();
+                }
+            }
             Wake::Poke | Wake::Refresh | Wake::Fade => {}
             Wake::Notice(text) => told = Some(text),
             Wake::Frame(Some(frame)) => {
@@ -595,6 +625,10 @@ fn render<P: Pipeline, F: FrameStream>(
                 let size = P::size(&picture);
                 if std::mem::replace(&mut shared.sizes().video, size) != size {
                     resized();
+                }
+                if timed.is_some() {
+                    // A newer picture superseded this one while waiting for refresh.
+                    stats.display_skipped();
                 }
                 last = Some(picture);
                 timed = Some(Shown {
@@ -688,6 +722,13 @@ fn render<P: Pipeline, F: FrameStream>(
             continue;
         }
         overlay_drawn = visible;
+        // Wait only when there is work to present. Continue decoding every reference
+        // frame, replacing the pending picture and its timing together.
+        if pending.is_some() {
+            deferred = true;
+            continue;
+        }
+        let timed = timed.take();
         let overlays: &[&overlay::Image] = match (
             image.as_ref().filter(|_| visible),
             menu_painted.image.as_ref(),
@@ -697,6 +738,12 @@ fn render<P: Pipeline, F: FrameStream>(
             _ => &[],
         };
         if let Some(call) = pipeline.present(window, last.as_ref(), overlays)? {
+            if let Some(released) = &release {
+                pending = Some((
+                    Arc::clone(released),
+                    Instant::now() + Duration::from_millis(100),
+                ));
+            }
             presented += 1;
             if presented == 1 {
                 stats.startup.first_picture_ms = stats.startup.at(Instant::now());
@@ -719,7 +766,7 @@ fn render<P: Pipeline, F: FrameStream>(
             }
         } else if timed.is_some() {
             debug!("not shown: the window has no area");
-            stats.hidden();
+            stats.display_skipped();
         }
         if !collected {
             pipeline.collect(clock, stats);
@@ -901,10 +948,15 @@ mod tests {
         codec: Codec,
         events: Arc<Mutex<Vec<&'static str>>>,
         second: Option<(mpsc::Sender<VideoFrame>, Arc<Shared>)>,
+        release: Option<Arc<Notify>>,
     }
 
     impl Pipeline for RecordingPipeline {
         type Picture = u64;
+
+        fn arm_display_release(&mut self) -> Option<Arc<Notify>> {
+            self.release.clone()
+        }
 
         fn codec(&self) -> Codec {
             self.codec
@@ -935,10 +987,15 @@ mod tests {
             picture: Option<&Self::Picture>,
             _overlays: &[&overlay::Image],
         ) -> Result<Option<Duration>> {
-            let Some(_) = picture else {
+            let Some(picture) = picture else {
                 return Ok(None);
             };
-            self.events.lock().unwrap().push("present");
+            let event = if *picture == 2 {
+                "present newest"
+            } else {
+                "present"
+            };
+            self.events.lock().unwrap().push(event);
             Ok(Some(Duration::from_micros(500)))
         }
 
@@ -959,7 +1016,7 @@ mod tests {
         }
     }
 
-    fn test_setup(warnings: bool, frames: TestFrames) -> (Arc<Shared>, Feed<TestFrames>) {
+    fn test_setup<F>(warnings: bool, frames: F) -> (Arc<Shared>, Feed<F>) {
         let decoding = Decoding {
             gpu: "test".into(),
             screen: (1920, 1080),
@@ -1088,6 +1145,7 @@ mod tests {
         let pipeline = RecordingPipeline {
             codec: Codec::Hevc,
             events: Arc::clone(&events),
+            release: None,
             second: Some((tx, Arc::clone(&shared))),
         };
         let mut stats = Stats::new(feed.startup);
@@ -1122,6 +1180,87 @@ mod tests {
     }
 
     #[test]
+    fn sync_decodes_while_waiting_then_presents_only_the_latest_picture() {
+        // Frame 1 arrives before the display releases frame 0. Frame 2 replaces it
+        // before the release, then the desktop goes still.
+        struct Arrivals {
+            number: u64,
+            release: Arc<Notify>,
+            events: Arc<Mutex<Vec<&'static str>>>,
+        }
+
+        impl FrameStream for Arrivals {
+            async fn recv(&mut self) -> Option<VideoFrame> {
+                if self.number < 3 {
+                    let number = self.number;
+                    self.number += 1;
+                    let mut frame = video_frame(number, number == 0);
+                    frame.data[0] = number as u8;
+                    return Some(frame);
+                }
+                if self.number > 3 {
+                    return None;
+                }
+                self.number += 1;
+                self.events.lock().unwrap().push("released");
+                self.release.notify_one();
+                // Cancelled when the release wakes the renderer. Only then end the stream.
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                panic!("last picture was stranded on a still desktop")
+            }
+            fn newer_waiting(&self) -> bool {
+                false
+            }
+        }
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let release = Arc::new(Notify::new());
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let frames = Arrivals {
+            number: 0,
+            release: release.clone(),
+            events: events.clone(),
+        };
+        let (shared, feed) = test_setup(false, frames);
+        let pipeline = RecordingPipeline {
+            codec: Codec::Hevc,
+            events: events.clone(),
+            release: Some(release),
+            second: None,
+        };
+        let mut stats = Stats::new(feed.startup);
+        render(
+            pipeline,
+            runtime.handle(),
+            feed,
+            &shared,
+            &|| {},
+            &mut stats,
+        )
+        .unwrap();
+        let mut events = events.lock().unwrap();
+        events.retain(|e| matches!(*e, "decode" | "present" | "present newest" | "released"));
+        assert_eq!(
+            *events,
+            [
+                "decode",
+                "present",
+                "decode",
+                "decode",
+                "released",
+                "present newest"
+            ]
+        );
+        let summary = stats.summary(1_000_000, 0, None);
+        assert_eq!(summary.frames_shown, 2);
+        assert_eq!(summary.dropped_by_client, 1);
+    }
+
+    #[test]
     fn decoder_failure_requests_a_keyframe_from_its_feed() {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -1139,6 +1278,7 @@ mod tests {
         let pipeline = RecordingPipeline {
             codec: Codec::Hevc,
             events: Arc::clone(&events),
+            release: None,
             second: None,
         };
         let requests = Arc::clone(&events);
@@ -1172,6 +1312,7 @@ mod tests {
         let pipeline = RecordingPipeline {
             codec: Codec::Hevc,
             events: Arc::clone(&events),
+            release: None,
             second: None,
         };
         let mut stats = Stats::new(feed.startup);

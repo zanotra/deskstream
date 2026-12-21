@@ -138,6 +138,18 @@ mod tests {
     }
 
     #[test]
+    fn quality_fits_a_4k120_request_to_the_source_refresh_and_session_bitrate() {
+        let size = (3840, 2160);
+        let view = request(size, 120);
+        let stream = |hz| Settings::new(DisplayId(1), size, hz, &view, None);
+        let full = stream(119.88).info(VideoFormat::HevcMain444_10, 1);
+        assert_eq!((full.width, full.height, full.fps), (3840, 2160, 120));
+        assert_eq!(full.bitrate, 398_131_200);
+        assert!(full.bitrate <= deskstream_proto::control::MAX_SESSION_BITRATE);
+        assert_eq!(stream(60.0).fps, 60);
+    }
+
+    #[test]
     fn an_override_replaces_the_chosen_bitrate_but_still_divides() {
         let settings = Settings::new(
             DisplayId(1),

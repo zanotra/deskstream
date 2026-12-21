@@ -240,10 +240,11 @@ The host serves one person, so it bounds what strangers on the network can make 
 
 1. Client sends `ClientHello`: protocol version, the video formats it can decode and show in
    order of preference, where its window opens, and its `Fit`: the largest picture and highest
-   frame rate it wants (the monitor under the pointer and its refresh rate, cut to the video
-   mode's pixels and rate, or to the limit in [Settings](#settings) when lower) and the most bytes
-   one frame of a stream that size may take for its decoder. Then the most
-   bits per second it wants (`max_bitrate`, None for the host's choice), which [audio](#audio) it
+   frame rate it wants (the monitor under the pointer, bounded by the mode's pixels and
+   automatic frame rate). An explicit frame rate limit in [Settings](#settings) replaces
+   the automatic rate within the monitor's refresh rate. The client also sends the decoder's
+   frame size limit in bytes and the most bits per second it wants
+   (`max_bitrate`, None for the host's choice), which [audio](#audio) it
    takes and offers, and its `SessionRequests`: whether to lock the screen when the session ends
    and how long the session may go without input. Finding those out needs the GPU device, which
    takes about 80 ms to make, longer than the handshake. So the client sends what it measured last
@@ -333,6 +334,9 @@ host captured and encoded on its own, in the session's formats.
   picture keeps the sound in step.
 ### Latency rules
 
+- Windows host sockets disable UDP segmentation offload. On a Windows VM with a VirtIO
+  adapter, pairing succeeded but the first large burst repeatedly stalled the session
+  at both 1200 and 1452 bytes per datagram. Sending individual datagrams restored delivery.
 - The host queues at most two encoded frames (`FrameSink`). When the network has not taken them, the
   next frame is dropped, the encoder is asked for a keyframe, and everything until it is dropped too,
   because P-frames after a gap cannot be decoded. A frame the encoder fails to produce counts as
@@ -344,7 +348,13 @@ host captured and encoded on its own, in the session's formats.
   queue and out-of-order frames each have a 24 MiB buffer budget. An empty decoder queue
   accepts one larger frame up to the protocol limit of 32 MiB.
 - The renderer decodes every frame but presents only when no newer one waits, so a backlog clears
-  in one present.
+  in one present. With VSync on, the Mac client allows one drawable to await presentation.
+  The Metal presented handler releases that slot even when the drawable was skipped.
+  The render thread keeps decoding in the meantime and replaces any pending picture
+  with the newest one. When the screen goes still, feedback wakes the thread to show
+  the last picture. After 100 ms without feedback, the next submission uses
+  a fresh signal so an old callback cannot release the new drawable.
+  The Windows swap chain already limits frame latency to one.
 - The encoder runs in real-time mode, no B-frames, and makes a keyframe only on request.
 - Keyframes go out at most one per 250 ms. A request inside that interval is served when it ends,
   never dropped, since the client may still be waiting.
@@ -721,9 +731,10 @@ Main 4:4:4, HEVC Main (4:2:0) and H.264 High (4:2:0).
   one level of what was captured).
 - Bitrate is bits per pixel at the stream's size and frame rate: 0.37 for H.264, 0.27 for HEVC
   4:2:0, 0.4 for 4:4:4, between 8 and 400 Mbps. 3840x2160 at 60 fps in 4:4:4 is 199 Mbps,
-  2304x1296 at 120 fps in 4:2:0 is 97 Mbps. The Mac's low-latency rate control drops a frame
-  rather than overshoot: at 75 Mbps it lost two frames of three of a busy 4K60 picture, at 200 it
-  kept them all. A client's `max_bitrate` caps it, and the host's own override too; the restarts
+  3840x2160 at 120 fps in 4:4:4 is 398 Mbps, and 2304x1296 at 120 fps in 4:2:0 is 97 Mbps.
+  The Mac's low-latency rate control can drop frames to stay within the bitrate. At 75 Mbps
+  it lost two frames of three of a busy 4K60 picture. At 200 Mbps it kept them all.
+  A client's `max_bitrate` caps it, and the host's own override too; the restarts
   for frames too large halve from the capped rate.
 - The Mac's encoder takes time in proportion to the pixels, whatever the format or rate control:
   about 16 ms for a 3840x2160 frame on an M5 Pro, 8 to 9 ms for 2560x1440, one engine shared by
@@ -785,9 +796,11 @@ pages and the command line (`deskstream sound`, `deskstream microphone`, `deskst
   pairing it again at another address keeps them; forgetting it deletes them. A device that
   follows every setting keeps no entry.
 - The video mode spends the host encoder's frame time, which follows pixels. Highest quality asks
-  for the sharpest format both can do, up to 3840x2160 worth of pixels at up to 60 fps; Lowest
-  latency for HEVC 4:2:0, up to 2304x1296 worth at the monitor's rate, which a Mac encodes within
-  1/120 s. Both keep the monitor's aspect (3440x1440 gets 2656x1104 in Lowest latency, each side a multiple of 16). A format
+  for the sharpest format both can do, up to 3840x2160 worth of pixels. Auto limits that
+  mode to 60 fps. An explicit rate can raise it to 120 fps. Lowest latency asks for HEVC
+  4:2:0, up to 2304x1296 worth of pixels at up to 120 fps. Both respect the display
+  refresh rates and the shared stream limit (`MAX_FPS`). Both keep the monitor's aspect
+  (3440x1440 gets 2656x1104 in Lowest latency, each side a multiple of 16). A format
   chosen in Settings replaces the mode's; the maximum bitrate and frame rate limit apply to both.
   A file from before the modes with HEVC 4:2:0 as its format loads as Lowest latency with Auto.
 - The session applies the mode and format (the only format offered when one is chosen), the
@@ -1053,7 +1066,7 @@ points. The Windows host maps them to the display's rectangle on the virtual des
   4:4:4 is never offered; see the encoder's note under [Platform notes](#platform-notes).
 - Metal samples the pixel buffer's planes in place through a `CVMetalTextureCache` and converts to
   RGB with the matrix and range the buffer's attachments give, scaled into a `CAMetalLayer`
-  letterboxed on black, presenting as soon as drawn rather than at the next refresh. On the PC's
+  letterboxed on black. It presents as soon as drawn unless VSync is enabled. On the PC's
   1080p test streams this matches the PC client's conversion or does better on every format.
 - The window takes Command shortcuts through a local event monitor, which also catches key
   releases AppKit drops while Command is held. With Accessibility granted, a session event tap

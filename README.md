@@ -54,7 +54,7 @@ Both computers need a direct network route. If the host stays offline, check tha
 
 ## Inside a session
 
-- **Choose between sharp text and fast motion.** Highest quality supports up to 4K at 60 fps. Lowest latency supports up to 1296p at the display’s refresh rate. [Video settings](docs/guide.md#settings)
+- **Choose between sharp text and fast motion.** Highest quality defaults to 60 fps and can request [4K at 120 Hz](docs/guide.md#4k-at-120-hz). Lowest latency supports up to 1296p at 120 fps.
 - **Use multiple displays.** Open remote displays in separate windows, or create a virtual display on a Mac to match your monitor. [Displays](docs/guide.md#displays)
 - **Move files and clipboard content.** Copy text and images between computers. Drop files onto the Windows session window to send them to the Mac, or copy from Finder and paste in Explorer. [Clipboard and files](docs/guide.md#clipboard)
 - **Listen and talk.** Play remote audio locally. To send a microphone to a Mac, install BlackHole 2ch on the Mac. [Sound](docs/guide.md#sound) · [Microphone](docs/guide.md#microphone)
@@ -64,7 +64,7 @@ Both computers need a direct network route. If the host stays offline, check tha
 
 On a wired LAN, a Windows PC sent a 256 MiB file to a Mac at **27.5 MB/s** while the Mac sent synthetic frames at 120 fps. Median frame transport time rose from **2.87 ms to 3.75 ms** during the copy. We saw **zero skipped frames** across five transfers.
 
-In a separate test, sending 1,024 small files took **2.30 seconds**, down from 3.92 seconds. A headless HEVC replay also delivered **4K at 120 fps** over the LAN. That test measures transport only. The app’s highest-quality mode targets 4K at 60 fps.
+In a separate test, sending 1,024 small files took **2.30 seconds**, down from 3.92 seconds. A headless HEVC replay also delivered **4K at 120 fps** over the LAN. That test measures transport only.
 
 [See the measurements, limitations and how to benchmark your setup](docs/benchmarks.md).
 

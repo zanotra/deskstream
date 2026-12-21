@@ -7,7 +7,7 @@ use deskstream_client::settings::{
     Format, FrameRate, Made, Mode, OnOpen, Settings, SoundDelay, Theme,
 };
 use deskstream_net::identity::Fingerprint;
-use deskstream_proto::control::{MAX_STREAMS, VideoFormat};
+use deskstream_proto::control::{MAX_FPS, MAX_STREAMS, VideoFormat};
 
 use crate::ui::{Control, SectionLink, SettingRow};
 
@@ -103,7 +103,7 @@ pub enum Outcome {
 type Options<T> = &'static [(T, &'static str)];
 
 const EVERY: &str = "Default";
-const FRAME_RATES: [u32; 3] = [60, 120, 240];
+const FRAME_RATES: [u32; 2] = [60, MAX_FPS];
 const CLOSE: Options<Close> = &[(Close::Tray, "Keep running"), (Close::Quit, "Quit")];
 const THEMES: Options<Theme> = &[
     (Theme::System, "System"),
@@ -307,7 +307,7 @@ pub fn rows(section: Section, settings: &Settings, system: &System) -> Vec<Setti
         ],
         Section::Video => {
             let video = &settings.video;
-            let mut frame_rates = vec!["Display's rate".to_owned()];
+            let mut frame_rates = vec!["Auto".to_owned()];
             frame_rates.extend(FRAME_RATES.iter().map(u32::to_string));
             let fps = match video.frame_rate {
                 FrameRate::Display => 0,
@@ -325,10 +325,8 @@ pub fn rows(section: Section, settings: &Settings, system: &System) -> Vec<Setti
                     "mode",
                     "Mode",
                     match video.mode {
-                        Mode::Quality => "Up to 4K at 60 fps.",
-                        Mode::Latency => {
-                            "Up to 1296p at the display's refresh rate. Text may look softer."
-                        }
+                        Mode::Quality => "Up to 4K at 120 fps. Auto uses 60 fps.",
+                        Mode::Latency => "Up to 1296p at 120 fps. Text may look softer.",
                     },
                     MODES,
                     video.mode,
@@ -354,7 +352,7 @@ pub fn rows(section: Section, settings: &Settings, system: &System) -> Vec<Setti
                 toggle(
                     "vsync",
                     "VSync",
-                    "Prevents tearing. Adds up to one frame of delay.",
+                    "Prevents tearing. Can add a frame of delay.",
                     video.vsync,
                 ),
             ]

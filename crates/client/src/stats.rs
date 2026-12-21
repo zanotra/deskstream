@@ -191,8 +191,8 @@ pub struct Stats {
     skipped: u64,
     /// Frames that reached the decoder but were not shown.
     not_shown: u64,
-    /// Of those, the ones a window with no area had nowhere to draw.
-    hidden: u64,
+    /// Of those, the ones skipped because of visibility or display pacing.
+    display_skipped: u64,
     /// Of the skipped frames, those this PC dropped because its decoder fell behind.
     dropped_behind: u64,
     next_number: u64,
@@ -266,7 +266,7 @@ impl Stats {
             keyframes: 0,
             skipped: 0,
             not_shown: 0,
-            hidden: 0,
+            display_skipped: 0,
             dropped_behind: 0,
             next_number: 0,
             host_dropped: 0,
@@ -304,7 +304,7 @@ impl Stats {
                 video_bytes,
                 network_lost: self.skipped.saturating_sub(self.dropped_behind)
                     + u64::from(self.host_dropped),
-                client_lost: self.not_shown - self.hidden + self.dropped_behind,
+                client_lost: self.not_shown - self.display_skipped + self.dropped_behind,
             },
         ));
         while self
@@ -329,11 +329,11 @@ impl Stats {
         self.not_shown += 1;
     }
 
-    /// Counts a frame not shown because the window has no area, as while it is minimized, which
-    /// is not this computer falling behind.
-    pub fn hidden(&mut self) {
+    /// A minimized window or a replacement during VSync counts toward the total
+    /// without triggering a decoder performance warning.
+    pub fn display_skipped(&mut self) {
         self.not_shown += 1;
-        self.hidden += 1;
+        self.display_skipped += 1;
     }
 
     pub fn shown(&mut self, frame: &Shown, present_call: Duration) {
@@ -1184,7 +1184,7 @@ mod tests {
             let (_, mut frame) = shown(number, Some(0));
             frame.timing.received_us = number * 16_667 + 1_500;
             stats.arrived(number, false, &frame.timing, frame.timing.received_us, 0);
-            stats.hidden();
+            stats.display_skipped();
         }
         assert_eq!(stats.trouble(481 * 16_667, None, 60), None);
     }

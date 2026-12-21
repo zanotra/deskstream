@@ -27,6 +27,7 @@ use objc2_quartz_core::{
     CACurrentMediaTime, CALayer, CAMetalDrawable, CAMetalLayer, CATransaction,
 };
 
+use tokio::sync::Notify;
 use tracing::{info, warn};
 
 use super::convert::{Converter, Device};
@@ -100,6 +101,7 @@ pub struct MacPipeline {
     last_drawable: Option<u64>,
     /// Drawables committed for presenting.
     presents: u64,
+    release: Option<Arc<Notify>>,
 }
 
 /// What Metal said of each drawable, by drawable ID, in host seconds.
@@ -177,6 +179,7 @@ impl MacPipeline {
         Ok(Self {
             decoder: Decoder::new(codec),
             converter: Converter::new(device)?,
+            release: None,
             layers,
             drawable_size: (0, 0),
             overlays_shown: [None; OVERLAY_LAYERS],
@@ -286,8 +289,13 @@ impl MacPipeline {
         );
         let reports = Arc::clone(&self.reports);
         let refreshed = Arc::clone(&self.layers.refreshed);
+        let signal = self.release.clone();
         let report = RcBlock::new(
             move |drawable: std::ptr::NonNull<ProtocolObject<dyn MTLDrawable>>| {
+                // A skipped drawable also frees a slot, even if it reports no time.
+                if let Some(signal) = &signal {
+                    signal.notify_one();
+                }
                 // SAFETY: the drawable is alive for the handler's call.
                 let drawable = unsafe { drawable.as_ref() };
                 let at = drawable.presentedTime();
@@ -333,6 +341,15 @@ impl Drop for MacPipeline {
 
 impl Pipeline for MacPipeline {
     type Picture = Picture;
+
+    fn arm_display_release(&mut self) -> Option<Arc<Notify>> {
+        self.release = self
+            .layers
+            .video
+            .displaySyncEnabled()
+            .then(|| Arc::new(Notify::new()));
+        self.release.clone()
+    }
 
     fn codec(&self) -> Codec {
         self.decoder.codec

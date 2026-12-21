@@ -93,7 +93,25 @@ had zero reported host drops and zero sequence gaps between the first and last
 received frames. One-way timing depends on clock alignment. At 4K120 the p99 exceeded
 the 8.33 ms frame interval. Keeping the entire video in memory for later saving yielded
 0, 32 and 31 skipped frames in a separate set of 4K120 runs. These tests do not establish
-smooth 4K120 playback. Highest quality in the app still targets up to 4K60.
+smooth 4K120 playback. See [4K at 120 Hz](guide.md#4k-at-120-hz) for the settings
+and the limits of the host encoder.
+
+### 4K120 replay with hardware decoding
+
+We also requested 3840 × 2160 at 120 fps through the client using a simulated monitor
+and a real hardware decoder. Each run stopped after 1,800 decoded frames. The ranges
+cover three runs per row. Gaps count missing frame numbers between the first and last
+frames. The clips were pre-encoded, with no live capture or display.
+
+| Sender to receiver | HEVC clip | Decoded fps | Gaps per run |
+| --- | --- | ---: | ---: |
+| Mac to Windows PC | 4:2:0 | 120.17 to 120.23 | 0 |
+| Mac to Windows PC | 4:4:4 10-bit | 120.20 to 120.21 | 1 |
+| Windows VM to Mac | 4:4:4 10-bit | 105.12 to 111.50 | 143 to 261 |
+
+The Windows VM used a virtual network adapter and needed UDP segmentation offload
+disabled in the host transport to get past the first keyframe. That configuration
+still fell short of 120 fps. The two directions used different Windows machines.
 
 ### Codec cost
 
@@ -107,8 +125,10 @@ as fast as possible, with two keyframes. Times are medians of three runs per mod
 | 4K60 | 3.90 ms | 4.55 ms | 4.98 ms | 3.43 ms | 3.85 ms | 4.01 ms |
 | 4K120 | 3.83 ms | 4.52 ms | 4.96 ms | 3.19 ms | 3.73 ms | 3.91 ms |
 
-The codec tests ran in the opposite direction from replay. Adding these percentiles
-to transport time would give a misleading estimate of desktop latency.
+In one separate 4K120 HEVC 4:4:4 10-bit run, the RTX 4090 encoded 360 frames in
+5.33 ms per frame at the median and 6.62 ms at p99. The Mac decoded them in 3.26 ms
+at the median and 4.67 ms at p99. Adding codec percentiles to transport time would
+give a misleading estimate of desktop latency.
 
 ### Repeat the replay
 
@@ -156,6 +176,11 @@ and client queue time from 0.02 to 4.34 ms. Capture+encode remained near 3.5 ms 
 decode near 2 ms. The extra delay was concentrated on the client. Those runs did
 not time individual display calls, so they cannot identify the exact wait.
 
+The Mac client now waits for presentation feedback before submitting another synced
+drawable. It continues decoding and keeps the newest picture while waiting. That wait
+counts toward draw+present, outside the narrower `present_call` timing. A headless test
+checks frame replacement and final delivery. Live display timing still needs a new run.
+
 ### Measure your own desktop
 
 Use two paired devices and the same moving scene for each run. This opens a real session and captures keyboard shortcuts while focused. Run it only with permission on both computers.
@@ -164,4 +189,8 @@ Use two paired devices and the same moving scene for each run. This opens a real
 deskstream bench <address> --seconds 30 --json report.json
 ```
 
-Repeat with `--display-sync` and a different output path. Compare the `present_call` field within draw+present. Compare runs at the same resolution, refresh rate, mode and network conditions. Record the app version, hardware, frame drops and whether the run ended early. See [the measurement guide](guide.md#measure-latency) for codec selection.
+For 120 Hz, add `--fps 120` to both runs. Repeat with `--display-sync` and a different
+output path. Compare total latency, draw+present, client queue and drops at the same
+resolution, refresh rate, format and network conditions. Record the version, hardware
+and whether the run ended early. See [the measurement guide](guide.md#measure-latency)
+for codec selection.

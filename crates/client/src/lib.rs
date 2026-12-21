@@ -247,6 +247,7 @@ pub fn run(cli: Cli) -> Result<()> {
             format,
             display,
             max_frame_bytes,
+            fps,
             display_sync,
         } => {
             let known = known_host(&data, &host)?;
@@ -260,6 +261,10 @@ pub fn run(cli: Cli) -> Result<()> {
             if let Some(format) = format {
                 settings.format = Format::Only(format);
             }
+            if let Some(fps) = fps {
+                settings.frame_rate = settings::FrameRate::Limit(fps);
+            }
+            let requested_fps = settings.max_fps(settings.mode, u32::MAX);
             settings.vsync = display_sync;
             let ended = session(
                 &data,
@@ -272,7 +277,7 @@ pub fn run(cli: Cli) -> Result<()> {
                     show,
                 },
             )?;
-            report_bench(ended, seconds, display_sync, json.as_deref())
+            report_bench(ended, seconds, requested_fps, display_sync, json.as_deref())
         }
         Command::DecodeTest {
             file,
@@ -337,6 +342,7 @@ fn pick_display(
 /// short never passes for a full one.
 #[derive(Serialize)]
 struct BenchReport<'a> {
+    requested_fps: u32,
     display_sync: bool,
     /// Why the run ended before its time; None when it ran all of it.
     ended_early: Option<&'a str>,
@@ -345,7 +351,13 @@ struct BenchReport<'a> {
 }
 
 /// Prints and saves what a benchmark measured, however it ended, then fails if it ended early.
-fn report_bench(ended: Ended, seconds: u32, display_sync: bool, json: Option<&Path>) -> Result<()> {
+fn report_bench(
+    ended: Ended,
+    seconds: u32,
+    requested_fps: u32,
+    display_sync: bool,
+    json: Option<&Path>,
+) -> Result<()> {
     let summary = ended
         .summary
         .context("the benchmark lost its timings when drawing failed")?;
@@ -360,6 +372,7 @@ fn report_bench(ended: Ended, seconds: u32, display_sync: bool, json: Option<&Pa
         write_json(
             path,
             &BenchReport {
+                requested_fps,
                 display_sync,
                 ended_early: ended_early.as_deref(),
                 summary: &summary,
@@ -556,7 +569,7 @@ mod tests {
             (Some("the host went away"), "the host went away"),
             (None, "the window was closed"),
         ] {
-            let error = report_bench(ended(reason, false), 20, false, Some(&path)).unwrap_err();
+            let error = report_bench(ended(reason, false), 20, 60, false, Some(&path)).unwrap_err();
             assert_eq!(
                 error.to_string(),
                 format!("the benchmark ended before its 20 seconds: {why}")
@@ -571,10 +584,11 @@ mod tests {
     fn a_full_benchmark_saves_no_reason() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("report.json");
-        report_bench(ended(None, true), 20, true, Some(&path)).unwrap();
+        report_bench(ended(None, true), 20, 120, true, Some(&path)).unwrap();
         let report = saved(&path);
         assert!(report["ended_early"].is_null());
         assert_eq!(report["display_sync"], true);
+        assert_eq!(report["requested_fps"], 120);
         assert_eq!(report["seconds"], 2.0);
     }
 }

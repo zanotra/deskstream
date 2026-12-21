@@ -9,7 +9,7 @@ use anyhow::{Context, Result};
 use deskstream_audio::MARGIN_US;
 use deskstream_net::identity::Fingerprint;
 use deskstream_net::store;
-use deskstream_proto::control::{MAX_STREAMS, SessionRequests, VideoFormat};
+use deskstream_proto::control::{MAX_FPS, MAX_STREAMS, SessionRequests, VideoFormat};
 use deskstream_proto::share;
 use serde::{Deserialize, Serialize};
 
@@ -132,7 +132,7 @@ pub struct Video {
     pub format: Format,
     pub bitrate: Bitrate,
     pub frame_rate: FrameRate,
-    /// Present on the display's refresh: no tearing, up to a refresh more delay.
+    /// Wait for display refresh to prevent tearing at the cost of extra delay.
     pub vsync: bool,
 }
 
@@ -160,7 +160,10 @@ impl From<StoredVideo> for Video {
             mode,
             format,
             bitrate: stored.bitrate,
-            frame_rate: stored.frame_rate,
+            frame_rate: match stored.frame_rate {
+                FrameRate::Display => FrameRate::Display,
+                FrameRate::Limit(fps) => FrameRate::Limit(fps.clamp(1, MAX_FPS)),
+            },
             vsync: stored.vsync,
         }
     }
@@ -171,8 +174,8 @@ impl From<StoredVideo> for Video {
 /// 2560x1440.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Mode {
-    /// The sharpest format both machines can do, up to 3840x2160 worth of pixels at up to 60
-    /// frames a second.
+    /// The sharpest format both machines can do, up to 3840x2160 worth of pixels.
+    /// Defaults to 60 fps to fit the Mac encoder. A higher rate is opt-in.
     #[default]
     Quality,
     /// HEVC 4:2:0, up to 2304x1296 worth of pixels at up to the monitor's rate, so a Mac
@@ -197,14 +200,6 @@ impl Mode {
         match self {
             Self::Quality => 3840 * 2160,
             Self::Latency => 2304 * 1296,
-        }
-    }
-
-    /// The fastest frame rate it streams.
-    fn max_fps(self) -> u32 {
-        match self {
-            Self::Quality => 60,
-            Self::Latency => u32::MAX,
         }
     }
 
@@ -245,7 +240,7 @@ pub enum Bitrate {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FrameRate {
-    /// As fast as this PC's display refreshes.
+    /// Follow the display within the mode's automatic frame budget.
     #[default]
     Display,
     /// At most this many frames a second, and never faster than the display.
@@ -539,11 +534,12 @@ impl SessionSettings {
 
     /// The fastest frame rate to ask for in `mode` on a display refreshing at `refresh`.
     pub fn max_fps(&self, mode: Mode, refresh: u32) -> u32 {
-        let limit = match self.frame_rate {
-            FrameRate::Display => refresh,
-            FrameRate::Limit(fps) => fps.min(refresh),
+        let limit = match (mode, self.frame_rate) {
+            (Mode::Quality, FrameRate::Display) => 60,
+            (Mode::Latency, FrameRate::Display) => refresh,
+            (_, FrameRate::Limit(fps)) => fps,
         };
-        limit.min(mode.max_fps()).max(1)
+        limit.min(refresh).clamp(1, MAX_FPS)
     }
 }
 
@@ -979,15 +975,16 @@ mod tests {
     #[test]
     fn frame_rates_and_bitrates_are_bounded() {
         let mut settings = Settings::default().for_device(STUDIO);
-        assert_eq!(settings.max_fps(Mode::Latency, 144), 144);
+        assert_eq!(settings.max_fps(Mode::Latency, 144), 120);
         assert_eq!(settings.max_fps(Mode::Quality, 144), 60);
         assert_eq!(settings.max_fps(Mode::Quality, 50), 50);
         settings.frame_rate = FrameRate::Limit(240);
         assert_eq!(
-            settings.max_fps(Mode::Latency, 144),
-            144,
+            settings.max_fps(Mode::Latency, 90),
+            90,
             "never past the display"
         );
+        assert_eq!(settings.max_fps(Mode::Quality, 240), 120);
         settings.frame_rate = FrameRate::Limit(30);
         assert_eq!(settings.max_fps(Mode::Latency, 144), 30);
         assert_eq!(parse_bitrate(" 40 "), Some(40));

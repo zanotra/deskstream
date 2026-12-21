@@ -187,10 +187,9 @@ The gear in the launcher's title bar opens Settings, in sections:
 - Host: turn hosting on or off on this computer, copy this computer's LAN address, generate a
   6-digit pairing PIN, manage paired devices (clipboard sharing and unpair), set the advertised
   device name, UDP port and maximum bitrate, and on macOS keep made displays and review permissions.
-- Video: Highest quality, the sharpest format up to 3840×2160 at 60 fps, or Lowest latency, HEVC
-  4:2:0 up to 2304×1296 at the display's rate; a format of its own instead of the mode's; a
-  maximum bitrate; a frame rate limit; and whether to wait for the display's refresh, which stops
-  tearing for up to a refresh more delay.
+- Video offers Highest quality for sharp text up to 4K or Lowest latency for faster motion
+  up to 1296p. You can set a format, bitrate and frame rate limit. VSync synchronizes
+  presentation to the display to prevent tearing.
 - Sound: the device's sound and the speaker it plays on, this PC's microphone and which one, and
   Steadier sound, 20 ms later, for Wi-Fi.
 - Keyboard: swap Command and Control, so Ctrl acts as Command on a Mac and the Windows key as
@@ -209,22 +208,29 @@ The sliders button on a device's card gives it a nickname and a video mode, form
 bitrate, sound, Command and Control swap or made displays of its own; the card then says what differs, and the arrow beside a setting puts it back. Changes
 apply from the next session. Forgetting a device forgets its own settings too.
 
-The two modes share out what the Mac's encoder can do in a frame's time, which follows the pixels
-it encodes, whatever the format: on an M5 Pro about 16 ms for a 3840×2160 picture, nearly all of a
-frame at 60 fps, and about 8 ms for 2304×1296, within a frame at 120. So Highest quality stops at
-60 fps and Lowest latency sends fewer pixels to keep up with a faster display. Both keep the
-monitor's shape: a 3440×1440 monitor gets up to 2656×1104 in Lowest latency. A picture made
-smaller than the Mac's display fills the monitor on the side that limits it, and its other side,
-unless it meets the monitor's too, is a multiple of 16 pixels, which the encoder takes about 2 ms
-a frame faster.
-
-Highest quality at 3840×2160 and 60 fps sends about 200 Mbps, which the Mac's encoder needs to
-keep busy pictures whole rather than drop frames. A USB 2.0 Ethernet adapter on the Mac carries
-well under a gigabit, and busy frames queue behind it: there the adapter is the limit, not
-deskstream, so set a maximum bitrate or use Lowest latency.
-
 Everything lives in one `settings.json` beside the client's identity, which Open settings file
 opens. `deskstream settings` prints where it is and every value, defaults included.
+
+### 4K at 120 Hz
+
+In **Settings → Video**, choose **Highest quality** and set **Frame rate limit** to
+**120**. Connect again. Leave **Format** on **Auto** for the sharpest supported format.
+For full 3840×2160 at 120 fps, both displays must be running at 4K and 120 Hz or higher.
+A virtual display on the host also needs a matching size and refresh rate. Check the
+stats overlay during motion. A still desktop sends few frames.
+
+Auto limits Highest quality to 60 fps. On our M5 Pro host, 4K encoding took about
+16 ms per frame, twice the 8.33 ms budget for 120 fps. For smoother motion on
+that host, choose **Lowest latency**. It uses HEVC 4:2:0 and up to 2304×1296 pixels
+at 120 fps. Both modes preserve the monitor's aspect ratio.
+For example, a 3440×1440 monitor gets up to 2656×1104 in Lowest latency. When scaling
+down, the Mac can encode about 2 ms faster if both dimensions are multiples of 16.
+
+A busy 4K120 stream can request about 398 Mbps in HEVC 4:4:4, leaving little of the
+400 Mbps session budget. Opening more windows can also lower the frame rate. A USB 2.0
+Ethernet adapter can bottleneck even a busy 4K60 stream at 200 Mbps. For a slower
+link, try HEVC 4:2:0 or set a lower bitrate. If motion still stutters, try 60 fps.
+Start with VSync off for low latency and turn it on if you see tearing.
 
 ## Sound
 
@@ -295,7 +301,9 @@ from the PC presenting a frame to its display showing it, the display's refresh 
 each step of connecting took. A run that ends early, because the window was closed, the host went
 away or deskstream was stopped with Ctrl+C or SIGTERM, still prints and saves what it measured, says
 why in the report's `ended_early`, and exits with an error.
-Benchmarks use default settings unless you pass an option. Add `--display-sync` to wait
+Benchmarks use default settings unless you pass an option. Add `--fps 120` to request
+the higher rate. In JSON, `requested_fps` is the configured ceiling and `fps` counts
+software presentations per second. Add `--display-sync` to wait
 for display refresh and compare the same scene with sync off and on. JSON records the
 choice in `display_sync`. The `present_call` timing is part of draw+present. It measures
 how long the Mac spends acquiring a drawable or Windows spends in DXGI Present.

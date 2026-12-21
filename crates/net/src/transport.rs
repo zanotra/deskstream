@@ -66,6 +66,10 @@ fn host_transport() -> quinn::TransportConfig {
     config.datagram_receive_buffer_size(Some(64 << 10));
     // Room for several keyframes in flight to the client.
     config.send_window(64 << 20);
+    // On Windows a virtual adapter can accept segmented UDP sends yet lose the
+    // first keyframe, even at the minimum MTU. Send individual video packets.
+    #[cfg(windows)]
+    config.enable_segmentation_offload(false);
     // Drain same-priority streams in write order instead of round-robin interleaving: the
     // client's sequencer cannot decode frame N+1 until frame N finishes, so completing N first
     // avoids head-of-line delay while control (priority 1) still preempts video (0) and

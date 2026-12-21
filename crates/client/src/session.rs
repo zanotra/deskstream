@@ -367,6 +367,32 @@ mod tests {
     }
 
     #[test]
+    fn quality_can_request_4k120_without_exceeding_either_display_limit() {
+        let screen = Screen {
+            width: 3840,
+            height: 2160,
+            refresh: 120,
+        };
+        let mut videos = videos(&[HevcMain, H264], screen);
+        Arc::get_mut(&mut videos.session)
+            .unwrap()
+            .settings
+            .frame_rate = crate::settings::FrameRate::Limit(120);
+        let fit = videos.choice(Mode::Quality).unwrap().fit;
+        assert_eq!(
+            (fit.max_width, fit.max_height, fit.max_fps),
+            (3840, 2160, 120)
+        );
+        let slower = videos.on(Screen {
+            refresh: 60,
+            ..screen
+        });
+        assert_eq!(slower.choice(Mode::Quality).unwrap().fit.max_fps, 60);
+        assert_eq!(videos.ask(Mode::Latency).unwrap().fit.max_height, 1296);
+        assert_eq!(videos.ask(Mode::Quality).unwrap().fit, fit);
+    }
+
+    #[test]
     fn offers_a_choice_only_when_the_modes_start_different_streams() {
         let (small, large) = (
             Screen {

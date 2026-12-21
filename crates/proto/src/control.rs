@@ -455,6 +455,9 @@ pub type Slot = u8;
 /// The most video streams a session has at once.
 pub const MAX_STREAMS: usize = 4;
 
+/// The highest frame rate the host can target for one stream.
+pub const MAX_FPS: u32 = 120;
+
 /// The most bits per second a session's streams take together. A stream opened past it takes
 /// what the others leave.
 pub const MAX_SESSION_BITRATE: u32 = 400_000_000;

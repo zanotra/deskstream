@@ -2,7 +2,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand, ValueEnum};
-use deskstream_proto::control::{Codec, VideoFormat};
+use deskstream_proto::control::{Codec, MAX_FPS, VideoFormat};
 
 use crate::displays::Choice;
 
@@ -67,6 +67,9 @@ pub enum Command {
         /// the GPU says, to try how the host handles frames too large.
         #[arg(long, value_name = "BYTES", hide = true)]
         max_frame_bytes: Option<u32>,
+        /// Request up to this many frames per second within both displays' refresh rates.
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=i64::from(MAX_FPS)))]
+        fps: Option<u32>,
         /// Present on the display's refresh instead of as soon as a frame is drawn, as the
         /// vsync setting does.
         #[arg(long)]
@@ -251,11 +254,22 @@ mod tests {
         ));
         let cli = Cli::parse_from(["deskstream", "displays", "Studio"]);
         assert!(matches!(cli.command, Command::Displays { host } if host == "Studio"));
-        let cli = Cli::parse_from(["deskstream", "bench", "Studio", "--format", "hevc-444"]);
+        let cli = Cli::parse_from([
+            "deskstream",
+            "bench",
+            "Studio",
+            "--format",
+            "hevc-444",
+            "--fps",
+            "120",
+            "--display-sync",
+        ]);
         assert!(matches!(
             cli.command,
             Command::Bench {
                 format: Some(VideoFormat::HevcMain444),
+                fps: Some(120),
+                display_sync: true,
                 ..
             }
         ));
