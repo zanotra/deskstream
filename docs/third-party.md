@@ -1,6 +1,6 @@
 # Third-party software and artwork
 
-deskstream’s own code uses [GPLv3](../LICENSE). Third-party components retain their own licenses.
+deskstream’s own code uses [GPL version 3 or later](../LICENSE). Third-party components retain their own licenses.
 
 ## Dependency notices
 

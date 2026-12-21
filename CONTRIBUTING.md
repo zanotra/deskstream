@@ -47,6 +47,6 @@ For session or pairing changes, cover the behavior in [the loopback tests](crate
 - Describe the problem, how to reproduce it and how you verified the fix. Include the host and client platforms.
 - For UI changes, include a screenshot with sample data. For performance changes, compare the same [benchmark](docs/guide.md#measure-latency) before and after, including the video mode and hardware.
 - Keep private data out of logs and screenshots. State which checks you could not run.
-- Submit code you have the right to share under [GPL-3.0-only](LICENSE). Preserve third-party notices.
+- Submit code you have the right to share under [GPL-3.0-or-later](LICENSE). Preserve third-party notices.
 
 Keep discussion respectful and focused on the change. Releases are handled separately using the [release guide](docs/releasing.md).

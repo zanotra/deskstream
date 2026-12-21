@@ -23,7 +23,7 @@ for file in crates/audio/LICENSE-opus crates/launcher/ui/{Lucide-LICENSE,Syne-OF
     printf '\n%s\n\n' "$file"
     cat "$file"
 done
-jq -er '.licenses[] | select(.id != "GPL-3.0-only") |
+jq -er '.licenses[] | select(.id != "GPL-3.0-or-later") |
     "\n\(.name)\n", (.used_by[].crate | "\(.name) \(.version)"), "\n", .text' "$tmp/licenses.json"
 
 # These crates combine multiple licenses. Include their original copyright

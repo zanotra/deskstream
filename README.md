@@ -14,7 +14,7 @@
   <a href="https://github.com/zanotra/macstream/releases/tag/v0.3.0"><img alt="Version 0.3.0" src="https://img.shields.io/badge/version-v0.3.0-4279da"></a>
   <a href="docs/guide.md#install-on-a-mac"><img alt="macOS 14.2+" src="https://img.shields.io/badge/macOS-14.2%2B-161616"></a>
   <a href="docs/guide.md#get-the-app-on-windows"><img alt="Windows 10 and 11" src="https://img.shields.io/badge/Windows-10%20%7C%2011-0078d4"></a>
-  <a href="LICENSE"><img alt="License GPL-3.0-only" src="https://img.shields.io/badge/license-GPL--3.0-1081a8"></a>
+  <a href="LICENSE"><img alt="License GPL-3.0-or-later" src="https://img.shields.io/badge/license-GPL--3.0--or--later-1081a8"></a>
   <a href="https://github.com/zanotra/macstream/releases"><img alt="Release downloads" src="https://img.shields.io/github/downloads/zanotra/macstream/total?label=downloads&amp;color=298a55"></a>
   <a href="https://github.com/zanotra/macstream/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/zanotra/macstream/actions/workflows/ci.yml/badge.svg?branch=main"></a>
 </p>
@@ -84,4 +84,4 @@ when you choose **Update** and its signature checks out. Turn the check off unde
 
 [Contributing](CONTRIBUTING.md) · [Architecture](docs/architecture.md) · [Keyboard shortcuts](docs/guide.md#keyboard-shortcuts) · [Report a bug](https://github.com/zanotra/macstream/issues/new/choose) · [Report a vulnerability privately](SECURITY.md)
 
-deskstream is licensed under the [GNU General Public License, version 3 only](LICENSE). See [third-party notices](docs/third-party.md) for dependencies and artwork.
+deskstream is licensed under the [GNU General Public License, version 3 or (at your option) any later version](LICENSE). See [third-party notices](docs/third-party.md) for dependencies and artwork.
