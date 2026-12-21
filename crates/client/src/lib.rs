@@ -272,7 +272,7 @@ pub fn run(cli: Cli) -> Result<()> {
                     show,
                 },
             )?;
-            report_bench(ended, seconds, json.as_deref())
+            report_bench(ended, seconds, display_sync, json.as_deref())
         }
         Command::DecodeTest {
             file,
@@ -337,6 +337,7 @@ fn pick_display(
 /// short never passes for a full one.
 #[derive(Serialize)]
 struct BenchReport<'a> {
+    display_sync: bool,
     /// Why the run ended before its time; None when it ran all of it.
     ended_early: Option<&'a str>,
     #[serde(flatten)]
@@ -344,7 +345,7 @@ struct BenchReport<'a> {
 }
 
 /// Prints and saves what a benchmark measured, however it ended, then fails if it ended early.
-fn report_bench(ended: Ended, seconds: u32, json: Option<&Path>) -> Result<()> {
+fn report_bench(ended: Ended, seconds: u32, display_sync: bool, json: Option<&Path>) -> Result<()> {
     let summary = ended
         .summary
         .context("the benchmark lost its timings when drawing failed")?;
@@ -359,6 +360,7 @@ fn report_bench(ended: Ended, seconds: u32, json: Option<&Path>) -> Result<()> {
         write_json(
             path,
             &BenchReport {
+                display_sync,
                 ended_early: ended_early.as_deref(),
                 summary: &summary,
             },
@@ -554,7 +556,7 @@ mod tests {
             (Some("the host went away"), "the host went away"),
             (None, "the window was closed"),
         ] {
-            let error = report_bench(ended(reason, false), 20, Some(&path)).unwrap_err();
+            let error = report_bench(ended(reason, false), 20, false, Some(&path)).unwrap_err();
             assert_eq!(
                 error.to_string(),
                 format!("the benchmark ended before its 20 seconds: {why}")
@@ -569,9 +571,10 @@ mod tests {
     fn a_full_benchmark_saves_no_reason() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("report.json");
-        report_bench(ended(None, true), 20, Some(&path)).unwrap();
+        report_bench(ended(None, true), 20, true, Some(&path)).unwrap();
         let report = saved(&path);
         assert!(report["ended_early"].is_null());
+        assert_eq!(report["display_sync"], true);
         assert_eq!(report["seconds"], 2.0);
     }
 }

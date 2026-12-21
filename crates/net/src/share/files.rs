@@ -3,13 +3,13 @@
 //! sending credit as it takes the bytes, so a slow paste holds no more than [`FILE_CREDIT`] in
 //! flight.
 
-use std::io;
+use std::io::{self, Seek};
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
 use bytes::{Bytes, BytesMut};
 use deskstream_proto::share::{FILE_CREDIT, FileEntry, MAX_FILES, TransferCode, TransferOpening};
-use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio::io::AsyncReadExt;
 use tokio::sync::mpsc;
 use tracing::{debug, info};
 
@@ -17,7 +17,7 @@ use super::{AbortOnDrop, Allowed, TRANSFER_PRIORITY};
 use crate::framing;
 
 /// The most bytes of a file read from disk or the network at once.
-const CHUNK: usize = 256 << 10;
+pub(super) const CHUNK: usize = 256 << 10;
 /// How long a paste waits for the next bytes of a file before it fails.
 const READ_WAIT: Duration = Duration::from_secs(30);
 
@@ -169,17 +169,18 @@ pub(super) async fn serve(
         let _ = send.reset(code(TransferCode::Unavailable));
         return;
     };
+    let bytes = source.size - offset;
     let _ = send.set_priority(TRANSFER_PRIORITY);
     // Once either side stops sharing nothing more goes, even if it shares again.
     let served = tokio::select! {
         biased;
         () = allowed.revoked() => Served::Revoked,
-        served = send_file(&mut send, &mut recv, &source, offset) => served,
+        served = send_file(&mut send, &mut recv, source, offset) => served,
     };
     match served {
         Served::Whole => {
             let _ = send.finish();
-            debug!(bytes = source.size - offset, "file sent");
+            debug!(bytes, "file sent");
         }
         Served::Changed => {
             info!("a file asked for changed or went since it was copied");
@@ -207,23 +208,33 @@ enum Served {
 async fn send_file(
     send: &mut quinn::SendStream,
     recv: &mut quinn::RecvStream,
-    source: &Source,
+    source: Source,
     offset: u64,
 ) -> Served {
-    // The file opened is the one checked, whatever takes its path meanwhile.
-    let opened = async {
-        let mut file = tokio::fs::File::open(&source.path).await.ok()?;
-        if !unchanged(&file, source).await {
+    // Open, verify the handle and position it in one blocking task per file. Separate
+    // async filesystem calls cost several round trips to the pool for every small file.
+    let opened = tokio::task::spawn_blocking(move || {
+        let mut file = std::fs::File::open(&source.path).ok()?;
+        if !unchanged(&file.metadata().ok()?, &source) {
             return None;
         }
-        file.seek(io::SeekFrom::Start(offset)).await.ok()?;
-        Some(file)
+        if offset != 0 {
+            file.seek(io::SeekFrom::Start(offset)).ok()?;
+        }
+        Some((file, source))
+    })
+    .await;
+    let (file, source) = match opened {
+        Ok(Some(pair)) => pair,
+        Ok(None) => return Served::Changed,
+        Err(error) => {
+            tracing::warn!(%error, "file open task failed");
+            return Served::Changed;
+        }
     };
-    let Some(mut file) = opened.await else {
-        return Served::Changed;
-    };
+    let mut file = tokio::fs::File::from_std(file);
     let (mut position, mut credit) = (offset, 0u64);
-    let mut buffer = vec![0; CHUNK];
+    let mut buffer = vec![0; (source.size - offset).min(CHUNK as u64) as usize];
     while position < source.size {
         while credit == 0 {
             match framing::recv::<u32>(recv).await {
@@ -231,7 +242,7 @@ async fn send_file(
                 _ => return Served::Ended,
             }
         }
-        let len = credit.min(CHUNK as u64).min(source.size - position) as usize;
+        let len = credit.min(buffer.len() as u64).min(source.size - position) as usize;
         if file.read_exact(&mut buffer[..len]).await.is_err() {
             return Served::Changed;
         }
@@ -242,19 +253,21 @@ async fn send_file(
         position += len as u64;
     }
     // A file written to while it was read would paste as neither version.
-    if unchanged(&file, source).await {
+    if file
+        .metadata()
+        .await
+        .is_ok_and(|now| unchanged(&now, &source))
+    {
         Served::Whole
     } else {
         Served::Changed
     }
 }
 
-async fn unchanged(file: &tokio::fs::File, source: &Source) -> bool {
-    file.metadata().await.is_ok_and(|now| {
-        now.len() == source.size
-            && now.modified().ok() == source.modified
-            && identity(&now) == source.identity
-    })
+fn unchanged(now: &std::fs::Metadata, source: &Source) -> bool {
+    now.len() == source.size
+        && now.modified().ok() == source.modified
+        && identity(now) == source.identity
 }
 
 /// The files of a copy from the other machine, read across as a paste asks for them.
@@ -294,27 +307,16 @@ impl RemoteFiles for QuicFiles {
     }
 
     fn open(&self, index: u32, offset: u64) -> Box<dyn io::Read + Send> {
-        let (chunks, received) = mpsc::channel(4);
-        let fetching = self.runtime.spawn(fetch(
-            self.connection.clone(),
-            TransferOpening::File {
-                seq: self.seq,
-                index,
-                offset,
-            },
-            chunks,
-        ));
         let size = self
             .entries
             .get(index as usize)
             .map_or(0, |entry| entry.size);
         Box::new(FileReader {
             runtime: self.runtime.clone(),
-            received,
+            download: Download::start(&self.runtime, &self.connection, self.seq, index, offset),
             current: Bytes::new(),
             left: size.saturating_sub(offset),
             ended: false,
-            _fetching: AbortOnDrop(fetching),
         })
     }
 }
@@ -322,19 +324,18 @@ impl RemoteFiles for QuicFiles {
 /// A file from the other machine, read as it arrives.
 struct FileReader {
     runtime: tokio::runtime::Handle,
-    received: mpsc::Receiver<io::Result<Bytes>>,
+    download: Download,
     current: Bytes,
     /// Bytes the list says are still to come.
     left: u64,
     /// Whether the other side ended the file cleanly.
     ended: bool,
-    _fetching: AbortOnDrop,
 }
 
 impl FileReader {
     /// What the other side sent next: a chunk, or None once it ended the file cleanly.
     fn next(&mut self) -> io::Result<Option<Bytes>> {
-        let received = &mut self.received;
+        let received = &mut self.download.received;
         // Made inside the runtime: a timer needs one, and pastes read from threads of their own.
         let next = self
             .runtime
@@ -391,9 +392,33 @@ impl io::Read for FileReader {
     }
 }
 
+/// Dropping the reader also stops a request that is waiting for its first bytes.
+pub(super) struct Download {
+    pub(super) received: mpsc::Receiver<io::Result<Bytes>>,
+    _fetching: AbortOnDrop,
+}
+
+impl Download {
+    pub(super) fn start(
+        runtime: &tokio::runtime::Handle,
+        connection: &quinn::Connection,
+        seq: u64,
+        index: u32,
+        offset: u64,
+    ) -> Self {
+        let (chunks, received) = mpsc::channel(4);
+        let opening = TransferOpening::File { seq, index, offset };
+        let fetching = runtime.spawn(fetch(connection.clone(), opening, chunks));
+        Self {
+            received,
+            _fetching: AbortOnDrop(fetching),
+        }
+    }
+}
+
 /// Reads a file from the other side into `chunks`, granting credit for each chunk the reader
 /// has room for. Ends `chunks` cleanly only once the file came whole.
-pub(super) async fn fetch(
+async fn fetch(
     connection: quinn::Connection,
     opening: TransferOpening,
     chunks: mpsc::Sender<io::Result<Bytes>>,

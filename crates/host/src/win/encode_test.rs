@@ -9,23 +9,14 @@ use super::{display, encoder};
 pub enum Pattern {
     /// Like a desktop: colour bars, a gradient, text-like detail and one moving block.
     Desktop,
+    /// Scroll a generated desktop with fine text and a textured image.
+    Scroll,
     /// Bars scrolling across a dark background, as the live bench's frame window shows them.
     Bars,
 }
 
-/// Encodes `frames` pictures of a moving `pattern` made at `source` size into a stream of
-/// `size` in `format`, as a session would but from memory instead of the display, and writes the
-/// stream to `out` and the pictures, as RGBA, to `reference`. Prints what it made and how long
-/// NVENC took.
-pub fn encode_test(
-    format: deskstream_proto::control::VideoFormat,
-    pattern: Pattern,
-    source_size: (u32, u32),
-    size: (u32, u32),
-    frames: u32,
-    out: &std::path::Path,
-    reference: Option<&std::path::Path>,
-) -> anyhow::Result<()> {
+/// Exercises the session encoder without capture or display pacing.
+pub(crate) fn encode_test(test: crate::cli::EncodeTest) -> anyhow::Result<()> {
     use std::io::Write;
     use std::time::{Duration, Instant};
 
@@ -33,6 +24,25 @@ pub fn encode_test(
     use windows::Win32::Graphics::Direct3D11::{D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT};
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 
+    let crate::cli::EncodeTest {
+        format,
+        out,
+        reference,
+        width,
+        height,
+        source,
+        pattern,
+        fps,
+        frames,
+    } = test;
+    let size = (width, height);
+    let source_size = source.unwrap_or(size);
+    anyhow::ensure!(
+        [width, height, source_size.0, source_size.1]
+            .into_iter()
+            .all(|n| (1..=16_384).contains(&n)),
+        "expected D3D11 texture dimensions between 1 and 16384"
+    );
     let fail = |error: String| anyhow!(error);
     anyhow::ensure!(
         reference.is_none() || source_size == size,
@@ -44,13 +54,13 @@ pub fn encode_test(
         format,
         width: size.0,
         height: size.1,
-        fps: 60,
-        bitrate: crate::sizing::bitrate(size, 60, format),
+        fps,
+        bitrate: crate::sizing::bitrate(size, fps, format),
     };
     let opened = Instant::now();
     let mut encoder = encoder::Encoder::new(&device.device, &config).map_err(fail)?;
     println!(
-        "opened {} at {}x{}, {} Mb/s, in {} ms",
+        "opened {} at {}x{} @ {fps} fps, {} Mb/s, in {} ms",
         format.name(),
         size.0,
         size.1,
@@ -79,9 +89,10 @@ pub fn encode_test(
     }
     .context("could not make the source texture")?;
     let source = source.context("D3D11 returned no texture")?;
-    let mut stream = std::fs::File::create(out)
+    let mut stream = std::fs::File::create(&out)
         .with_context(|| format!("could not create {}", out.display()))?;
     let mut pictures = reference
+        .as_deref()
         .map(|path| {
             std::fs::File::create(path)
                 .with_context(|| format!("could not create {}", path.display()))
@@ -98,9 +109,30 @@ pub fn encode_test(
         packets += 1;
         written.push(packet.data);
     };
+    if matches!(pattern, Pattern::Scroll) {
+        test_pattern(&mut bgra, source_size, 0);
+        // A repeatable texture in the middle third makes a new strip of detail
+        // enter the frame on every scroll, without timing a random number generator.
+        let mut noise = 42u32;
+        for pixel in bgra
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .skip((source_size.0 * (source_size.1 / 3)) as usize)
+            .take((source_size.0 * (source_size.1 / 3)) as usize)
+        {
+            noise = noise.wrapping_mul(1664525).wrapping_add(1013904223);
+            for channel in &mut pixel[..3] {
+                *channel = *channel / 2 + (noise >> 25) as u8;
+            }
+        }
+    }
     for index in 0..frames {
         match pattern {
             Pattern::Desktop => test_pattern(&mut bgra, source_size, index),
+            Pattern::Scroll => {
+                bgra.rotate_left((source_size.0 as usize * 4) * (17 % source_size.1 as usize))
+            }
             Pattern::Bars => bars(&mut bgra, source_size, index),
         }
         if let Some(pictures) = &mut pictures {
@@ -151,14 +183,14 @@ pub fn encode_test(
             .context("could not write the stream")?;
     }
     times.sort();
-    let median = times.get(times.len() / 2).copied().unwrap_or_default();
-    let slowest = times.last().copied().unwrap_or_default();
+    let at = |p: usize| times[(times.len() * p).div_ceil(100) - 1].as_secs_f64() * 1e3;
     println!(
         "{packets} frames from {frames} pictures, {keyframes} keyframes, {} kB; encode median {:.2} ms, slowest {:.2} ms",
         bytes / 1000,
-        median.as_secs_f64() * 1000.0,
-        slowest.as_secs_f64() * 1000.0
+        at(50),
+        at(100)
     );
+    println!("encode p95 {:.2} ms, p99 {:.2} ms", at(95), at(99));
     anyhow::ensure!(
         packets == frames as usize,
         "NVENC held back or dropped frames"

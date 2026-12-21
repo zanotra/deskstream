@@ -14,10 +14,10 @@ use deskstream_proto::share::{
     TransferOpening,
 };
 use sha2::{Digest, Sha256};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::watch;
 use tracing::{info, warn};
 
-use super::{AbortOnDrop, Allowed, ShareStatus, State, TRANSFER_PRIORITY, files, local_clipboard};
+use super::{Allowed, ShareStatus, State, TRANSFER_PRIORITY, files, local_clipboard};
 use crate::error::NetError;
 use crate::framing;
 use crate::names::file_name;
@@ -486,6 +486,7 @@ async fn fetch_all(
     let mut folders: HashMap<&str, PathBuf> = HashMap::new();
     let mut top = Vec::new();
     let mut done = 0u64;
+    let mut upcoming = None;
     for (index, entry) in entries.iter().enumerate() {
         let (parent, name) = match entry.path.rsplit_once('/') {
             Some((parent, name)) => match folders.get(parent) {
@@ -515,10 +516,29 @@ async fn fetch_all(
                 (seq, index as u32),
                 entry,
                 &part,
+                upcoming.take(),
                 done,
                 progress,
             )
             .await?;
+            // Overlap one network request with marking and linking. Only this loop writes
+            // files. If we cannot rule out a partial, wait for the normal resume check.
+            if let Some(next) = entries
+                .get(index + 1)
+                .filter(|next| small_sibling(entry, next))
+                && matches!(
+                    tokio::fs::try_exists(partial.join(part_name(peer, next))).await,
+                    Ok(false)
+                )
+            {
+                upcoming = Some(files::Download::start(
+                    &tokio::runtime::Handle::current(),
+                    connection,
+                    seq,
+                    index as u32 + 1,
+                    0,
+                ));
+            }
             // Marked before it appears, and the link shares the mark, so no way out of this
             // leaves a file the system would not warn about.
             if let Err(error) = platform.mark_received(&part) {
@@ -542,6 +562,13 @@ async fn fetch_all(
     Ok(top)
 }
 
+fn small_sibling(current: &FileEntry, next: &FileEntry) -> bool {
+    !next.folder
+        && next.size <= files::CHUNK as u64
+        && next.path.rsplit_once('/').map(|(p, _)| p)
+            == current.path.rsplit_once('/').map(|(p, _)| p)
+}
+
 /// Fetches the file at `index` of delivery `seq` into `part`, continuing what it holds when
 /// it is that same file.
 async fn fetch_file(
@@ -549,6 +576,7 @@ async fn fetch_file(
     (seq, index): (u64, u32),
     entry: &FileEntry,
     part: &Path,
+    upcoming: Option<files::Download>,
     done: u64,
     progress: &watch::Sender<u64>,
 ) -> Result<(), DeliveryRefusal> {
@@ -579,15 +607,17 @@ async fn fetch_file(
         .append(true)
         .open(part)
         .map_err(|error| failed("could not write a received file", error))?;
-    let (chunks, mut received) = mpsc::channel(4);
-    let opening = TransferOpening::File { seq, index, offset };
-    let _fetching = AbortOnDrop(tokio::spawn(files::fetch(
-        connection.clone(),
-        opening,
-        chunks,
-    )));
+    let mut download = upcoming.filter(|_| offset == 0).unwrap_or_else(|| {
+        files::Download::start(
+            &tokio::runtime::Handle::current(),
+            connection,
+            seq,
+            index,
+            offset,
+        )
+    });
     let mut position = offset;
-    while let Some(chunk) = received.recv().await {
+    while let Some(chunk) = download.received.recv().await {
         let chunk = match chunk {
             Ok(chunk) => chunk,
             Err(error) => {

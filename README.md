@@ -64,7 +64,9 @@ Both computers need a direct network route. If the host stays offline, check tha
 
 On a wired LAN, a Windows PC sent a 256 MiB file to a Mac at **27.5 MB/s** while the Mac sent synthetic frames at 120 fps. Median frame transport time rose from **2.87 ms to 3.75 ms** during the copy. We saw **zero skipped frames** across five transfers.
 
-[See all five runs, historical desktop latency and how to benchmark your setup](docs/benchmarks.md).
+In a separate test, sending 1,024 small files took **2.30 seconds**, down from 3.92 seconds. A headless HEVC replay also delivered **4K at 120 fps** over the LAN. That test measures transport only. The app’s highest-quality mode targets 4K at 60 fps.
+
+[See the measurements, limitations and how to benchmark your setup](docs/benchmarks.md).
 
 ## Privacy and control
 

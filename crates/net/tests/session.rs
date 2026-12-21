@@ -148,6 +148,7 @@ struct Board {
     slow: AtomicBool,
     /// Cannot be opened, as when the platform refuses access.
     broken: AtomicBool,
+    marking_fails: AtomicBool,
     /// Files the other machine delivered, as marked, and each delivery as put on the clipboard.
     marked: Mutex<Vec<std::path::PathBuf>>,
     written_files: Mutex<Vec<Vec<std::path::PathBuf>>>,
@@ -239,6 +240,9 @@ impl Clipboard for FakeClipboard {
     }
 
     fn mark_received(&self, path: &std::path::Path) -> std::io::Result<()> {
+        if self.0.marking_fails.load(Ordering::Acquire) {
+            return Err(std::io::Error::other("cannot mark the file"));
+        }
         self.0.marked.lock().unwrap().push(path.to_path_buf());
         Ok(())
     }
@@ -4137,6 +4141,62 @@ async fn files_sent_from_the_pc_are_kept_on_the_mac_and_put_on_its_clipboard() {
     );
     assert!(unfinished(&folder).is_empty());
     assert_eq!(session.sharing.status().sending, None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn small_siblings_keep_their_order_and_contents_across_name_collisions() {
+    let sent = tempfile::tempdir().unwrap();
+    let kept = tempfile::tempdir().unwrap();
+    let (mac, pc) = (FakeClipboard::default(), FakeClipboard::default());
+    let (_fixture, _identity, session, _incoming) =
+        delivering_session(mac.clone(), &pc, kept.path(), 1 << 30).await;
+    let mut paths = Vec::new();
+    // Adjacent names must differ so a matching partial cannot suppress read-ahead.
+    for i in 0..4 {
+        let dir = sent.path().join(i.to_string());
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join(format!("note-{}.txt", i % 2));
+        std::fs::write(&file, [i as u8; 4096]).unwrap();
+        paths.push(file);
+    }
+    session.sharing.send_files(paths);
+    assert_eq!(
+        files_sent(&session, 1).await,
+        FilesOutcome::Delivered {
+            files: 4,
+            pasteable: true,
+            left_out: 0
+        }
+    );
+    let written = mac.0.written_files.lock().unwrap();
+    assert_eq!(written[0].len(), 4);
+    for (index, path) in written[0].iter().enumerate() {
+        assert_eq!(std::fs::read(path).unwrap(), vec![index as u8; 4096]);
+    }
+    assert_eq!(mac.0.marked.lock().unwrap().len(), 4);
+    assert!(unfinished(kept.path()).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_marking_stops_the_delivery_before_the_next_sibling() {
+    let sent = tempfile::tempdir().unwrap();
+    let kept = tempfile::tempdir().unwrap();
+    let (mac, pc) = (FakeClipboard::default(), FakeClipboard::default());
+    let (_fixture, _identity, session, _incoming) =
+        delivering_session(mac.clone(), &pc, kept.path(), 1 << 30).await;
+    let first = sent.path().join("first");
+    let next = sent.path().join("next");
+    std::fs::write(&first, "first").unwrap();
+    std::fs::write(&next, "next").unwrap();
+    mac.0.marking_fails.store(true, Ordering::Release);
+    session.sharing.send_files(vec![first, next]);
+    assert_eq!(
+        files_sent(&session, 1).await,
+        FilesOutcome::Refused(DeliveryRefusal::Failed)
+    );
+    assert!(!kept.path().join("first").exists());
+    assert!(!kept.path().join("next").exists());
+    assert!(mac.0.written_files.lock().unwrap().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -1,15 +1,16 @@
 //! Measures how fast files go from a client to a host, and how the video fares meanwhile.
 //!
-//! cargo run --release -p deskstream-clipboard --example files_bench -- loopback <MiB> [round trip ms]
-//! cargo run --release -p deskstream-clipboard --example files_bench -- host <listen address> <folder>
-//! cargo run --release -p deskstream-clipboard --example files_bench -- send <host address> <PIN> <MiB>
+//! cargo run --release -p deskstream-clipboard --example files_bench -- loopback <MiB> [round trip ms] [file count]
+//! cargo run --release -p deskstream-clipboard --example files_bench -- host <listen address> <folder> [--no-video]
+//! cargo run --release -p deskstream-clipboard --example files_bench -- send <host address> <PIN> <MiB> [file count]
 //!
 //! The host streams made-up frames of `FRAME_BYTES` at `FPS`, and keeps its identity and the
 //! files it receives in the folder, marked as this machine marks downloads; it never touches the
 //! clipboard. The sender sends a file of made-up bytes, deleted afterwards, and reports
 //! the transfer's rate and each frame's latency, from the host starting to send it to its last
 //! byte arriving, before and during the transfer. `loopback` runs both here, the client going
-//! through a relay that holds each packet for half the round trip.
+//! through a relay that holds each packet for half the round trip. Pass --no-video on the
+//! host to measure a file transfer without competing video traffic.
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -35,7 +36,7 @@ use deskstream_proto::control::{
     VideoFormat,
 };
 use deskstream_proto::input::InputEvent;
-use deskstream_proto::share::{ClipboardItem, Sharing};
+use deskstream_proto::share::{ClipboardItem, MAX_FILES, Sharing};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 
@@ -68,19 +69,25 @@ async fn main() -> Result<()> {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match args.as_slice() {
         ["loopback", mib, rest @ ..] => {
-            let mib: u64 = mib.parse().context("MiB is a number")?;
-            let round_trip = match rest {
-                [] => Duration::ZERO,
-                [ms] => Duration::from_secs_f64(ms.parse::<f64>().context("ms is a number")? / 1e3),
-                _ => bail!("loopback <MiB> [round trip ms]"),
-            };
-            loopback(mib, round_trip).await
+            let ms = rest
+                .first()
+                .unwrap_or(&"0")
+                .parse::<f64>()
+                .context("ms is a number")?;
+            let round_trip = Duration::try_from_secs_f64(ms / 1e3)?;
+            let batch = Batch::parse(mib, rest.get(1..).unwrap_or_default())?;
+            loopback(batch, round_trip).await
         }
-        ["host", listen, folder] => {
+        ["host", listen, folder, flags @ ..] => {
+            let video = match flags {
+                [] => true,
+                ["--no-video"] => false,
+                _ => bail!("host <listen> <folder> [--no-video]"),
+            };
             let listen: SocketAddr = listen.parse().context("listen address is IP:port")?;
             let dir = PathBuf::from(folder);
             std::fs::create_dir_all(&dir)?;
-            let (host, endpoint) = start_host(&dir, listen, dir.join("received"))?;
+            let (host, endpoint) = start_host(&dir, listen, dir.join("received"), video)?;
             println!(
                 "listening on {}; pairing PIN {}",
                 endpoint.local_addr()?,
@@ -89,44 +96,80 @@ async fn main() -> Result<()> {
             host.serve(endpoint).await;
             Ok(())
         }
-        ["send", address, pin, mib] => {
-            let mib: u64 = mib.parse().context("MiB is a number")?;
+        ["send", address, pin, mib, rest @ ..] => {
+            let batch = Batch::parse(mib, rest)?;
             let pin = pin
                 .parse()
                 .map_err(|_| anyhow::anyhow!("the PIN is 6 digits"))?;
-            let dir = tempdir()?;
-            let file = dir.join("sent.bin");
-            write_file(&file, mib << 20)?;
+            let temp = tempfile::tempdir()?;
+            let dir = temp.path();
+            let paths = batch.write(dir)?;
             let identity = Identity::generate()?;
             let known = pair(&identity, address, "files bench", None, &pin).await?;
             let (session, incoming) = client::connect(&identity, &known)
                 .await?
                 .start(options())
                 .await?;
-            let result = measure(&session, incoming, &file).await;
-            std::fs::remove_dir_all(&dir)?;
+            let result = measure(&session, incoming, paths, batch.bytes).await;
+            temp.close()?;
             result
         }
         _ => bail!(
-            "loopback <MiB> [round trip ms] | host <listen> <folder> | send <host> <PIN> <MiB>"
+            "loopback <MiB> [round trip ms] [file count] | host <listen> <folder> [--no-video] | send <host> <PIN> <MiB> [file count]"
         ),
     }
 }
 
-async fn loopback(mib: u64, round_trip: Duration) -> Result<()> {
-    let dir = tempdir()?;
+struct Batch {
+    bytes: u64,
+    count: usize,
+}
+
+impl Batch {
+    fn parse(mib: &str, args: &[&str]) -> Result<Self> {
+        let bytes = mib
+            .parse::<u64>()?
+            .checked_mul(1 << 20)
+            .context("file size overflow")?;
+        let count = match args {
+            [] => 1,
+            [n] => n.parse::<usize>()?,
+            _ => bail!("expected one file count"),
+        };
+        anyhow::ensure!(
+            (1..=MAX_FILES).contains(&count),
+            "expected 1 to {MAX_FILES} files"
+        );
+        Ok(Self { bytes, count })
+    }
+
+    fn write(&self, dir: &Path) -> Result<Vec<PathBuf>> {
+        let mut paths = Vec::with_capacity(self.count);
+        for i in 0..self.count {
+            let path = if i == 0 {
+                dir.join("sent.bin")
+            } else {
+                dir.join(format!("sent-{i}.bin"))
+            };
+            let len = self.bytes / self.count as u64
+                + u64::from((i as u64) < self.bytes % self.count as u64);
+            write_file(&path, len)?;
+            paths.push(path);
+        }
+        Ok(paths)
+    }
+}
+
+async fn loopback(batch: Batch, round_trip: Duration) -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path();
     let received = dir.join("received");
-    let (host, endpoint) = start_host(
-        &dir,
-        SocketAddr::from(([127, 0, 0, 1], 0)),
-        received.clone(),
-    )?;
+    let (host, endpoint) = start_host(dir, SocketAddr::from(([127, 0, 0, 1], 0)), received, true)?;
     let address = endpoint.local_addr()?;
     let serving = host.clone();
     tokio::spawn(async move { serving.serve(endpoint).await });
 
-    let file = dir.join("sent.bin");
-    write_file(&file, mib << 20)?;
+    let paths = batch.write(dir)?;
     let identity = Identity::generate()?;
     let mut known = pair(
         &identity,
@@ -143,13 +186,22 @@ async fn loopback(mib: u64, round_trip: Duration) -> Result<()> {
         .await?
         .start(options())
         .await?;
-    let result = measure(&session, incoming, &file).await;
-    let kept = std::fs::metadata(received.join("sent.bin")).map(|kept| kept.len());
-    println!("kept: {kept:?} bytes of {}", mib << 20);
+    measure(&session, incoming, paths.clone(), batch.bytes).await?;
+    for path in paths {
+        let kept = dir
+            .join("received")
+            .join(path.file_name().context("missing file name")?);
+        anyhow::ensure!(
+            kept.metadata()?.len() == path.metadata()?.len(),
+            "wrong size for {}",
+            kept.display()
+        );
+    }
+
     // Let the host log the session's path statistics.
     tokio::time::sleep(Duration::from_millis(500)).await;
-    std::fs::remove_dir_all(&dir)?;
-    result
+    temp.close()?;
+    Ok(())
 }
 
 /// Which part of the run a frame arrived in.
@@ -160,9 +212,10 @@ const AFTER: u8 = 2;
 async fn measure(
     session: &client::ClientSession,
     incoming: client::Incoming,
-    file: &Path,
+    paths: Vec<PathBuf>,
+    size: u64,
 ) -> Result<()> {
-    let size = std::fs::metadata(file)?.len();
+    let count = paths.len();
     let phase = Arc::new(AtomicU8::new(BEFORE));
     let latencies: Arc<Mutex<[Vec<i64>; 2]>> = Arc::default();
     let skipped = Arc::new(Mutex::new([0u64; 2]));
@@ -174,7 +227,7 @@ async fn measure(
         Arc::clone(&skipped),
     );
     tokio::spawn(async move {
-        let mut last = None;
+        let mut last: Option<u64> = None;
         while let Some(frame) = frames.recv().await {
             let at = seen_phase.load(Ordering::Acquire);
             // Frames that arrive once the transfer ended belong to neither part.
@@ -184,7 +237,7 @@ async fn measure(
             let at = usize::from(at);
             if let Some(last) = last {
                 seen_skipped.lock().unwrap_or_else(PoisonError::into_inner)[at] +=
-                    frame.number.saturating_sub(last + 1);
+                    frame.number.saturating_sub(last.saturating_add(1));
             }
             last = Some(frame.number);
             if let Some(sent) = clock.from_host(frame.timing.sent_us) {
@@ -199,7 +252,7 @@ async fn measure(
     let mut status = session.sharing.watch();
     phase.store(DURING, Ordering::Release);
     let started = Instant::now();
-    session.sharing.send_files(vec![file.to_path_buf()]);
+    session.sharing.send_files(paths);
     let mut loaded_round_trip = Vec::new();
     let every = Duration::from_millis(500);
     let mut sampling = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
@@ -222,7 +275,8 @@ async fn measure(
     session.close();
 
     println!("outcome: {outcome:?}");
-    if !matches!(outcome, Some(FilesOutcome::Delivered { .. })) {
+    if !matches!(outcome, Some(FilesOutcome::Delivered {files, left_out: 0, .. }) if files as usize == count)
+    {
         bail!("the files did not arrive");
     }
     println!(
@@ -246,6 +300,10 @@ async fn measure(
         .into_iter()
         .zip(latencies.into_iter().zip(skipped))
     {
+        if latency.is_empty() {
+            println!("frames {name}: no timing samples");
+            continue;
+        }
         latency.sort_unstable();
         let at = |quantile: f64| {
             latency
@@ -285,7 +343,12 @@ fn options() -> SessionOptions {
     }
 }
 
-fn start_host(dir: &Path, listen: SocketAddr, folder: PathBuf) -> Result<(Host, quinn::Endpoint)> {
+fn start_host(
+    dir: &Path,
+    listen: SocketAddr,
+    folder: PathBuf,
+    video: bool,
+) -> Result<(Host, quinn::Endpoint)> {
     let identity = Identity::generate()?;
     let clients = PairedClients::load(dir.join("clients.json"))?;
     let host = Host::new(
@@ -293,7 +356,7 @@ fn start_host(dir: &Path, listen: SocketAddr, folder: PathBuf) -> Result<(Host, 
         Os::MacOs,
         Some(Machine::Laptop),
         clients,
-        Arc::new(Bench { folder }),
+        Arc::new(Bench { folder, video }),
         tokio::runtime::Handle::current(),
     );
     host.set_displays(vec![Display {
@@ -316,6 +379,7 @@ fn start_host(dir: &Path, listen: SocketAddr, folder: PathBuf) -> Result<(Host, 
 }
 
 struct Bench {
+    video: bool,
     folder: PathBuf,
 }
 
@@ -335,6 +399,7 @@ impl HostPlatform for Bench {
         _sound: AudioSink,
     ) -> Result<Box<dyn PlatformSession>, String> {
         Ok(Box::new(Session {
+            video: self.video,
             format: request.formats[0],
         }))
     }
@@ -356,6 +421,7 @@ impl HostPlatform for Bench {
 }
 
 struct Session {
+    video: bool,
     format: VideoFormat,
 }
 
@@ -376,28 +442,30 @@ impl PlatformSession for Session {
         let format = self.format;
         sink.begin_stream(SIZE.0, SIZE.1);
         let stop = Arc::new(AtomicBool::new(false));
-        let stopped = Arc::clone(&stop);
-        let (frame, keyframe) = (
-            Bytes::from(vec![0u8; FRAME_BYTES]),
-            Bytes::from(vec![0u8; KEYFRAME_BYTES]),
-        );
-        std::thread::spawn(move || {
-            let started = Instant::now();
-            let mut sent = 0u64;
-            while !stopped.load(Ordering::Acquire) && !sink.is_closed() {
-                let key = sink.take_keyframe_request();
-                sink.push(EncodedFrame {
-                    codec: format.codec(),
-                    data: if key { keyframe.clone() } else { frame.clone() },
-                    keyframe: key,
-                    encode_us: 0,
-                    encoded_at: Instant::now(),
-                });
-                sent += 1;
-                let due = started + Duration::from_secs_f64(sent as f64 / f64::from(FPS));
-                std::thread::sleep(due.saturating_duration_since(Instant::now()));
-            }
-        });
+        if self.video {
+            let stopped = Arc::clone(&stop);
+            let (frame, keyframe) = (
+                Bytes::from(vec![0u8; FRAME_BYTES]),
+                Bytes::from(vec![0u8; KEYFRAME_BYTES]),
+            );
+            std::thread::spawn(move || {
+                let started = Instant::now();
+                let mut sent = 0u64;
+                while !stopped.load(Ordering::Acquire) && !sink.is_closed() {
+                    let key = sink.take_keyframe_request();
+                    sink.push(EncodedFrame {
+                        codec: format.codec(),
+                        data: if key { keyframe.clone() } else { frame.clone() },
+                        keyframe: key,
+                        encode_us: 0,
+                        encoded_at: Instant::now(),
+                    });
+                    sent += 1;
+                    let due = started + Duration::from_secs_f64(sent as f64 / f64::from(FPS));
+                    std::thread::sleep(due.saturating_duration_since(Instant::now()));
+                }
+            });
+        }
         Ok(Box::new(Streaming {
             stop,
             info: StreamInfo {
@@ -532,7 +600,7 @@ fn relay_socket() -> Result<UdpSocket> {
 fn write_file(path: &Path, len: u64) -> Result<()> {
     let mut file = std::io::BufWriter::new(std::fs::File::create(path)?);
     let mut state = 0x9e37_79b9_7f4a_7c15u64;
-    let mut block = vec![0u8; 1 << 20];
+    let mut block = vec![0u8; len.clamp(8, 1 << 20).next_multiple_of(8) as usize];
     let mut left = len;
     while left > 0 {
         for chunk in block.as_chunks_mut::<8>().0 {
@@ -545,11 +613,6 @@ fn write_file(path: &Path, len: u64) -> Result<()> {
         std::io::Write::write_all(&mut file, &block[..take])?;
         left -= take as u64;
     }
+    std::io::Write::flush(&mut file)?;
     Ok(())
-}
-
-fn tempdir() -> Result<PathBuf> {
-    let dir = std::env::temp_dir().join(format!("deskstream-files-bench-{}", std::process::id()));
-    std::fs::create_dir_all(&dir)?;
-    Ok(dir)
 }

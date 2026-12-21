@@ -2,6 +2,7 @@
 //! render loop.
 
 use std::collections::VecDeque;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use deskstream_net::SessionClock;
@@ -114,7 +115,7 @@ impl Pipeline for WinPipeline {
         window: (u32, u32),
         picture: Option<&Picture>,
         overlays: &[&Image],
-    ) -> Result<bool> {
+    ) -> Result<Option<Duration>> {
         if !overlays.is_empty() && self.overlay.is_none() {
             match Overlay::new(&self.device) {
                 Ok(overlay) => self.overlay = Some(overlay),
@@ -227,10 +228,10 @@ impl Screen {
         converter: &mut Converter,
         overlay: Option<(&mut Overlay, &[&Image])>,
         gpu_timer: &mut GpuTimer,
-    ) -> Result<bool> {
+    ) -> Result<Option<Duration>> {
         if window.0 == 0 || window.1 == 0 {
             gpu_timer.cancel();
-            return Ok(false);
+            return Ok(None);
         }
         // SAFETY: ResizeBuffers requires releasing all views of the old buffers first.
         unsafe {
@@ -254,7 +255,7 @@ impl Screen {
             }
             let Some(picture) = picture else {
                 gpu_timer.cancel();
-                return Ok(false);
+                return Ok(None);
             };
             let back: ID3D11Texture2D = self.swap_chain.GetBuffer(0)?;
             let view = converter.output_view(&back, self.size, texture_size(&picture.texture))?;
@@ -282,11 +283,12 @@ impl Screen {
             } else {
                 (0, DXGI_PRESENT(0))
             };
+            let started = Instant::now();
             self.swap_chain
                 .Present(interval, flags)
                 .ok()
                 .context("could not present")?;
-            Ok(true)
+            Ok(Some(started.elapsed()))
         }
     }
 }

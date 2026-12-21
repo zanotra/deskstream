@@ -642,6 +642,7 @@ dependencies = [
  "png",
  "quinn",
  "socket2",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",

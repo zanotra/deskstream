@@ -295,8 +295,10 @@ from the PC presenting a frame to its display showing it, the display's refresh 
 each step of connecting took. A run that ends early, because the window was closed, the host went
 away or deskstream was stopped with Ctrl+C or SIGTERM, still prints and saves what it measured, says
 why in the report's `ended_early`, and exits with an error.
-A benchmark runs with the default settings, whatever Settings say, so runs on different PCs
-compare.
+Benchmarks use default settings unless you pass an option. Add `--display-sync` to wait
+for display refresh and compare the same scene with sync off and on. JSON records the
+choice in `display_sync`. The `present_call` timing is part of draw+present. It measures
+how long the Mac spends acquiring a drawable or Windows spends in DXGI Present.
 
 Sessions use the sharpest video format both machines support: HEVC 4:4:4 10-bit when they can,
 else HEVC or H.264 at 4:2:0, unless Settings choose one. `--format hevc-444-10`, `hevc-444`,

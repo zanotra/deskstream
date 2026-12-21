@@ -3,7 +3,7 @@
 
 use std::collections::VecDeque;
 use std::fmt;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use deskstream_audio::PlayoutStats;
 use deskstream_net::FrameTiming;
@@ -177,6 +177,7 @@ pub struct Stats {
     histograms: Vec<Histogram<u32>>,
     /// GPU execution time for decode and draw, in microseconds, when the platform measures it.
     gpu_us: Histogram<u32>,
+    present_call_us: Histogram<u32>,
     /// Shown frames in the last second, with their stages.
     recent: VecDeque<(u64, Stages)>,
     /// GPU execution times completed in the last second, as `(at_us, duration_us)`.
@@ -257,6 +258,7 @@ impl Stats {
         Self {
             histograms: Stage::ALL.iter().map(|_| histogram()).collect(),
             gpu_us: histogram(),
+            present_call_us: histogram(),
             recent: VecDeque::new(),
             recent_gpu: VecDeque::new(),
             recent_arrivals: VecDeque::new(),
@@ -334,7 +336,9 @@ impl Stats {
         self.hidden += 1;
     }
 
-    pub fn shown(&mut self, frame: &Shown) {
+    pub fn shown(&mut self, frame: &Shown, present_call: Duration) {
+        self.present_call_us
+            .saturating_record(present_call.as_micros().min(u128::from(LONGEST_US)) as u64);
         let stages = frame.stages();
         for (histogram, value) in self.histograms.iter_mut().zip(stages) {
             if let Some(value) = value {
@@ -537,6 +541,8 @@ impl Stats {
                     ..StageSummary::new(stage.name(), histogram)
                 })
                 .collect(),
+            present_call: (!self.present_call_us.is_empty())
+                .then(|| StageSummary::new("present call", &self.present_call_us)),
             gpu: (!self.gpu_us.is_empty()).then(|| StageSummary::new("gpu", &self.gpu_us)),
             sound: None,
         }
@@ -683,6 +689,9 @@ pub struct Summary {
     pub startup: Startup,
     pub display_hz: Option<f64>,
     pub stages: Vec<StageSummary>,
+    /// Time inside nextDrawable on macOS or Present on Windows, included in draw+present.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub present_call: Option<StageSummary>,
     /// GPU execution time for decode and draw; omitted when no GPU timestamps were recorded.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gpu: Option<StageSummary>,
@@ -810,6 +819,9 @@ impl fmt::Display for Summary {
         for stage in &self.stages {
             stage.row(f)?;
         }
+        if let Some(call) = &self.present_call {
+            call.row(f)?;
+        }
         if let Some(gpu) = &self.gpu {
             gpu.row(f)?;
         }
@@ -917,11 +929,14 @@ mod tests {
             if number == 6 {
                 stats.not_shown();
             } else {
-                stats.shown(&frame);
+                stats.shown(&frame, Duration::from_micros(500));
             }
         }
         let summary = stats.summary(500_000, 7 * 50_000, Some(600));
         assert_eq!(summary.frames_shown, 3);
+        let call = summary.present_call.as_ref().unwrap();
+        assert_eq!(call.samples, 3);
+        assert!((call.p50_ms - 0.5).abs() < 0.01);
         assert_eq!(
             summary.dropped_by_client, 4,
             "0, 3 and 4 skipped, 6 not shown"
@@ -947,7 +962,7 @@ mod tests {
     fn the_display_stages_count_from_present_and_from_the_macs_screen() {
         let mut stats = Stats::new(Startup::new(Instant::now()));
         let (_, frame) = shown(1, Some(0));
-        stats.shown(&frame);
+        stats.shown(&frame, Duration::from_micros(500));
         stats.displayed(&frame, frame.presented_us + 900, ScreenTime::Reported);
         let summary = stats.summary(1_000_000, 0, None);
         let display = &summary.stages[Stage::Display as usize];
@@ -966,7 +981,7 @@ mod tests {
     fn estimated_screen_times_are_marked_until_a_reported_one_replaces_them() {
         let mut stats = Stats::new(Startup::new(Instant::now()));
         let (_, first) = shown(1, Some(0));
-        stats.shown(&first);
+        stats.shown(&first, Duration::from_micros(500));
         stats.displayed(&first, first.presented_us + 2_000, ScreenTime::Estimated);
         let summary = stats.summary(1_000_000, 0, None);
         let display = &summary.stages[Stage::Display as usize];
@@ -988,10 +1003,10 @@ mod tests {
         );
 
         let (_, second) = shown(2, Some(0));
-        stats.shown(&second);
+        stats.shown(&second, Duration::from_micros(500));
         stats.displayed(&second, second.presented_us + 900, ScreenTime::Reported);
         let (_, third) = shown(3, Some(0));
-        stats.shown(&third);
+        stats.shown(&third, Duration::from_micros(500));
         stats.displayed(&third, third.presented_us + 2_000, ScreenTime::Estimated);
         let summary = stats.summary(1_000_000, 0, None);
         let display = &summary.stages[Stage::Display as usize];
@@ -1047,7 +1062,7 @@ mod tests {
                 frame.timing.received_us,
                 (number + 1) * 50_000,
             );
-            stats.shown(&frame);
+            stats.shown(&frame, Duration::from_micros(500));
             frames.push(frame);
         }
         let now = 119 * 16_667 + 3_400;
@@ -1111,7 +1126,7 @@ mod tests {
                 stats.not_shown();
                 continue;
             }
-            stats.shown(&frame);
+            stats.shown(&frame, Duration::from_micros(500));
         }
     }
 

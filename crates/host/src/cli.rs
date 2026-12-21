@@ -112,27 +112,34 @@ pub enum Command {
     /// pictures it was made from, to check the encoder.
     #[cfg(windows)]
     #[command(hide = true)]
-    EncodeTest {
-        /// hevc-444-10, hevc-444, hevc or h264.
-        format: deskstream_proto::control::VideoFormat,
-        /// The stream, Annex B.
-        out: PathBuf,
-        /// The source pictures, raw RGBA one after another, for `deskstream decode-test --reference`.
-        #[arg(long)]
-        reference: Option<PathBuf>,
-        #[arg(long, default_value_t = 1920)]
-        width: u32,
-        #[arg(long, default_value_t = 1080)]
-        height: u32,
-        #[arg(long, default_value_t = 60)]
-        frames: u32,
-        /// The test picture's size, as the display's would be, scaled to the stream's when it
-        /// differs. Defaults to the stream's.
-        #[arg(long, value_parser = parse_size)]
-        source: Option<(u32, u32)>,
-        #[arg(long, value_enum, default_value_t = crate::win::Pattern::Desktop)]
-        pattern: crate::win::Pattern,
-    },
+    EncodeTest(EncodeTest),
+}
+
+#[cfg(windows)]
+#[derive(Debug, Args)]
+pub struct EncodeTest {
+    /// hevc-444-10, hevc-444, hevc or h264.
+    pub(crate) format: deskstream_proto::control::VideoFormat,
+    /// The stream, Annex B.
+    pub(crate) out: PathBuf,
+    /// The source pictures, raw RGBA one after another, for `deskstream decode-test --reference`.
+    #[arg(long)]
+    pub(crate) reference: Option<PathBuf>,
+    #[arg(long, default_value_t = 1920)]
+    pub(crate) width: u32,
+    #[arg(long, default_value_t = 1080)]
+    pub(crate) height: u32,
+    /// Target rate for NVENC and bitrate selection. The test runs unpaced.
+    #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u32).range(1..=1000))]
+    pub(crate) fps: u32,
+    #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u32).range(1..))]
+    pub(crate) frames: u32,
+    /// The test picture's size, as the display's would be, scaled to the stream's when it
+    /// differs. Defaults to the stream's.
+    #[arg(long, value_parser = parse_size)]
+    pub(crate) source: Option<(u32, u32)>,
+    #[arg(long, value_enum, default_value_t = crate::win::Pattern::Desktop)]
+    pub(crate) pattern: crate::win::Pattern,
 }
 
 /// Arguments for `deskstream host service`.
@@ -235,26 +242,7 @@ pub fn run(cli: Cli, data_dir: Option<PathBuf>) -> anyhow::Result<()> {
             );
         }
         #[cfg(windows)]
-        Command::EncodeTest {
-            format,
-            out,
-            reference,
-            width,
-            height,
-            frames,
-            source,
-            pattern,
-        } => {
-            return crate::win::encode_test(
-                format,
-                pattern,
-                source.unwrap_or((width, height)),
-                (width, height),
-                frames,
-                &out,
-                reference.as_deref(),
-            );
-        }
+        Command::EncodeTest(test) => return crate::win::encode_test(test),
     };
     #[cfg(windows)]
     let address = control::pipe_name_for_owner(cli.owner_sid.as_deref())?;

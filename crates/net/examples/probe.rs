@@ -2,7 +2,7 @@
 //!
 //!     cargo run -p deskstream-net --example probe -- --dir <dir> pair <address> <pin>
 //!     cargo run -p deskstream-net --example probe -- --dir <dir> displays <address>
-//!     cargo run -p deskstream-net --example probe -- --dir <dir> record <address> <frames> <out> [--format <id>] [--fit <width>x<height>@<fps>] [--display <id or shape>] [--show <id or shape>] [--make <shape>]... [--open <id, shape or made>]... [--sound <wav>] [--microphone] [--seconds <n>]
+//!     cargo run -p deskstream-net --example probe -- --dir <dir> record <address> <frames> [out] [--format <id>] [--fit <width>x<height>@<fps>] [--display <id or shape>] [--show <id or shape>] [--make <shape>]... [--open <id, shape or made>]... [--sound <wav>] [--microphone] [--seconds <n>]
 //!
 //! `displays` lists the host's displays by id. `record --display` streams that display instead of
 //! the main one, and `--show` switches to another halfway through the frames, reporting how long
@@ -12,8 +12,9 @@
 //! streams another display at the same time, in streams 1, 2 and 3, written to `<out>.1` and so
 //! on, and reports each stream's host capture and encode times. `--open made` streams the next
 //! display made at the start that no stream shows yet.
+//! Omit the output path to time delivery without retaining or saving the video.
 //! The identity and known hosts live in `--dir`, so the probe never touches a real client's data.
-//! `record` writes the Annex B stream as received, ready for ffprobe or a decoder test, and stops
+//! `record` with an output path writes Annex B as received, ready for ffprobe or a decoder test, and stops
 //! after `<frames>`, or after `--seconds` when the screen is too still to send that many. With
 //! `--sound` it also takes the host's sound through the client's own playout, read by a stand-in
 //! device every 10 ms, writes what that device played as a WAV file and reports how long sound
@@ -39,7 +40,7 @@ use deskstream_proto::control::{
 };
 use deskstream_proto::share::Sharing;
 
-const USAGE: &str = "usage: probe --dir <dir> pair <address> <pin>\n       probe --dir <dir> displays <address>\n       probe --dir <dir> record <address> <frames> <out> [--format <id>] [--fit <width>x<height>@<fps>] [--display <id or shape>] [--show <id or shape>] [--make <shape>]... [--open <id, shape or made>]... [--sound <wav>] [--microphone] [--seconds <n>]";
+const USAGE: &str = "usage: probe --dir <dir> pair <address> <pin>\n       probe --dir <dir> displays <address>\n       probe --dir <dir> record <address> <frames> [out] [--format <id>] [--fit <width>x<height>@<fps>] [--display <id or shape>] [--show <id or shape>] [--make <shape>]... [--open <id, shape or made>]... [--sound <wav>] [--microphone] [--seconds <n>]";
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -143,7 +144,7 @@ async fn run(mut args: Vec<String>) -> Result<(), String> {
             println!("the host {makes} make a display for a session");
             Ok(())
         }
-        ["record", address, frames, out] => {
+        ["record", address, frames, ref out @ ..] if out.len() <= 1 => {
             let frames: usize = frames.parse().map_err(|_| "frames must be a number")?;
             let host = known
                 .find(address)
@@ -151,12 +152,12 @@ async fn run(mut args: Vec<String>) -> Result<(), String> {
                 .clone();
             let audio = Audio { sound, microphone };
             let until = Until { frames, seconds };
-            let out = PathBuf::from(out);
+            let out = out.first().map(PathBuf::from);
             record(
                 &identity,
                 &host,
                 until,
-                &out,
+                out,
                 (formats, fit),
                 displays,
                 audio,
@@ -198,7 +199,7 @@ async fn record(
     identity: &Identity,
     host: &deskstream_net::store::KnownHost,
     until: Until,
-    out: &Path,
+    out: Option<PathBuf>,
     (formats, fit): (Vec<VideoFormat>, Fit),
     displays: Displays,
     Audio { sound, microphone }: Audio,
@@ -284,12 +285,19 @@ async fn record(
             .map_err(|reason| format!("could not open stream {slot}: {reason}"))?;
         print_stream(slot, &stream.info.borrow());
         let (stop, stopped) = tokio::sync::watch::channel(false);
-        let recording = tokio::spawn(record_alongside(frames, stopped, started));
+        let recording = tokio::spawn(record_alongside(
+            frames,
+            stopped,
+            started,
+            Arc::clone(&session.clock),
+            out.as_ref()
+                .map(|path| PathBuf::from(format!("{}.{slot}", path.display()))),
+        ));
         others.push((slot, stream, stop, recording));
     }
     // When the switch was asked for, and when the other display's first keyframe came.
     let mut switch: Option<(Instant, Option<Duration>)> = None;
-    let mut main = Recording::default();
+    let mut main = Recording::new(out);
     let deadline = until
         .seconds
         .map(|seconds| tokio::time::Instant::now() + seconds);
@@ -302,7 +310,7 @@ async fn record(
             None => frames.recv().await,
         };
         let frame = next.ok_or("the session ended before enough frames arrived")?;
-        main.add(&frame, started)?;
+        main.add(&frame, started, &session.clock)?;
         if let Some(target) = displays.then {
             match &mut switch {
                 None if main.sends.len() >= until.frames / 2 => {
@@ -368,10 +376,10 @@ async fn record(
         let played = played.lock().map_err(|_| "the listener panicked")?;
         report_sound(&played, path)?;
     }
-    main.write(out)?;
+    main.write()?;
     main.report(0, elapsed);
     for (slot, other) in recorded {
-        other.write(&PathBuf::from(format!("{}.{slot}", out.display())))?;
+        other.write()?;
         other.report(slot, elapsed);
     }
     Ok(())
@@ -403,12 +411,14 @@ async fn record_alongside(
     mut frames: deskstream_net::Frames,
     mut stop: tokio::sync::watch::Receiver<bool>,
     started: Instant,
+    clock: Arc<deskstream_net::SessionClock>,
+    out: Option<PathBuf>,
 ) -> Result<Recording, String> {
-    let mut recording = Recording::default();
+    let mut recording = Recording::new(out);
     loop {
         tokio::select! {
             next = frames.recv() => match next {
-                Some(frame) => recording.add(&frame, started)?,
+                Some(frame) => recording.add(&frame, started, &clock)?,
                 None => return Ok(recording),
             },
             _ = stop.wait_for(|stop| *stop) => return Ok(recording),
@@ -419,8 +429,13 @@ async fn record_alongside(
 /// What one stream sent.
 #[derive(Default)]
 struct Recording {
-    data: Vec<u8>,
+    output: Option<(PathBuf, Vec<u8>)>,
+    bytes: u64,
     sends: Vec<u64>,
+    transport_us: Vec<i64>,
+    last_frame: Duration,
+    last_number: Option<u64>,
+    skipped: u64,
     encode_us: Vec<u32>,
     queue_us: Vec<u32>,
     first_frame: Option<Duration>,
@@ -429,11 +444,31 @@ struct Recording {
 }
 
 impl Recording {
-    fn add(&mut self, frame: &deskstream_net::VideoFrame, started: Instant) -> Result<(), String> {
+    fn new(out: Option<PathBuf>) -> Self {
+        Self {
+            output: out.map(|path| (path, Vec::new())),
+            ..Self::default()
+        }
+    }
+
+    fn add(
+        &mut self,
+        frame: &deskstream_net::VideoFrame,
+        started: Instant,
+        clock: &deskstream_net::SessionClock,
+    ) -> Result<(), String> {
         if self.sends.is_empty() && !frame.keyframe {
             return Err("the first frame is not a keyframe".to_owned());
         }
-        self.first_frame.get_or_insert_with(|| started.elapsed());
+        self.last_frame = started.elapsed();
+        self.first_frame.get_or_insert(self.last_frame);
+        if let Some(last) = self.last_number.replace(frame.number) {
+            self.skipped += frame.number.saturating_sub(last.saturating_add(1));
+        }
+        if let Some(sent) = clock.from_host(frame.timing.sent_us) {
+            self.transport_us
+                .push(frame.timing.received_us as i64 - sent);
+        }
         self.keyframes += usize::from(frame.keyframe);
         self.sends.push(frame.timing.sent_us);
         // Negative when encoding finished before the screen showed the frame; counted as 0, as
@@ -442,13 +477,19 @@ impl Recording {
             .push(frame.timing.encode_us.max(0).unsigned_abs());
         self.queue_us.push(frame.timing.queue_us);
         self.host_dropped = frame.timing.host_dropped;
-        self.data.extend_from_slice(&frame.data);
+        self.bytes += frame.data.len() as u64;
+        if let Some((_, data)) = &mut self.output {
+            data.extend_from_slice(&frame.data);
+        }
         Ok(())
     }
 
-    fn write(&self, out: &Path) -> Result<(), String> {
-        std::fs::write(out, &self.data)
-            .map_err(|error| format!("cannot write {}: {error}", out.display()))
+    fn write(&self) -> Result<(), String> {
+        if let Some((out, data)) = &self.output {
+            std::fs::write(out, data)
+                .map_err(|error| format!("cannot write {}: {error}", out.display()))?;
+        }
+        Ok(())
     }
 
     fn report(self, slot: Slot, elapsed: Duration) {
@@ -462,11 +503,26 @@ impl Recording {
             "stream {slot}: received {} frames ({} keyframes, {} bytes) in {:.2} s; mean send interval {:.2} ms",
             self.sends.len(),
             self.keyframes,
-            self.data.len(),
+            self.bytes,
             elapsed.as_secs_f64(),
             interval_ms
         );
         if let Some(first) = self.first_frame {
+            let seconds = (self.last_frame - first).as_secs_f64();
+            if seconds > 0.0 {
+                println!(
+                    "stream {slot}: {:.2} fps between first and last frame, {} frames skipped between receipts",
+                    (self.sends.len() - 1) as f64 / seconds,
+                    self.skipped
+                );
+            }
+            if !self.transport_us.is_empty() {
+                println!(
+                    "stream {slot}: send to receipt ({} samples) {}",
+                    self.transport_us.len(),
+                    percentiles(self.transport_us)
+                );
+            }
             println!(
                 "stream {slot}: first frame {:.0} ms after connecting; host capture+encode {}; host queue {}; host dropped {}",
                 first.as_secs_f64() * 1000.0,
@@ -478,17 +534,18 @@ impl Recording {
     }
 }
 
-/// The median, 95th percentile and largest of microsecond times, in milliseconds.
-fn percentiles(mut micros: Vec<u32>) -> String {
+/// Frame timings in milliseconds, keeping signed clock offsets visible.
+fn percentiles<T: Ord + Copy + Into<i64>>(mut micros: Vec<T>) -> String {
     micros.sort_unstable();
     let at = |fraction: f64| {
         let index = ((micros.len() - 1) as f64 * fraction).round() as usize;
-        f64::from(micros[index]) / 1000.0
+        micros[index].into() as f64 / 1000.0
     };
     format!(
-        "median {:.2} ms, p95 {:.2} ms, max {:.2} ms",
+        "median {:.2} ms, p95 {:.2} ms, p99 {:.2} ms, max {:.2} ms",
         at(0.5),
         at(0.95),
+        at(0.99),
         at(1.0)
     )
 }

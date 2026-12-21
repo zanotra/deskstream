@@ -51,7 +51,7 @@ pub fn run(
     let mut fidelity = Fidelity::default();
     let mut decoded = 0usize;
     let mut immediate = 0usize;
-    let mut slowest = Duration::ZERO;
+    let mut times = Vec::with_capacity(units.len());
     let mut decoding = Duration::ZERO;
     let mut last_rgba = Vec::new();
     let mut last = None;
@@ -62,7 +62,7 @@ pub fn run(
         let pictures = decoder.decode(unit)?;
         let took = call.elapsed();
         decoding += took;
-        slowest = slowest.max(took);
+        times.push(took);
         if !pictures.is_empty() {
             immediate += 1;
         }
@@ -100,10 +100,18 @@ pub fn run(
         "{immediate} of {} access units gave a picture straight away",
         units.len()
     );
+    times.sort_unstable();
+    let at = |p: usize| times[(times.len() * p).div_ceil(100) - 1].as_secs_f64() * 1e3;
+    println!(
+        "decode median {:.2} ms, p95 {:.2} ms, p99 {:.2} ms",
+        at(50),
+        at(95),
+        at(99)
+    );
     println!(
         "mean {:.2} ms, slowest {:.2} ms per access unit",
         decoding.as_secs_f64() * 1e3 / units.len() as f64,
-        slowest.as_secs_f64() * 1e3
+        at(100)
     );
     println!(
         "pictures {}x{} in {}, {colour}",

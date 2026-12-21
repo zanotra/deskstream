@@ -13,7 +13,8 @@ pub mod service;
 mod sound;
 
 pub use display::{DisplayPublisher, publish as publish_displays};
-pub use encode_test::{Pattern, encode_test};
+pub use encode_test::Pattern;
+pub(crate) use encode_test::encode_test;
 pub use platform::WinPlatform;
 
 use deskstream_proto::control::Machine;

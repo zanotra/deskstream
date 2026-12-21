@@ -6,6 +6,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use block2::RcBlock;
@@ -238,10 +239,10 @@ impl MacPipeline {
         window: (u32, u32),
         picture: Option<&Picture>,
         overlays: &[&overlay::Image],
-    ) -> Result<bool> {
+    ) -> Result<Option<Duration>> {
         self.show_overlays(overlays);
         if window.0 == 0 || window.1 == 0 {
-            return Ok(false);
+            return Ok(None);
         }
         if window != self.drawable_size {
             self.layers.video.setDrawableSize(CGSize {
@@ -251,12 +252,14 @@ impl MacPipeline {
             self.drawable_size = window;
         }
         let Some(picture) = picture else {
-            return Ok(false);
+            return Ok(None);
         };
         // None after a second without a free drawable, as while the window is hidden.
+        let started = Instant::now();
         let Some(drawable) = self.layers.video.nextDrawable() else {
-            return Ok(false);
+            return Ok(None);
         };
+        let acquire = started.elapsed();
         let commands = self
             .converter
             .queue
@@ -310,7 +313,7 @@ impl MacPipeline {
         if self.presents.is_multiple_of(120) {
             self.converter.flush();
         }
-        Ok(true)
+        Ok(Some(acquire))
     }
 }
 
@@ -357,7 +360,7 @@ impl Pipeline for MacPipeline {
         window: (u32, u32),
         picture: Option<&Picture>,
         overlays: &[&overlay::Image],
-    ) -> Result<bool> {
+    ) -> Result<Option<Duration>> {
         // The render thread has no pool of its own, so Metal's autoreleased objects, the
         // drawable among them, would pile up until the session ends.
         autoreleasepool(|_| self.draw(window, picture, overlays))

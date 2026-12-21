@@ -69,7 +69,7 @@ pub enum Command {
         max_frame_bytes: Option<u32>,
         /// Present on the display's refresh instead of as soon as a frame is drawn, as the
         /// vsync setting does.
-        #[arg(long, hide = true)]
+        #[arg(long)]
         display_sync: bool,
     },
     /// List paired hosts.

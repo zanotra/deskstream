@@ -5,7 +5,7 @@
 //! It plays the client's microphone to a stand-in device read every 10 ms, and says when the
 //! session ends how late the microphone played and what pitch it heard.
 //!
-//! cargo run -p deskstream-client --example fake_host -- <file> <width>x<height> [listen address] [format]
+//! cargo run -p deskstream-client --example fake_host -- <file> <width>x<height>[@fps] [listen address] [format]
 //!
 //! The format, such as hevc-444-10, is what the file holds; HEVC 4:2:0 or H.264 when left out.
 
@@ -38,7 +38,7 @@ use deskstream_proto::control::{
 };
 use deskstream_proto::input::InputEvent;
 
-const FPS: u32 = 60;
+const DEFAULT_FPS: u32 = 60;
 const BITRATE: u32 = 20_000_000;
 /// The display a session asks to be made shows the file too, under this id it never lists.
 const MADE: DisplayId = DisplayId(100);
@@ -47,12 +47,14 @@ struct FilePlatform {
     units: Arc<Vec<(Bytes, bool)>>,
     format: VideoFormat,
     size: (u32, u32),
+    fps: u32,
 }
 
 struct FileSession {
     units: Arc<Vec<(Bytes, bool)>>,
     format: VideoFormat,
     size: (u32, u32),
+    fps: u32,
     audio: HostAudio,
     stop: Arc<AtomicBool>,
     microphone: Option<Arc<Speaker>>,
@@ -99,6 +101,7 @@ impl PlatformSession for FileSession {
             Arc::clone(&self.units),
             self.format.codec(),
             self.size,
+            self.fps,
             sink.clone(),
             Arc::clone(&stop),
         );
@@ -108,7 +111,7 @@ impl PlatformSession for FileSession {
                 format: self.format,
                 width: self.size.0,
                 height: self.size.1,
-                fps: FPS,
+                fps: self.fps,
                 display,
                 // As an encoder of the file's size would aim for, within the stream's limit.
                 bitrate: view.max_bitrate.map_or(BITRATE, |most| most.min(BITRATE)),
@@ -170,11 +173,12 @@ impl Drop for FileStream {
     }
 }
 
-/// Sends the file's pictures into `sink` at FPS, in a loop, until `stop`.
+/// Sends the file's pictures into `sink` at the requested rate, in a loop, until `stop`.
 fn stream_file(
     units: Arc<Vec<(Bytes, bool)>>,
     codec: Codec,
     size: (u32, u32),
+    fps: u32,
     sink: FrameSink,
     stop: Arc<AtomicBool>,
 ) {
@@ -201,7 +205,7 @@ fn stream_file(
             });
             index = (index + 1) % units.len();
             sent += 1;
-            let due = started + Duration::from_secs_f64(sent as f64 / f64::from(FPS));
+            let due = started + Duration::from_secs_f64(sent as f64 / f64::from(fps));
             std::thread::sleep(due.saturating_duration_since(Instant::now()));
         }
         println!("stream stopped after {sent} frames");
@@ -209,7 +213,7 @@ fn stream_file(
 }
 
 /// Two displays side by side, the file's size each.
-fn displays(size: (u32, u32)) -> Vec<Display> {
+fn displays(size: (u32, u32), fps: u32) -> Vec<Display> {
     let display = |id, name: &str, x, main| Display {
         id: DisplayId(id),
         name: name.to_owned(),
@@ -220,7 +224,7 @@ fn displays(size: (u32, u32)) -> Vec<Display> {
             height: size.1,
         },
         pixels: size,
-        refresh_hz: FPS,
+        refresh_hz: fps,
         main,
         for_session: false,
         yours: false,
@@ -368,6 +372,7 @@ impl HostPlatform for FilePlatform {
             units: Arc::clone(&self.units),
             format: self.format,
             size: self.size,
+            fps: self.fps,
             audio: HostAudio {
                 sound: request.audio.sound,
                 microphone: microphone.is_some(),
@@ -428,13 +433,18 @@ async fn main() -> Result<()> {
         .with(tracing_subscriber::fmt::layer())
         .init();
     let mut args = std::env::args().skip(1);
-    let usage = "usage: fake_host <file> <width>x<height> [listen address] [format]";
+    let usage = "usage: fake_host <file> <width>x<height>[@fps] [listen address] [format]";
     let file = PathBuf::from(args.next().context(usage)?);
-    let size: deskstream_client::cli::Size = args
-        .next()
-        .context(usage)?
-        .parse()
-        .map_err(anyhow::Error::msg)?;
+    let mode = args.next().context(usage)?;
+    let (size, fps) = match mode.split_once('@') {
+        None => (mode.as_str(), DEFAULT_FPS),
+        Some((size, rate)) => (size, rate.parse::<u32>().context("invalid frame rate")?),
+    };
+    anyhow::ensure!(
+        (1..=1000).contains(&fps),
+        "frame rate must be 1 to 1000 fps"
+    );
+    let size: deskstream_client::cli::Size = size.parse().map_err(anyhow::Error::msg)?;
     let listen: SocketAddr = match args.next() {
         Some(address) => address.parse().context("listen address is not IP:port")?,
         None => transport::default_listen_addr(),
@@ -453,22 +463,24 @@ async fn main() -> Result<()> {
     );
     let bytes =
         std::fs::read(&file).with_context(|| format!("could not read {}", file.display()))?;
+    let bytes = Bytes::from(bytes);
     let units: Vec<(Bytes, bool)> = annexb::access_units(&bytes, codec)
         .into_iter()
-        .map(|unit| (Bytes::copy_from_slice(unit.data), unit.keyframe))
+        .map(|unit| (bytes.slice_ref(unit.data), unit.keyframe))
         .collect();
     anyhow::ensure!(
         units.first().is_some_and(|unit| unit.1),
         "the file must start with a keyframe"
     );
 
-    let dir = tempfile_dir()?;
-    let identity = Identity::load_or_create(&dir)?;
-    let clients = PairedClients::load(dir.join("clients.json"))?;
+    let dir = tempfile::tempdir()?;
+    let identity = Identity::load_or_create(dir.path())?;
+    let clients = PairedClients::load(dir.path().join("clients.json"))?;
     let platform = Arc::new(FilePlatform {
         units: Arc::new(units),
         format,
         size: (size.width, size.height),
+        fps,
     });
     let host = Host::new(
         "Fake Mac".into(),
@@ -478,7 +490,7 @@ async fn main() -> Result<()> {
         platform,
         tokio::runtime::Handle::current(),
     );
-    host.set_displays(displays((size.width, size.height)));
+    host.set_displays(displays((size.width, size.height), fps));
     let endpoint = transport::host_endpoint(&identity, listen)?;
     println!(
         "listening on {}; pairing PIN {}",
@@ -493,11 +505,4 @@ async fn main() -> Result<()> {
     });
     host.serve(endpoint).await;
     Ok(())
-}
-
-/// The fake host keeps its identity and paired clients for its own lifetime only.
-fn tempfile_dir() -> Result<PathBuf> {
-    let dir = std::env::temp_dir().join(format!("deskstream-fake-host-{}", std::process::id()));
-    std::fs::create_dir_all(&dir)?;
-    Ok(dir)
 }

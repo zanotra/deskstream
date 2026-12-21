@@ -43,13 +43,14 @@ pub trait Pipeline {
     /// The picture's visible size.
     fn size(picture: &Self::Picture) -> (u32, u32);
     /// Draws `picture` letterboxed in a window of `window` pixels with `overlay` on top and shows
-    /// it; says whether anything was shown.
+    /// it. Returns the time within draw+present spent in nextDrawable (Mac) or Present
+    /// (Windows), or None when nothing was shown.
     fn present(
         &mut self,
         window: (u32, u32),
         picture: Option<&Self::Picture>,
         overlays: &[&overlay::Image],
-    ) -> Result<bool>;
+    ) -> Result<Option<Duration>>;
     /// Notes the frame just presented, to learn when the screen shows it.
     fn presented(&mut self, shown: Shown);
     /// Gives `stats` the screen times of frames that reached the screen since the last call.
@@ -695,7 +696,7 @@ fn render<P: Pipeline, F: FrameStream>(
             (Some(a), None) | (None, Some(a)) => &[a],
             _ => &[],
         };
-        if pipeline.present(window, last.as_ref(), overlays)? {
+        if let Some(call) = pipeline.present(window, last.as_ref(), overlays)? {
             presented += 1;
             if presented == 1 {
                 stats.startup.first_picture_ms = stats.startup.at(Instant::now());
@@ -703,7 +704,7 @@ fn render<P: Pipeline, F: FrameStream>(
             }
             if let Some(mut shown) = timed {
                 shown.presented_us = clock.now_us();
-                stats.shown(&shown);
+                stats.shown(&shown, call);
                 pipeline.presented(shown);
                 // A picture standing still keeps the last delay rather than none, which would
                 // move the sound for nothing.
@@ -933,12 +934,12 @@ mod tests {
             _window: (u32, u32),
             picture: Option<&Self::Picture>,
             _overlays: &[&overlay::Image],
-        ) -> Result<bool> {
+        ) -> Result<Option<Duration>> {
             let Some(_) = picture else {
-                return Ok(false);
+                return Ok(None);
             };
             self.events.lock().unwrap().push("present");
-            Ok(true)
+            Ok(Some(Duration::from_micros(500)))
         }
 
         fn presented(&mut self, _shown: Shown) {
@@ -1100,6 +1101,9 @@ mod tests {
         )
         .unwrap();
 
+        let call = stats.summary(1_000_000, 0, None).present_call.unwrap();
+        assert_eq!(call.samples, 2);
+        assert!((call.p50_ms - 0.5).abs() < 0.01);
         assert_eq!(
             *events.lock().unwrap(),
             [

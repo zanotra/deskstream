@@ -529,6 +529,10 @@ clipboard and allows no sharing, so its sessions share nothing.
   change. A delivery starting deletes partial files left untouched for a week. Files and folders
   the sender cannot read, or whose names are not Unicode, are left out, and the sender is told
   how many.
+  While marking and linking a completed file, the receiver may request the next file
+  in the same folder if it fits in one 256 KiB chunk and has no known partial. Dropping
+  the delivery aborts that request. Only the delivery loop writes files, in order, and
+  it checks for a resume offset again before consuming the queued bytes.
   Once all have arrived, the top-level files and folders go on the receiver's clipboard through
   its clipboard handle, so they do not echo back, and a paste puts them where wanted.
   `ShareStatus` carries what is being sent and received and how the last sending ended, for the
@@ -864,7 +868,9 @@ gives the host's time at about the midpoint of its round trip, and the sample wi
 round trip of the last 16 sets the offset, so a delayed reply never skews it. From those the
 client splits each frame's time into capture+encode, host queue, network, transfer, client queue,
 decode and draw+present. Decoding returns once the GPU has the work, so GPU decode time still
-running shows up in draw+present.
+running shows up in draw+present. The separate `present_call` histogram measures the part
+of draw+present spent acquiring a drawable with Metal's `nextDrawable` or calling DXGI
+`Present`. It includes only frames that were presented.
 
 The total runs from the host's screen showing the frame to `Present` returning on the PC. DXGI's
 frame statistics then say when the PC's display started showing each present: the display stage
