@@ -274,7 +274,7 @@ The wordmark uses the Syne 700 outline in `crates/launcher/src/ui/icons.rs`. It 
 
 ## Layout
 
-A single column in a resizable native window: preferred 540 by 860, wide enough that a selected card's buttons sit beside its footnote and stream line and tall enough that the settings and macOS host pages fit without scrollbars, minimum 360 by 440. Widened, the pages keep to a centred column at most 640px wide, so cards never stretch across the screen. The window title, for the taskbar and Alt+Tab, is "DeskStream".
+A single column in a resizable native window: preferred 540 by 760, wide enough that a selected card's buttons sit beside its footnote and stream line and only as tall as the tallest everyday page (the macOS host page with two paired devices), so a page scrolls only when a long list, an open menu or confirmation, or many overridden settings make it longer, minimum 360 by 440. Widened, the pages keep to a centred column at most 640px wide, so cards never stretch across the screen. The window title, for the taskbar and Alt+Tab, is "DeskStream".
 
 - **Title bar** (40px, on `bg`, in place of Windows' own): the page's way back and title at left, the page's actions as 32px icon buttons at right, then minimise and close, each 46px wide and the bar's full height. The list page leads its title with the 20px app mark at 12px from the edge; other pages lead with the back chevron at 4px. Pages start 6px below the bar.
 - **Host list**: a scrolling column with 12px side and bottom gutters and 8px between cards. When the list is taller than the window, a 3px thumb in `border-strong` appears 6px from the right edge; there is no track and no native scrollbar.

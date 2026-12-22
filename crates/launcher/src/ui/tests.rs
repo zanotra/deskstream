@@ -531,3 +531,65 @@ fn every_update_stage_draws_in_both_themes() {
         }
     }
 }
+
+#[test]
+fn the_tallest_everyday_pages_fit_the_default_window() {
+    use crate::host_ui::HostViewState;
+    use crate::pages;
+    use deskstream_client::settings::{Bitrate, DeviceSettings, Format, Settings};
+    use deskstream_net::identity::Fingerprint;
+    use deskstream_net::store::PairedClient;
+
+    let [office, laptop] = [1, 2].map(|byte| Fingerprint([byte; 32]));
+    let mut settings = Settings::default();
+    // Each override adds a line naming the default it replaces.
+    settings.set_device(
+        office,
+        DeviceSettings {
+            format: Some(Format::Auto),
+            bitrate: Some(Bitrate::Limit(40)),
+            sound: Some(false),
+            ..Default::default()
+        },
+    );
+    let device = ViewState {
+        page: Page::Device,
+        device_purpose: "Mac Studio".into(),
+        device_rows: pages::device_rows(&settings, office),
+        ..Default::default()
+    };
+    let mut host = ViewState {
+        page: Page::Host,
+        is_macos: true,
+        perm_screen_recording: true,
+        perm_accessibility: true,
+        host_rows: pages::host_rows(&settings, false),
+        ..Default::default()
+    };
+    let paired = [office, laptop].map(|fingerprint| PairedClient {
+        name: "Office PC".into(),
+        fingerprint,
+        paired_at: 0,
+        share_clipboard: true,
+    });
+    HostViewState {
+        enabled: true,
+        running: true,
+        address: "192.0.2.21".into(),
+        session_client: Some("Office PC".into()),
+        ..Default::default()
+    }
+    .populate(&mut host, &paired, Some(office));
+
+    for state in [device, host] {
+        let page = state.page;
+        let mut view = LauncherView::new(state);
+        view.render(
+            crate::DEFAULT_WIDTH as u32,
+            crate::DEFAULT_HEIGHT as u32,
+            1.,
+            Instant::now(),
+        );
+        assert_eq!(view.max_scroll, 0., "{page:?} scrolls");
+    }
+}

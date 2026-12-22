@@ -10,9 +10,10 @@ pub mod rows;
 pub mod state;
 pub mod watch;
 
-/// Default logical window size, shared across Windows and macOS so the tallest settings pages
-/// fit without vertical scrollbars.
+/// Default logical window size on Windows and macOS: only as tall as the tallest everyday page.
+/// A long device list, an open menu or confirmation, or many settings overridden for one device
+/// can still make a page scroll.
 pub const DEFAULT_WIDTH: f32 = 540.0;
-pub const DEFAULT_HEIGHT: f32 = 860.0;
+pub const DEFAULT_HEIGHT: f32 = 760.0;
 
 pub mod ui;
