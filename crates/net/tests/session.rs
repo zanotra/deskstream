@@ -2522,12 +2522,24 @@ async fn presence_gives_up_on_a_device_that_connects_and_says_nothing() {
 /// card offline and keep-alives can stay far apart.
 #[test]
 fn an_open_watch_waits_out_a_long_silence() {
-    let hosting = tokio::runtime::Runtime::new().unwrap();
-    let (_fixture, client, known) = hosting.block_on(async {
-        let fixture = start_host(FakePlatform::default());
-        let (client, known) = paired(&fixture).await;
-        (fixture, client, known)
+    // Runs only inside `block_on`, so once that returns the host is silent and closes nothing.
+    // Shut down instead, it could still say goodbye: the stream's task may end before the network's.
+    let hosting = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (vanish, vanished) = tokio::sync::oneshot::channel::<()>();
+    let (ready, is_ready) = std::sync::mpsc::channel();
+    let host = std::thread::spawn(move || {
+        let fixture = hosting.block_on(async {
+            let fixture = start_host(FakePlatform::default());
+            ready.send(paired(&fixture).await).unwrap();
+            vanished.await.unwrap();
+            fixture
+        });
+        (hosting, fixture)
     });
+    let (client, known) = is_ready.recv().unwrap();
     let watching = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -2535,8 +2547,9 @@ fn an_open_watch_waits_out_a_long_silence() {
     let (mut watch, _) = watching
         .block_on(PresenceWatch::open(&client, &known))
         .unwrap();
-    // The host vanishes without a word: its tasks stop before they can close the connection.
-    hosting.shutdown_timeout(WAIT);
+    vanish.send(()).unwrap();
+    // Kept until the end, since dropping it would close the connection.
+    let _frozen = host.join().unwrap();
     let waited = watching.block_on(async {
         tokio::time::pause();
         let started = tokio::time::Instant::now();
