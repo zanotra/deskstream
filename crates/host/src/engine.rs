@@ -97,7 +97,7 @@ pub fn default_host_name() -> String {
         ["HOSTNAME", "COMPUTERNAME"]
             .iter()
             .find_map(|name| std::env::var(name).ok().filter(|value| !value.is_empty()))
-            .unwrap_or_else(|| "deskstream".to_owned())
+            .unwrap_or_else(|| "DeskStream".to_owned())
     }
 }
 
@@ -180,7 +180,7 @@ pub fn permissions_missing() -> bool {
     !mac_permissions().all_required()
 }
 
-/// Requests Screen Recording access (so macOS adds deskstream to the System Settings list) and
+/// Requests Screen Recording access (so macOS adds DeskStream to the System Settings list) and
 /// opens Privacy & Security -> Screen & System Audio Recording.
 pub fn open_screen_recording_settings() {
     #[cfg(target_os = "macos")]

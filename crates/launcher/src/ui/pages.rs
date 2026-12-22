@@ -254,7 +254,7 @@ impl Frame<'_> {
             for line in self.text.wrap(
                 Face::Regular,
                 14.,
-                "Pair a device running deskstream to stream its screen here. You'll need its \
+                "Pair a device running DeskStream to stream its screen here. You'll need its \
                  address and the PIN it shows.",
                 self.room - 32.,
             ) {
@@ -465,7 +465,7 @@ impl Frame<'_> {
             self.x,
             y,
             self.room,
-            "On the device, open Host in deskstream and choose Pair a device. It shows a \
+            "On the device, open Host in DeskStream and choose Pair a device. It shows a \
              six-digit PIN for two minutes.",
             14.,
             self.p.muted_fg,

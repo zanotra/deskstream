@@ -594,7 +594,7 @@ pub fn run(
     // SAFETY: the window stays retained here, so closing must not release it again.
     unsafe { window.setReleasedWhenClosed(false) };
     window.setTitle(&NSString::from_str(&format!(
-        "{} (deskstream)",
+        "{} (DeskStream)",
         session.host_name
     )));
     window.setCollectionBehavior(NSWindowCollectionBehavior::FullScreenPrimary);
@@ -746,7 +746,7 @@ pub fn run(
     if tap.is_none() {
         eprintln!(
             "System shortcuts such as Command+Tab stay with this Mac. To send them to the host, \
-             allow deskstream in System Settings > Privacy & Security > Accessibility."
+             allow DeskStream in System Settings > Privacy & Security > Accessibility."
         );
     }
 

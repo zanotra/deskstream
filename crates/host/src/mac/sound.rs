@@ -106,7 +106,7 @@ impl Drop for SoundTap {
             warn!(
                 blocks,
                 "the Mac's sound was silent for the whole session; if something played, allow \
-                 deskstream Host under System Audio Recording in Privacy & Security"
+                 DeskStream Host under System Audio Recording in Privacy & Security"
             );
         } else {
             debug!(blocks, peak, "the Mac's sound ended");

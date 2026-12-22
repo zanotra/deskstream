@@ -1,6 +1,6 @@
 [package]
 name = "deskstream-host"
-description = "The deskstream host: captures a Mac's or a Windows PC's screen and sound and injects the client's input"
+description = "The DeskStream host: captures a Mac's or a Windows PC's screen and sound and injects the client's input"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

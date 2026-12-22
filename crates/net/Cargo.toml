@@ -1,6 +1,6 @@
 [package]
 name = "deskstream-net"
-description = "QUIC transport, pairing and the session protocol of deskstream, independent of platform"
+description = "QUIC transport, pairing and the session protocol of DeskStream, independent of platform"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

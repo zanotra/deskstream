@@ -70,7 +70,7 @@ pub fn run(mut options: Options) -> Result<()> {
     };
     log_to(&data)?;
     tracing::info!(
-        "deskstream {} keeps its data in {}",
+        "DeskStream {} keeps its data in {}",
         env!("CARGO_PKG_VERSION"),
         data.dir().display()
     );
@@ -595,7 +595,7 @@ impl App {
             && self.window.is_none()
             && let Err(error) = deskstream_client::text::check_system_fonts()
         {
-            system::tell(&format!("Cannot display deskstream. {error}"), true);
+            system::tell(&format!("Cannot display DeskStream. {error}"), true);
             updates.show_window = false;
         }
         if updates.show_window {

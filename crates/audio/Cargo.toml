@@ -1,6 +1,6 @@
 [package]
 name = "deskstream-audio"
-description = "Opus coding and the jitter buffer of deskstream's audio, independent of platform"
+description = "Opus coding and the jitter buffer of DeskStream's audio, independent of platform"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

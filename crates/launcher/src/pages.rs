@@ -889,7 +889,7 @@ pub fn host_rows(settings: &Settings, mac_keep_displays: bool) -> Vec<SettingRow
         rows.push(toggle(
             "host-keep-displays",
             "Keep made displays",
-            "Until you remove them or quit deskstream.",
+            "Until you remove them or quit DeskStream.",
             settings.host.keep_made_displays,
         ));
     }

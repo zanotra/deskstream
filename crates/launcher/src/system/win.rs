@@ -176,7 +176,7 @@ pub fn start_at_sign_in(enabled: bool, data_dir: Option<&Path>) -> Result<()> {
         }
         return removed
             .ok()
-            .context("could not remove deskstream from sign-in");
+            .context("could not remove DeskStream from sign-in");
     }
     let exe = std::env::current_exe().context("could not find the launcher's executable")?;
     let mut command = format!("\"{}\" --background", exe.display());
@@ -202,7 +202,7 @@ pub fn start_at_sign_in(enabled: bool, data_dir: Option<&Path>) -> Result<()> {
         )
     }
     .ok()
-    .context("could not add deskstream to sign-in")
+    .context("could not add DeskStream to sign-in")
 }
 
 /// Opens `path` in the app Windows opens its kind of file with, or in Notepad when there is
@@ -325,5 +325,5 @@ pub fn tell(text: &str, error: bool) {
         MB_ICONINFORMATION
     };
     // SAFETY: plain call with owned wide strings that outlive it.
-    unsafe { MessageBoxW(None, &HSTRING::from(text), w!("deskstream"), MB_OK | icon) };
+    unsafe { MessageBoxW(None, &HSTRING::from(text), w!("DeskStream"), MB_OK | icon) };
 }

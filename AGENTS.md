@@ -1,4 +1,4 @@
-# deskstream
+# DeskStream
 
 Remote desktop between Windows PCs and Macs. Read [the architecture](docs/architecture.md) before
 changing the protocol, pairing, or how frames and input flow.
@@ -20,7 +20,7 @@ changing the protocol, pairing, or how frames and input flow.
 - Capture, encoding, decoding and input need a real Mac and Windows PC. The unified Mac app builds
   natively on the Mac (`tools/install-mac.sh`, or `cargo` for headless checks); the unified Windows
   app cross-builds on Linux and runs on the PC. Use a task-specific temp directory on each machine
-  and delete it when done. `tools/install-mac.sh` stops a deskstream instance running from the copy it
+  and delete it when done. `tools/install-mac.sh` stops a DeskStream instance running from the copy it
   replaces and uses the login keychain search list while signing, so point it only at a temp
   directory, never at a running install, and only with the machine owner's go-ahead.
 - Never launch the client's window on someone's desktop without asking: it captures the keyboard.

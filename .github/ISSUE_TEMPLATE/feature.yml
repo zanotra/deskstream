@@ -1,5 +1,5 @@
 name: Feature request
-description: Suggest a change to deskstream.
+description: Suggest a change to DeskStream.
 body:
   - type: textarea
     id: problem

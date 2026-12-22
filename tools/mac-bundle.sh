@@ -13,6 +13,8 @@
 # it again straight after, even on failure.
 
 app_name=deskstream
+# What Finder, the Dock and Launchpad show; the bundle file stays $app_name.app.
+display_name=DeskStream
 bundle_id=com.zanotra.deskstream
 executable=deskstream
 package=deskstream-launcher
@@ -114,7 +116,7 @@ write_info_plist() {
 	<key>CFBundleDevelopmentRegion</key>
 	<string>en</string>
 	<key>CFBundleDisplayName</key>
-	<string>$app_name</string>
+	<string>$display_name</string>
 	<key>CFBundleExecutable</key>
 	<string>$executable</string>
 	<key>CFBundleIconFile</key>
@@ -124,28 +126,36 @@ write_info_plist() {
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
-	<string>$app_name</string>
+	<string>$display_name</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
 	<string>$version</string>
 	<key>CFBundleVersion</key>
 	<string>$version</string>
+	<key>LSHasLocalizedDisplayName</key>
+	<true/>
 	<key>LSMinimumSystemVersion</key>
 	<string>14.2</string>
 	<key>LSUIElement</key>
 	<true/>
 	<key>NSAudioCaptureUsageDescription</key>
-	<string>deskstream sends this Mac's sound to the device you are connected from.</string>
+	<string>$display_name sends this Mac's sound to the device you are connected from.</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>deskstream connects to computers running deskstream on your network.</string>
+	<string>$display_name connects to computers running $display_name on your network.</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>deskstream sends your microphone to the computer you are connected to, when you turn it on.</string>
+	<string>$display_name sends your microphone to the computer you are connected to, when you turn it on.</string>
 </dict>
 </plist>
 PLIST
+	# With LSHasLocalizedDisplayName, Finder takes the name from here rather than the file name.
+	mkdir -p "$app/Contents/Resources/en.lproj"
+	cat >"$app/Contents/Resources/en.lproj/InfoPlist.strings" <<STRINGS
+CFBundleDisplayName = "$display_name";
+CFBundleName = "$display_name";
+STRINGS
 }
 
 # Without DESKSTREAM_SIGNING_PASSWORD, security asks on the terminal itself, which keeps the

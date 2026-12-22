@@ -1,6 +1,6 @@
 [package]
 name = "deskstream-clipboard"
-description = "The clipboard of the machine deskstream runs on, shared with the other one: the Mac pasteboard and the Windows clipboard"
+description = "The clipboard of the machine DeskStream runs on, shared with the other one: the Mac pasteboard and the Windows clipboard"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

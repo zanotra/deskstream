@@ -1,6 +1,6 @@
 # Architecture
 
-deskstream streams a desktop and returns keyboard and mouse input over a direct LAN or VPN
+DeskStream streams a desktop and returns keyboard and mouse input over a direct LAN or VPN
 connection. Macs and Windows PCs can both connect and host. The examples below focus on
 viewing a Mac from Windows.
 
@@ -445,7 +445,7 @@ Either side can say it has no audio at all.
 
 The PC's microphone is to reach the Mac as an input device that any app can choose. Only an
 Audio Server plug-in can add one, installed in `/Library/Audio/Plug-Ins/HAL` with an
-administrator's password. deskstream uses [BlackHole 2ch](https://existential.audio/blackhole/)
+administrator's password. DeskStream uses [BlackHole 2ch](https://existential.audio/blackhole/)
 rather than a plug-in of its own: it is a small, maintained loopback device with a signed,
 notarized installer, while a plug-in of our own needs a Developer ID, notarization and an
 installer for very little gain. BlackHole is GPL-3.0 and installed separately; the host only plays
@@ -573,7 +573,7 @@ clients their own.
   stream. A receiver that does not share, cannot open its clipboard, gets an older copy than it
   applied or more than the limit stops the stream. A copy that arrives as sharing starts waits
   up to five seconds for the receiver's clipboard to open.
-- No echo: what one side writes carries a type of deskstream's own (`com.zanotra.deskstream.remote`
+- No echo: what one side writes carries a type of DeskStream's own (`com.zanotra.deskstream.remote`
   on the Mac, `deskstream.remote` on Windows), which every other app's copy clears, so the
   watcher never reports it as a copy. The engine also keeps the SHA-256 of the last item sent or
   received and sends nothing with the same digest, which stops a clipboard manager copying the
@@ -658,8 +658,8 @@ from 1 in that order, which `deskstream displays`, `--display` and Ctrl+Alt+Shif
   refuses the ask with a reason before any platform code runs. A session's made displays stay
   until it ends, or longer when kept (below): asking for a shape made already
   shows that one again, and showing another display leaves it in place. The host lists them like any display, so D and 1 to 9 reach them,
-  each named "deskstream for" and the client's name, with its number from the second on, and
-  carrying deskstream's vendor and product numbers and a serial number from the client's
+  each named "DeskStream for" and the client's name, with its number from the second on, and
+  carrying DeskStream's vendor and product numbers and a serial number from the client's
   fingerprint plus the first number no other made display holds, since macOS needs displays that
   exist together to differ. While keeping is off the list marks them `for_session`: a hello
   naming one is refused before it replaces the session, since that would remove the display. They live beside
@@ -1026,7 +1026,7 @@ points. The Windows host maps them to the display's rectangle on the virtual des
 - Capture is DXGI Desktop Duplication of the display shown, the primary one unless the client
   asks for another, in BGRA, rather than
   Windows.Graphics.Capture: it gives each frame's pointer shape and position separately, which
-  is the local cursor deskstream already sends; each frame's `LastPresentTime`, the same "behind
+  is the local cursor DeskStream already sends; each frame's `LastPresentTime`, the same "behind
   the host's screen" timing the Mac sends; no capture border or consent prompt; and, run as
   SYSTEM, the UAC and sign-in screens, which the service needs. The process is per-monitor DPI
   aware, or Windows would duplicate a scaled picture.

@@ -175,7 +175,7 @@ pub enum ServiceCommand {
     /// Stop the DeskstreamHost Windows Service. Requires Administrator.
     Stop,
     /// Stop the DeskstreamHost Windows Service if it runs, then start it, as after updating
-    /// deskstream. Refuses while it hosts a session. Requires Administrator.
+    /// DeskStream. Refuses while it hosts a session. Requires Administrator.
     Restart,
     /// Print the DeskstreamHost Windows Service status.
     Status,

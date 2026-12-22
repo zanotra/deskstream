@@ -406,14 +406,14 @@ impl Frame<'_> {
                     self.x,
                     y + 24.,
                     self.room,
-                    "deskstream needs these to share this Mac's screen, sound and input.",
+                    "DeskStream needs these to share this Mac's screen, sound and input.",
                     13.,
                     p.muted_fg,
                 );
                 y = self.permission(
                     y + 12.,
                     "Screen & System Audio Recording",
-                    "Captures the screen and Mac audio. macOS asks to quit and reopen deskstream \
+                    "Captures the screen and Mac audio. macOS asks to quit and reopen DeskStream \
                      after switching this on. Setup picks up right here.",
                     s.perm_screen_recording,
                     Some(A::SetupOpenScreenRecording),
@@ -448,7 +448,7 @@ impl Frame<'_> {
                 let text = if s.is_macos {
                     "Enter this address and PIN on your other device."
                 } else {
-                    "Enter this address and PIN on your other device. Allow deskstream if \
+                    "Enter this address and PIN on your other device. Allow DeskStream if \
                      Windows Firewall asks."
                 };
                 y = self.paragraph(self.x, y + 54., self.room, text, 13., p.muted_fg);

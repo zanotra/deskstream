@@ -1,4 +1,4 @@
-# deskstream benchmarks
+# DeskStream benchmarks
 
 A desktop benchmark measures the software path from screen capture through presentation. The file benchmark measures transport under load. The two timers start and stop at different points.
 
@@ -104,7 +104,7 @@ same Mac, VideoToolbox encoded about 64 fps at 4K with a median of 15.46 ms.
 ## HEVC replay at 60 and 120 fps
 
 Can the LAN carry a busy 4K stream? We replayed pre-encoded video from the Mac to
-the Windows PC through a paired deskstream session. The receiver timed each frame
+the Windows PC through a paired DeskStream session. The receiver timed each frame
 from the host's send timestamp until its last byte arrived. The probe discarded
 the video after timing it. There was no live capture, decode or display.
 

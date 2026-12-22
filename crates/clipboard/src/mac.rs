@@ -29,7 +29,7 @@ const POLL: Duration = Duration::from_millis(250);
 /// The most a TIFF may take to be read: the largest image converted, uncompressed, with room for
 /// its tags.
 const MAX_TIFF_BYTES: usize = image::MAX_PIXELS as usize * 4 + (1 << 20);
-/// Marks what deskstream wrote, so the watcher does not report it back.
+/// Marks what DeskStream wrote, so the watcher does not report it back.
 const MARKER: &str = "com.zanotra.deskstream.remote";
 /// What password managers and similar apps mark a copy with to keep it out of clipboard
 /// histories and syncing (nspasteboard.org).
@@ -524,7 +524,7 @@ mod tests {
         let (changes, rx) = ClipboardChanges::new();
         let local = pasteboard.open(changes).unwrap();
         local.write_files(&paths).unwrap();
-        assert_eq!(local.read(), None, "what deskstream wrote reads as its own");
+        assert_eq!(local.read(), None, "what DeskStream wrote reads as its own");
         std::thread::sleep(POLL * 3);
         assert!(!rx.has_changed().unwrap(), "our own copy was reported");
         let board = scratch.board();
@@ -565,7 +565,7 @@ mod tests {
         assert_eq!(reported.text.as_deref(), Some("from another app"));
 
         local.write(&item(), None).unwrap();
-        assert_eq!(local.read(), None, "what deskstream wrote reads as its own");
+        assert_eq!(local.read(), None, "what DeskStream wrote reads as its own");
         std::thread::sleep(POLL * 3);
         assert!(!rx.has_changed().unwrap(), "our own copy was reported");
 

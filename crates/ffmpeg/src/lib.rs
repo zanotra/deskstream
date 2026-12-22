@@ -1,4 +1,4 @@
-//! FFmpeg for deskstream on Windows: the HEVC and H.264 decoders on D3D11VA the client uses and
+//! FFmpeg for DeskStream on Windows: the HEVC and H.264 decoders on D3D11VA the client uses and
 //! the NVENC encoders the host uses. Prefers DLLs placed beside the executable (so users can
 //! replace the LGPL libraries), falling back to DLLs bundled into the binary and extracted once to
 //! the user's local cache directory. Its messages go to the app's log.
@@ -107,9 +107,9 @@ mod win {
         let ffmpeg = unsafe {
             Ffmpeg {
                 avutil: sys::avutil::Avutil::from_library(avutil)
-                    .with_context(|| format!("{AVUTIL_DLL} lacks a function deskstream needs"))?,
+                    .with_context(|| format!("{AVUTIL_DLL} lacks a function DeskStream needs"))?,
                 avcodec: sys::avcodec::Avcodec::from_library(avcodec)
-                    .with_context(|| format!("{AVCODEC_DLL} lacks a function deskstream needs"))?,
+                    .with_context(|| format!("{AVCODEC_DLL} lacks a function DeskStream needs"))?,
             }
         };
         // SAFETY: plain calls into the loaded DLLs.
@@ -122,7 +122,7 @@ mod win {
         if avcodec != LIBAVCODEC_VERSION_MAJOR || avutil != LIBAVUTIL_VERSION_MAJOR {
             bail!(
                 "{AVCODEC_DLL} is avcodec {avcodec} and {AVUTIL_DLL} avutil {avutil}, \
-                 not the {LIBAVCODEC_VERSION_MAJOR} and {LIBAVUTIL_VERSION_MAJOR} deskstream was built for"
+                 not the {LIBAVCODEC_VERSION_MAJOR} and {LIBAVUTIL_VERSION_MAJOR} DeskStream was built for"
             );
         }
         // SAFETY: the callback is a plain function that outlives the process's use of FFmpeg.

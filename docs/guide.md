@@ -1,4 +1,4 @@
-# Using deskstream
+# Using DeskStream
 
 [Mac installation](#install-on-a-mac) · [Windows installation](#get-the-app-on-windows) · [Updates](#updates) · [Pairing](#pair-and-connect) · [Shortcuts](#keyboard-shortcuts) · [Displays](#displays) · [Settings](#settings) · [Sound](#sound) · [Microphone](#microphone) · [Clipboard and files](#clipboard) · [Latency](#measure-latency) · [Unpairing](#manage-pairings) · [Windows hosting](#host-on-windows-and-connect-from-a-mac)
 
@@ -39,10 +39,10 @@ tools/package-mac.sh
 That writes `dist/deskstream-<version>-macos-arm64.dmg` using the same signing keychain, and the
 `.zip` of the app that [updates](#updates) install from.
 
-An install from before deskstream was renamed from macstream keeps its pairings: the first start
+An install from before DeskStream was renamed from macstream keeps its pairings: the first start
 moves the old data folder to the new name's, and existing paired hosts keep hosting enabled.
 
-On first launch, deskstream asks whether to connect only or share this Mac too. Choosing to share
+On first launch, DeskStream asks whether to connect only or share this Mac too. Choosing to share
 walks through Screen & System Audio Recording and Accessibility with live status checks and
 direct System Settings links, resuming automatically if macOS restarts the app for Screen
 Recording.
@@ -75,19 +75,19 @@ always take precedence over the bundled ones.
 
 ## Updates
 
-deskstream asks GitHub for a newer release when it starts and once a day after that. When one is
+DeskStream asks GitHub for a newer release when it starts and once a day after that. When one is
 out, an arrow in a circle appears left of the version at the bottom of the window. Click it for
-the new version's notes and **Update**, which downloads it, checks it and restarts deskstream into
+the new version's notes and **Update**, which downloads it, checks it and restarts DeskStream into
 it. **Check now** under **Settings > General** asks straight away, and **Check for updates** there
 turns the daily check off. Each check fetches the latest release's `SHA256SUMS.txt` and its
 signature from GitHub and sends nothing else.
 
 An update installs only when the release key signed its checksums, and on a Mac only when the new
 app is signed by the same certificate as the one running, which also keeps its Screen Recording
-and Accessibility permissions. Updating restarts deskstream, so it waits for sessions in either
+and Accessibility permissions. Updating restarts DeskStream, so it waits for sessions in either
 direction to end.
 
-deskstream updates itself where it is, so it needs to be able to write to its folder: a copy in
+DeskStream updates itself where it is, so it needs to be able to write to its folder: a copy in
 `/Applications` or a user folder on a Mac, or anywhere your account can write to on Windows. A Mac
 copy opened straight from the disk image or from Downloads asks to be moved to Applications first.
 When the `DeskstreamHost` Windows Service runs the copy being updated, Windows asks for an
@@ -105,9 +105,9 @@ If you don’t want to share your current clipboard, turn off **Settings > Clipb
 2. On the connecting device, open `deskstream`, choose **Pair a device**, and enter that address
    and PIN.
 3. The device appears in the list, with its round trip once it answers. Select it and choose
-   **Connect**; that works while deskstream is still checking it too.
+   **Connect**; that works while DeskStream is still checking it too.
 
-Closing the window keeps deskstream in the tray or menu bar, where a click opens it again and the
+Closing the window keeps DeskStream in the tray or menu bar, where a click opens it again and the
 menu connects to any device that answers or opens pairing. Settings can make closing quit instead
 when hosting is off.
 
@@ -186,7 +186,7 @@ cannot make displays; the session then shows its own and says so once.
 
 With **Keep made displays** on under Settings > Host on the Mac (or
 `deskstream host keep-displays on`), made displays stay when a session ends, until removed or
-deskstream quits, and the host makes them again when it next starts. A session that asks for
+DeskStream quits, and the host makes them again when it next starts. A session that asks for
 displays as it starts takes kept ones of the same shape first. Removing the display a session shows
 moves the session to the Mac's main display.
 
@@ -270,7 +270,7 @@ Start with VSync off for low latency and turn it on if you see tearing.
 
 Sessions play the device's sound on the output chosen in Settings, or by default on the PC's
 default output device, following Windows when it switches devices. The Mac's own sound keeps playing too; turn the Mac's volume down if it is in
-the same room. The first session with sound asks to let deskstream record the system's audio;
+the same room. The first session with sound asks to let DeskStream record the system's audio;
 allow it once. Refused, sessions get silence, and the host's log says so when the session ends.
 To change it later, see "System Audio Recording Only" under Screen & System Audio Recording.
 
@@ -306,7 +306,7 @@ session window shows how far they got; Ctrl+Alt+Shift+X cancels, as does Cancel 
 in the Mac's menu bar item. A send cut off by a lost connection continues where it stopped when
 you send the same files again.
 Images over 16384 pixels a side or 64 megapixels stay behind. When a session starts, what the PC's clipboard holds goes to the Mac.
-A copy over 64 MiB goes as its plain text alone, or stays where it was copied. deskstream skips recognized private clipboard formats. For sensitive work, disable sharing before connecting.
+A copy over 64 MiB goes as its plain text alone, or stays where it was copied. DeskStream skips recognized private clipboard formats. For sensitive work, disable sharing before connecting.
 
 Sharing, files included, is on until you turn it off, on either side:
 
@@ -316,7 +316,7 @@ Sharing, files included, is on until you turn it off, on either side:
 - On the host, in Settings > Host beside each paired device, or with
   `deskstream host clipboard <client> off`. This applies to a session already running.
 
-macOS 26 lets deskstream read copies without asking. If a macOS version asks whether it may
+macOS 26 lets DeskStream read copies without asking. If a macOS version asks whether it may
 paste from other apps, allow it, or copies made on the Mac stay there.
 
 ## Measure latency
@@ -333,7 +333,7 @@ Big Buck Bunny at 60 fps, and run `deskstream bench <mac> --seconds 30 --json re
 the session, closes it after the time given, and prints and saves the report: the stages, the time
 from the PC presenting a frame to its display showing it, the display's refresh rate, and how long
 each step of connecting took. A run that ends early, because the window was closed, the host went
-away or deskstream was stopped with Ctrl+C or SIGTERM, still prints and saves what it measured, says
+away or DeskStream was stopped with Ctrl+C or SIGTERM, still prints and saves what it measured, says
 why in the report's `ended_early`, and exits with an error.
 Benchmarks use default settings unless you pass an option. Add `--fps 120` to request
 the higher rate and `--format h264` for the Mac CPU path at 4K120. In JSON, `requested_fps` is the configured ceiling and `fps` counts
@@ -402,8 +402,8 @@ On a Mac, the same `deskstream.app` installed by `tools/install-mac.sh` connects
 other Macs from its window (or from a terminal with `deskstream pair <address> <PIN>` and
 `open -a ~/Applications/deskstream.app --args connect <address>`).
 
-The first session asks whether deskstream may find devices on the local network; allow it. With
-deskstream switched on under Accessibility in System Settings > Privacy & Security, the window
+The first session asks whether DeskStream may find devices on the local network; allow it. With
+DeskStream switched on under Accessibility in System Settings > Privacy & Security, the window
 also takes system shortcuts such as Command+Tab while it is in front. Command acts as Ctrl on the
 PC, so Command+C copies there, Control as the Windows key and Option as Alt. That is the Mac's
 `swap_command_control` setting under `input` in its `settings.json`, on unless you turn it off;

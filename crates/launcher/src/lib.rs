@@ -1,4 +1,4 @@
-//! The deskstream desktop app: a tray or menu bar icon and a small window listing paired
+//! The DeskStream desktop app: a tray or menu bar icon and a small window listing paired
 //! devices, whether each answers, its round trip, and the settings sessions follow. Each session
 //! runs as a child `deskstream connect` process.
 

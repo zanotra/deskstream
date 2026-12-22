@@ -1,4 +1,4 @@
-//! Finding, verifying and installing a newer deskstream release.
+//! Finding, verifying and installing a newer DeskStream release.
 //!
 //! Each release publishes `SHA256SUMS.txt`, signed with the release key in `release-key.pub`
 //! (`SHA256SUMS.txt.minisig`). The newest release's two files say which version it is and the

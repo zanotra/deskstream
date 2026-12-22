@@ -1,6 +1,6 @@
 [package]
 name = "deskstream-proto"
-description = "Wire types shared by the deskstream host and client"
+description = "Wire types shared by the DeskStream host and client"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

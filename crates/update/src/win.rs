@@ -33,7 +33,7 @@ fn beside(exe: &Path, suffix: &str) -> PathBuf {
 }
 
 fn current() -> Result<PathBuf> {
-    std::env::current_exe().context("could not find deskstream's executable")
+    std::env::current_exe().context("could not find DeskStream's executable")
 }
 
 /// Downloads the release beside the running copy and checks it against the signed checksum.

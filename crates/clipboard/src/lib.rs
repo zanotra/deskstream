@@ -80,7 +80,7 @@ pub fn copied_files() -> Vec<std::path::PathBuf> {
     Vec::new()
 }
 
-/// This machine's clipboard, or None on a platform deskstream does not share one on.
+/// This machine's clipboard, or None on a platform DeskStream does not share one on.
 pub fn system() -> Option<Arc<dyn Clipboard>> {
     #[cfg(target_os = "macos")]
     return Some(Arc::new(mac::Pasteboard::general()));

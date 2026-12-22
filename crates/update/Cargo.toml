@@ -1,6 +1,6 @@
 [package]
 name = "deskstream-update"
-description = "Finding, verifying and installing newer deskstream releases"
+description = "Finding, verifying and installing newer DeskStream releases"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

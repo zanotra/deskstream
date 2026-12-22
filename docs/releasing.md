@@ -1,4 +1,4 @@
-# Releasing deskstream
+# Releasing DeskStream
 
 GitHub Actions builds, verifies and publishes release assets through
 [`.github/workflows/release.yml`](../.github/workflows/release.yml).
@@ -28,6 +28,7 @@ or updating a release publishes that file as the release body. Keep edits in the
 so a rerun preserves them. Artifact-only builds do not require notes.
 
 - Lead with the version, the most useful changes and direct download links.
+- Write the product's name as DeskStream; the notes for v0.3.0 and earlier predate it.
 - Put breaking changes or changed defaults before the update steps. Mention pairing
   and platform requirements when relevant.
 - Show how to use the highlights. Use sample data for screenshots and link to
@@ -51,7 +52,7 @@ so a rerun preserves them. Artifact-only builds do not require notes.
    ```sh
    git switch main
    git pull --ff-only
-   git tag -a v0.3.0 -m "deskstream v0.3.0"
+   git tag -a v0.3.0 -m "DeskStream v0.3.0"
    git push origin v0.3.0
    ```
 
@@ -173,7 +174,7 @@ GitHub:
   workflow auto-detects the identity from the imported `.p12`.
 
 Treat `MACOS_CERT_P12` and `MACOS_CERT_PASSWORD` as sensitive credentials: anything signed with
-that certificate inherits deskstream's granted macOS privacy permissions on Macs that already
+that certificate inherits DeskStream's granted macOS privacy permissions on Macs that already
 trust it.
 
 ### Enable Apple Developer ID notarization (optional)

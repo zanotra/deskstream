@@ -1,7 +1,7 @@
 #!/bin/sh
 # Builds deskstream.app, signs it and packages it as a drag-to-Applications .dmg in dist/, and as
 # the .zip the app's updater installs from. Run it on the Mac; it does not stop or modify any
-# installed copy of deskstream.
+# installed copy of DeskStream.
 #
 # Uses the shared signing keychain from tools/mac-bundle.sh so macOS keeps permissions across
 # builds signed with the same certificate.
@@ -59,7 +59,7 @@ ln -s /Applications "$dmg_root/Applications"
 
 echo "$tool: creating $dmg_name"
 hdiutil create \
-	-volname "$app_name $version" \
+	-volname "$display_name $version" \
 	-srcfolder "$dmg_root" \
 	-ov \
 	-format ULMO \

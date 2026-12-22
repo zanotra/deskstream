@@ -21,7 +21,7 @@ dest=${1:-$HOME/Applications}
 mac_bundle_init install-mac "$repo" deskstream-install
 build_signed_app
 
-# Any deskstream (or replaced deskstream Host) running from the install directory holds the
+# Any DeskStream (or replaced deskstream Host) running from the install directory holds the
 # instance socket, control socket or UDP port, so stop it before replacing the bundle. Copies
 # running from anywhere else are left alone.
 pids_of_replaced() {
@@ -36,14 +36,14 @@ pids_of_replaced() {
 
 pids=$(pids_of_replaced)
 if [ -n "$pids" ]; then
-	echo "$tool: stopping deskstream running from $dest"
+	echo "$tool: stopping DeskStream running from $dest"
 	# shellcheck disable=SC2086 # one argument per process id
 	kill $pids 2>/dev/null || true
 	for _ in 1 2 3 4 5 6 7 8 9 10; do
 		[ -n "$(pids_of_replaced)" ] || break
 		sleep 0.5
 	done
-	[ -z "$(pids_of_replaced)" ] || fail "deskstream running from $dest did not stop; quit it and try again"
+	[ -z "$(pids_of_replaced)" ] || fail "DeskStream running from $dest did not stop; quit it and try again"
 fi
 
 # Remove the old separate host bundle from the same install directory if present.

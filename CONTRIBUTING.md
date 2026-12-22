@@ -1,4 +1,4 @@
-# Contributing to deskstream
+# Contributing to DeskStream
 
 [Report a bug or propose a feature](https://github.com/zanotra/deskstream/issues/new/choose). For a suspected vulnerability, use [private reporting](SECURITY.md).
 

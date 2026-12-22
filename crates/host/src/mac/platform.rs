@@ -548,12 +548,12 @@ impl HostPlatform for MacPlatform {
     ) -> Result<Box<dyn PlatformSession>, String> {
         if !permissions::screen_recording_allowed() {
             return Err(
-                "Screen Recording is not allowed for deskstream Host on the Mac".to_owned(),
+                "Screen Recording is not allowed for DeskStream Host on the Mac".to_owned(),
             );
         }
         if !permissions::accessibility_allowed(false) {
             return Err(
-                "Accessibility is not allowed for deskstream Host on the Mac, so it cannot use the keyboard and mouse"
+                "Accessibility is not allowed for DeskStream Host on the Mac, so it cannot use the keyboard and mouse"
                     .to_owned(),
             );
         }

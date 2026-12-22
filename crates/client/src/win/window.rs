@@ -415,7 +415,7 @@ pub fn run(runtime: &tokio::runtime::Runtime, start: Start, data: &Data) -> Resu
 }
 
 fn title(host: &str) -> String {
-    format!("{host} (deskstream)")
+    format!("{host} (DeskStream)")
 }
 
 /// A window's render state, with the menu and stats as the settings start them.

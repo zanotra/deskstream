@@ -2,7 +2,7 @@ fn main() {
     println!("cargo::rerun-if-changed=ui/icon-small.svg");
     println!("cargo::rerun-if-changed=ui/icon.svg");
     match std::env::var("CARGO_CFG_TARGET_OS").as_deref() {
-        Ok("windows") => deskstream_app_icon::windows("deskstream", "deskstream")
+        Ok("windows") => deskstream_app_icon::windows("deskstream", "DeskStream")
             .expect("could not embed the app icon"),
         Ok("macos") => {
             let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo OUT_DIR"));

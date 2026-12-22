@@ -436,8 +436,8 @@ impl Shared {
                 place += 1;
             }
             let name = match place {
-                0 => format!("deskstream for {}", client.name),
-                _ => format!("deskstream {} for {}", place + 1, client.name),
+                0 => format!("DeskStream for {}", client.name),
+                _ => format!("DeskStream {} for {}", place + 1, client.name),
             };
             let serial = first.wrapping_add(place);
             state.coming = Some((serial, Some(client.fingerprint)));
@@ -865,7 +865,7 @@ mod tests {
         assert!(session.yours(3));
         assert!(os.is_made_with(3, 0x04030203));
         let listed = made.list();
-        assert_eq!(listed[2].name, "deskstream 3 for PC");
+        assert_eq!(listed[2].name, "DeskStream 3 for PC");
         assert_eq!(listed[2].mode, OTHER);
         assert!(session.resolve(Target::Display(DisplayId(99))).is_err());
         drop(session);

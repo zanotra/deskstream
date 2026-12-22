@@ -4467,7 +4467,7 @@ async fn a_new_session_cannot_open_on_a_display_made_for_the_running_one() {
     let mut listed = fake_displays();
     listed.push(Display {
         id: MADE,
-        name: "deskstream for probe".into(),
+        name: "DeskStream for probe".into(),
         main: false,
         for_session: true,
         yours: false,
@@ -4506,7 +4506,7 @@ async fn a_client_removes_only_the_displays_made_for_it() {
     let mut listed = fake_displays();
     listed.push(Display {
         id: MADE,
-        name: "deskstream for Test PC".into(),
+        name: "DeskStream for Test PC".into(),
         main: false,
         for_session: true,
         ..listed[0].clone()

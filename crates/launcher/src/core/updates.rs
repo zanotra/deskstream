@@ -212,7 +212,7 @@ impl<H: HostControl, C: Connections, O: System, U: Updater> Launcher<H, C, O, U>
 /// What the popup shows for `update`, `blocked` while a session holds restarting back.
 pub fn view(update: &Update, blocked: bool) -> UpdateView {
     let current = env!("CARGO_PKG_VERSION");
-    let wait = "Updating restarts deskstream. End the session first.";
+    let wait = "Updating restarts DeskStream. End the session first.";
     let mut view = UpdateView {
         badge: update.release().is_some(),
         ..Default::default()
@@ -224,16 +224,16 @@ pub fn view(update: &Update, blocked: bool) -> UpdateView {
         }
         Update::Latest => {
             view.stage = UpdateStage::Latest;
-            view.title = "deskstream is up to date".into();
+            view.title = "DeskStream is up to date".into();
             view.detail = format!("You have the latest version, {current}.");
         }
         Update::Available(version) => {
             view.stage = UpdateStage::Available;
-            view.title = format!("deskstream {version} is available");
+            view.title = format!("DeskStream {version} is available");
             view.detail = if blocked {
                 wait.into()
             } else {
-                format!("You have {current}. deskstream restarts to finish.")
+                format!("You have {current}. DeskStream restarts to finish.")
             };
             view.action = "Update".into();
             view.can_act = !blocked;
@@ -244,7 +244,7 @@ pub fn view(update: &Update, blocked: bool) -> UpdateView {
             total,
         } => {
             view.stage = UpdateStage::Downloading;
-            view.title = format!("Downloading deskstream {version}");
+            view.title = format!("Downloading DeskStream {version}");
             view.progress = total
                 .filter(|&total| total > 0)
                 .map(|total| (*done as f64 / total as f64).clamp(0., 1.) as f32);
@@ -255,27 +255,27 @@ pub fn view(update: &Update, blocked: bool) -> UpdateView {
         }
         Update::Ready(version) => {
             view.stage = UpdateStage::Ready;
-            view.title = format!("deskstream {version} is ready");
+            view.title = format!("DeskStream {version} is ready");
             view.detail = if blocked {
                 wait.into()
             } else {
-                "Restart deskstream to finish.".into()
+                "Restart DeskStream to finish.".into()
             };
             view.action = "Restart".into();
             view.can_act = !blocked;
         }
         Update::Installing(version) | Update::Restarting(version) => {
             view.stage = UpdateStage::Installing;
-            view.title = format!("Installing deskstream {version}");
-            view.detail = "deskstream restarts in a moment.".into();
+            view.title = format!("Installing DeskStream {version}");
+            view.detail = "DeskStream restarts in a moment.".into();
         }
         Update::Installed(version) => {
             view.stage = UpdateStage::Installed;
-            view.title = format!("deskstream {version} is installed");
+            view.title = format!("DeskStream {version} is installed");
             view.detail = if blocked {
                 wait.into()
             } else {
-                "Restart deskstream to use it.".into()
+                "Restart DeskStream to use it.".into()
             };
             view.action = "Restart".into();
             view.can_act = !blocked;

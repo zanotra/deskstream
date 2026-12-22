@@ -97,7 +97,7 @@ pub fn run(
     if app.activationPolicy() != NSApplicationActivationPolicy::Accessory
         && !app.setActivationPolicy(NSApplicationActivationPolicy::Accessory)
     {
-        tracing::warn!("could not start deskstream in menu bar mode");
+        tracing::warn!("could not start DeskStream in menu bar mode");
     }
     let delegate = Controller::new(mtm, initial_light);
     let mut shell = Shell {
@@ -280,7 +280,7 @@ impl Controller {
             item
         };
         let separator = || menu.addItem(&NSMenuItem::separatorItem(mtm));
-        add("Open deskstream", sel!(openLauncher:), true);
+        add("Open DeskStream", sel!(openLauncher:), true);
         if !state.host_status.is_empty() {
             separator();
             add(&state.host_status, sel!(openHost:), true);
@@ -305,18 +305,18 @@ impl Controller {
 
 fn status_item(mtm: MainThreadMarker) -> Result<Retained<NSStatusItem>> {
     let pixels = include_bytes!(concat!(env!("OUT_DIR"), "/menu-template.rgba"));
-    let bitmap = bitmap(pixels, 36, 36).context("could not create the deskstream menu image")?;
+    let bitmap = bitmap(pixels, 36, 36).context("could not create the DeskStream menu image")?;
     let image = NSImage::initWithCGImage_size(NSImage::alloc(), &bitmap, NSSize::new(18., 18.));
     image.setTemplate(true);
-    image.setAccessibilityDescription(Some(ns_string!("deskstream")));
+    image.setAccessibilityDescription(Some(ns_string!("DeskStream")));
     let bar = NSStatusBar::systemStatusBar();
     let item = bar.statusItemWithLength(NSVariableStatusItemLength);
     let Some(button) = item.button(mtm) else {
         bar.removeStatusItem(&item);
-        anyhow::bail!("could not create the deskstream menu button");
+        anyhow::bail!("could not create the DeskStream menu button");
     };
     button.setImage(Some(&image));
-    button.setToolTip(Some(ns_string!("deskstream")));
+    button.setToolTip(Some(ns_string!("DeskStream")));
     Ok(item)
 }
 
@@ -385,7 +385,7 @@ impl Window {
         };
         // SAFETY: closing must not release our retained reference.
         unsafe { native.setReleasedWhenClosed(false) };
-        native.setTitle(ns_string!("deskstream"));
+        native.setTitle(ns_string!("DeskStream"));
         native.setMinSize(NSSize::new(min_size.0.into(), min_size.1.into()));
         native.setHasShadow(true);
         native.setOpaque(false);
@@ -699,7 +699,7 @@ impl PlatformControl for Shell {
                 .app
                 .setActivationPolicy(NSApplicationActivationPolicy::Regular)
         {
-            tracing::warn!("could not bring deskstream into the Dock");
+            tracing::warn!("could not bring DeskStream into the Dock");
         }
         let window = Window::new(self.app.mtm(), size, min_size, light_theme);
         window.view.resize();
@@ -720,7 +720,7 @@ impl PlatformControl for Shell {
                     .app
                     .setActivationPolicy(NSApplicationActivationPolicy::Accessory)
             {
-                tracing::warn!("could not return deskstream to menu bar mode");
+                tracing::warn!("could not return DeskStream to menu bar mode");
             }
         }
     }
@@ -834,7 +834,7 @@ impl PlatformControl for Shell {
         if let Some(wake) = wake {
             self.app.postEvent_atStart(&wake, true);
         } else {
-            tracing::error!("could not wake the deskstream run loop for shutdown");
+            tracing::error!("could not wake the DeskStream run loop for shutdown");
         }
     }
 }

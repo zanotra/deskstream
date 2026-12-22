@@ -131,7 +131,7 @@ impl Shell {
             hIcon: self.icon.get(),
             ..Default::default()
         };
-        for (out, ch) in data.szTip.iter_mut().zip("deskstream".encode_utf16()) {
+        for (out, ch) in data.szTip.iter_mut().zip("DeskStream".encode_utf16()) {
             *out = ch;
         }
         let op = if add { NIM_ADD } else { NIM_DELETE };
@@ -184,7 +184,7 @@ pub fn run(
             let hwnd = CreateWindowExW(
                 WS_EX_TOOLWINDOW,
                 TRAY_CLASS,
-                w!("deskstream"),
+                w!("DeskStream"),
                 WS_POPUP,
                 0,
                 0,
@@ -354,7 +354,7 @@ fn popup(hwnd: HWND, state: &TrayState) -> Result<Option<PlatformEvent>> {
             )
         };
         let separator = || AppendMenuW(menu.0, MF_SEPARATOR, 0, None);
-        item("Open deskstream", true, TrayOpen)?;
+        item("Open DeskStream", true, TrayOpen)?;
         if !state.host_status.is_empty() {
             separator()?;
             item(&state.host_status, true, TrayOpenHost)?;
@@ -539,7 +539,7 @@ fn create_window(instance: HINSTANCE, size: (f32, f32)) -> Result<HWND> {
         Ok(CreateWindowExW(
             WINDOW_EX_STYLE::default(),
             WINDOW_CLASS,
-            w!("deskstream"),
+            w!("DeskStream"),
             WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_SYSMENU | WS_CLIPCHILDREN,
             x,
             y,
