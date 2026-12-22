@@ -423,7 +423,12 @@ jobs:
           # The updater unpacks deskstream.app and requires the running copy's signature of it.
           app="$unpacked/deskstream.app"
           codesign --verify --deep --strict --verbose=2 "$app"
-          requirement=$(codesign -d -r- "$app" 2>/dev/null | sed -n 's/^designated => //p')
+          # An ad-hoc signature's requirement is implicit, which codesign prints as "# designated => ...".
+          requirement=$(codesign -d -r- "$app" 2>/dev/null | sed -n 's/^\(# \)\{0,1\}designated => //p')
+          if [ -z "$requirement" ]; then
+            echo "::error::codesign reported no designated requirement for $app"
+            exit 1
+          fi
           codesign --verify --deep --strict -R "=$requirement" "$app"
           "$app/Contents/MacOS/deskstream" --version | grep -F "$VERSION"
       - name: Sign, notarize and staple .dmg
