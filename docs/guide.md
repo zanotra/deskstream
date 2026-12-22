@@ -11,6 +11,9 @@ Needs macOS 14.2 or later.
 From [GitHub Releases](https://github.com/zanotra/deskstream/releases/latest), download `deskstream-<version>-macos-arm64.dmg`, open it, and drag
 `deskstream.app` to `Applications`.
 
+macOS stops the first launch because the app is not signed by Apple; [First launch](../README.md#first-launch)
+shows how to open it.
+
 To build from a checkout, install Rust (`rustup`), the Xcode command line tools and CMake
 (`brew install cmake`), which builds the Opus codec. Each fresh Mac build directory downloads a
 pinned copy of x264. The build verifies it and links it into the app. The packaged
@@ -49,6 +52,9 @@ Recording.
 Windows ships as a single standalone portable `deskstream.exe` with no installer: drop
 `deskstream.exe` anywhere and run it. It includes the tray icon, the device window, optional
 in-app hosting, and all CLI subcommands (`connect`, `pair`, `bench`, `host`).
+
+SmartScreen or Smart App Control may stop the first launch because `deskstream.exe` is not signed;
+[First launch](../README.md#first-launch) shows how to run it.
 
 Download `deskstream-<version>-windows-x86_64.exe` from [GitHub Releases](https://github.com/zanotra/deskstream/releases/latest) (or the
 `deskstream-windows` artifact of the latest CI run), or cross-build it on Linux:
