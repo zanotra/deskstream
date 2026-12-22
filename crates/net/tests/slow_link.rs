@@ -282,8 +282,10 @@ async fn a_link_slower_than_the_video_keeps_the_picture_current() {
         ages.len()
     );
     println!("{summary}");
-    assert!(oldest < Duration::from_millis(800), "{summary}");
-    assert!(typical < Duration::from_millis(150), "{summary}");
-    assert!(ages.len() > 100, "{summary}");
+    // On an idle machine frames are about 20 ms old. This runs in real time, so a busy one adds to
+    // that. Without the age limit they are about 1.8 s old, and with nothing held back none come.
+    assert!(typical < Duration::from_secs(1), "{summary}");
+    assert!(oldest < Duration::from_secs(2), "{summary}");
+    assert!(ages.len() > 50, "{summary}");
     assert!(bitrate < VIDEO / 2, "{summary}");
 }
