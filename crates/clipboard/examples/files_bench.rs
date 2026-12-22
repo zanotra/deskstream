@@ -6,15 +6,16 @@
 //! cargo run --release -p deskstream-clipboard --example files_bench -- host <listen address> <folder> [--no-video]
 //! cargo run --release -p deskstream-clipboard --example files_bench -- send <host address> <PIN> <MiB> [file count]
 //!
-//! The host streams made-up frames of `FRAME_BYTES` at `FPS`, and keeps its identity and the
-//! files it receives in the folder, marked as this machine marks downloads; it never touches the
-//! clipboard. The sender sends a file of made-up bytes, deleted afterwards, and reports
-//! the transfer's rate and each frame's latency, from the host starting to send it to its last
-//! byte arriving, before and during the transfer. `loopback` runs both here, the client going
-//! through a relay that holds each packet for half the round trip; the round trip it reports adds
-//! what the two ends take. `paste` does the same with files the host copied, which the client reads
-//! in order, one after the other, as a paste would; what the pasting app and its disk take is not
-//! in it. Pass --no-video on the host to measure a file transfer without competing video traffic.
+//! The host streams made-up frames of `FRAME_BYTES` at `FPS`, smaller while the session is held to
+//! less than their bitrate, and keeps its identity and the files it receives in the folder, marked
+//! as this machine marks downloads; it never touches the clipboard. The sender sends a file of
+//! made-up bytes, deleted afterwards, and reports the transfer's rate, the bitrate the video is
+//! held to and each frame's latency, from the host starting to send it to its last byte arriving,
+//! before and during the transfer. `loopback` runs both here, the client going through a relay that
+//! holds each packet for half the round trip; the round trip it reports adds what the two ends
+//! take. `paste` does the same with files the host copied, which the client reads in order, one
+//! after the other, as a paste would; what the pasting app and its disk take is not in it. Pass
+//! --no-video on the host to measure a file transfer without competing video traffic.
 
 use std::net::{SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
@@ -45,6 +46,7 @@ use deskstream_proto::share::{ClipboardItem, MAX_FILES, Sharing};
 const FPS: u32 = 120;
 /// About 100 Mbit/s at `FPS`, as a busy desktop at 4K takes.
 const FRAME_BYTES: usize = 100_000;
+const BITRATE: u32 = FRAME_BYTES as u32 * 8 * FPS;
 const KEYFRAME_BYTES: usize = 1_000_000;
 const SIZE: (u32, u32) = (3840, 2160);
 /// How long the video runs alone before the transfer, to compare with.
@@ -294,11 +296,13 @@ async fn measure(
 ) -> Result<()> {
     let phase = Arc::new(AtomicU8::new(BEFORE));
     let latencies: Arc<Mutex<[Vec<i64>; 2]>> = Arc::default();
+    let rates: Arc<Mutex<[Vec<f64>; 2]>> = Arc::default();
     let skipped = Arc::new(Mutex::new([0u64; 2]));
     let mut frames = incoming.frames;
     let clock = Arc::clone(&session.clock);
-    let (seen, seen_phase, seen_skipped) = (
+    let (seen, seen_rates, seen_phase, seen_skipped) = (
         Arc::clone(&latencies),
+        Arc::clone(&rates),
         Arc::clone(&phase),
         Arc::clone(&skipped),
     );
@@ -316,6 +320,11 @@ async fn measure(
                     frame.number.saturating_sub(last.saturating_add(1));
             }
             last = Some(frame.number);
+            if !frame.keyframe {
+                let bits = frame.data.len() as f64 * 8.0;
+                seen_rates.lock().unwrap_or_else(PoisonError::into_inner)[at]
+                    .push(bits * f64::from(FPS) / 1e6);
+            }
             if let Some(sent) = clock.from_host(frame.timing.sent_us) {
                 seen.lock().unwrap_or_else(PoisonError::into_inner)[at]
                     .push(frame.timing.received_us as i64 - sent);
@@ -361,6 +370,14 @@ async fn measure(
         .unwrap_or_else(PoisonError::into_inner)
         .clone();
     let skipped = *skipped.lock().unwrap_or_else(PoisonError::into_inner);
+    let rates = rates.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    for (name, rates) in ["before", "during"].into_iter().zip(rates) {
+        println!(
+            "bitrate {name}: mean {:.1} Mbit/s, lowest {:.1} Mbit/s",
+            rates.iter().sum::<f64>() / rates.len() as f64,
+            rates.iter().copied().fold(f64::NAN, f64::min)
+        );
+    }
     for (name, (mut latency, skipped)) in ["before", "during"]
         .into_iter()
         .zip(latencies.into_iter().zip(skipped))
@@ -515,18 +532,22 @@ impl PlatformSession for Session {
         let stop = Arc::new(AtomicBool::new(false));
         if self.video {
             let stopped = Arc::clone(&stop);
-            let (frame, keyframe) = (
-                Bytes::from(vec![0u8; FRAME_BYTES]),
-                Bytes::from(vec![0u8; KEYFRAME_BYTES]),
-            );
+            let frame = Bytes::from(vec![0u8; FRAME_BYTES]);
+            let keyframe = Bytes::from(vec![0u8; KEYFRAME_BYTES]);
             std::thread::spawn(move || {
                 let started = Instant::now();
                 let mut sent = 0u64;
                 while !stopped.load(Ordering::Acquire) && !sink.is_closed() {
                     let key = sink.take_keyframe_request();
+                    // As large as an encoder makes them at the bitrate the session is held to.
+                    let len = sink.bitrate(BITRATE) / 8 / FPS;
                     sink.push(EncodedFrame {
                         codec: format.codec(),
-                        data: if key { keyframe.clone() } else { frame.clone() },
+                        data: if key {
+                            keyframe.clone()
+                        } else {
+                            frame.slice(..len as usize)
+                        },
                         keyframe: key,
                         encode_us: 0,
                         encoded_at: Instant::now(),
@@ -545,7 +566,7 @@ impl PlatformSession for Session {
                 height: SIZE.1,
                 fps: FPS,
                 display: DisplayId(1),
-                bitrate: FRAME_BYTES as u32 * 8 * FPS,
+                bitrate: BITRATE,
             },
         }))
     }

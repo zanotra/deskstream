@@ -134,8 +134,8 @@ gigabit transfer (the Mac's, 768 KB, about 6 ms), so packets arriving while the 
 busy are dropped, and the sender slows down at each drop as if the network were congested. A transfer stream moves at most its receive window each round
 trip, so the host gives each stream a file's credit, 4 MiB, and the credit alone bounds what a
 file has on the way. `crates/clipboard/examples/files_bench.rs` measures files sent or read as a
-paste reads them, and the video's latency meanwhile, on loopback through a relay that delays
-packets, or files sent between two machines.
+paste reads them, and the video's latency and bitrate meanwhile, on loopback through a relay that
+delays packets, or files sent between two machines.
 
 ## Pairing
 
