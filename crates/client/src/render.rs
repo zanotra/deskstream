@@ -1,7 +1,8 @@
 //! Decode every reference frame and present the newest picture the display can take.
 //! Keep decoding during a synced presentation so waiting for a refresh does not build
 //! a queue. The platform's [`Pipeline`] decodes and draws. This thread also times each
-//! frame, updates overlays and tells the sound how late the picture is.
+//! frame, updates overlays and tells the sound how late the picture is. While nobody can see
+//! the window it presents nothing, and soon asks the host to pause the stream.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -27,6 +28,10 @@ use crate::windows::Windows;
 const OVERLAY_REFRESH: Duration = Duration::from_millis(500);
 /// How long a notice, such as the clipboard starting to be shared, stays on screen.
 const NOTICE_TIME: Duration = Duration::from_secs(3);
+
+/// How long a window stays hidden before its stream pauses, so one hidden and shown again right
+/// away, as while switching windows, goes on without a new capture and keyframe.
+const PAUSE_AFTER: Duration = Duration::from_secs(1);
 
 /// A platform's decoder and screen, made and used on the render thread.
 pub trait Pipeline {
@@ -102,6 +107,8 @@ pub struct Shared {
     sizes: Mutex<Sizes>,
     stats_visible: AtomicBool,
     fullscreen: AtomicBool,
+    /// Nobody can see any of the window.
+    hidden: AtomicBool,
     /// What each video mode in the menu asks for.
     videos: Videos,
     menu: Mutex<Menu>,
@@ -141,6 +148,7 @@ impl Shared {
             }),
             stats_visible: AtomicBool::new(false),
             fullscreen: AtomicBool::new(false),
+            hidden: AtomicBool::new(false),
             videos,
             menu: Mutex::new(menu),
             menu_dirty: AtomicBool::new(true),
@@ -213,6 +221,17 @@ impl Shared {
     pub fn set_fullscreen(&self, fullscreen: bool) {
         self.fullscreen.store(fullscreen, Ordering::Release);
         self.wake.notify_one();
+    }
+
+    /// Says whether any of the window can be seen, as when it is minimized or covered.
+    pub fn set_hidden(&self, hidden: bool) {
+        if self.hidden.swap(hidden, Ordering::AcqRel) != hidden {
+            self.wake.notify_one();
+        }
+    }
+
+    fn hidden(&self) -> bool {
+        self.hidden.load(Ordering::Acquire)
     }
 
     /// What to ask the host for to stream in `mode`; None when the session has no choice of
@@ -295,6 +314,8 @@ pub struct Feed<F = Frames> {
     pub session: Arc<Session>,
     frames: F,
     request_keyframe: Box<dyn Fn() + Send>,
+    /// Asks the host to pause the stream or to go on.
+    pause: Box<dyn Fn(bool) + Send>,
     stream: watch::Receiver<StreamInfo>,
     startup: Startup,
     notice: Option<String>,
@@ -313,7 +334,7 @@ impl Feed {
         windows: Option<Arc<Windows>>,
         notice: Option<String>,
     ) -> Self {
-        let input = client.input.clone();
+        let (input, pausing) = (client.input.clone(), client.input.clone());
         Self {
             session: Arc::new(Session {
                 host_name: client.host_name.clone(),
@@ -328,6 +349,7 @@ impl Feed {
             }),
             frames,
             request_keyframe: Box::new(move || input.request_keyframe()),
+            pause: Box::new(move |paused| pausing.pause(paused)),
             stream: client.stream.clone(),
             startup,
             notice,
@@ -337,11 +359,12 @@ impl Feed {
     }
 
     pub fn secondary(session: Arc<Session>, stream: &ClientStream, frames: Frames) -> Self {
-        let input = stream.input.clone();
+        let (input, pausing) = (stream.input.clone(), stream.input.clone());
         Self {
             session,
             frames,
             request_keyframe: Box::new(move || input.request_keyframe()),
+            pause: Box::new(move |paused| pausing.pause(paused)),
             stream: stream.info.clone(),
             startup: Startup::new(Instant::now()),
             notice: None,
@@ -408,6 +431,37 @@ async fn released(pending: &Option<(Arc<Notify>, Instant)>) -> bool {
         .is_ok()
 }
 
+/// When the stream pauses and goes on, from whether the window can be seen.
+#[derive(Default)]
+struct Pause {
+    hidden_since: Option<Instant>,
+    paused: bool,
+}
+
+impl Pause {
+    /// What to ask the host for now, if anything: true to pause.
+    fn follow(&mut self, hidden: bool, now: Instant) -> Option<bool> {
+        if !hidden {
+            self.hidden_since = None;
+            return std::mem::take(&mut self.paused).then_some(false);
+        }
+        let since = *self.hidden_since.get_or_insert(now);
+        if self.paused || now < since + PAUSE_AFTER {
+            return None;
+        }
+        self.paused = true;
+        Some(true)
+    }
+
+    /// Waits until [`Pause::follow`] would pause a window that stays hidden.
+    async fn due(&self) {
+        match self.hidden_since.filter(|_| !self.paused) {
+            Some(since) => tokio::time::sleep_until((since + PAUSE_AFTER).into()).await,
+            None => std::future::pending().await,
+        }
+    }
+}
+
 enum Wake {
     Released(bool),
     Frame(Option<VideoFrame>),
@@ -467,6 +521,7 @@ fn render<P: Pipeline, F: FrameStream>(
         session,
         mut frames,
         request_keyframe,
+        pause: ask_pause,
         stream,
         notice: opening,
         refused,
@@ -509,6 +564,7 @@ fn render<P: Pipeline, F: FrameStream>(
     let mut timed = None;
     let mut pending = None;
     let mut deferred = false;
+    let mut pause = Pause::default();
     let mut release = pipeline.arm_display_release();
     let mut synced_us = 0;
     // Counted from zero, so a copy found too large as the session started gets its notice too.
@@ -532,6 +588,7 @@ fn render<P: Pipeline, F: FrameStream>(
                 frame = frames.recv() => Wake::Frame(frame),
                 reported = released(&pending), if deferred => Wake::Released(reported),
                 () = shared.wake.notified() => Wake::Poke,
+                () = pause.due() => Wake::Poke,
                 () = changed(&mut sharing) => Wake::Poke,
                 // A still desktop can change displays without sending a video frame.
                 () = changed(&mut display_changes), if menu_painted.open() => Wake::Poke,
@@ -554,6 +611,12 @@ fn render<P: Pipeline, F: FrameStream>(
         });
         if shared.sizes().quit {
             break;
+        }
+        // Before drawing, so going on waits for nothing.
+        let hidden = shared.hidden();
+        if let Some(paused) = pause.follow(hidden, Instant::now()) {
+            debug!(paused, "the window was hidden or shown");
+            ask_pause(paused);
         }
         let refresh = matches!(wake, Wake::Refresh);
         let poke = matches!(wake, Wake::Poke);
@@ -719,6 +782,14 @@ fn render<P: Pipeline, F: FrameStream>(
                 pipeline.collect(clock, stats);
             }
             // Nothing to draw over a picture that has not changed.
+            continue;
+        }
+        if hidden {
+            // Presenting would only wait for a drawable a hidden Mac window never gets. Being
+            // shown again wakes this thread to present the last picture.
+            if timed.take().is_some() {
+                stats.display_skipped();
+            }
             continue;
         }
         overlay_drawn = visible;
@@ -1066,6 +1137,7 @@ mod tests {
             }),
             frames,
             request_keyframe: Box::new(|| {}),
+            pause: Box::new(|_| {}),
             stream,
             startup: Startup::new(Instant::now()),
             notice: None,
@@ -1294,6 +1366,104 @@ mod tests {
         )
         .unwrap();
         assert_eq!(*events.lock().unwrap(), ["decode", "flush", "request"]);
+    }
+
+    #[test]
+    fn a_hidden_window_pauses_after_a_while_and_goes_on_at_once() {
+        let mut pause = Pause::default();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        assert_eq!(pause.follow(false, at(0)), None);
+        // Shown again before the pause, nothing reaches the host.
+        assert_eq!(pause.follow(true, at(100)), None);
+        assert_eq!(pause.follow(true, at(1_099)), None);
+        assert_eq!(pause.follow(false, at(1_100)), None);
+        assert_eq!(pause.follow(true, at(1_200)), None);
+        assert_eq!(pause.follow(true, at(2_199)), None);
+        assert_eq!(pause.follow(true, at(2_200)), Some(true));
+        assert_eq!(pause.follow(true, at(9_000)), None);
+        assert_eq!(pause.follow(false, at(9_001)), Some(false));
+        assert_eq!(pause.follow(false, at(9_002)), None);
+    }
+
+    #[test]
+    fn a_hidden_window_presents_nothing_until_it_is_shown_again() {
+        let (tx, rx) = mpsc::channel(4);
+        let (shared, mut feed) = test_setup(false, TestFrames(rx));
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let pipeline = RecordingPipeline {
+            codec: Codec::Hevc,
+            events: Arc::clone(&events),
+            release: None,
+            second: None,
+        };
+        let asked = Arc::clone(&events);
+        feed.pause = Box::new(move |paused| {
+            let event = if paused { "pause" } else { "resume" };
+            asked.lock().unwrap().push(event);
+        });
+        let rendering = {
+            let shared = Arc::clone(&shared);
+            std::thread::spawn(move || {
+                // As the client's: a runtime without workers runs no timers for its handle.
+                let runtime = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(1)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let mut stats = Stats::new(feed.startup);
+                render(
+                    pipeline,
+                    runtime.handle(),
+                    feed,
+                    &shared,
+                    &|| {},
+                    &mut stats,
+                )
+                .unwrap();
+                stats.summary(1_000_000, 0, None)
+            })
+        };
+        // What happened since the last look, once that includes all of `wanted`. One picture is
+        // presented again for each thing that wakes the loop, such as the session's channels closing.
+        let until = |wanted: &[&str]| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let mut events = events.lock().unwrap();
+                events.retain(|event| !matches!(*event, "collect" | "presented"));
+                events.dedup();
+                if wanted.iter().all(|event| events.contains(event)) {
+                    return std::mem::take(&mut *events);
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "not all of {wanted:?} in {events:?}"
+                );
+                drop(events);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        tx.blocking_send(video_frame(0, true)).unwrap();
+        assert_eq!(until(&["present"]), ["decode", "present"]);
+        shared.set_hidden(true);
+        // Frames still on their way keep the decoder in step.
+        tx.blocking_send(video_frame(1, false)).unwrap();
+        let hidden = until(&["decode", "pause"]);
+        // The first picture may be presented once more just before the window is hidden.
+        assert!(
+            !hidden[1..].contains(&"present"),
+            "it presents none of them: {hidden:?}"
+        );
+        shared.set_hidden(false);
+        assert_eq!(
+            until(&["present"]),
+            ["resume", "present"],
+            "the last picture shows without waiting for the host"
+        );
+        drop(tx);
+        let summary = rendering.join().unwrap();
+        assert_eq!(summary.frames_shown, 1);
+        assert_eq!(summary.dropped_by_client, 1);
     }
 
     #[test]

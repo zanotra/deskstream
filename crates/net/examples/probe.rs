@@ -2,7 +2,7 @@
 //!
 //!     cargo run -p deskstream-net --example probe -- --dir <dir> pair <address> <pin>
 //!     cargo run -p deskstream-net --example probe -- --dir <dir> displays <address>
-//!     cargo run -p deskstream-net --example probe -- --dir <dir> record <address> <frames> [out] [--format <id>] [--fit <width>x<height>@<fps>] [--display <id or shape>] [--show <id or shape>] [--make <shape>]... [--open <id, shape or made>]... [--sound <wav>] [--microphone] [--seconds <n>]
+//!     cargo run -p deskstream-net --example probe -- --dir <dir> record <address> <frames> [out] [--format <id>] [--fit <width>x<height>@<fps>] [--display <id or shape>] [--show <id or shape>] [--make <shape>]... [--open <id, shape or made>]... [--sound <wav>] [--microphone] [--seconds <n>] [--pause <n>]
 //!
 //! `displays` lists the host's displays by id. `record --display` streams that display instead of
 //! the main one, and `--show` switches to another halfway through the frames, reporting how long
@@ -20,6 +20,8 @@
 //! device every 10 ms, writes what that device played as a WAV file and reports how long sound
 //! took from the Mac's capture to the device. With `--microphone` it sends a 660 Hz tone as its
 //! microphone, captured as a 44.1 kHz stereo device would, for the host to play.
+//! `--pause` pauses the main stream for that many seconds, one second in, as a hidden window does,
+//! and reports what came meanwhile and how long the picture took to come back.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -40,7 +42,7 @@ use deskstream_proto::control::{
 };
 use deskstream_proto::share::Sharing;
 
-const USAGE: &str = "usage: probe --dir <dir> pair <address> <pin>\n       probe --dir <dir> displays <address>\n       probe --dir <dir> record <address> <frames> [out] [--format <id>] [--fit <width>x<height>@<fps>] [--display <id or shape>] [--show <id or shape>] [--make <shape>]... [--open <id, shape or made>]... [--sound <wav>] [--microphone] [--seconds <n>]";
+const USAGE: &str = "usage: probe --dir <dir> pair <address> <pin>\n       probe --dir <dir> displays <address>\n       probe --dir <dir> record <address> <frames> [out] [--format <id>] [--fit <width>x<height>@<fps>] [--display <id or shape>] [--show <id or shape>] [--make <shape>]... [--open <id, shape or made>]... [--sound <wav>] [--microphone] [--seconds <n>] [--pause <n>]";
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -63,14 +65,8 @@ async fn run(mut args: Vec<String>) -> Result<(), String> {
         .transpose()?
         .unwrap_or(FIT);
     let microphone = take_flag(&mut args, "--microphone");
-    let seconds = take_option(&mut args, "--seconds")
-        .map(|seconds| {
-            seconds
-                .parse::<u64>()
-                .map_err(|_| "seconds must be a number")
-        })
-        .transpose()?
-        .map(Duration::from_secs);
+    let seconds = take_seconds(&mut args, "--seconds")?;
+    let pause = take_seconds(&mut args, "--pause")?;
     let sound = take_option(&mut args, "--sound").map(PathBuf::from);
     let target = |text: String| match text.parse::<u32>() {
         Ok(id) => Ok(Target::Display(DisplayId(id))),
@@ -151,7 +147,11 @@ async fn run(mut args: Vec<String>) -> Result<(), String> {
                 .map_err(|error| error.to_string())?
                 .clone();
             let audio = Audio { sound, microphone };
-            let until = Until { frames, seconds };
+            let until = Until {
+                frames,
+                seconds,
+                pause,
+            };
             let out = out.first().map(PathBuf::from);
             record(
                 &identity,
@@ -193,6 +193,65 @@ fn take_option(args: &mut Vec<String>, name: &str) -> Option<String> {
     let value = args.get(at + 1)?.clone();
     args.drain(at..=at + 1);
     Some(value)
+}
+
+fn take_seconds(args: &mut Vec<String>, name: &str) -> Result<Option<Duration>, String> {
+    take_option(args, name)
+        .map(|seconds| {
+            seconds
+                .parse()
+                .map(Duration::from_secs)
+                .map_err(|_| format!("{name} must be a number of seconds"))
+        })
+        .transpose()
+}
+
+/// Pauses stream 0 for `pause` once it has run for a second, and waits for its next keyframe.
+async fn pause_for(
+    pause: Duration,
+    session: &client::ClientSession,
+    frames: &mut deskstream_net::Frames,
+    main: &mut Recording,
+    started: Instant,
+) -> Result<(), String> {
+    let ended = "the session ended around the pause";
+    let mut read_for = async |time: Duration| {
+        let begun = tokio::time::Instant::now();
+        let (before, mut last) = (main.bytes, Duration::ZERO);
+        let mut came = 0;
+        while let Ok(next) = tokio::time::timeout_at(begun + time, frames.recv()).await {
+            main.add(&next.ok_or(ended)?, started, &session.clock)?;
+            came += 1;
+            last = begun.elapsed();
+        }
+        let megabytes = (main.bytes - before) as f64 / 1e6;
+        Ok::<_, String>(format!(
+            "{came} frames, {megabytes:.2} MB, the last after {:.0} ms",
+            last.as_secs_f64() * 1000.0
+        ))
+    };
+    println!(
+        "in the second before the pause: {}",
+        read_for(Duration::from_secs(1)).await?
+    );
+    session.input.pause(true);
+    println!("in the {pause:?} paused: {}", read_for(pause).await?);
+    session.input.pause(false);
+    let resumed = Instant::now();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let next = tokio::time::timeout_at(deadline, frames.recv()).await;
+        let frame = next.map_err(|_| "no keyframe came within 10 s of resuming")?;
+        let frame = frame.ok_or(ended)?;
+        main.add(&frame, started, &session.clock)?;
+        if frame.keyframe {
+            println!(
+                "the first keyframe came {:.0} ms after resuming",
+                resumed.elapsed().as_secs_f64() * 1000.0
+            );
+            return Ok(());
+        }
+    }
 }
 
 async fn record(
@@ -301,6 +360,9 @@ async fn record(
     let deadline = until
         .seconds
         .map(|seconds| tokio::time::Instant::now() + seconds);
+    if let Some(pause) = until.pause {
+        pause_for(pause, &session, &mut frames, &mut main, started).await?;
+    }
     while main.sends.len() < until.frames {
         let next = match deadline {
             Some(deadline) => match tokio::time::timeout_at(deadline, frames.recv()).await {
@@ -565,6 +627,8 @@ struct Displays {
 struct Until {
     frames: usize,
     seconds: Option<Duration>,
+    /// How long to pause the main stream.
+    pause: Option<Duration>,
 }
 
 /// What `record` does with audio.

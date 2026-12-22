@@ -159,6 +159,14 @@ pub trait PlatformStream: Send + Sync + 'static {
     /// [`PlatformStream::restart`]. Called on a blocking thread. On an error the stream carries
     /// on as it was.
     fn show(&self, target: Target) -> Result<StreamInfo, String>;
+
+    /// Stops capturing and encoding, or starts again with a picture of what the display shows
+    /// now, even when that is still; the sink asks for the keyframe itself. A paused stream
+    /// stays paused through [`PlatformStream::restart`] and [`PlatformStream::show`], which then
+    /// say what it captures once it resumes. A capture that cannot start again is reported as
+    /// one that stopped, through [`FrameSink::display_gone`] or [`FrameSink::capture_stopped`].
+    /// The sink takes no frame while paused. Called on a blocking thread, with each change once.
+    fn set_paused(&self, paused: bool);
 }
 
 /// Capture, encoding and input injection on the host machine.
@@ -889,6 +897,7 @@ impl Inner {
                 displays: marked(&*platform, displays),
                 makes_displays: self.platform.makes_displays(),
                 made,
+                capabilities: deskstream_proto::local_capabilities(),
             })
             .await
         {
@@ -1316,6 +1325,7 @@ impl Control<'_> {
             ClientMessage::RequestKeyframe { slot } => streams.request_keyframe(slot),
             ClientMessage::Open { slot, target, fit } => streams.ask_open(slot, target, fit).await,
             ClientMessage::Close { slot } => streams.close(slot),
+            ClientMessage::Pause { slot, paused } => streams.pause(slot, paused),
             ClientMessage::Remove(id) => {
                 let removed = if self.platform.yours(id) {
                     self.platform.remove(id)

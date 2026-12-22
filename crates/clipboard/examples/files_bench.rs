@@ -595,6 +595,8 @@ impl PlatformStream for Streaming {
     fn show(&self, _: Target) -> Result<StreamInfo, String> {
         Ok(self.info)
     }
+
+    fn set_paused(&self, _: bool) {}
 }
 
 /// Stands in for a machine's clipboard, which it leaves alone, but marks received files as the
