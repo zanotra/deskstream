@@ -74,6 +74,15 @@ fn at(x: i32, y: i32) -> Position {
             y: y as f32,
         },
         pixel: (2 * x, 2 * y),
+        elsewhere: None,
+    }
+}
+
+/// A place off this window's right edge, at `x` and 7 on stream 2's.
+fn over_another(x: u16) -> Position {
+    Position {
+        elsewhere: Some(Spot { slot: 2, x, y: 7 }),
+        ..at(900, 100)
     }
 }
 
@@ -267,6 +276,60 @@ fn host_release_bypasses_menu_and_keeps_capture_for_other_buttons() {
             .input,
         None
     );
+}
+
+#[test]
+fn a_drag_goes_on_in_the_window_under_the_pointer() {
+    let mut c = controller(None);
+    assert_eq!(
+        c.handle(Event::Move(over_another(5))).through,
+        None,
+        "nothing is dragged yet"
+    );
+    let press = c.handle(button(MouseButton::Left, true, at(799, 100)));
+    assert_eq!(press.through, None);
+
+    let across = c.handle(Event::Move(over_another(5)));
+    assert_eq!(across.input, Some(InputEvent::PointerMove { x: 5, y: 7 }));
+    assert_eq!(across.through, Some(2));
+    assert_eq!(c.handle(Event::Move(over_another(5))), Effects::default());
+
+    // The same numbers back on this window's own picture are another place.
+    let origin = c.handle(Event::Move(Position {
+        elsewhere: Some(Spot {
+            slot: 2,
+            x: 0,
+            y: 0,
+        }),
+        ..at(0, 100)
+    }));
+    assert_eq!(origin.through, Some(2));
+    let back = c.handle(Event::Move(at(0, 100)));
+    assert_eq!(back.input, Some(InputEvent::PointerMove { x: 0, y: 0 }));
+    assert_eq!(back.through, None);
+
+    let release = c.handle(button(MouseButton::Left, false, over_another(9)));
+    assert_eq!(
+        release.input,
+        Some(InputEvent::Button {
+            button: MouseButton::Left,
+            down: false,
+            x: 9,
+            y: 7
+        })
+    );
+    assert_eq!(release.through, Some(2));
+    assert_eq!(release.capture, Some(false));
+}
+
+#[test]
+fn dragging_the_menus_button_stays_in_its_window() {
+    let mut c = controller(None);
+    assert_eq!(c.handle(menu_button(true)).capture, Some(true));
+    let moved = c.handle(Event::Move(over_another(5)));
+    assert_eq!((moved.input, moved.through), (None, None));
+    let release = c.handle(button(MouseButton::Left, false, over_another(5)));
+    assert_eq!((release.input, release.through), (None, None));
 }
 
 #[test]

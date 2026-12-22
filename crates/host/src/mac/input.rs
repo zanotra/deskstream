@@ -12,13 +12,19 @@ use objc2_core_graphics::{
 };
 use tracing::warn;
 
-use crate::input_state::{Action, Flags, InputState, MouseKind};
+use crate::input_state::{Action, Flags, InputState, MouseKind, Spot};
 
 struct State {
     input: InputState,
     /// The display each stream shows, which its pointer coordinates map onto.
     displays: [Option<CGDirectDisplayID>; MAX_STREAMS],
     source: Option<CFRetained<CGEventSource>>,
+}
+
+impl State {
+    fn display(&self, slot: Slot) -> Option<CGDirectDisplayID> {
+        self.displays.get(usize::from(slot)).copied().flatten()
+    }
 }
 
 /// One session's keyboard and mouse, with the keys and buttons it holds down, whichever of its
@@ -62,10 +68,9 @@ impl Injector {
     /// Posts `event` from stream `slot`.
     pub fn handle(&self, slot: Slot, event: InputEvent) {
         let mut state = self.lock();
-        let display = state.displays.get(usize::from(slot)).copied().flatten();
         // A stream closed meanwhile has nowhere to point or press, and recording either would
         // turn the open streams' next moves into drags. Releases and keys still go through.
-        if display.is_none()
+        if state.display(slot).is_none()
             && matches!(
                 event,
                 InputEvent::PointerMove { .. } | InputEvent::Button { down: true, .. }
@@ -73,9 +78,9 @@ impl Injector {
         {
             return;
         }
-        let actions = state.input.apply(event, Instant::now());
+        let actions = state.input.apply(slot, event, Instant::now());
         for action in actions {
-            if post(&state, display, action).is_none() {
+            if post(&state, action).is_none() {
                 // The kind only: keys and positions are what the person typed and pointed at.
                 warn!(kind = action.kind(), "could not create an input event");
             }
@@ -83,12 +88,12 @@ impl Injector {
     }
 }
 
-fn point(display: CGDirectDisplayID, x: u16, y: u16) -> CGPoint {
+fn point(display: CGDirectDisplayID, at: Spot) -> CGPoint {
     let bounds = CGDisplayBounds(display);
     let scale = |value: u16, extent: f64| f64::from(value) / f64::from(POINTER_MAX) * extent;
     CGPoint {
-        x: bounds.origin.x + scale(x, bounds.size.width - 1.0),
-        y: bounds.origin.y + scale(y, bounds.size.height - 1.0),
+        x: bounds.origin.x + scale(at.x, bounds.size.width - 1.0),
+        y: bounds.origin.y + scale(at.y, bounds.size.height - 1.0),
     }
 }
 
@@ -124,9 +129,9 @@ fn button_number(button: MouseButton) -> i64 {
     }
 }
 
-/// Posts `action`, its pointer position on `display`. With no display a button still lets go,
-/// where the pointer is, and the pointer goes nowhere.
-fn post(state: &State, display: Option<CGDirectDisplayID>, action: Action) -> Option<()> {
+/// Posts `action`, its pointer position on the display its stream shows. With no display a button
+/// still lets go, where the pointer is, and the pointer goes nowhere.
+fn post(state: &State, action: Action) -> Option<()> {
     let source = state.source.as_deref();
     let (event, flags) = match action {
         Action::Key {
@@ -142,13 +147,12 @@ fn post(state: &State, display: Option<CGDirectDisplayID>, action: Action) -> Op
         Action::Mouse {
             kind,
             button,
-            x,
-            y,
+            at,
             clicks,
             flags,
         } => {
-            let at = match (display, kind) {
-                (Some(display), _) => point(display, x, y),
+            let at = match (state.display(at.slot), kind) {
+                (Some(display), _) => point(display, at),
                 (None, MouseKind::Up) => CGEvent::location(CGEvent::new(source).as_deref()),
                 (None, _) => return Some(()),
             };

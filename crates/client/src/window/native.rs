@@ -80,7 +80,10 @@ impl Window {
     pub fn dispatch(&self, event: Event) -> Operations {
         let effects = self.controller.borrow_mut().handle(event);
         if let Some(input) = effects.input {
-            self.input.send(input);
+            match effects.through {
+                Some(slot) => self.input.for_slot(slot).send(input),
+                None => self.input.send(input),
+            }
         }
         let mut command = None;
         match effects.action {

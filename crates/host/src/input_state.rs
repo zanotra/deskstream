@@ -5,6 +5,7 @@
 
 use std::time::{Duration, Instant};
 
+use deskstream_proto::control::Slot;
 use deskstream_proto::input::{InputEvent, MouseButton, POINTS_PER_NOTCH, SCROLL_NOTCH};
 use deskstream_proto::keys::{self, Modifier};
 
@@ -33,6 +34,24 @@ pub enum MouseKind {
     Drag,
 }
 
+/// A normalized position on the display that stream `slot` shows. The same numbers on another
+/// stream are another place, and a drag can cross from one stream to the next.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Spot {
+    pub slot: Slot,
+    pub x: u16,
+    pub y: u16,
+}
+
+impl Spot {
+    /// Whether a second press here and one at `other` can make a double click.
+    fn near(self, other: Self) -> bool {
+        self.slot == other.slot
+            && self.x.abs_diff(other.x) <= DOUBLE_CLICK_SLOP
+            && self.y.abs_diff(other.y) <= DOUBLE_CLICK_SLOP
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     Key {
@@ -46,8 +65,7 @@ pub enum Action {
     Mouse {
         kind: MouseKind,
         button: MouseButton,
-        x: u16,
-        y: u16,
+        at: Spot,
         clicks: i64,
         flags: Flags,
     },
@@ -70,9 +88,8 @@ impl Action {
 #[derive(Clone, Copy, Debug)]
 struct Click {
     button: MouseButton,
-    at: Instant,
-    x: u16,
-    y: u16,
+    when: Instant,
+    at: Spot,
     count: i64,
 }
 
@@ -85,7 +102,7 @@ pub struct InputState {
     caps_lock: bool,
     /// Buttons held down, in the order they were pressed.
     buttons: Vec<MouseButton>,
-    position: (u16, u16),
+    position: Spot,
     last_click: Option<Click>,
     scroll_remainder: (i32, i32),
 }
@@ -105,33 +122,34 @@ impl InputState {
         Flags(flags)
     }
 
-    pub fn apply(&mut self, event: InputEvent, now: Instant) -> Vec<Action> {
+    /// Applies `event`, which came through stream `slot`.
+    pub fn apply(&mut self, slot: Slot, event: InputEvent, now: Instant) -> Vec<Action> {
         match event {
-            InputEvent::PointerMove { x, y } => vec![self.moved(x, y)],
-            InputEvent::Button { button, down, x, y } => self.button(button, down, x, y, now),
+            InputEvent::PointerMove { x, y } => vec![self.moved(Spot { slot, x, y })],
+            InputEvent::Button { button, down, x, y } => {
+                self.button(button, down, Spot { slot, x, y }, now)
+            }
             InputEvent::Scroll { dx, dy } => self.scroll(dx, dy).into_iter().collect(),
             InputEvent::Key { usage, down } => self.key(usage, down).into_iter().collect(),
             InputEvent::ReleaseAll => self.release_all(),
         }
     }
 
-    fn moved(&mut self, x: u16, y: u16) -> Action {
-        self.position = (x, y);
+    fn moved(&mut self, at: Spot) -> Action {
+        self.position = at;
         let flags = self.flags();
         match self.drag_button() {
             Some(button) => Action::Mouse {
                 kind: MouseKind::Drag,
                 button,
-                x,
-                y,
+                at,
                 clicks: 0,
                 flags,
             },
             None => Action::Mouse {
                 kind: MouseKind::Move,
                 button: MouseButton::Left,
-                x,
-                y,
+                at,
                 clicks: 0,
                 flags,
             },
@@ -146,18 +164,11 @@ impl InputState {
             .or_else(|| self.buttons.first().copied())
     }
 
-    fn button(
-        &mut self,
-        button: MouseButton,
-        down: bool,
-        x: u16,
-        y: u16,
-        now: Instant,
-    ) -> Vec<Action> {
+    fn button(&mut self, button: MouseButton, down: bool, at: Spot, now: Instant) -> Vec<Action> {
         let mut actions = Vec::new();
         // The click lands where the client saw the pointer, even if the last move was lost.
-        if (x, y) != self.position {
-            actions.push(self.moved(x, y));
+        if at != self.position {
+            actions.push(self.moved(at));
         }
         let held = self.buttons.contains(&button);
         if down {
@@ -167,9 +178,8 @@ impl InputState {
             let count = match self.last_click {
                 Some(last)
                     if last.button == button
-                        && now.duration_since(last.at) <= DOUBLE_CLICK_TIME
-                        && last.x.abs_diff(x) <= DOUBLE_CLICK_SLOP
-                        && last.y.abs_diff(y) <= DOUBLE_CLICK_SLOP =>
+                        && now.duration_since(last.when) <= DOUBLE_CLICK_TIME
+                        && last.at.near(at) =>
                 {
                     last.count + 1
                 }
@@ -177,9 +187,8 @@ impl InputState {
             };
             self.last_click = Some(Click {
                 button,
-                at: now,
-                x,
-                y,
+                when: now,
+                at,
                 count,
             });
             self.buttons.push(button);
@@ -197,8 +206,7 @@ impl InputState {
         actions.push(Action::Mouse {
             kind,
             button,
-            x,
-            y,
+            at,
             clicks,
             flags: self.flags(),
         });
@@ -279,12 +287,10 @@ impl InputState {
             }
         }
         for button in std::mem::take(&mut self.buttons) {
-            let (x, y) = self.position;
             actions.push(Action::Mouse {
                 kind: MouseKind::Up,
                 button,
-                x,
-                y,
+                at: self.position,
                 clicks: 1,
                 flags: self.flags(),
             });
@@ -317,24 +323,24 @@ mod tests {
         let mut state = InputState::default();
         let now = Instant::now();
         assert_eq!(
-            state.apply(key(META_LEFT, true), now),
+            state.apply(0, key(META_LEFT, true), now),
             [Action::Modifier {
                 keycode: 0x37,
                 flags: Flags(Flags::COMMAND)
             }]
         );
-        state.apply(key(SHIFT_LEFT, true), now);
+        state.apply(0, key(SHIFT_LEFT, true), now);
         assert_eq!(
-            state.apply(key(KEY_C, true), now),
+            state.apply(0, key(KEY_C, true), now),
             [Action::Key {
                 keycode: 0x08,
                 down: true,
                 flags: Flags(Flags::COMMAND | Flags::SHIFT)
             }]
         );
-        state.apply(key(KEY_C, false), now);
+        state.apply(0, key(KEY_C, false), now);
         assert_eq!(
-            state.apply(key(META_LEFT, false), now),
+            state.apply(0, key(META_LEFT, false), now),
             [Action::Modifier {
                 keycode: 0x37,
                 flags: Flags(Flags::SHIFT)
@@ -346,9 +352,9 @@ mod tests {
     fn left_and_right_modifiers_count_separately() {
         let mut state = InputState::default();
         let now = Instant::now();
-        state.apply(key(keys::SHIFT_LEFT, true), now);
-        state.apply(key(keys::SHIFT_RIGHT, true), now);
-        state.apply(key(keys::SHIFT_LEFT, false), now);
+        state.apply(0, key(keys::SHIFT_LEFT, true), now);
+        state.apply(0, key(keys::SHIFT_RIGHT, true), now);
+        state.apply(0, key(keys::SHIFT_LEFT, false), now);
         assert_eq!(state.flags(), Flags(Flags::SHIFT));
     }
 
@@ -356,10 +362,10 @@ mod tests {
     fn caps_lock_toggles_on_press_only() {
         let mut state = InputState::default();
         let now = Instant::now();
-        state.apply(key(keys::CAPS_LOCK, true), now);
-        assert!(state.apply(key(keys::CAPS_LOCK, false), now).is_empty());
+        state.apply(0, key(keys::CAPS_LOCK, true), now);
+        assert!(state.apply(0, key(keys::CAPS_LOCK, false), now).is_empty());
         assert_eq!(state.flags(), Flags(Flags::CAPS_LOCK));
-        state.apply(key(keys::CAPS_LOCK, true), now);
+        state.apply(0, key(keys::CAPS_LOCK, true), now);
         assert_eq!(state.flags(), Flags(0));
     }
 
@@ -368,6 +374,7 @@ mod tests {
         let mut state = InputState::default();
         let now = Instant::now();
         state.apply(
+            0,
             InputEvent::Button {
                 button: MouseButton::Left,
                 down: true,
@@ -376,18 +383,22 @@ mod tests {
             },
             now,
         );
-        let actions = state.apply(InputEvent::PointerMove { x: 10, y: 10 }, now);
+        let actions = state.apply(0, InputEvent::PointerMove { x: 10, y: 10 }, now);
         assert!(matches!(
             actions[..],
             [Action::Mouse {
                 kind: MouseKind::Drag,
                 button: MouseButton::Left,
-                x: 10,
-                y: 10,
+                at: Spot {
+                    slot: 0,
+                    x: 10,
+                    y: 10
+                },
                 ..
             }]
         ));
         state.apply(
+            0,
             InputEvent::Button {
                 button: MouseButton::Left,
                 down: false,
@@ -396,7 +407,7 @@ mod tests {
             },
             now,
         );
-        let actions = state.apply(InputEvent::PointerMove { x: 20, y: 20 }, now);
+        let actions = state.apply(0, InputEvent::PointerMove { x: 20, y: 20 }, now);
         assert!(matches!(
             actions[..],
             [Action::Mouse {
@@ -407,9 +418,76 @@ mod tests {
     }
 
     #[test]
+    fn a_drag_crosses_streams_and_ends_where_it_got_to() {
+        let now = Instant::now();
+        let button = |down| InputEvent::Button {
+            button: MouseButton::Left,
+            down,
+            x: 10,
+            y: 10,
+        };
+        let there = Spot {
+            slot: 1,
+            x: 10,
+            y: 10,
+        };
+        let mouse = |kind, clicks| Action::Mouse {
+            kind,
+            button: MouseButton::Left,
+            at: there,
+            clicks,
+            flags: Flags(0),
+        };
+        let pressed = || {
+            let mut state = InputState::default();
+            state.apply(0, button(true), now);
+            state
+        };
+
+        // The same numbers on another stream are another place, so the pointer moves there first.
+        assert_eq!(
+            pressed().apply(1, button(false), now),
+            [mouse(MouseKind::Drag, 0), mouse(MouseKind::Up, 1)]
+        );
+
+        // The window that lost focus names its own stream, not the one the drag is over.
+        let mut state = pressed();
+        assert_eq!(
+            state.apply(1, InputEvent::PointerMove { x: 10, y: 10 }, now),
+            [mouse(MouseKind::Drag, 0)]
+        );
+        assert_eq!(
+            state.apply(0, InputEvent::ReleaseAll, now),
+            [mouse(MouseKind::Up, 1)]
+        );
+    }
+
+    #[test]
+    fn presses_on_two_streams_are_no_double_click() {
+        let mut state = InputState::default();
+        let now = Instant::now();
+        for slot in [0, 1] {
+            for down in [true, false] {
+                let click = InputEvent::Button {
+                    button: MouseButton::Left,
+                    down,
+                    x: 10,
+                    y: 10,
+                };
+                let actions = state.apply(slot, click, now);
+                assert!(matches!(
+                    actions.last(),
+                    Some(Action::Mouse { clicks: 1, .. })
+                ));
+            }
+        }
+    }
+
+    #[test]
     fn a_button_away_from_the_pointer_moves_it_first() {
         let mut state = InputState::default();
         let actions = state.apply(
+            0,
             InputEvent::Button {
                 button: MouseButton::Right,
                 down: true,
@@ -423,8 +501,11 @@ mod tests {
             [
                 Action::Mouse {
                     kind: MouseKind::Move,
-                    x: 500,
-                    y: 600,
+                    at: Spot {
+                        slot: 0,
+                        x: 500,
+                        y: 600
+                    },
                     ..
                 },
                 Action::Mouse {
@@ -454,8 +535,8 @@ mod tests {
                 x,
                 y: 100,
             };
-            let pressed = state.apply(down, at);
-            let released = state.apply(up, at);
+            let pressed = state.apply(0, down, at);
+            let released = state.apply(0, up, at);
             let count = |actions: &[Action]| match actions.last() {
                 Some(Action::Mouse { clicks, .. }) => *clicks,
                 _ => panic!("no mouse action"),
@@ -476,6 +557,7 @@ mod tests {
         let now = Instant::now();
         assert!(matches!(
             state.apply(
+                0,
                 InputEvent::Scroll {
                     dx: 0,
                     dy: SCROLL_NOTCH
@@ -486,15 +568,16 @@ mod tests {
         ));
         assert!(
             state
-                .apply(InputEvent::Scroll { dx: 0, dy: 2 }, now)
+                .apply(0, InputEvent::Scroll { dx: 0, dy: 2 }, now)
                 .is_empty()
         );
         assert!(matches!(
-            state.apply(InputEvent::Scroll { dx: 0, dy: 1 }, now)[..],
+            state.apply(0, InputEvent::Scroll { dx: 0, dy: 1 }, now)[..],
             [Action::Scroll { dx: 0, dy: 1, .. }]
         ));
         assert!(matches!(
             state.apply(
+                0,
                 InputEvent::Scroll {
                     dx: -SCROLL_NOTCH,
                     dy: 0
@@ -509,10 +592,11 @@ mod tests {
     fn release_all_lets_go_of_everything_but_caps_lock() {
         let mut state = InputState::default();
         let now = Instant::now();
-        state.apply(key(keys::CAPS_LOCK, true), now);
-        state.apply(key(keys::CONTROL_LEFT, true), now);
-        state.apply(key(KEY_C, true), now);
+        state.apply(0, key(keys::CAPS_LOCK, true), now);
+        state.apply(0, key(keys::CONTROL_LEFT, true), now);
+        state.apply(0, key(KEY_C, true), now);
         state.apply(
+            0,
             InputEvent::Button {
                 button: MouseButton::Middle,
                 down: true,
@@ -521,7 +605,7 @@ mod tests {
             },
             now,
         );
-        let actions = state.apply(InputEvent::ReleaseAll, now);
+        let actions = state.apply(0, InputEvent::ReleaseAll, now);
         assert_eq!(
             actions,
             [
@@ -533,8 +617,11 @@ mod tests {
                 Action::Mouse {
                     kind: MouseKind::Up,
                     button: MouseButton::Middle,
-                    x: 3,
-                    y: 4,
+                    at: Spot {
+                        slot: 0,
+                        x: 3,
+                        y: 4
+                    },
                     clicks: 1,
                     flags: Flags(Flags::CAPS_LOCK | Flags::CONTROL)
                 },
@@ -544,9 +631,9 @@ mod tests {
                 },
             ]
         );
-        assert!(state.apply(InputEvent::ReleaseAll, now).is_empty());
+        assert!(state.apply(0, InputEvent::ReleaseAll, now).is_empty());
         assert!(
-            state.apply(key(KEY_C, false), now).is_empty(),
+            state.apply(0, key(KEY_C, false), now).is_empty(),
             "nothing left to release"
         );
     }
@@ -554,6 +641,6 @@ mod tests {
     #[test]
     fn keys_without_a_mac_code_are_ignored() {
         let mut state = InputState::default();
-        assert!(state.apply(key(0x46, true), Instant::now()).is_empty());
+        assert!(state.apply(0, key(0x46, true), Instant::now()).is_empty());
     }
 }
