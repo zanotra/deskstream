@@ -813,7 +813,7 @@ mod tests {
         let shape = encoder.output.shape.get().copied();
         drop(encoder);
 
-        let frames: Vec<EncodedFrame> = std::iter::from_fn(|| received.try_recv().ok()).collect();
+        let frames: Vec<EncodedFrame> = std::iter::from_fn(|| received.try_recv()).collect();
         assert_eq!(frames.len(), FRAMES as usize);
         let keyframes: Vec<usize> = (0..frames.len()).filter(|&i| frames[i].keyframe).collect();
         assert_eq!(keyframes, [0, REQUESTED_KEYFRAME]);
@@ -924,7 +924,7 @@ mod tests {
                 CMTime::new(index, 120)
             });
             if index == 2 {
-                assert!(received.try_recv().is_err());
+                assert!(received.try_recv().is_none());
                 continue;
             }
             let frame = received.try_recv().unwrap();
@@ -941,7 +941,7 @@ mod tests {
             }
         }
         encoder.finish();
-        assert!(received.try_recv().is_err());
+        assert!(received.try_recv().is_none());
     }
 
     #[test]

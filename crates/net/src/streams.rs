@@ -18,8 +18,9 @@ use tracing::{info, warn};
 
 use crate::error::{NetError, Result};
 use crate::fit::Video;
-use crate::frames::{EncodedFrame, FrameSink, HOST_QUEUE, Stop};
+use crate::frames::{EncodedFrames, FrameSink, HOST_QUEUE, Stop};
 use crate::host::{PlatformSession, PlatformStream, View};
+use crate::link::Link;
 use crate::switch::{Displays, check_target};
 
 /// Keyframes are large; a client asking repeatedly gets at most one per interval and stream.
@@ -223,7 +224,7 @@ struct Starting {
 pub(crate) struct Started {
     stream: Arc<dyn PlatformStream>,
     sink: FrameSink,
-    frames: mpsc::Receiver<EncodedFrame>,
+    frames: EncodedFrames,
     info: StreamInfo,
     fit: Fit,
 }
@@ -235,6 +236,7 @@ pub(crate) struct Streams {
     /// The formats both sides could use as the session started, the client's favourite first.
     formats: Vec<VideoFormat>,
     connection: quinn::Connection,
+    link: Arc<Link>,
     epoch: Instant,
     displays: watch::Receiver<Vec<Display>>,
     /// The displays made for the session as it started, which the host may not list yet.
@@ -298,6 +300,7 @@ impl Streams {
             platform: session.platform,
             encodable: session.encodable,
             formats: session.formats,
+            link: Link::new(session.connection.clone()),
             connection: session.connection,
             epoch: session.epoch,
             displays: session.displays,
@@ -560,10 +563,12 @@ impl Streams {
             keyframe: keys,
         };
         let (connection, sending, epoch) = (self.connection.clone(), sink.clone(), self.epoch);
+        let link = Arc::clone(&self.link);
         let sender = tokio::spawn(async move {
             // A send that fails means the connection closed, which ends the session.
             let _ = send_video(
                 connection,
+                link,
                 frames,
                 sending,
                 epoch,
@@ -736,7 +741,8 @@ async fn start(
 
 async fn send_video(
     connection: quinn::Connection,
-    mut frames: mpsc::Receiver<EncodedFrame>,
+    link: Arc<Link>,
+    mut frames: EncodedFrames,
     sink: FrameSink,
     epoch: Instant,
     slot: Slot,
@@ -746,12 +752,19 @@ async fn send_video(
     // Quinn copies borrowed writes into owned chunks. Split many headers from
     // one allocation and queue each with its payload in the same write.
     let mut headers = bytes::BytesMut::new();
-    while let Some(frame) = frames.recv().await {
-        // Opened first, so waiting for stream credit counts as queueing, not network.
+    // The frame stays in the queue through both waits, so they count as queueing, not network,
+    // and a newer keyframe can take its place.
+    loop {
+        frames.ready().await;
+        link.room(|| frames.starts_over()).await?;
         let mut stream = connection
             .open_uni()
             .await
             .map_err(NetError::from_connection)?;
+        // Always some: only this task takes frames, and a keyframe replaces them in one step.
+        let Some(frame) = frames.try_recv() else {
+            continue;
+        };
         let now = Instant::now();
         let header = FrameHeader {
             slot,
@@ -767,13 +780,13 @@ async fn send_video(
             headers.reserve(128 * HEADER_LEN);
         }
         headers.extend_from_slice(&header.encode());
+        link.follow(&stream, frame.data.len(), frame.keyframe);
         let mut chunks = [headers.split_to(HEADER_LEN).freeze(), frame.data];
         stream.write_all_chunks(&mut chunks).await?;
         // Finishing only fails on a stream already reset, which ends the session anyway.
         let _ = stream.finish();
         number += 1;
     }
-    Ok(())
 }
 
 pub(crate) fn micros(duration: Duration) -> u64 {

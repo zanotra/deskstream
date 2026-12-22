@@ -3,7 +3,7 @@
 //! keyframe. [`FrameSink`] applies that at the host when the network falls behind the encoder,
 //! and [`Sequencer`] at the client when frames finish out of order or the decoder falls behind.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
@@ -28,8 +28,60 @@ pub struct EncodedFrame {
 }
 
 /// Frames waiting to go out. Two is enough to cover one frame on the wire and one being encoded;
-/// anything more is latency.
+/// anything more is latency, so the next one asks the encoder for a keyframe to start over from.
 pub const HOST_QUEUE: usize = 2;
+/// Frames the encoder may hand over between that request and the keyframe. They are kept rather
+/// than dropped: when the screen goes still no keyframe comes, and the last of them is the
+/// picture the client has to end up with.
+const KEYFRAME_LAG: usize = 3;
+
+/// Encoded frames on their way from the encoder's thread to the stream's sender.
+#[derive(Debug)]
+struct Queue {
+    frames: Mutex<VecDeque<EncodedFrame>>,
+    /// Wakes the sender for a frame.
+    changed: Notify,
+    /// The sender is gone, so nothing reads the frames any more.
+    closed: AtomicBool,
+    capacity: usize,
+}
+
+impl Queue {
+    fn frames(&self) -> std::sync::MutexGuard<'_, VecDeque<EncodedFrame>> {
+        self.frames.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// The frames a [`FrameSink`] took, for the one task that sends them.
+#[derive(Debug)]
+pub struct EncodedFrames(Arc<Queue>);
+
+impl EncodedFrames {
+    /// Waits for a frame to be ready without taking it, so one that has to wait can still be
+    /// replaced by a newer keyframe.
+    pub(crate) async fn ready(&self) {
+        while self.0.frames().is_empty() {
+            self.0.changed.notified().await;
+        }
+    }
+
+    /// The next frame, if one is ready.
+    pub fn try_recv(&mut self) -> Option<EncodedFrame> {
+        self.0.frames().pop_front()
+    }
+
+    /// Whether the next frame needs none before it.
+    pub(crate) fn starts_over(&self) -> bool {
+        self.0.frames().front().is_some_and(|frame| frame.keyframe)
+    }
+}
+
+impl Drop for EncodedFrames {
+    fn drop(&mut self) {
+        self.0.closed.store(true, Ordering::Release);
+        self.0.frames().clear();
+    }
+}
 
 #[derive(Debug)]
 struct SinkState {
@@ -106,7 +158,7 @@ impl Limits {
 /// own callback thread.
 #[derive(Clone, Debug)]
 pub struct FrameSink {
-    tx: mpsc::Sender<EncodedFrame>,
+    queue: Arc<Queue>,
     state: Arc<SinkState>,
     control: StreamControl,
 }
@@ -114,16 +166,19 @@ pub struct FrameSink {
 impl FrameSink {
     /// A sink holding up to `capacity` frames. Sessions use [`HOST_QUEUE`]; a larger one suits a
     /// test that collects a whole clip.
-    pub fn new(capacity: usize) -> (Self, mpsc::Receiver<EncodedFrame>) {
+    pub fn new(capacity: usize) -> (Self, EncodedFrames) {
         Self::limited(capacity, None)
     }
 
     /// The decoder's byte limit scales with the encoder's picture size.
-    pub(crate) fn limited(
-        capacity: usize,
-        fit: Option<Fit>,
-    ) -> (Self, mpsc::Receiver<EncodedFrame>) {
-        let (tx, rx) = mpsc::channel(capacity);
+    pub(crate) fn limited(capacity: usize, fit: Option<Fit>) -> (Self, EncodedFrames) {
+        let queue = Arc::new(Queue {
+            frames: Mutex::new(VecDeque::with_capacity(capacity + KEYFRAME_LAG)),
+            changed: Notify::new(),
+            closed: AtomicBool::new(false),
+            capacity,
+        });
+        let frames = EncodedFrames(Arc::clone(&queue));
         // A session starts broken: the client can only begin decoding at a keyframe.
         let state = Arc::new(SinkState {
             broken: AtomicBool::new(true),
@@ -139,11 +194,11 @@ impl FrameSink {
         });
         (
             Self {
-                tx,
+                queue,
                 state,
                 control: StreamControl(Arc::default()),
             },
-            rx,
+            frames,
         )
     }
 
@@ -214,10 +269,11 @@ impl FrameSink {
         self.state.frame_limit.load(Ordering::Acquire)
     }
 
-    /// Queues a frame, or drops it when the network has not taken the previous ones yet. A drop
-    /// asks the encoder for a keyframe and discards later frames until it arrives. A frame too
-    /// large for the client's decoder is dropped too, but asks for nothing: another at the same
-    /// settings would be as large, so the session changes them first.
+    /// Queues a frame. When the network has not taken the previous ones yet, this asks the
+    /// encoder for a keyframe, which replaces every frame still waiting. Only an encoder that
+    /// answers too late has frames dropped until it does. A frame too large for the client's
+    /// decoder is dropped too, but asks for nothing: another at the same settings would be as
+    /// large, so the session changes them first.
     pub fn push(&self, frame: EncodedFrame) {
         if frame.data.len() > self.frame_limit() {
             self.state.dropped.fetch_add(1, Ordering::Relaxed);
@@ -228,15 +284,33 @@ impl FrameSink {
             self.state.oversized_signal.notify_one();
             return;
         }
-        if frame.keyframe {
-            self.state.broken.store(false, Ordering::Release);
-        } else if self.state.broken.load(Ordering::Acquire) {
+        if !frame.keyframe && self.state.broken.load(Ordering::Acquire) {
             self.state.dropped.fetch_add(1, Ordering::Relaxed);
             return;
         }
-        if let Err(mpsc::error::TrySendError::Full(_)) = self.tx.try_send(frame) {
-            self.lost();
+        let queue = &self.queue;
+        let mut frames = queue.frames();
+        if queue.closed.load(Ordering::Acquire) {
+            return;
         }
+        let behind = frames.len() >= queue.capacity;
+        if frame.keyframe {
+            self.state.broken.store(false, Ordering::Release);
+            if behind {
+                let replaced = u32::try_from(frames.len()).unwrap_or(u32::MAX);
+                self.state.dropped.fetch_add(replaced, Ordering::Relaxed);
+                frames.clear();
+            }
+        } else if frames.len() >= queue.capacity + KEYFRAME_LAG {
+            drop(frames);
+            self.lost();
+            return;
+        } else if frames.len() == queue.capacity {
+            self.request_keyframe();
+        }
+        frames.push_back(frame);
+        drop(frames);
+        queue.changed.notify_one();
     }
 
     /// Reports a frame the encoder failed to produce. The ones after it refer to it, so they are
@@ -290,7 +364,7 @@ impl FrameSink {
 
     /// True once the session ended and nothing reads the frames any more.
     pub fn is_closed(&self) -> bool {
-        self.tx.is_closed()
+        self.queue.closed.load(Ordering::Acquire)
     }
 }
 
@@ -607,34 +681,80 @@ mod tests {
         out
     }
 
+    /// Whether each frame waiting in `frames` is a keyframe, taking them all.
+    fn keyframes(frames: &mut EncodedFrames) -> Vec<bool> {
+        std::iter::from_fn(|| frames.try_recv())
+            .map(|frame| frame.keyframe)
+            .collect()
+    }
+
     #[test]
-    fn sink_waits_for_a_keyframe_then_recovers_from_a_full_queue() {
-        let (sink, mut rx) = FrameSink::new(2);
+    fn a_keyframe_replaces_the_frames_the_network_did_not_take() {
+        let (sink, mut frames) = FrameSink::new(2);
         assert!(
             sink.take_keyframe_request(),
             "a new session asks for a keyframe"
         );
         sink.push(encoded(false));
-        assert!(rx.try_recv().is_err(), "nothing before the first keyframe");
-
-        sink.push(encoded(true));
-        sink.push(encoded(false));
-        sink.push(encoded(false)); // queue full: dropped
-        assert!(sink.take_keyframe_request());
-        sink.push(encoded(false)); // still broken: dropped
-        assert_eq!(rx.try_recv().map(|f| f.keyframe).ok(), Some(true));
-        assert_eq!(rx.try_recv().map(|f| f.keyframe).ok(), Some(false));
-        assert!(rx.try_recv().is_err());
-
-        sink.push(encoded(true));
-        sink.push(encoded(false));
-        assert_eq!(rx.try_recv().map(|f| f.keyframe).ok(), Some(true));
-        assert_eq!(rx.try_recv().map(|f| f.keyframe).ok(), Some(false));
-        assert_eq!(
-            sink.dropped(),
-            3,
-            "one before the keyframe, one too many, one broken"
+        assert!(
+            frames.try_recv().is_none(),
+            "nothing before the first keyframe"
         );
+
+        sink.push(encoded(true));
+        sink.push(encoded(false));
+        assert!(!sink.take_keyframe_request());
+        sink.push(encoded(false)); // one too many
+        assert!(sink.take_keyframe_request());
+        sink.push(encoded(false)); // in the encoder already
+        assert_eq!(sink.dropped(), 1, "only the one before the keyframe");
+        sink.push(encoded(true));
+        sink.push(encoded(false));
+        assert_eq!(keyframes(&mut frames), [true, false]);
+        assert_eq!(sink.dropped(), 5);
+
+        sink.push(encoded(false));
+        sink.push(encoded(true));
+        assert_eq!(
+            keyframes(&mut frames),
+            [false, true],
+            "a keyframe replaces nothing while the network keeps up"
+        );
+    }
+
+    #[test]
+    fn a_screen_going_still_while_the_network_is_behind_keeps_its_last_picture() {
+        let (sink, mut frames) = FrameSink::new(2);
+        sink.push(encoded(true));
+        for _ in 0..1 + KEYFRAME_LAG {
+            sink.push(encoded(false));
+        }
+        // No picture follows for the encoder to make the keyframe of.
+        assert_eq!(sink.dropped(), 0);
+        assert_eq!(keyframes(&mut frames), [true, false, false, false, false]);
+    }
+
+    #[test]
+    fn an_encoder_that_ignores_the_request_cannot_grow_the_queue() {
+        let (sink, mut frames) = FrameSink::new(2);
+        sink.push(encoded(true));
+        for _ in 0..50 {
+            sink.push(encoded(false));
+        }
+        assert_eq!(keyframes(&mut frames).len(), 2 + KEYFRAME_LAG);
+        assert_eq!(sink.dropped(), 46);
+        sink.push(encoded(false));
+        assert!(keyframes(&mut frames).is_empty(), "nothing follows a gap");
+        sink.push(encoded(true));
+        assert_eq!(keyframes(&mut frames), [true]);
+    }
+
+    #[test]
+    fn a_sink_is_closed_once_nothing_reads_its_frames() {
+        let (sink, frames) = FrameSink::new(2);
+        assert!(!sink.is_closed());
+        drop(frames);
+        assert!(sink.is_closed());
     }
 
     #[test]
@@ -679,10 +799,7 @@ mod tests {
         assert!(sink.take_keyframe_request());
         sink.push(encoded(false));
         sink.push(encoded(true));
-        let keyframes: Vec<bool> = std::iter::from_fn(|| rx.try_recv().ok())
-            .map(|frame| frame.keyframe)
-            .collect();
-        assert_eq!(keyframes, [true, false, true]);
+        assert_eq!(keyframes(&mut rx), [true, false, true]);
     }
 
     #[test]

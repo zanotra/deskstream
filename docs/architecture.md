@@ -353,10 +353,22 @@ host captured and encoded on its own, in the session's formats.
 - Windows host sockets disable UDP segmentation offload. On a Windows VM with a VirtIO
   adapter, pairing succeeded but the first large burst repeatedly stalled the session
   at both 1200 and 1452 bytes per datagram. Sending individual datagrams restored delivery.
-- The host queues at most two encoded frames (`FrameSink`). When the network has not taken them, the
-  next frame is dropped, the encoder is asked for a keyframe, and everything until it is dropped too,
-  because P-frames after a gap cannot be decoded. A frame the encoder fails to produce counts as
-  dropped.
+- The host queues at most two encoded frames (`FrameSink`). One more asks the encoder for a keyframe,
+  which replaces everything still queued. Up to three frames may come before it, and they are kept:
+  if the screen goes still no keyframe follows, and the last of them is the picture the client has
+  to end up with. An encoder later than that has its frames dropped until the keyframe, because
+  P-frames after a gap cannot be decoded. A frame the encoder fails to produce counts as dropped.
+- QUIC takes whole frames into its own buffer long before the network carries them, so a full queue
+  alone would say nothing about a slow link: at 100 Mbps, busy 4K60 pictures came to be seconds
+  old. What tells is the client's acknowledgement of each frame's stream (`Link`, `Pipe`). A stream's
+  next frame stays in the queue while the oldest one on its way is more than 100 ms past the round
+  trip, or while those on their way would take the link longer than that. A keyframe adds the
+  time the link needs for it, a second at most, or it would make the link late enough to ask for
+  another. Once the link is late, the keyframe that starts a stream over waits until everything it
+  was behind on has arrived. All of a session's streams count together, since they share the
+  connection.
+- Other traffic can fill the network's queue for good. The round trip is the shortest of the last 2 to
+  4 s, so that queue becomes part of the trip.
 - The client queues at most three frames for the decoder; past that it skips to the next keyframe
   and asks for one. Until the decoder has first emptied the queue, while the PC's GPU is still
   starting, up to 120 frames wait instead: the host streams from the moment the session opens,
