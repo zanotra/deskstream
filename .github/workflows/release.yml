@@ -150,13 +150,6 @@ jobs:
           persist-credentials: false
       - name: Install the pinned toolchain
         run: rustup toolchain install
-      # The toolchain CI cached on main, read only: a release never writes a cache, and
-      # install-toolchain.sh checks each piece's digest, so a restored copy is the pinned one.
-      - name: Restore the cross toolchain
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: ${{ runner.tool_cache }}/deskstream-toolchain
-          key: cross-toolchain-windows-${{ hashFiles('tools/toolchain.env') }}
       - name: Build single-file portable deskstream.exe
         run: >-
           bash tools/cross.sh windows build --locked --release
