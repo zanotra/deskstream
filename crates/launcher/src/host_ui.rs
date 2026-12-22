@@ -23,7 +23,7 @@ pub struct HostViewState {
     pub pairing_remaining_secs: Option<u64>,
     /// True on macOS when Screen Recording or Accessibility is missing.
     pub permissions_missing: bool,
-    /// Why the host failed to start, when `enabled` is true but `running` is false.
+    /// Why the host takes no connections: it failed to start, or it runs but encodes no video.
     pub error: Option<String>,
 }
 
@@ -150,6 +150,19 @@ impl HostViewState {
     }
 }
 
+/// Why a host that started refuses every connection: it found no video encoder. The Windows host
+/// encodes only with NVENC.
+pub fn no_encoder(windows: bool) -> String {
+    if windows {
+        "This PC has no video encoder deskstream can use, so it refuses every connection. Hosting \
+         on Windows needs an NVIDIA GPU with driver 570 or later."
+            .to_owned()
+    } else {
+        "This computer has no video encoder deskstream can use, so it refuses every connection."
+            .to_owned()
+    }
+}
+
 /// Formats a 6-digit pairing PIN as `"123 456"`.
 pub fn format_pin(pin: &Pin) -> String {
     let raw = pin.to_string();
@@ -221,6 +234,19 @@ mod tests {
         };
         assert_eq!(perms.header_badge(), ("Permissions".into(), Tone::Warn));
         assert_eq!(perms.settings_summary(), "Permissions needed");
+
+        let no_encoder = HostViewState {
+            error: Some(no_encoder(true)),
+            ..listening.clone()
+        };
+        assert_eq!(
+            no_encoder.header_badge(),
+            ("Host error".into(), Tone::Error)
+        );
+        assert_eq!(no_encoder.tray_status(), "Hosting: problem");
+        let (chip, tone, detail) = no_encoder.status_card();
+        assert_eq!((chip, tone), ("PROBLEM", Tone::Error));
+        assert!(detail.contains("NVIDIA GPU with driver 570"), "{detail}");
 
         let err = HostViewState {
             running: false,

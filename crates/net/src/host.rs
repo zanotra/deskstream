@@ -345,6 +345,11 @@ impl Host {
         self.inner.status.subscribe()
     }
 
+    /// The video formats this machine encodes now. With none, every session is refused.
+    pub fn formats(&self) -> Vec<VideoFormat> {
+        self.inner.platform.formats()
+    }
+
     /// Tells clients which displays this machine has, at start and whenever they change. A
     /// session asking for a display missing here is refused, and switching to one is too.
     pub fn set_displays(&self, mut displays: Vec<Display>) {

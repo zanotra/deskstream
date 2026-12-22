@@ -10,7 +10,7 @@ use std::time::{Duration, Instant, SystemTime};
 use anyhow::{Context, Result};
 use deskstream_client::settings::Settings;
 use deskstream_launcher::core::{Update, update_view};
-use deskstream_launcher::host_ui::HostViewState;
+use deskstream_launcher::host_ui::{self, HostViewState};
 use deskstream_launcher::pages::{self, Change, Section, System, Target};
 use deskstream_launcher::rows::{HostEntry, Observation};
 use deskstream_launcher::state::{Format, Notes};
@@ -529,6 +529,16 @@ fn host_pages(
     };
     apply_state(ui, &streaming, &clients, Some(fp1));
     camera.save(ui, &format!("{theme}-host-streaming"))?;
+
+    // A Windows host that found no video encoder, as on a PC without an NVIDIA GPU.
+    ui.is_macos = false;
+    let no_encoder = HostViewState {
+        error: Some(host_ui::no_encoder(true)),
+        ..idle.clone()
+    };
+    apply_state(ui, &no_encoder, &clients[..1], None);
+    camera.save(ui, &format!("{theme}-host-no-encoder"))?;
+    ui.is_macos = true;
 
     // Home page with the quiet Hosting pill in the header.
     apply_state(ui, &idle, &clients, None);
