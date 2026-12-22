@@ -26,7 +26,7 @@ use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSCursor, NSEvent,
     NSEventMask, NSEventModifierFlags, NSEventType, NSScreen, NSTrackingArea,
     NSTrackingAreaOptions, NSWindow, NSWindowCollectionBehavior, NSWindowDelegate,
-    NSWindowStyleMask, NSWorkspace,
+    NSWindowOcclusionState, NSWindowStyleMask, NSWorkspace,
 };
 use objc2_core_graphics::CGColor;
 use objc2_foundation::{
@@ -282,6 +282,16 @@ define_class!(
         #[unsafe(method(windowDidExitFullScreen:))]
         fn window_did_exit_full_screen(&self, _notification: &NSNotification) {
             self.with_state(|state| state.controls.shared.set_fullscreen(false));
+        }
+
+        // Minimized, hidden with its app, on another Space or covered by other windows.
+        #[unsafe(method(windowDidChangeOcclusionState:))]
+        fn window_did_change_occlusion_state(&self, _notification: &NSNotification) {
+            let Some(window) = self.window() else {
+                return;
+            };
+            let hidden = !window.occlusionState().contains(NSWindowOcclusionState::Visible);
+            self.with_state(|state| state.controls.shared.set_hidden(hidden));
         }
 
         #[unsafe(method(windowDidResize:))]

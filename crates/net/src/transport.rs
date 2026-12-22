@@ -4,7 +4,7 @@ use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
-use deskstream_proto::share::{FILE_CREDIT, MAX_TRANSFERS};
+use deskstream_proto::share::{FILE_CREDIT, MAX_TRANSFERS, SMALL_FILES_BYTES};
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use socket2::{Domain, Protocol, Socket, Type};
 use tracing::warn;
@@ -21,8 +21,10 @@ const SERVER_NAME: &str = "deskstream";
 const SOCKET_BUFFER: usize = 4 << 20;
 
 /// What the host lets a paired client in session have on the way at once: every transfer's
-/// credit, and the control stream's window beside them.
-pub(crate) const SESSION_RECEIVE_WINDOW: u32 = (1 + MAX_TRANSFERS) * FILE_CREDIT;
+/// credit, the small files asked for ahead, and the control stream's window beside them. It
+/// follows the bytes agreed on, not the number of streams.
+pub(crate) const SESSION_RECEIVE_WINDOW: u32 =
+    (1 + MAX_TRANSFERS) * FILE_CREDIT + SMALL_FILES_BYTES;
 
 /// QUIC stream priority for the control stream (input, keyframe requests, pings/pongs, cursor
 /// updates), above video frames (QUIC's default priority of 0).

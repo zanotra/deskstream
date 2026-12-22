@@ -145,6 +145,7 @@ struct Running {
     format: VideoFormat,
     bitrate_divisor: u32,
     capture: Option<Capture>,
+    paused: bool,
 }
 
 struct WinSession {
@@ -190,16 +191,18 @@ impl WinStream {
         bitrate_divisor: u32,
         next: Encoder,
     ) -> Result<(), String> {
+        let paused = running.paused;
         running.capture = None;
         let settings = &source.settings;
         source.sink.begin_stream(settings.width, settings.height);
-        match Capture::start(Arc::clone(&source), next) {
+        match Capture::start(Arc::clone(&source), next, paused) {
             Ok(capture) => {
                 *running = Running {
                     source,
                     format,
                     bitrate_divisor,
                     capture: Some(capture),
+                    paused,
                 };
                 Ok(())
             }
@@ -208,7 +211,7 @@ impl WinStream {
                 old.sink
                     .begin_stream(old.settings.width, old.settings.height);
                 let again = encoder(old, running.format, running.bitrate_divisor)
-                    .and_then(|encoder| Capture::start(Arc::clone(old), encoder));
+                    .and_then(|encoder| Capture::start(Arc::clone(old), encoder, paused));
                 match again {
                     Ok(capture) => {
                         running.capture = Some(capture);
@@ -328,7 +331,7 @@ impl PlatformSession for WinSession {
                 self.encoders.refresh_if_cached();
             })
         })?;
-        let capture = Capture::start(Arc::clone(&source), encoder)?;
+        let capture = Capture::start(Arc::clone(&source), encoder, false)?;
         self.injector
             .set_monitor(screen.rect, display::virtual_screen());
         Ok(Box::new(WinStream {
@@ -338,6 +341,7 @@ impl PlatformSession for WinSession {
                 format,
                 bitrate_divisor: 1,
                 capture: Some(capture),
+                paused: false,
             }),
             injector: Arc::clone(&self.injector),
         }))
@@ -398,6 +402,16 @@ impl PlatformStream for WinStream {
         self.injector
             .set_monitor(screen.rect, display::virtual_screen());
         Ok(source.settings.info(format, divisor))
+    }
+
+    /// The capture thread stays, since the display stays on and the PC awake for as long as it
+    /// runs. It also reports a display it cannot share again.
+    fn set_paused(&self, paused: bool) {
+        let mut running = self.running();
+        running.paused = paused;
+        if let Some(capture) = &running.capture {
+            capture.set_paused(paused);
+        }
     }
 }
 

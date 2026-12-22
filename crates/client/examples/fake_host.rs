@@ -157,6 +157,12 @@ impl PlatformStream for FileStream {
         self.sink.request_keyframe();
         Ok(*info)
     }
+
+    /// The file plays on, as a screen would, and the sink takes none of it.
+    fn set_paused(&self, paused: bool) {
+        let state = if paused { "paused" } else { "resumed" };
+        println!("stream {} {state}", self.slot);
+    }
 }
 
 impl FileStream {

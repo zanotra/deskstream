@@ -71,8 +71,26 @@ pub(crate) async fn recv<T: DeserializeOwned>(stream: &mut quinn::RecvStream) ->
     }
 }
 
+/// The most bytes a message read with [`recv_brief`] may take. Longer than any of them encodes to.
+const BRIEF: usize = 64;
+
+/// Like [`recv`], for a message of a few numbers on a stream the peer may open many of, so that it
+/// cannot make this side hold a whole message's worth for each.
+pub(crate) async fn recv_brief<T: DeserializeOwned>(
+    stream: &mut quinn::RecvStream,
+) -> Result<Option<T>> {
+    match recv_body_within(stream, BRIEF).await? {
+        Some(body) => Ok(Some(decode_body(&body)?)),
+        None => Ok(None),
+    }
+}
+
 /// Reads the next message undecoded, for one whose shape depends on what it says first.
 pub(crate) async fn recv_body(stream: &mut quinn::RecvStream) -> Result<Option<Vec<u8>>> {
+    recv_body_within(stream, usize::MAX).await
+}
+
+async fn recv_body_within(stream: &mut quinn::RecvStream, most: usize) -> Result<Option<Vec<u8>>> {
     let mut prefix = [0u8; 4];
     match stream.read_exact(&mut prefix).await {
         Ok(()) => {}
@@ -82,7 +100,13 @@ pub(crate) async fn recv_body(stream: &mut quinn::RecvStream) -> Result<Option<V
         }
         Err(quinn::ReadExactError::ReadError(error)) => return Err(read_error(error)),
     }
-    let mut body = vec![0u8; frame_len(prefix)?];
+    let len = frame_len(prefix)?;
+    if len > most {
+        return Err(NetError::Protocol(
+            "a message is longer than its kind can be",
+        ));
+    }
+    let mut body = vec![0u8; len];
     match stream.read_exact(&mut body).await {
         Ok(()) => Ok(Some(body)),
         Err(quinn::ReadExactError::FinishedEarly(_)) => {
