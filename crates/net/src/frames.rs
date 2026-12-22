@@ -35,10 +35,26 @@ pub const HOST_QUEUE: usize = 2;
 /// picture the client has to end up with.
 const KEYFRAME_LAG: usize = 3;
 
+/// Whether a stream's frames go out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Flow {
+    Running,
+    Paused,
+    /// Running again, but only from the next keyframe on. What waited since before the pause
+    /// goes when that comes, since it would only show an older picture first.
+    Resuming,
+}
+
+#[derive(Debug)]
+struct Waiting {
+    frames: VecDeque<EncodedFrame>,
+    flow: Flow,
+}
+
 /// Encoded frames on their way from the encoder's thread to the stream's sender.
 #[derive(Debug)]
 struct Queue {
-    frames: Mutex<VecDeque<EncodedFrame>>,
+    waiting: Mutex<Waiting>,
     /// Wakes the sender for a frame.
     changed: Notify,
     /// The sender is gone, so nothing reads the frames any more.
@@ -47,8 +63,8 @@ struct Queue {
 }
 
 impl Queue {
-    fn frames(&self) -> std::sync::MutexGuard<'_, VecDeque<EncodedFrame>> {
-        self.frames.lock().unwrap_or_else(PoisonError::into_inner)
+    fn waiting(&self) -> std::sync::MutexGuard<'_, Waiting> {
+        self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -60,26 +76,32 @@ impl EncodedFrames {
     /// Waits for a frame to be ready without taking it, so one that has to wait can still be
     /// replaced by a newer keyframe.
     pub(crate) async fn ready(&self) {
-        while self.0.frames().is_empty() {
+        while !self.is_ready() {
             self.0.changed.notified().await;
         }
     }
 
+    pub(crate) fn is_ready(&self) -> bool {
+        let waiting = self.0.waiting();
+        waiting.flow == Flow::Running && !waiting.frames.is_empty()
+    }
+
     /// The next frame, if one is ready.
     pub fn try_recv(&mut self) -> Option<EncodedFrame> {
-        self.0.frames().pop_front()
+        self.0.waiting().frames.pop_front()
     }
 
     /// Whether the next frame needs none before it.
     pub(crate) fn starts_over(&self) -> bool {
-        self.0.frames().front().is_some_and(|frame| frame.keyframe)
+        let waiting = self.0.waiting();
+        waiting.frames.front().is_some_and(|frame| frame.keyframe)
     }
 }
 
 impl Drop for EncodedFrames {
     fn drop(&mut self) {
         self.0.closed.store(true, Ordering::Release);
-        self.0.frames().clear();
+        self.0.waiting().frames.clear();
     }
 }
 
@@ -175,7 +197,10 @@ impl FrameSink {
     /// The decoder's byte limit scales with the encoder's picture size.
     pub(crate) fn limited(capacity: usize, fit: Option<Fit>) -> (Self, EncodedFrames) {
         let queue = Arc::new(Queue {
-            frames: Mutex::new(VecDeque::with_capacity(capacity + KEYFRAME_LAG)),
+            waiting: Mutex::new(Waiting {
+                frames: VecDeque::with_capacity(capacity + KEYFRAME_LAG),
+                flow: Flow::Running,
+            }),
             changed: Notify::new(),
             closed: AtomicBool::new(false),
             capacity,
@@ -276,8 +301,14 @@ impl FrameSink {
     /// encoder for a keyframe, which replaces every frame still waiting. Only an encoder that
     /// answers too late has frames dropped until it does. A frame too large for the client's
     /// decoder is dropped too, but asks for nothing: another at the same settings would be as
-    /// large, so the session changes them first.
+    /// large, so the session changes them first. While paused it takes nothing, and that counts
+    /// as no loss.
     pub fn push(&self, frame: EncodedFrame) {
+        let queue = &self.queue;
+        let mut waiting = queue.waiting();
+        if queue.closed.load(Ordering::Acquire) || waiting.flow == Flow::Paused {
+            return;
+        }
         if frame.data.len() > self.frame_limit() {
             self.state.dropped.fetch_add(1, Ordering::Relaxed);
             self.state.broken.store(true, Ordering::Release);
@@ -291,29 +322,40 @@ impl FrameSink {
             self.state.dropped.fetch_add(1, Ordering::Relaxed);
             return;
         }
-        let queue = &self.queue;
-        let mut frames = queue.frames();
-        if queue.closed.load(Ordering::Acquire) {
-            return;
-        }
+        let resumed = std::mem::replace(&mut waiting.flow, Flow::Running) == Flow::Resuming;
+        let frames = &mut waiting.frames;
         let behind = frames.len() >= queue.capacity;
         if frame.keyframe {
             self.state.broken.store(false, Ordering::Release);
-            if behind {
+            if resumed {
+                frames.clear();
+            } else if behind {
                 let replaced = u32::try_from(frames.len()).unwrap_or(u32::MAX);
                 self.state.dropped.fetch_add(replaced, Ordering::Relaxed);
                 frames.clear();
             }
         } else if frames.len() >= queue.capacity + KEYFRAME_LAG {
-            drop(frames);
             self.lost();
             return;
         } else if frames.len() == queue.capacity {
             self.request_keyframe();
         }
         frames.push_back(frame);
-        drop(frames);
+        drop(waiting);
         queue.changed.notify_one();
+    }
+
+    /// Takes no more frames, and sends none of those waiting, until [`FrameSink::resume`].
+    pub(crate) fn pause(&self) {
+        let mut waiting = self.queue.waiting();
+        waiting.flow = Flow::Paused;
+        self.state.broken.store(true, Ordering::Release);
+    }
+
+    /// Takes frames again, from the keyframe this asks for on.
+    pub(crate) fn resume(&self) {
+        self.queue.waiting().flow = Flow::Resuming;
+        self.request_fresh_keyframe();
     }
 
     /// Reports a frame the encoder failed to produce. The ones after it refer to it, so they are
@@ -768,6 +810,30 @@ mod tests {
         assert!(keyframes(&mut frames).is_empty(), "nothing follows a gap");
         sink.push(encoded(true));
         assert_eq!(keyframes(&mut frames), [true]);
+    }
+
+    #[tokio::test]
+    async fn a_paused_sink_starts_over_from_the_next_keyframe() {
+        let (sink, mut frames) = FrameSink::new(2);
+        sink.push(encoded(true));
+        sink.take_keyframe_request();
+        sink.pause();
+        for keyframe in [false, true, false] {
+            sink.push(encoded(keyframe));
+        }
+        assert!(!frames.is_ready(), "what waited is held back");
+
+        sink.resume();
+        assert!(sink.take_keyframe_request());
+        assert!(
+            !frames.is_ready(),
+            "nor does it go first as the stream resumes"
+        );
+        sink.push(encoded(true));
+        sink.push(encoded(false));
+        frames.ready().await;
+        assert_eq!(keyframes(&mut frames), [true, false]);
+        assert_eq!(sink.dropped(), 0, "a pause loses nothing");
     }
 
     #[test]

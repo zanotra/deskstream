@@ -15,7 +15,7 @@ use deskstream_proto::control::{
     VirtualMode,
 };
 use deskstream_proto::input::InputEvent;
-use deskstream_proto::share::{MAX_TRANSFERS, Sharing};
+use deskstream_proto::share::{MAX_TRANSFER_STREAMS, Sharing};
 use tokio::runtime::Handle;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tracing::{debug, info, warn};
@@ -159,6 +159,14 @@ pub trait PlatformStream: Send + Sync + 'static {
     /// [`PlatformStream::restart`]. Called on a blocking thread. On an error the stream carries
     /// on as it was.
     fn show(&self, target: Target) -> Result<StreamInfo, String>;
+
+    /// Stops capturing and encoding, or starts again with a picture of what the display shows
+    /// now, even when that is still; the sink asks for the keyframe itself. A paused stream
+    /// stays paused through [`PlatformStream::restart`] and [`PlatformStream::show`], which then
+    /// say what it captures once it resumes. A capture that cannot start again is reported as
+    /// one that stopped, through [`FrameSink::display_gone`] or [`FrameSink::capture_stopped`].
+    /// The sink takes no frame while paused. Called on a blocking thread, with each change once.
+    fn set_paused(&self, paused: bool);
 }
 
 /// Capture, encoding and input injection on the host machine.
@@ -877,7 +885,7 @@ impl Inner {
         let sound_packets = audio.sound.then_some(sound_packets);
         // Transfer streams, and the window to fill them, only for a paired client in session:
         // before this a connection may open the control stream alone.
-        connection.set_max_concurrent_bi_streams(quinn::VarInt::from_u32(1 + MAX_TRANSFERS));
+        connection.set_max_concurrent_bi_streams(quinn::VarInt::from_u32(1 + MAX_TRANSFER_STREAMS));
         connection.set_receive_window(quinn::VarInt::from_u32(transport::SESSION_RECEIVE_WINDOW));
         let allowed = *controls.mine.borrow();
         let send = match reply
@@ -890,6 +898,7 @@ impl Inner {
                 displays: marked(&*platform, displays),
                 makes_displays: self.platform.makes_displays(),
                 made,
+                capabilities: deskstream_proto::local_capabilities(),
             })
             .await
         {
@@ -1317,6 +1326,7 @@ impl Control<'_> {
             ClientMessage::RequestKeyframe { slot } => streams.request_keyframe(slot),
             ClientMessage::Open { slot, target, fit } => streams.ask_open(slot, target, fit).await,
             ClientMessage::Close { slot } => streams.close(slot),
+            ClientMessage::Pause { slot, paused } => streams.pause(slot, paused),
             ClientMessage::Remove(id) => {
                 let removed = if self.platform.yours(id) {
                     self.platform.remove(id)

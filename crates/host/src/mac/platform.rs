@@ -195,8 +195,9 @@ struct Running {
     encoder: Arc<Encoder>,
     /// Taken while the encoder is swapped, and in `drop`. ScreenCaptureKit's stream is only ever
     /// used under this lock, which makes the stream shareable without claiming that SCStream is
-    /// safe to use from two threads at once.
+    /// safe to use from two threads at once. None while paused.
     capture: Option<Capture>,
+    paused: bool,
 }
 
 struct MacStream {
@@ -284,7 +285,8 @@ impl MacStream {
     }
 
     /// Stops `running`'s capture, finishing its encoder so its frames come first, and captures
-    /// `display` into `encoder` instead. When that fails, the capture starts again as it was.
+    /// `display` into `encoder` instead, once it resumes if it is paused. When that fails, the
+    /// capture starts again as it was.
     fn replace(
         &self,
         running: &mut Running,
@@ -294,14 +296,19 @@ impl MacStream {
         bitrate_divisor: u32,
         encoder: Arc<Encoder>,
     ) -> Result<(), String> {
-        let view = running.view;
+        let (view, paused) = (running.view, running.paused);
         let maker = self.maker(&view);
+        let capture = |display: &Display, settings: &Settings, format, encoder: &Arc<Encoder>| {
+            (!paused)
+                .then(|| maker.capture(display, settings, format, encoder))
+                .transpose()
+        };
         // Stopping the capture first means no picture reaches the old encoder from here on,
         // and finishing it puts all its frames ahead of the new encoder's.
         running.capture = None;
         running.encoder.finish();
         self.sink.begin_stream(settings.width, settings.height);
-        match maker.capture(&display, &settings, format, &encoder) {
+        match capture(&display, &settings, format, &encoder) {
             Ok(capture) => {
                 self.shown.store(display.id, Ordering::Release);
                 *running = Running {
@@ -311,16 +318,17 @@ impl MacStream {
                     format,
                     bitrate_divisor,
                     encoder,
-                    capture: Some(capture),
+                    capture,
+                    paused,
                 };
                 Ok(())
             }
             Err(error) => {
                 let old = &running.settings;
                 self.sink.begin_stream(old.width, old.height);
-                match maker.capture(&running.display, old, running.format, &running.encoder) {
+                match capture(&running.display, old, running.format, &running.encoder) {
                     Ok(capture) => {
-                        running.capture = Some(capture);
+                        running.capture = capture;
                         Err(error)
                     }
                     Err(again) => {
@@ -439,6 +447,34 @@ impl PlatformStream for MacStream {
         self.shared.displays.left(left);
         Ok(settings.info(format, divisor))
     }
+
+    /// Keeps the stream's share of the session's pixel rate while paused. Giving it up would
+    /// restart the other streams each time a window is hidden or shown, and could leave no room
+    /// to resume.
+    fn set_paused(&self, paused: bool) {
+        let mut running = self.running();
+        running.paused = paused;
+        if paused {
+            running.capture = None;
+            running.encoder.finish();
+            return;
+        }
+        // A new capture starts with the whole picture, where one kept running would have
+        // nothing to make the keyframe of until the screen changes.
+        let view = running.view;
+        match self.maker(&view).capture(
+            &running.display,
+            &running.settings,
+            running.format,
+            &running.encoder,
+        ) {
+            Ok(capture) => running.capture = Some(capture),
+            Err(error) => {
+                warn!(slot = self.slot, display = running.display.id, %error, "could not resume the capture");
+                capture::report_stopped(running.display.id, &self.sink);
+            }
+        }
+    }
 }
 
 impl Drop for MacStream {
@@ -548,6 +584,7 @@ impl PlatformSession for MacSession {
                 bitrate_divisor: 1,
                 encoder,
                 capture: Some(capture),
+                paused: false,
             }),
         };
         stream.follow(&screen, &settings);

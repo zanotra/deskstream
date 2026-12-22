@@ -344,6 +344,8 @@ pub(crate) struct Accepted {
     pub makes_displays: bool,
     pub made: Vec<Option<DisplayId>>,
     pub sharing: Sharing,
+    /// What the host can do beyond the protocol version. Protocol 19 says nothing of it.
+    pub capabilities: Vec<String>,
 }
 
 fn read_session(codec: Codec, body: &[u8]) -> Result<Accepted> {
@@ -361,7 +363,7 @@ fn read_session(codec: Codec, body: &[u8]) -> Result<Accepted> {
                 makes_displays,
                 made,
                 sharing,
-                ..
+                capabilities,
             } => {
                 check_version(protocol, min_protocol, max_protocol)?;
                 Accepted {
@@ -373,6 +375,7 @@ fn read_session(codec: Codec, body: &[u8]) -> Result<Accepted> {
                     makes_displays,
                     made,
                     sharing,
+                    capabilities,
                 }
             }
             ExtensibleHostHello::Refused {
@@ -407,6 +410,7 @@ fn read_session(codec: Codec, body: &[u8]) -> Result<Accepted> {
                     makes_displays,
                     made,
                     sharing,
+                    capabilities: Vec::new(),
                 }
             }
             HostHello::Refused { protocol, reason } => {
@@ -657,6 +661,7 @@ impl Reply {
             displays,
             makes_displays,
             made,
+            capabilities,
         } = accepted;
         match self.codec {
             Codec::Json => {
@@ -674,7 +679,7 @@ impl Reply {
                         displays,
                         makes_displays,
                         made,
-                        capabilities: local_capabilities(),
+                        capabilities,
                     },
                 )
                 .await?

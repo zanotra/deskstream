@@ -8,8 +8,23 @@ use serde::{Deserialize, Serialize};
 /// receiving side keeps its own clipboard.
 pub const MAX_CLIPBOARD_BYTES: usize = 64 << 20;
 
-/// Transfer streams one side may have open towards the other at once.
+/// Transfers one side may have under way towards the other at once, beside the small files it asks
+/// for ahead: copies, deliveries, and files read as they come.
 pub const MAX_TRANSFERS: u32 = 4;
+
+/// The largest file, in bytes, asked for before it is read.
+pub const SMALL_FILE: u32 = 256 << 10;
+
+/// Small files one side may ask the other for before it reads them.
+pub const MAX_SMALL_FILES: u32 = 32;
+
+/// The most bytes of small files on the way at once, whoever asks and however many streams carry
+/// them.
+pub const SMALL_FILES_BYTES: u32 = MAX_SMALL_FILES * SMALL_FILE;
+
+/// Transfer streams one side may have open towards the other at once. A peer may allow fewer, as
+/// those from before small files were asked for ahead do ([`MAX_TRANSFERS`]); the rest then wait.
+pub const MAX_TRANSFER_STREAMS: u32 = MAX_TRANSFERS + MAX_SMALL_FILES;
 
 /// The most files and folders one copy may list. A copy with more is too large to share.
 pub const MAX_FILES: usize = 10_000;
@@ -47,7 +62,8 @@ pub enum TransferOpening {
     /// Asks for a file listed in the item the other side sent as `seq`, the entry at `index` of
     /// its `files`, from byte `offset`. The side asking then sends credits, each a framed `u32`
     /// count of bytes it will take, and the other side sends no more than it was granted, then
-    /// finishes its half once the file ends.
+    /// finishes its half once the file ends. The first grants all of what is left when that is at
+    /// most [`SMALL_FILE`], which goes in one piece.
     File { seq: u64, index: u32, offset: u64 },
     /// `len` bytes follow: a list of files and folders (`Vec<FileEntry>` in postcard) the opener
     /// asks the other side to fetch now and keep, each with a [`TransferOpening::File`] against

@@ -25,9 +25,16 @@ pub const MIN_PROTOCOL_VERSION: u32 = 19;
 /// Capability advertised during pairing when a peer supports mutual two-way pairing.
 pub const CAPABILITY_MUTUAL_PAIRING: &str = "mutual-pairing";
 
+/// Capability of a host that takes [`control::ClientMessage::Pause`]. One without it ends the
+/// session on a message it cannot decode, so clients never send it one.
+pub const CAPABILITY_PAUSE: &str = "pause";
+
 /// Capabilities supported by this build, exchanged in extensible handshakes.
 pub fn local_capabilities() -> Vec<String> {
-    vec![CAPABILITY_MUTUAL_PAIRING.to_owned()]
+    vec![
+        CAPABILITY_MUTUAL_PAIRING.to_owned(),
+        CAPABILITY_PAUSE.to_owned(),
+    ]
 }
 
 /// Negotiates the highest protocol version both ends support, or `None` when their ranges do not

@@ -596,6 +596,11 @@ pub enum ClientMessage {
     /// to the main display, and another stream showing it closes. The host answers a display it
     /// did not make for this client with `RemoveRefused`; a removal shows in `Displays`.
     Remove(DisplayId),
+    /// Stops a stream's capture and encoding while nobody can see its window, or starts them
+    /// again with a keyframe of what the display shows then. A stream opens running, and what
+    /// else is asked of it while paused still applies. Only for a host with
+    /// [`crate::CAPABILITY_PAUSE`].
+    Pause { slot: Slot, paused: bool },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

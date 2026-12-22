@@ -60,18 +60,29 @@ pub struct Source {
 unsafe impl Send for Source {}
 unsafe impl Sync for Source {}
 
+/// What the capture thread is asked to do, read between pictures.
+#[derive(Default)]
+struct Asked {
+    stop: AtomicBool,
+    paused: AtomicBool,
+}
+
 pub struct Capture {
-    stop: Arc<AtomicBool>,
+    asked: Arc<Asked>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Capture {
     /// Starts duplicating into `encoder` on the capture thread, first aligning that thread with
     /// Windows' active input desktop so sessions can begin even on the lock or sign-in screen.
-    /// Fails when Windows will not duplicate the display, as in a session with no desktop.
-    pub fn start(source: Arc<Source>, encoder: Encoder) -> Result<Self, String> {
-        let stop = Arc::new(AtomicBool::new(false));
-        let stopping = Arc::clone(&stop);
+    /// Fails when Windows will not duplicate the display, as in a session with no desktop, even
+    /// for one that starts `paused`.
+    pub fn start(source: Arc<Source>, encoder: Encoder, paused: bool) -> Result<Self, String> {
+        let asked = Arc::new(Asked {
+            stop: AtomicBool::new(false),
+            paused: AtomicBool::new(paused),
+        });
+        let following = Arc::clone(&asked);
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
         let thread = std::thread::Builder::new()
             .name("deskstream-capture".into())
@@ -88,12 +99,12 @@ impl Capture {
                         return;
                     }
                 };
-                run(&source, duplication, encoder, &stopping, &mut desktop);
+                run(&source, duplication, encoder, &following, &mut desktop);
             })
             .map_err(|error| format!("could not start the capture thread: {error}"))?;
         match ready_rx.recv() {
             Ok(Ok(())) => Ok(Self {
-                stop,
+                asked,
                 thread: Some(thread),
             }),
             Ok(Err(error)) => {
@@ -106,12 +117,25 @@ impl Capture {
             }
         }
     }
+
+    /// Lets the display go and waits, keeping the encoder, or duplicates it again at once.
+    pub fn set_paused(&self, paused: bool) {
+        self.asked.paused.store(paused, Ordering::Release);
+        self.wake();
+    }
+
+    fn wake(&self) {
+        if let Some(thread) = &self.thread {
+            thread.thread().unpark();
+        }
+    }
 }
 
 impl Drop for Capture {
     /// Stops the capture and waits until the encoder's last frames have reached the sink.
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
+        self.asked.stop.store(true, Ordering::Release);
+        self.wake();
         if let Some(thread) = self.thread.take()
             && thread.join().is_err()
         {
@@ -159,7 +183,7 @@ fn run(
     source: &Source,
     duplication: IDXGIOutputDuplication,
     mut encoder: Encoder,
-    stop: &AtomicBool,
+    asked: &Asked,
     desktop: &mut ThreadDesktop,
 ) {
     super::raise_thread_priority();
@@ -188,7 +212,26 @@ fn run(
         });
     };
 
-    while !stop.load(Ordering::Acquire) && !source.sink.is_closed() {
+    while !asked.stop.load(Ordering::Acquire) && !source.sink.is_closed() {
+        if asked.paused.load(Ordering::Acquire) {
+            // The first picture of a new duplication is the whole desktop as it is then, so
+            // none from before the pause may stand in for it.
+            duplication = None;
+            pending = None;
+            last = None;
+            while asked.paused.load(Ordering::Acquire) && !asked.stop.load(Ordering::Acquire) {
+                std::thread::park();
+            }
+            if asked.stop.load(Ordering::Acquire) {
+                break;
+            }
+            sync_capture_desktop(desktop, &source.desktop_epoch);
+            match duplicate(source) {
+                Ok(again) => duplication = Some(again),
+                // Tried again below, as when Windows stops sharing the display.
+                Err(error) => debug!("{error}"),
+            }
+        }
         let Some(current) = &duplication else {
             std::thread::sleep(RETRY);
             sync_capture_desktop(desktop, &source.desktop_epoch);
