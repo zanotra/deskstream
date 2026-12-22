@@ -172,8 +172,9 @@ from the host. The export binds the proof to this TLS session and so to both cer
 ## Presence
 
 Presence watches share a UDP socket per address family with 64 KiB send and receive buffers.
-The launcher samples RTT once a second while visible and outside a session. In the tray it
-continues to receive status changes.
+The launcher samples RTT once a second while visible and outside a session, for every device on
+the same tick, so all the new readings cost one repaint. In the tray it continues to receive
+status changes.
 
 The launcher checks each device in repeated attempts until one is answered:
 
