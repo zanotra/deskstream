@@ -78,7 +78,10 @@ install() {
 		stage="$(mktemp -d "$dir/.$name.XXXXXX")"
 		trap 'rm -rf "$stage"' EXIT
 		echo "install-toolchain: $name from $url"
-		curl -fsSL --retry 3 -o "$stage/archive" "$url" || fail "downloading $url failed"
+		# Without --retry-all-errors curl gives up at once on a refused or broken connection. The waits
+		# double from a second, so this rides out a few minutes of a site being down.
+		curl -fL --no-progress-meter --connect-timeout 20 --retry 8 --retry-all-errors --retry-max-time 300 \
+			-o "$stage/archive" "$url" || fail "downloading $url failed"
 		actual="$(sha256sum "$stage/archive" | cut -d' ' -f1)"
 		[ "$actual" = "$sha256" ] || fail "$url has SHA-256 $actual, not the pinned $sha256"
 		mkdir "$stage/root"

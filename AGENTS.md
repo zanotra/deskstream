@@ -12,8 +12,9 @@ changing the protocol, pairing, or how frames and input flow.
 - Linux UI tests and snapshots use DejaVu Sans and DejaVu Sans Mono. On Ubuntu install
   `fonts-dejavu-core` and, where packaged separately, `fonts-dejavu-mono`.
 - Linux, any change: `cargo fmt --all --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings`
-  and `cargo test --locked --workspace`. Protocol behaviour is tested in `crates/net/tests/session.rs`
-  on loopback; add a case there when a session or pairing rule changes.
+  and `cargo test --locked --workspace --tests`, which skips the examples clippy already checks.
+  Protocol behaviour is tested in `crates/net/tests/session.rs` on loopback; add a case there when a
+  session or pairing rule changes. For full debug info see [CONTRIBUTING.md](CONTRIBUTING.md#check-your-change).
 - The Mac apps and the Windows apps: `tools/cross.sh macos …` and `tools/cross.sh windows …`
   lint and build them from Linux with the pinned toolchain (`tools/toolchain.env`). CI runs the same
   commands; [`.github/ci-local.toml`](.github/ci-local.toml) lists each check's local command.

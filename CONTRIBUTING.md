@@ -30,7 +30,13 @@ To reuse a local toolchain cache, set `DESKSTREAM_TOOLCHAIN_DIR` to its director
 ```sh
 cargo fmt --all --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
-cargo test --locked --workspace
+cargo test --locked --workspace --tests
+```
+
+Development builds keep only line tables for the workspace's crates and no debug information for dependencies, so backtraces name files and lines but a debugger shows no variables. To debug, build with full debug information. Drop the second `--config` if you only step through DeskStream's own code.
+
+```sh
+cargo test --locked -p deskstream-net --tests --no-run --config 'profile.dev.debug="full"' --config 'profile.dev.package."*".debug="full"'
 ```
 
 Render the launcher with sample devices, without opening a window or connecting to a host.

@@ -14,11 +14,15 @@ run = "cargo clippy --locked --workspace --all-targets -- -D warnings"
 [[check]]
 job = "Rust: Linux"
 step = "Test"
-run = "cargo test --locked --workspace"
+run = "cargo test --locked --workspace --tests"
 
 [[check]]
-job = "Cross: *"
-step = "Include license notices"
+job = "Rust: Linux"
+step = "Test the documentation examples"
+run = "cargo test --locked --workspace --doc"
+
+[[check]]
+job = "License notices"
 run = "bash tools/notices.sh > /dev/null"
 
 [[check]]
@@ -31,4 +35,4 @@ run = "tools/cross.sh windows clippy --locked -p deskstream-launcher -p deskstre
 
 [[check]]
 job = "Windows: Test"
-run = "on a Windows machine with Rust and MSVC: cargo test --locked --workspace"
+run = "on a Windows machine with Rust and MSVC: cargo test --locked --workspace --tests && cargo test --locked --workspace --doc"
