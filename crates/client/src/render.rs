@@ -613,7 +613,8 @@ fn render<P: Pipeline, F: FrameStream>(
             break;
         }
         // Before drawing, so going on waits for nothing.
-        if let Some(paused) = pause.follow(shared.hidden(), Instant::now()) {
+        let hidden = shared.hidden();
+        if let Some(paused) = pause.follow(hidden, Instant::now()) {
             debug!(paused, "the window was hidden or shown");
             ask_pause(paused);
         }
@@ -783,7 +784,7 @@ fn render<P: Pipeline, F: FrameStream>(
             // Nothing to draw over a picture that has not changed.
             continue;
         }
-        if shared.hidden() {
+        if hidden {
             // Presenting would only wait for a drawable a hidden Mac window never gets. Being
             // shown again wakes this thread to present the last picture.
             if timed.take().is_some() {

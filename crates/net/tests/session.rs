@@ -106,6 +106,8 @@ struct Captures {
     pauses: Arc<Mutex<Vec<(Slot, bool)>>>,
     /// Captures started so far, and running now.
     started: Arc<AtomicU64>,
+    /// Keyframes asked of them.
+    asked: Arc<AtomicUsize>,
     running: Arc<AtomicUsize>,
     /// A display that went away while nothing captured it.
     unplugged: Arc<Mutex<Option<DisplayId>>>,
@@ -398,11 +400,14 @@ impl FakeEncoder {
         let thread = std::thread::spawn(move || {
             let mut index = 0u64;
             while !stopped.load(Ordering::Acquire) && !sink.is_closed() {
+                let keyframe = sink.take_keyframe_request();
+                captures
+                    .asked
+                    .fetch_add(usize::from(keyframe), Ordering::AcqRel);
                 if captures.still && index > 0 {
                     std::thread::sleep(Duration::from_millis(5));
                     continue;
                 }
-                let keyframe = sink.take_keyframe_request();
                 // Says which capture it is from, too.
                 let mut data = (capture << 32 | index).to_le_bytes().to_vec();
                 if keyframe && let Some(bytes) = keyframe_bytes {
@@ -4130,8 +4135,8 @@ async fn pastes_that_stall_never_hold_up_the_video() {
     let mut frames = incoming.frames;
     tokio::spawn(async move {
         while let Some(frame) = frames.recv().await {
-            let index = u64::from_le_bytes(frame.data[..8].try_into().unwrap());
-            seen.store(index, Ordering::Release);
+            let index = u32::from_le_bytes(frame.data[..4].try_into().unwrap());
+            seen.store(u64::from(index), Ordering::Release);
         }
     });
     eventually("both clipboards open", || mac.is_open() && pc.is_open()).await;
@@ -4841,32 +4846,43 @@ async fn a_paused_stream_goes_on_with_what_changed_meanwhile() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn pausing_again_and_again_restarts_the_capture_no_more_often_than_keyframes_may_go() {
-    let platform = FakePlatform::default();
+async fn going_on_again_and_again_makes_no_more_keyframes_than_asking_for_them() {
+    // Still, so no frame is dropped on a busy machine, which would ask for more.
+    let platform = FakePlatform {
+        captures: Captures {
+            still: true,
+            ..Captures::default()
+        },
+        ..FakePlatform::default()
+    };
     let captures = platform.captures.clone();
+    let asked = || captures.asked.load(Ordering::Acquire);
     let fixture = start_host(platform);
     let (client, known) = paired(&fixture).await;
     let (session, incoming) = open_session(&client, &known, options()).await.unwrap();
     let mut frames = incoming.frames;
     next_frame(&mut frames).await;
-    // Paused for sure once: the host only follows the last of requests that come together.
-    session.input.pause(true);
-    captures.left(0).await;
+    let opening = asked();
     let started = std::time::Instant::now();
-    while started.elapsed() < Duration::from_secs(1) {
+    for _ in 0..3 {
         session.input.pause(true);
+        captures.left(0).await;
+        let before = asked();
+        for _ in 0..5 {
+            session.input.pause(false);
+            session.input.request_keyframe();
+            session.input.pause(true);
+        }
         session.input.pause(false);
+        // Counted while paused, so going on is what asks for the next.
+        eventually("the stream goes on", || asked() > before).await;
+        let before = asked();
         session.input.request_keyframe();
-        tokio::time::sleep(Duration::from_millis(5)).await;
+        eventually("a keyframe is asked for", || asked() > before).await;
     }
-    eventually("the stream goes on", || {
-        captures.pauses.lock().unwrap().last() == Some(&(0, false))
-    })
-    .await;
-    let resumed = captures.started() - 1;
+    let asked = asked() - opening;
     let allowed = 1 + started.elapsed().as_millis() / 250;
-    assert!(u128::from(resumed) <= allowed, "{resumed} of {allowed}");
-    first_since(&mut frames, 1).await;
+    assert!(asked as u128 <= allowed, "{asked}, where {allowed} may go");
 }
 
 #[tokio::test(flavor = "multi_thread")]
