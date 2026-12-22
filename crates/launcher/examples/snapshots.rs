@@ -35,10 +35,11 @@ impl Camera {
     }
     /// Draws the window after each event in turn.
     fn capture(&self, ui: &ViewState, name: &str, width: f32, events: &[InputEvent]) -> Result<()> {
+        // Taken before the view starts its clock, so a spinner is always drawn at its first angle.
+        let now = Instant::now();
         let mut view = LauncherView::new(ui.clone());
         let w = (width * self.scale).round() as u32;
         let h = (DEFAULT_HEIGHT * self.scale).round() as u32;
-        let now = Instant::now();
         for event in events {
             view.render(w, h, self.scale, now);
             view.input(event.clone());
