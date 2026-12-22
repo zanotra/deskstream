@@ -66,6 +66,13 @@ jobs:
           persist-credentials: false
       - name: Install the pinned toolchain
         run: rustup toolchain install
+      # Reusing the pinned toolchain spares its downloads, so a download site being down cannot
+      # fail CI. install-toolchain.sh still checks each piece's digest before cross.sh uses it.
+      - name: Cache the cross toolchain
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ runner.tool_cache }}/deskstream-toolchain
+          key: cross-toolchain-${{ matrix.platform }}-${{ hashFiles('tools/toolchain.env') }}
       # The shared crates too: their platform-specific paths (sockets, file permissions, the
       # clipboard) compile differently there.
       - name: Check warnings
