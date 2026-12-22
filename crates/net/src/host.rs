@@ -121,7 +121,8 @@ pub trait PlatformSession: Send + Sync + 'static {
     /// slot's last stream is still being dropped. Called on a blocking thread, so it may wait for
     /// the capture to start. The platform calls
     /// [`FrameSink::begin_stream`] before the first frame. The encoder must check
-    /// [`FrameSink::take_keyframe_request`] before every frame and report a frame it failed to
+    /// [`FrameSink::take_keyframe_request`] before every frame, spend no more than
+    /// [`FrameSink::bitrate`] from that frame on, and report a frame it failed to
     /// produce with [`FrameSink::lost`], and a capture that stopped with
     /// [`FrameSink::capture_stopped`]. The error is a lower-case reason shown to the client
     /// after a colon.

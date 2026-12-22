@@ -140,6 +140,10 @@ pub struct EncodeTest {
     pub(crate) source: Option<(u32, u32)>,
     #[arg(long, value_enum, default_value_t = crate::win::Pattern::Desktop)]
     pub(crate) pattern: crate::win::Pattern,
+    /// Cuts the bitrate to this percent after five eighths of the pictures and raises it again in
+    /// small steps from three quarters on, as a session does on a slow link.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=99))]
+    pub(crate) held_percent: Option<u32>,
 }
 
 /// Arguments for `deskstream host service`.

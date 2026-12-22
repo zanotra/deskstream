@@ -26,15 +26,15 @@ in [toolchain.env](../tools/toolchain.env).
 The Windows client decodes video with [FFmpeg](https://ffmpeg.org) 9.1, licensed under the GNU
 Lesser General Public License, version 2.1 or later, whose text ships in the `deskstream-windows`
 artifact and alongside the extracted DLLs as `FFmpeg-COPYING.LGPLv2.1.txt`. It is built from the
-unmodified 9.1 release (see `tools/toolchain.env` for its address and checksum) with one patch,
-`tools/ffmpeg/*.patch`, which adds HEVC 4:4:4 hardware decoding, by `tools/build-ffmpeg.sh`; that
-script and the patch are the complete corresponding source beside FFmpeg's own. The Windows host
-encodes with the same DLLs, which compile in NVIDIA's NVENC headers
-([nv-codec-headers](https://github.com/FFmpeg/nv-codec-headers) 13.0, MIT), whose notices ship
-beside them as `nv-codec-headers-LICENSE.txt`. The app loads FFmpeg's DLLs dynamically at run time
-and always prefers `avcodec-63.dll` and `avutil-61.dll` placed beside `deskstream.exe` over the
-bundled copies, so you can rebuild them, or build them with other options, and drop them next to
-`deskstream.exe`, as long as they keep the same major versions.
+unmodified 9.1 release (see `tools/toolchain.env` for its address and checksum) with two patches,
+`tools/ffmpeg/*.patch`, by `tools/build-ffmpeg.sh`: one adds HEVC 4:4:4 hardware decoding, the other
+raises NVENC's bitrate without a keyframe. That script and the patches are the complete
+corresponding source beside FFmpeg's own. The Windows host encodes with the same DLLs, which compile
+in NVIDIA's NVENC headers ([nv-codec-headers](https://github.com/FFmpeg/nv-codec-headers) 13.0,
+MIT), whose notices ship beside them as `nv-codec-headers-LICENSE.txt`. The app loads FFmpeg's DLLs
+dynamically at run time and always prefers `avcodec-63.dll` and `avutil-61.dll` placed beside
+`deskstream.exe` over the bundled copies, so you can rebuild them, or build them with other options,
+and drop them next to `deskstream.exe`, as long as they keep the same major versions.
 
 ## Fonts and icons
 

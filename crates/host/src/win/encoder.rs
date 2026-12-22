@@ -33,6 +33,8 @@ pub struct Encoder {
     frames: *mut AVBufferRef,
     packet: *mut AVPacket,
     next_pts: i64,
+    /// The bitrate it was opened with, in bits per second.
+    pub bitrate: u32,
 }
 
 // SAFETY: FFmpeg's contexts belong to whichever one thread uses the encoder at a time; the D3D11
@@ -98,6 +100,7 @@ impl Encoder {
                 frames: ptr::null_mut(),
                 packet: ptr::null_mut(),
                 next_pts: 0,
+                bitrate: config.bitrate,
             };
 
             let mut device_ref =
@@ -145,10 +148,7 @@ impl Encoder {
             (*context).pix_fmt = AVPixelFormat::AV_PIX_FMT_D3D11;
             (*context).sw_pix_fmt = AVPixelFormat::AV_PIX_FMT_BGRA;
             (*context).hw_frames_ctx = (ffmpeg.avutil.av_buffer_ref)(encoder.frames);
-            (*context).bit_rate = i64::from(config.bitrate);
-            (*context).rc_max_rate = i64::from(config.bitrate);
-            // One frame's worth of buffer: a frame never waits behind the ones before it.
-            (*context).rc_buffer_size = (config.bitrate / config.fps.max(1)) as c_int;
+            encoder.set_bitrate(config.bitrate);
             // Keyframes only when the session asks for one.
             (*context).gop_size = c_int::MAX;
             (*context).max_b_frames = 0;
@@ -178,6 +178,18 @@ impl Encoder {
             }
             Ok(encoder)
         }
+    }
+
+    /// Sets the bits per second from the next picture on. FFmpeg compares these fields with what
+    /// NVENC runs at before every picture, and changes it in place when they differ: with a
+    /// keyframe to go lower, which NVENC would only do halfway otherwise.
+    pub fn set_bitrate(&mut self, bitrate: u32) {
+        // SAFETY: the context is live, and nothing else uses it during this call.
+        let context = unsafe { &mut *self.context };
+        context.bit_rate = i64::from(bitrate);
+        context.rc_max_rate = i64::from(bitrate);
+        // One frame's worth of buffer: a frame never waits behind the ones before it.
+        context.rc_buffer_size = bitrate as c_int / context.framerate.num.max(1);
     }
 
     /// A texture from the pool to draw the next picture into.

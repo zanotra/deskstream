@@ -9,10 +9,13 @@ mod error;
 mod fit;
 mod frames;
 mod framing;
+mod link;
 mod names;
 mod opening;
 mod pairing;
 mod pin;
+mod pipe;
+mod rate;
 mod renamed;
 mod share;
 mod streams;
@@ -30,7 +33,9 @@ pub use audio::{AudioSink, EncodedAudio, MicrophonePacket, MicrophoneSender, Sou
 pub use clock::SessionClock;
 pub use cursor::CursorSink;
 pub use error::{NetError, Result};
-pub use frames::{EncodedFrame, FrameSink, FrameTiming, Frames, StreamControl, VideoFrame};
+pub use frames::{
+    EncodedFrame, EncodedFrames, FrameSink, FrameTiming, Frames, StreamControl, VideoFrame,
+};
 pub use names::{MAX_NAME_CHARS, clean_name, file_name};
 pub use pairing::{MAX_PIN_FAILURES, PAIRING_WINDOW, PairedPeer, pair};
 pub use pin::{BadPin, Pin};

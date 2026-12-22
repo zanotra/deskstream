@@ -18,8 +18,9 @@ use tracing::{info, warn};
 
 use crate::error::{NetError, Result};
 use crate::fit::Video;
-use crate::frames::{EncodedFrame, FrameSink, HOST_QUEUE, Stop};
+use crate::frames::{EncodedFrames, FrameSink, HOST_QUEUE, Stop};
 use crate::host::{PlatformSession, PlatformStream, View};
+use crate::link::Link;
 use crate::switch::{Displays, check_target};
 
 /// Keyframes are large; a client asking repeatedly gets at most one per interval and stream.
@@ -35,6 +36,7 @@ pub(crate) struct Controller {
     messages: mpsc::Sender<HostMessage>,
     pub video: Video,
     pub displays: Displays,
+    link: Arc<Link>,
 }
 
 struct Requests {
@@ -120,10 +122,12 @@ impl Controller {
         *self.info.borrow()
     }
 
-    /// A successful platform call always publishes before the next change can start.
+    /// A successful platform call always publishes before the next change can start. `divisor` is
+    /// the bitrate divisor `work` leaves the stream with.
     pub async fn change(
         &mut self,
         gone: Option<String>,
+        divisor: u32,
         work: impl FnOnce(&dyn PlatformStream) -> Result<StreamInfo, String> + Send + 'static,
     ) -> Result<(), String> {
         // A close can race a ready request or arrive between format attempts.
@@ -134,6 +138,9 @@ impl Controller {
         let info = tokio::task::spawn_blocking(move || work(&*stream))
             .await
             .map_err(|_| format!("stream {} change did not finish", self.slot))??;
+        self.video.divisor = divisor;
+        let bitrate = u64::from(info.bitrate) * u64::from(divisor);
+        self.link.share(self.slot, &self.sink, bitrate);
         // A refit can succeed without replacing the encoder. An unchanged
         // stream may still be waiting for its retry.
         let previous = self.info.send_replace(info);
@@ -223,7 +230,7 @@ struct Starting {
 pub(crate) struct Started {
     stream: Arc<dyn PlatformStream>,
     sink: FrameSink,
-    frames: mpsc::Receiver<EncodedFrame>,
+    frames: EncodedFrames,
     info: StreamInfo,
     fit: Fit,
 }
@@ -235,6 +242,7 @@ pub(crate) struct Streams {
     /// The formats both sides could use as the session started, the client's favourite first.
     formats: Vec<VideoFormat>,
     connection: quinn::Connection,
+    link: Arc<Link>,
     epoch: Instant,
     displays: watch::Receiver<Vec<Display>>,
     /// The displays made for the session as it started, which the host may not list yet.
@@ -298,6 +306,7 @@ impl Streams {
             platform: session.platform,
             encodable: session.encodable,
             formats: session.formats,
+            link: Link::new(session.connection.clone()),
             connection: session.connection,
             epoch: session.epoch,
             displays: session.displays,
@@ -560,10 +569,12 @@ impl Streams {
             keyframe: keys,
         };
         let (connection, sending, epoch) = (self.connection.clone(), sink.clone(), self.epoch);
+        let link = Arc::clone(&self.link);
         let sender = tokio::spawn(async move {
             // A send that fails means the connection closed, which ends the session.
             let _ = send_video(
                 connection,
+                link,
                 frames,
                 sending,
                 epoch,
@@ -572,6 +583,7 @@ impl Streams {
             )
             .await;
         });
+        self.link.share(slot, &sink, info.borrow().bitrate.into());
         let controller = Controller {
             stream,
             slot,
@@ -584,6 +596,7 @@ impl Streams {
                 Arc::clone(&self.made),
                 self.makes_displays,
             ),
+            link: Arc::clone(&self.link),
         };
         let controller = tokio::spawn(controller.run(requests, opening, self.stopped.clone()));
         self.open.insert(
@@ -657,6 +670,7 @@ impl Streams {
         }
         if let Some(open) = self.open.remove(&slot) {
             info!(slot, "closed a stream");
+            self.link.leave(slot);
             let stopping = open.stop(slot);
             self.closing[usize::from(slot)] = Some(tokio::spawn(async move {
                 if let Some(stream) = stopping.await {
@@ -736,7 +750,8 @@ async fn start(
 
 async fn send_video(
     connection: quinn::Connection,
-    mut frames: mpsc::Receiver<EncodedFrame>,
+    link: Arc<Link>,
+    mut frames: EncodedFrames,
     sink: FrameSink,
     epoch: Instant,
     slot: Slot,
@@ -746,12 +761,19 @@ async fn send_video(
     // Quinn copies borrowed writes into owned chunks. Split many headers from
     // one allocation and queue each with its payload in the same write.
     let mut headers = bytes::BytesMut::new();
-    while let Some(frame) = frames.recv().await {
-        // Opened first, so waiting for stream credit counts as queueing, not network.
+    // The frame stays in the queue through both waits, so they count as queueing, not network,
+    // and a newer keyframe can take its place.
+    loop {
+        frames.ready().await;
+        link.room(|| frames.starts_over()).await?;
         let mut stream = connection
             .open_uni()
             .await
             .map_err(NetError::from_connection)?;
+        // Always some: only this task takes frames, and a keyframe replaces them in one step.
+        let Some(frame) = frames.try_recv() else {
+            continue;
+        };
         let now = Instant::now();
         let header = FrameHeader {
             slot,
@@ -767,13 +789,13 @@ async fn send_video(
             headers.reserve(128 * HEADER_LEN);
         }
         headers.extend_from_slice(&header.encode());
+        link.follow(&stream, slot, frame.data.len(), frame.keyframe);
         let mut chunks = [headers.split_to(HEADER_LEN).freeze(), frame.data];
         stream.write_all_chunks(&mut chunks).await?;
         // Finishing only fails on a stream already reset, which ends the session anyway.
         let _ = stream.finish();
         number += 1;
     }
-    Ok(())
 }
 
 pub(crate) fn micros(duration: Duration) -> u64 {

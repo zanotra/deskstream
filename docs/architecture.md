@@ -95,7 +95,7 @@ platform notes); the RTX 4090 decodes all of them through D3D11 (DXVA HEVC Main 
     a crash leaves its monitors behind. A driver of our own would need attestation signing
     through Microsoft's Partner Center with an EV certificate. Any of these is a possible later
     step.
-12. Remote use (bitrate adaptation, reconnects).
+12. Remote use (reconnects).
 
 ## Crates
 
@@ -359,10 +359,37 @@ host captured and encoded on its own, in the session's formats.
 - Windows host sockets disable UDP segmentation offload. On a Windows VM with a VirtIO
   adapter, pairing succeeded but the first large burst repeatedly stalled the session
   at both 1200 and 1452 bytes per datagram. Sending individual datagrams restored delivery.
-- The host queues at most two encoded frames (`FrameSink`). When the network has not taken them, the
-  next frame is dropped, the encoder is asked for a keyframe, and everything until it is dropped too,
-  because P-frames after a gap cannot be decoded. A frame the encoder fails to produce counts as
-  dropped.
+- The host queues at most two encoded frames (`FrameSink`). One more asks the encoder for a keyframe,
+  which replaces everything still queued. Up to three frames may come before it, and they are kept:
+  if the screen goes still no keyframe follows, and the last of them is the picture the client has
+  to end up with. An encoder later than that has its frames dropped until the keyframe, because
+  P-frames after a gap cannot be decoded. A frame the encoder fails to produce counts as dropped.
+- QUIC takes whole frames into its own buffer long before the network carries them, so a full queue
+  alone would say nothing about a slow link: at 100 Mbps, busy 4K60 pictures came to be seconds
+  old. What tells is the client's acknowledgement of each frame's stream (`Link`, `Pipe`). A stream's
+  next frame stays in the queue while the oldest one on its way is more than 100 ms past the round
+  trip, or while those on their way would take the link longer than that. A keyframe adds the
+  time the link needs for it, a second at most, or it would make the link late enough to ask for
+  another. Once the link is late, the keyframe that starts a stream over waits until everything it
+  was behind on has arrived. All of a session's streams count together, since they share the
+  connection.
+- The streams' bitrate follows what the link carries (`Rate`), so frames seldom have to wait at all.
+  Each acknowledgement says how long a frame waited for the ones before it and how fast the link
+  carried it. When frames keep waiting for 150 ms and the wait does not shrink, the streams are
+  cut to 80% of the link's speed, which clears the queue. They return to 95% within 6 s, then
+  try for more, slowly at first and ever faster, as CUBIC does. A link that carries each frame
+  faster than that for a second raises the aim at once. The part is one number for the session:
+  every stream may use that part of its own bitrate, and what a still one leaves goes to the
+  others. It never goes below a quarter, where the Mac's encoder starts to leave frames out of busy
+  pictures. A link slower than that is left to the age limit above.
+- Other traffic can fill the network's queue for good. The round trip that waits are measured from
+  is the shortest of the last 2 to 4 s, so its queue becomes part of the trip, and video that waits
+  in the network rather than on the host is not cut twice for it.
+- The encoder asks for its bitrate before every frame (`FrameSink::bitrate`), like for keyframe
+  requests, and changes it while it runs. Only NVENC needs a keyframe for that, and only to go
+  lower. The client is not told: `StreamInfo.bitrate` stays what the stream may take, which is also
+  what counts against the session's 400 Mbps. A stream restarted for frames too large keeps its
+  divisor apart from this.
 - The client queues at most three frames for the decoder; past that it skips to the next keyframe
   and asks for one. Until the decoder has first emptied the queue, while the PC's GPU is still
   starting, up to 120 frames wait instead: the host streams from the moment the session opens,
@@ -377,9 +404,10 @@ host captured and encoded on its own, in the session's formats.
   the last picture. After 100 ms without feedback, the next submission uses
   a fresh signal so an old callback cannot release the new drawable.
   The Windows swap chain already limits frame latency to one.
-- The encoder runs in real-time mode, no B-frames, and makes a keyframe only on request.
-- Keyframes go out at most one per 250 ms. A request inside that interval is served when it ends,
-  never dropped, since the client may still be waiting.
+- The encoder runs in real-time mode, no B-frames, and makes a keyframe only on request, or on
+  NVENC when its bitrate goes down.
+- Requested keyframes go out at most one per 250 ms. A request inside that interval is served when
+  it ends, never dropped, since the client may still be waiting.
 
 ## Audio
 
@@ -774,6 +802,10 @@ also decode the Constrained Baseline stream produced by the Mac's x264 preset.
   it lost two frames of three of a busy 4K60 picture. At 200 Mbps it kept them all.
   A client's `max_bitrate` caps it, and the host's own override too; the restarts
   for frames too large halve from the capped rate.
+- While a slow link holds the Mac's encoder to less than that, a frame it leaves out costs only
+  itself: the next one refers to the frame before it. Asking for a keyframe each time, as for a
+  frame that failed, made a picture of noise at a quarter of the bitrate take 121 Mbps instead of
+  33. A busy 4K60 picture in 4:2:0 kept all its frames at a quarter.
 - The Apple silicon host uses x264 for H.264 above 60 fps when the fitted pixel rate
   exceeds 3840×2160 at 60 fps. The automatic bitrate then tops out at 200 Mbps.
   The normal host override, client cap and restart divisor still apply. ScreenCaptureKit
@@ -1043,8 +1075,8 @@ points. The Windows host maps them to the display's rectangle on the virtual des
 - The client decodes with FFmpeg's HEVC and H.264 decoders on D3D11VA, from `avcodec-63.dll` and
   `avutil-61.dll` beside the executables. It loads them at run time, so the executables start
   without them and say what is missing. Upstream FFmpeg drives only HEVC Main and Main 10 through
-  DXVA; `tools/ffmpeg/` carries the patch that adds the range-extension (4:4:4) profiles, which
-  `tools/build-ffmpeg.sh` applies before building. `tools/cross.sh windows` builds FFmpeg with the
+  DXVA; the first patch in `tools/ffmpeg/` adds the range-extension (4:4:4) profiles, and
+  `tools/build-ffmpeg.sh` applies both before building. `tools/cross.sh windows` builds FFmpeg with the
   same cross toolchain as the client.
 - The M5 Pro's 8-bit 4:4:4 encoder (`HEVC_Main444_AutoLevel`) stays off. It keeps 4:4:4 only when
   fed 8-bit 4:4:4 pictures, which ScreenCaptureKit cannot capture, and fed full-range 8-bit 4:4:4
@@ -1070,14 +1102,17 @@ points. The Windows host maps them to the display's rectangle on the virtual des
 - The Windows host saves successful NVENC probes in `encoding.json` in its data directory.
   On startup it checks the DXGI adapter and driver before reusing the formats. If opening a
   cached format fails, it probes again and updates the formats for future sessions.
-- One GPU copy moves each frame out of the duplication's surface, which must be released before
-  the next, into the encoder's frame pool: a plain copy at the same size, else the D3D11 video
-  processor scales it. The encoder is FFmpeg's `hevc_nvenc` or `h264_nvenc` on those D3D11
-  textures (preset p1, ultra-low-latency tuning, the bitrate capped with a one-frame buffer, no
-  B-frames, keyframes only on request). HEVC runs at constant bitrate; H.264 at capped variable
-  bitrate, because in constant bitrate NVENC pads every H.264 frame with filler data up to the
-  bitrate (87% of a live desktop stream), which FFmpeg's setting does not stop. On the RTX 4090 a 2560x1440 HEVC 4:4:4 10-bit frame
-  encodes in about 3.8 ms, and opening the encoder takes about 30 ms.
+- One GPU copy moves each frame out of the duplication's surface, which must be released before the
+  next, into the encoder's frame pool: a plain copy at the same size, else the D3D11 video processor
+  scales it. The encoder is FFmpeg's `hevc_nvenc` or `h264_nvenc` on those D3D11 textures (preset
+  p1, ultra-low-latency tuning, the bitrate capped with a one-frame buffer, no B-frames, keyframes
+  only on request). FFmpeg applies a changed bitrate to the running encoder with a keyframe, no
+  larger than any other frame. A lower one needs it: at a quarter of the bitrate NVENC still made
+  about half without. A higher one does not, and the second patch in `tools/ffmpeg/` leaves it out.
+  HEVC runs at constant bitrate; H.264 at capped variable bitrate, because in constant bitrate NVENC
+  pads every H.264 frame with filler data up to the bitrate (87% of a live desktop stream), which
+  FFmpeg's setting does not stop. On the RTX 4090 a 2560x1440 HEVC 4:4:4 10-bit frame encodes in
+  about 3.8 ms, and opening the encoder takes about 30 ms.
 - Hosting needs an NVIDIA GPU because NVENC is the only encoder the Windows host has: the FFmpeg
   build carries `hevc_nvenc` and `h264_nvenc` alone, against nv-codec-headers 13.0, whose NVENC
   API needs driver 570 or later. NVENC encodes all four formats, 4:4:4 10-bit included, straight
