@@ -521,14 +521,13 @@ impl App {
     fn sync_activity(&mut self, shell: &mut dyn PlatformControl) -> bool {
         let visible = self.visible();
         let watching = visible && !self.core.busy();
-        let mode = if watching {
-            WatchMode::Visible
-        } else {
-            WatchMode::Hidden
-        };
-        let changed = *self.mode.borrow() != mode;
+        let changed = self.mode.borrow().is_visible() != watching;
         if changed {
-            self.mode.send_replace(mode);
+            self.mode.send_replace(if watching {
+                WatchMode::visible_from_now()
+            } else {
+                WatchMode::Hidden
+            });
         }
         self.timer(shell, TimerKind::Retell, visible, RETELL);
         self.timer(
