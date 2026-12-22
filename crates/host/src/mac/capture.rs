@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use block2::RcBlock;
 use deskstream_net::FrameSink;
+use deskstream_proto::control::DisplayId;
 use dispatch2::{DispatchQoS, DispatchQueue, DispatchQueueAttr, DispatchRetained};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -88,16 +89,20 @@ define_class!(
                 return;
             }
             warn!(error = %error.localizedDescription(), display = ivars.display, "the capture stopped");
-            if super::display::is_online(ivars.display) {
-                ivars.sink.capture_stopped();
-            } else {
-                ivars
-                    .sink
-                    .display_gone(deskstream_proto::control::DisplayId(ivars.display));
-            }
+            report_stopped(ivars.display, &ivars.sink);
         }
     }
 );
+
+/// Tells `sink` that nothing captures `display` any more, and whether that is because it went
+/// away.
+pub fn report_stopped(display: CGDirectDisplayID, sink: &FrameSink) {
+    if super::display::is_online(display) {
+        sink.capture_stopped();
+    } else {
+        sink.display_gone(DisplayId(display));
+    }
+}
 
 impl CaptureOutput {
     fn new(display: CGDirectDisplayID, encoder: Arc<Encoder>, sink: FrameSink) -> Retained<Self> {

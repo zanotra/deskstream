@@ -257,7 +257,8 @@ impl MacPipeline {
         let Some(picture) = picture else {
             return Ok(None);
         };
-        // None after a second without a free drawable, as while the window is hidden.
+        // None after a second without a free drawable, as once the window is hidden, which the
+        // render loop may not know yet.
         let started = Instant::now();
         let Some(drawable) = self.layers.video.nextDrawable() else {
             return Ok(None);

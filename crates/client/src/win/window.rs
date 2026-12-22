@@ -35,16 +35,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DispatchMessageW, GWL_STYLE, GetClientRect,
     GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongW, GetWindowPlacement, HC_ACTION,
     HCURSOR, HTCLIENT, HWND_TOP, IDC_ARROW, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_UP, LoadCursorW,
-    LoadIconW, MSG, PostMessageW, PostQuitMessage, RegisterClassExW, SPI_GETCLIENTAREAANIMATION,
-    SW_HIDE, SW_SHOW, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetCursor,
-    SetForegroundWindow, SetWindowLongW, SetWindowPlacement, SetWindowPos, SetWindowsHookExW,
-    ShowWindow, SystemParametersInfoW, TranslateMessage, UnhookWindowsHookEx, WA_INACTIVE,
-    WH_KEYBOARD_LL, WINDOWPLACEMENT, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_DESTROY, WM_DPICHANGED,
-    WM_DROPFILES, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
-    WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
-    WM_SIZE, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WS_EX_ACCEPTFILES, WS_OVERLAPPEDWINDOW,
-    WS_POPUP, XBUTTON1,
+    LoadIconW, MSG, PostMessageW, PostQuitMessage, RegisterClassExW, SIZE_MINIMIZED,
+    SPI_GETCLIENTAREAANIMATION, SW_HIDE, SW_SHOW, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    SetCursor, SetForegroundWindow, SetWindowLongW, SetWindowPlacement, SetWindowPos,
+    SetWindowsHookExW, ShowWindow, SystemParametersInfoW, TranslateMessage, UnhookWindowsHookEx,
+    WA_INACTIVE, WH_KEYBOARD_LL, WINDOWPLACEMENT, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_DESTROY,
+    WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+    WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_SETCURSOR, WM_SIZE, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WS_EX_ACCEPTFILES,
+    WS_OVERLAPPEDWINDOW, WS_POPUP, XBUTTON1,
 };
 use windows_core::{HSTRING, PCWSTR, w};
 
@@ -888,10 +888,11 @@ unsafe extern "system" fn window_proc(
         WM_SIZE => {
             let (width, height) = (lparam.0 as u16 as u32, (lparam.0 >> 16) as u16 as u32);
             with_state(hwnd, |state| {
-                state
-                    .controls
-                    .shared
-                    .set_window((width, height), scale(state.hwnd));
+                let shared = &state.controls.shared;
+                // Windows says dependably only when a window is minimized, not when others
+                // cover it: DXGI_STATUS_OCCLUDED often stays away from a window it composes.
+                shared.set_hidden(wparam.0 as u32 == SIZE_MINIMIZED);
+                shared.set_window((width, height), scale(state.hwnd));
                 state.update_pointer();
             });
             LRESULT(0)

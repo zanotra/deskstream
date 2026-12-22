@@ -348,6 +348,37 @@ host captured and encoded on its own, in the session's formats.
   naming one leaves the window as it is with a notice. The video choice applies to every window's stream. A stream the host closes, or one
   that cannot be shown, closes its window with a notice in the first. Only the first window's
   picture keeps the sound in step.
+
+### Hidden windows
+
+A stream nobody can see costs both machines and the network as much as one in plain sight, so the
+client pauses it.
+
+- A window hidden for a second (`PAUSE_AFTER`) sends `ClientMessage::Pause` for its stream, and
+  another to go on the moment any of it can be seen. The delay leaves windows that are only
+  switched past alone. While hidden, a window presents nothing, and once shown it presents its last
+  picture until the host's current one arrives.
+- The Mac client goes by the window's occlusion state, which covers minimizing, hiding the app,
+  other windows on top and another Space. The Windows client goes by minimizing alone:
+  `DXGI_STATUS_OCCLUDED` does not say reliably that a window on the desktop is covered, so a covered
+  window goes on streaming.
+- The host names `pause` (`CAPABILITY_PAUSE`) among the capabilities in its reply to the hello, and
+  the client asks only a host that did. An older host would end the session over a message it cannot
+  decode; it streams to a hidden window as before, and so does a host asked by an older client.
+- Pausing stops the stream's capture and encoder, rather than only what they send
+  (`PlatformStream::set_paused`), and its part of the link goes to the other streams (`Link::leave`).
+  Going on starts the capture anew. A new capture gives the whole picture first, so a screen that
+  is still, or that changed or was resized meanwhile, comes back as it is now, as a keyframe. A
+  request to show another display, switch video mode or share the pixel rate again takes effect
+  while paused, without starting a capture. A display that went away meanwhile is noticed
+  at the latest when the stream goes on, and handled as for a running stream.
+- Going on counts as a requested keyframe, so however fast a client pauses and resumes, the capture
+  restarts at most once per 250 ms. The last of the requests is the one that stays.
+- A paused stream keeps its slot, its bitrate within the session's 400 Mbps and its share of the
+  Mac's pixel rate, so it can always go on, and hiding a window never restarts another's stream.
+- Sound, input, the clipboard, the session's idle timeout and its end are the session's, and a
+  pause leaves them alone. A new session starts with every stream running.
+
 ### Latency rules
 
 - Windows host sockets disable UDP segmentation offload. On a Windows VM with a VirtIO

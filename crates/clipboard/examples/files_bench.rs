@@ -503,6 +503,8 @@ impl PlatformStream for Streaming {
     fn show(&self, _: Target) -> Result<StreamInfo, String> {
         Ok(self.info)
     }
+
+    fn set_paused(&self, _: bool) {}
 }
 
 /// Marks received files as this machine marks downloads, but leaves its clipboard alone.

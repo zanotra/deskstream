@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use deskstream_proto::CloseCode;
+use deskstream_proto::{CAPABILITY_PAUSE, CloseCode};
 use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{debug, warn};
 
@@ -315,6 +315,7 @@ enum Outgoing {
     Close(Slot),
     Video(Slot, Vec<VideoFormat>, Fit),
     Remove(DisplayId),
+    Pause(Slot, bool),
 }
 
 /// Sends input to the host over one stream. Callable from any thread without blocking.
@@ -322,6 +323,8 @@ enum Outgoing {
 pub struct InputSender {
     tx: mpsc::UnboundedSender<Outgoing>,
     slot: Slot,
+    /// Whether the host takes [`ClientMessage::Pause`].
+    pauses: bool,
 }
 
 impl InputSender {
@@ -330,6 +333,7 @@ impl InputSender {
         Self {
             tx: self.tx.clone(),
             slot,
+            pauses: self.pauses,
         }
     }
 
@@ -370,6 +374,14 @@ impl InputSender {
     pub fn remove(&self, display: DisplayId) {
         let _ = self.tx.send(Outgoing::Remove(display));
     }
+
+    /// Asks the host to stop this stream while nobody can see it, or to go on with what its
+    /// display shows by then. An older host keeps streaming.
+    pub fn pause(&self, paused: bool) {
+        if self.pauses {
+            let _ = self.tx.send(Outgoing::Pause(self.slot, paused));
+        }
+    }
 }
 
 /// A connection to a paired host, before any session starts on it.
@@ -399,6 +411,7 @@ impl Connected<'_> {
                 makes_displays,
                 made,
                 sharing: theirs,
+                capabilities,
             },
         ) = self.0.session(&options).await?;
         let audio = audio.within(options.audio);
@@ -411,6 +424,7 @@ impl Connected<'_> {
         let input = InputSender {
             tx: input_tx,
             slot: 0,
+            pauses: capabilities.iter().any(|can| can == CAPABILITY_PAUSE),
         };
         let (frames_tx, frames_rx) = decode_queue();
         let mut first = Route::new(frames_tx, 0);
@@ -642,6 +656,7 @@ async fn send_one(
         Outgoing::Close(slot) => ClientMessage::Close { slot },
         Outgoing::Video(slot, formats, fit) => ClientMessage::Video { slot, formats, fit },
         Outgoing::Remove(display) => ClientMessage::Remove(display),
+        Outgoing::Pause(slot, paused) => ClientMessage::Pause { slot, paused },
     };
     match framing::send(send, &message).await {
         Ok(()) => true,

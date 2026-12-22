@@ -37,12 +37,14 @@ pub(crate) struct Controller {
     pub video: Video,
     pub displays: Displays,
     link: Arc<Link>,
+    paused: bool,
 }
 
 struct Requests {
     show: watch::Receiver<Option<Target>>,
     video: watch::Receiver<Option<(Vec<VideoFormat>, Fit)>>,
     keyframe: watch::Receiver<()>,
+    paused: watch::Receiver<bool>,
 }
 
 impl Controller {
@@ -111,8 +113,28 @@ impl Controller {
                     self.video.retry = None;
                     self.sink.request_fresh_keyframe();
                 }
-                Ok(()) = requests.keyframe.changed() => keyframes.request(&self.sink),
-                () = due(keyframes.deferred) => keyframes.send(&self.sink),
+                Ok(()) = requests.paused.changed() => {
+                    if *requests.paused.borrow_and_update() {
+                        keyframes.due = None;
+                        self.set_paused(true).await;
+                    } else if self.paused {
+                        keyframes.request();
+                    }
+                }
+                // A paused stream starts over with one anyway.
+                Ok(()) = requests.keyframe.changed() => if !self.paused {
+                    keyframes.request();
+                },
+                () = due(keyframes.due) => {
+                    keyframes.sent();
+                    if self.paused {
+                        // Resuming makes the keyframe, so clients that pause and resume quickly
+                        // get no more of them, and restart the capture no more often.
+                        self.set_paused(false).await;
+                    } else {
+                        self.sink.request_keyframe();
+                    }
+                }
             };
         }
         None
@@ -120,6 +142,40 @@ impl Controller {
 
     pub fn current(&self) -> StreamInfo {
         *self.info.borrow()
+    }
+
+    /// Stops the capture and gives the stream's part of the link to the others, or takes both
+    /// up again. A capture that cannot start again reports that as one that stopped.
+    async fn set_paused(&mut self, paused: bool) {
+        if self.paused == paused || self.info.is_closed() {
+            return;
+        }
+        self.paused = paused;
+        if paused {
+            self.sink.pause();
+            self.link.leave(self.slot);
+        } else {
+            self.sink.resume();
+            self.share_link();
+        }
+        let stream = Arc::clone(&self.stream);
+        let done = tokio::task::spawn_blocking(move || stream.set_paused(paused)).await;
+        info!(
+            slot = self.slot,
+            paused, "the client paused or resumed a stream"
+        );
+        if done.is_err() {
+            warn!(
+                slot = self.slot,
+                paused, "the capture crashed while pausing or resuming"
+            );
+            self.sink.capture_stopped();
+        }
+    }
+
+    fn share_link(&self) {
+        let bitrate = u64::from(self.current().bitrate) * u64::from(self.video.divisor);
+        self.link.share(self.slot, &self.sink, bitrate);
     }
 
     /// A successful platform call always publishes before the next change can start. `divisor` is
@@ -139,11 +195,12 @@ impl Controller {
             .await
             .map_err(|_| format!("stream {} change did not finish", self.slot))??;
         self.video.divisor = divisor;
-        let bitrate = u64::from(info.bitrate) * u64::from(divisor);
-        self.link.share(self.slot, &self.sink, bitrate);
         // A refit can succeed without replacing the encoder. An unchanged
         // stream may still be waiting for its retry.
         let previous = self.info.send_replace(info);
+        if !self.paused {
+            self.share_link();
+        }
         if previous != info {
             self.video.retry = None;
         }
@@ -192,6 +249,7 @@ struct Open {
     show: watch::Sender<Option<Target>>,
     video: watch::Sender<Option<(Vec<VideoFormat>, Fit)>>,
     keyframe: watch::Sender<()>,
+    paused: watch::Sender<bool>,
     sender: JoinHandle<()>,
     controller: JoinHandle<Arc<dyn PlatformStream>>,
 }
@@ -563,10 +621,12 @@ impl Streams {
         let (show, shows) = watch::channel(None);
         let (video, wanted) = watch::channel(None);
         let (keyframe, keys) = watch::channel(());
+        let (paused, pauses) = watch::channel(false);
         let requests = Requests {
             show: shows,
             video: wanted,
             keyframe: keys,
+            paused: pauses,
         };
         let (connection, sending, epoch) = (self.connection.clone(), sink.clone(), self.epoch);
         let link = Arc::clone(&self.link);
@@ -597,6 +657,7 @@ impl Streams {
                 self.makes_displays,
             ),
             link: Arc::clone(&self.link),
+            paused: false,
         };
         let controller = tokio::spawn(controller.run(requests, opening, self.stopped.clone()));
         self.open.insert(
@@ -607,6 +668,7 @@ impl Streams {
                 show,
                 video,
                 keyframe,
+                paused,
                 sender,
                 controller,
             },
@@ -653,6 +715,14 @@ impl Streams {
     pub fn request_keyframe(&self, slot: Slot) {
         if let Some(open) = self.open.get(&slot) {
             open.keyframe.send_replace(());
+        }
+    }
+
+    /// Pauses or resumes stream `slot`. One not open has ended, which the client hears anyway.
+    pub fn pause(&self, slot: Slot, paused: bool) {
+        if let Some(open) = self.open.get(&slot) {
+            open.paused
+                .send_if_modified(|current| std::mem::replace(current, paused) != paused);
         }
     }
 
@@ -766,6 +836,10 @@ async fn send_video(
     loop {
         frames.ready().await;
         link.room(|| frames.starts_over()).await?;
+        // Paused while it waited.
+        if !frames.is_ready() {
+            continue;
+        }
         let mut stream = connection
             .open_uni()
             .await
@@ -806,23 +880,19 @@ pub(crate) fn micros(duration: Duration) -> u64 {
 #[derive(Default)]
 struct KeyframePacer {
     last: Option<Deadline>,
-    deferred: Option<Deadline>,
+    /// When the next one asked for goes out.
+    due: Option<Deadline>,
 }
 
 impl KeyframePacer {
-    fn request(&mut self, sink: &FrameSink) {
-        if let Some(last) = self.last
-            && Deadline::now() < last + KEYFRAME_INTERVAL
-        {
-            self.deferred = Some(last + KEYFRAME_INTERVAL);
-        } else {
-            self.send(sink);
-        }
+    fn request(&mut self) {
+        let now = Deadline::now();
+        let next = self.last.map_or(now, |last| last + KEYFRAME_INTERVAL);
+        self.due = Some(next.max(now));
     }
 
-    fn send(&mut self, sink: &FrameSink) {
-        self.deferred = None;
+    fn sent(&mut self) {
+        self.due = None;
         self.last = Some(Deadline::now());
-        sink.request_keyframe();
     }
 }
