@@ -1069,6 +1069,11 @@ points. The Windows host maps them to the display's rectangle on the virtual des
   asks about the hardware encoder without low latency, which answers for each codec; the lists
   differ only in H.264's 4:2:2 and 4:4:4 profiles, which low latency lacks, and an encoder opens
   without low latency when it is not offered.
+- The first low-latency encoder a process opens takes 150 to 200 ms on an M5 Pro, while macOS
+  loads it. So the host opens and drops a 640x360 HEVC 4:2:0 one on a thread of its own as it
+  starts, and the first session's then takes about 4 ms for HEVC and 12 ms for H.264. That needs
+  no permission and encodes no picture. A session that starts before it is done waits only for
+  what is left.
 
 ## The Windows host
 

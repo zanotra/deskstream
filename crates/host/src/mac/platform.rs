@@ -1,6 +1,7 @@
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Instant;
 
 use deskstream_net::host::{HostPlatform, PlatformSession, PlatformStream, SessionRequest, View};
 use deskstream_net::{
@@ -43,6 +44,7 @@ impl MacPlatform {
         if !made.available() {
             warn!("this macOS cannot make displays for sessions; they show the Mac's own");
         }
+        warm_encoder(&formats);
         Self {
             bitrate,
             formats,
@@ -53,6 +55,47 @@ impl MacPlatform {
     pub fn made_displays(&self) -> MadeDisplays {
         self.made.clone()
     }
+}
+
+/// The format of the encoder [`warm_encoder`] opens. An HEVC one leaves less for the first H.264
+/// encoder to load than the other way round.
+const WARM_FORMAT: VideoFormat = VideoFormat::HevcMain;
+
+/// Opens and drops a small encoder on a thread of its own, so the first session does not wait
+/// while macOS loads the low-latency encoder. The first one opened in a process took 150 to 200 ms
+/// on an M5 Pro, and after this about 4 ms for HEVC and 12 ms for H.264. A session that starts
+/// before this is done waits for what is left of the load, not for a second one.
+fn warm_encoder(formats: &[VideoFormat]) {
+    if !formats.contains(&WARM_FORMAT) {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("deskstream-warm-encoder".to_owned())
+        .spawn(|| {
+            let start = Instant::now();
+            match open_warm_encoder() {
+                Ok(()) => info!(took = ?start.elapsed(), "the encoder is warm"),
+                Err(error) => {
+                    warn!(%error, "could not warm the encoder; the first session waits for it");
+                }
+            }
+        });
+    if let Err(error) = spawned {
+        warn!(%error, "could not start warming the encoder; the first session waits for it");
+    }
+}
+
+fn open_warm_encoder() -> Result<(), String> {
+    let (width, height, fps) = (640, 360, 60);
+    let config = EncoderConfig {
+        format: WARM_FORMAT,
+        width,
+        height,
+        fps,
+        bitrate: sizing::bitrate((width, height), fps, WARM_FORMAT),
+    };
+    let (sink, _frames) = FrameSink::new(1);
+    Encoder::new(&config, sink).map(drop)
 }
 
 /// What a session's streams share.
