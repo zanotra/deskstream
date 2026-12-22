@@ -1,6 +1,6 @@
 ---
-name: deskstream
-description: The desktop launcher for deskstream, a graphite and chalk instrument panel in a small tray window.
+name: DeskStream
+description: The desktop launcher for DeskStream, a graphite and chalk instrument panel in a small tray window.
 colors:
   bg: "#0a0a0a"
   field-surface: "#121212"
@@ -177,7 +177,7 @@ components:
     height: "20px"
 ---
 
-# Design System: deskstream
+# Design System: DeskStream
 
 The native launcher renders on demand with tiny-skia and swash. Layout, controls, colors and icons live in [the launcher UI](crates/launcher/src/ui/). [Device rows](crates/launcher/src/rows.rs), [host status](crates/launcher/src/host_ui.rs) and [settings](crates/launcher/src/pages.rs) supply the content.
 
@@ -274,7 +274,7 @@ The wordmark uses the Syne 700 outline in `crates/launcher/src/ui/icons.rs`. It 
 
 ## Layout
 
-A single column in a resizable native window: preferred 540 by 860, wide enough that a selected card's buttons sit beside its footnote and stream line and tall enough that the settings and macOS host pages fit without scrollbars, minimum 360 by 440. Widened, the pages keep to a centred column at most 640px wide, so cards never stretch across the screen. The window title, for the taskbar and Alt+Tab, is "deskstream".
+A single column in a resizable native window: preferred 540 by 860, wide enough that a selected card's buttons sit beside its footnote and stream line and tall enough that the settings and macOS host pages fit without scrollbars, minimum 360 by 440. Widened, the pages keep to a centred column at most 640px wide, so cards never stretch across the screen. The window title, for the taskbar and Alt+Tab, is "DeskStream".
 
 - **Title bar** (40px, on `bg`, in place of Windows' own): the page's way back and title at left, the page's actions as 32px icon buttons at right, then minimise and close, each 46px wide and the bar's full height. The list page leads its title with the 20px app mark at 12px from the edge; other pages lead with the back chevron at 4px. Pages start 6px below the bar.
 - **Host list**: a scrolling column with 12px side and bottom gutters and 8px between cards. When the list is taller than the window, a 3px thumb in `border-strong` appears 6px from the right edge; there is no track and no native scrollbar.
@@ -383,7 +383,7 @@ Use a label and one control. Reserve captions for tradeoffs, limits or shortcuts
 - **Footer:** the version, "v" and the number ("v0.1.0"), without the name the title bar already shows.
 
 ### Tray Icon and Menu
-A native Windows system tray icon with the app icon and the tooltip "deskstream". A left click opens the window. The menu is the operating system's own: Open deskstream, a separator, one entry per device by its name or nickname ("Connect to Mac Studio" when it answers or is still being checked, "Mac Studio (connected)" when streaming here, "Mac Studio (offline)" greyed out otherwise), a separator, Quit. The menu is not themed; it follows Windows.
+A native Windows system tray icon with the app icon and the tooltip "DeskStream". A left click opens the window. The menu is the operating system's own: Open DeskStream, a separator, one entry per device by its name or nickname ("Connect to Mac Studio" when it answers or is still being checked, "Mac Studio (connected)" when streaming here, "Mac Studio (offline)" greyed out otherwise), a separator, Quit. The menu is not themed; it follows Windows.
 
 ### Session Overlay
 Cards over the picture in the corner Settings name, always dark whatever the theme, since they sit on someone's screen. Each is an opaque Graphite Card with a 1px `border-strong` hairline, 10px radius, 8px from the window's edges and 6px apart. Sizes are in points on the Mac and DIPs on Windows, so both clients draw them the same size to the eye. Use the 12px system UI font for words and monospace for measurements. Colour the round trip by connection health.
@@ -405,8 +405,8 @@ The session's controls over the picture, always dark like the overlay and drawn 
 - **Do** keep one primary (Chalk Key) button per view, and keep a disabled primary visible when it explains what the card would do.
 - **Do** show keyboard focus as a 2px Focus Gray ring (or border swap on cards and fields) and only after Tab, except in text fields, which show focus on any focus.
 - **Do** give every interactive element an accessible role and label, and Enter or Space activation.
-- **Do** write statuses as one or two upper-case words and every other label in sentence case; write "deskstream" in lower case everywhere.
-- **Do** make every refusal say what to do next: "Pair it again", "Update deskstream on the device", "Check the six digits the device shows and try again".
+- **Do** write statuses as one or two upper-case words and every other label in sentence case; write the name as "DeskStream" in text; only the wordmark is lower case.
+- **Do** make every refusal say what to do next: "Pair it again", "Update DeskStream on the device", "Check the six digits the device shows and try again".
 - **Do** end full-sentence notices and failure reasons with a period, capitalizing a lower-case reason from the network layer when it stands alone.
 - **Do** say time as plain phrases ("just now", "3 min ago", "2 h ago", "yesterday", "4 days ago") and readings to a tenth of a millisecond below 100 ms.
 - **Do** call the machines "the device" and "this PC", and name a platform only where the text is about that platform ("On a Mac, apps hear it as BlackHole 2ch").

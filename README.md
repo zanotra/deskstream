@@ -2,7 +2,7 @@
   <img src="crates/launcher/ui/icon.svg" width="88" alt="">
 </p>
 
-<h1 align="center">deskstream</h1>
+<h1 align="center">DeskStream</h1>
 
 <p align="center">
   <strong>Control your Mac from Windows, or your PC from a Mac.</strong><br>
@@ -20,8 +20,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/zanotra/deskstream/releases/download/v0.3.0/deskstream-0.3.0-windows-x86_64.exe"><img src="docs/images/windows.svg" width="208" alt="Download deskstream 0.3.0 for Windows x64"></a>
-  <a href="https://github.com/zanotra/deskstream/releases/download/v0.3.0/deskstream-0.3.0-macos-arm64.dmg"><img src="docs/images/macos.svg" width="208" alt="Download deskstream 0.3.0 for Apple silicon"></a>
+  <a href="https://github.com/zanotra/deskstream/releases/download/v0.3.0/deskstream-0.3.0-windows-x86_64.exe"><img src="docs/images/windows.svg" width="208" alt="Download DeskStream 0.3.0 for Windows x64"></a>
+  <a href="https://github.com/zanotra/deskstream/releases/download/v0.3.0/deskstream-0.3.0-macos-arm64.dmg"><img src="docs/images/macos.svg" width="208" alt="Download DeskStream 0.3.0 for Apple silicon"></a>
 </p>
 
 <p align="center">
@@ -33,20 +33,20 @@
   <a href="CONTRIBUTING.md">Build from source</a>
 </p>
 
-![deskstream showing paired computers, round-trip times and video settings](docs/images/deskstream.png)
+![DeskStream showing paired computers, round-trip times and video settings](docs/images/deskstream.png)
 
 <p align="center"><sub>Windows and macOS previews from the main branch. Devices and readings are examples.</sub></p>
 
 ## Get started
 
-Install deskstream on both computers. On **Windows x64**, run the portable EXE. On **Apple silicon** with macOS 14.2 or later, open the DMG and drag deskstream into Applications.
+Install DeskStream on both computers. On **Windows x64**, run the portable EXE. On **Apple silicon** with macOS 14.2 or later, open the DMG and drag DeskStream into Applications.
 
 ### First launch
 
 Neither download is signed by Apple or Microsoft, so each warns the first time it opens. You get past it once on each computer.
 
-- **Mac:** macOS says it cannot check deskstream for malware and does not open it. Close the message, open **System Settings > Privacy & Security**, scroll to the line about deskstream and click **Open Anyway**, then confirm with **Open Anyway** and your password. On macOS 14 you can instead Control-click deskstream in Applications and choose **Open**.
-- **Windows:** if SmartScreen shows **Windows protected your PC**, click **More info**, then **Run anyway**. With Smart App Control on, Windows 11 blocks deskstream with no such option and allows no exception for one app, so it runs only after Smart App Control is turned off under **Windows Security > App & browser control > Smart App Control settings**.
+- **Mac:** macOS says it cannot check DeskStream for malware and does not open it. Close the message, open **System Settings > Privacy & Security**, scroll to the line about DeskStream and click **Open Anyway**, then confirm with **Open Anyway** and your password. On macOS 14 you can instead Control-click DeskStream in Applications and choose **Open**.
+- **Windows:** if SmartScreen shows **Windows protected your PC**, click **More info**, then **Run anyway**. With Smart App Control on, Windows 11 blocks DeskStream with no such option and allows no exception for one app, so it runs only after Smart App Control is turned off under **Windows Security > App & browser control > Smart App Control settings**.
 
 ### Connect
 
@@ -99,7 +99,7 @@ In a separate [4K120 encoding test](docs/benchmarks.md#mac-4k120-encoding), an M
 
 Computers connect directly over QUIC with TLS 1.3. Pairing pins each computer’s identity and works in both directions. Each computer decides whether to allow incoming connections.
 
-deskstream checks GitHub for a newer release when it starts and once a day, and installs one only
+DeskStream checks GitHub for a newer release when it starts and once a day, and installs one only
 when you choose **Update** and its signature checks out. Turn the check off under
 **Settings > General**. [Updates](docs/guide.md#updates)
 
@@ -109,4 +109,4 @@ when you choose **Update** and its signature checks out. Turn the check off unde
 
 [Contributing](CONTRIBUTING.md) · [Architecture](docs/architecture.md) · [Keyboard shortcuts](docs/guide.md#keyboard-shortcuts) · [Report a bug](https://github.com/zanotra/deskstream/issues/new/choose) · [Report a vulnerability privately](SECURITY.md)
 
-deskstream is licensed under the [GNU General Public License, version 3 or (at your option) any later version](LICENSE). See [third-party notices](docs/third-party.md) for dependencies and artwork.
+DeskStream is licensed under the [GNU General Public License, version 3 or (at your option) any later version](LICENSE). See [third-party notices](docs/third-party.md) for dependencies and artwork.

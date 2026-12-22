@@ -1,6 +1,6 @@
 [package]
 name = "deskstream-launcher"
-description = "The deskstream app: a tray icon and window listing paired devices, plus client and host commands"
+description = "The DeskStream app: a tray icon and window listing paired devices, plus client and host commands"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

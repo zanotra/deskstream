@@ -1,6 +1,6 @@
 [package]
 name = "deskstream-client"
-description = "The deskstream client for Windows and macOS: decodes the host's screen and sends keyboard and mouse"
+description = "The DeskStream client for Windows and macOS: decodes the host's screen and sends keyboard and mouse"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

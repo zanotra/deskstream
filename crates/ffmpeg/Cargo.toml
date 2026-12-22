@@ -1,6 +1,6 @@
 [package]
 name = "deskstream-ffmpeg"
-description = "FFmpeg for deskstream on Windows, bundled in the executable or overridden by adjacent DLLs: the client's decoders and the host's encoders"
+description = "FFmpeg for DeskStream on Windows, bundled in the executable or overridden by adjacent DLLs: the client's decoders and the host's encoders"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

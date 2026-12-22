@@ -1,6 +1,6 @@
 # Third-party software and artwork
 
-deskstream’s own code uses [GPL version 3 or later](../LICENSE). Third-party components retain their own licenses.
+DeskStream’s own code uses [GPL version 3 or later](../LICENSE). Third-party components retain their own licenses.
 
 ## Dependency notices
 
@@ -39,7 +39,7 @@ bundled copies, so you can rebuild them, or build them with other options, and d
 ## Fonts and icons
 
 The launcher and session overlay use system fonts. Windows uses Segoe UI Variable (Segoe UI
-on older versions) and Consolas. macOS uses San Francisco and SF Mono. The deskstream wordmark
+on older versions) and Consolas. macOS uses San Francisco and SF Mono. The DeskStream wordmark
 is an outline drawn from Syne, with its [license](../crates/launcher/ui/Syne-OFL.txt) in the repository.
 
 The launcher’s icons are drawn from [Lucide](https://lucide.dev): Copyright (c) 2026 Lucide Icons and
