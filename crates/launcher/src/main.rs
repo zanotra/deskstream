@@ -107,32 +107,44 @@ fn handle_parse_error(error: clap::Error) -> ExitCode {
 
 fn log_filter(value: Option<&str>) -> tracing_subscriber::filter::Targets {
     use tracing_subscriber::filter::{LevelFilter, Targets};
-    // Traces every frame it receives whole, a host's address token among them.
-    const PRINTS_TOKENS: &str = "quinn_proto::connection";
-    let filter = value
+    value
         .filter(|s| !s.trim().is_empty())
         .and_then(|s| s.parse::<Targets>().ok())
-        .unwrap_or_else(|| Targets::new().with_default(LevelFilter::INFO));
-    if filter.would_enable(PRINTS_TOKENS, &tracing::Level::TRACE) {
-        filter.with_target(PRINTS_TOKENS, LevelFilter::DEBUG)
-    } else {
-        filter
-    }
+        .unwrap_or_else(|| Targets::new().with_default(LevelFilter::INFO))
+}
+
+fn log_subscriber<W>(
+    filter: tracing_subscriber::filter::Targets,
+    writer: W,
+    ansi: bool,
+) -> impl tracing::Subscriber + Send + Sync
+where
+    W: for<'w> tracing_subscriber::fmt::MakeWriter<'w> + Send + Sync + 'static,
+{
+    use tracing_subscriber::prelude::*;
+
+    // At this level quinn prints every frame it receives, a host's address token among them. A
+    // filter of its own, because no `RUST_LOG` may ask for that.
+    let no_tokens = tracing_subscriber::filter::filter_fn(|event| {
+        event.target() != "quinn_proto::connection" || *event.level() != tracing::Level::TRACE
+    });
+    tracing_subscriber::registry()
+        .with(filter)
+        .with(no_tokens)
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_writer(writer)
+                .with_ansi(ansi),
+        )
 }
 
 fn init_client_logging() {
-    use tracing_subscriber::prelude::*;
+    use tracing_subscriber::util::SubscriberInitExt;
 
-    let filter = crate::log_filter(std::env::var("RUST_LOG").ok().as_deref());
-    tracing_subscriber::registry()
-        .with(filter)
-        .with(
-            tracing_subscriber::fmt::layer()
-                .with_writer(std::io::stderr)
-                // Colour codes would litter a log or report redirected to a file.
-                .with_ansi(std::io::stderr().is_terminal()),
-        )
-        .init();
+    let filter = log_filter(std::env::var("RUST_LOG").ok().as_deref());
+    // Colour codes would litter a log or report redirected to a file.
+    let ansi = std::io::stderr().is_terminal();
+    log_subscriber(filter, std::io::stderr, ansi).init();
 }
 
 #[cfg(any(windows, target_os = "macos"))]
@@ -178,21 +190,22 @@ mod tests {
     }
 
     #[test]
-    fn no_log_level_prints_address_tokens() {
-        use tracing::Level;
+    fn no_log_filter_prints_address_tokens() {
         for value in [
             "trace",
-            "quinn_proto=trace",
             "quinn_proto::connection=trace",
+            "quinn_proto::connection[{message}]=trace",
         ] {
-            let filter = log_filter(Some(value));
-            assert!(!filter.would_enable("quinn_proto::connection", &Level::TRACE));
-            assert!(filter.would_enable("quinn_proto::connection", &Level::DEBUG));
-            assert!(
-                filter.would_enable("quinn_proto::endpoint", &Level::TRACE) != value.contains("::")
-            );
+            let log = tempfile::NamedTempFile::new().unwrap();
+            let writer = std::sync::Mutex::new(log.reopen().unwrap());
+            let subscriber = log_subscriber(log_filter(Some(value)), writer, false);
+            tracing::subscriber::with_default(subscriber, || {
+                tracing::trace!(target: "quinn_proto::connection", "got frame NewToken");
+                tracing::debug!(target: "quinn_proto::connection", "kept");
+            });
+            let log = std::fs::read_to_string(log.path()).unwrap();
+            assert!(log.contains("kept") && !log.contains("NewToken"), "{log}");
         }
-        assert!(!log_filter(None).would_enable("quinn_proto::connection", &Level::DEBUG));
     }
 
     #[test]
