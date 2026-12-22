@@ -347,7 +347,7 @@ host captured and encoded on its own, in the session's formats.
   menu's window icon a given one), on the monitor of the window that asked and sized to it, beside
   that window. Windows at connect opens more as the session starts: one for each display, or a
   set number counting the first window, up to 4. They show the displays made at the start other
-  than stream 0's, or the host's own in its order when it made none, filling the PC's monitors
+  than stream 0's, then the rest the host lists in its order, filling the PC's monitors
   other than the first window's in turn, left to right, then beside the first window once each
   has one. A Windows host refuses each, and its window says why. No two windows show one
   display: Ctrl+Alt+Shift+D steps past displays other windows show, and a number or a menu row

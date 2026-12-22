@@ -176,8 +176,9 @@ pub fn next_free(
 
 /// The displays that open in windows of their own at connect, `windows` in all with the
 /// session's, which shows `shown`, and where each opens: full screen on each of `free`, the
-/// monitors with no window, in turn, then beside the session's window, as None. They are the
-/// displays `made` at connect, or `listed`, the host's own, when it made none.
+/// monitors with no window, in turn, then beside the session's window, as None. The displays
+/// `made` at connect come first, then the others `listed`, in the host's order. The host may
+/// list a made one already or not yet.
 pub fn at_connect<M: Copy>(
     windows: usize,
     made: &[Option<DisplayId>],
@@ -186,13 +187,14 @@ pub fn at_connect<M: Copy>(
     free: &[M],
 ) -> Vec<(DisplayId, Option<M>)> {
     let made: Vec<DisplayId> = made.iter().flatten().copied().collect();
-    let pool = if made.is_empty() {
-        listed.iter().map(|display| display.id).collect()
-    } else {
-        made
-    };
+    let others = listed
+        .iter()
+        .map(|display| display.id)
+        .filter(|id| !made.contains(id));
     let mut free = free.iter().copied();
-    pool.into_iter()
+    made.iter()
+        .copied()
+        .chain(others)
         .filter(|&id| id != shown)
         .take(windows.saturating_sub(1))
         .map(|id| (id, free.next()))
@@ -335,7 +337,11 @@ mod tests {
         let listed = displays();
         assert_eq!(
             at_connect(4, &made, &listed, DisplayId(3), &["right"]),
-            [(DisplayId(4), Some("right")), (DisplayId(5), None)],
+            [
+                (DisplayId(4), Some("right")),
+                (DisplayId(5), None),
+                (DisplayId(1), None)
+            ],
             "one that was not made leaves no monitor empty"
         );
         assert_eq!(
@@ -352,6 +358,35 @@ mod tests {
             "the set number counts the session's window"
         );
         assert_eq!(at_connect(1, &made, &listed, DisplayId(3), &["right"]), []);
+    }
+
+    #[test]
+    fn the_hosts_own_displays_open_after_the_made_ones() {
+        let mut listed = displays();
+        assert_eq!(
+            at_connect(4, &[Some(DisplayId(3))], &listed[1..], DisplayId(3), &[]),
+            [(DisplayId(1), None::<()>)],
+            "one made, which the session's window shows, beside the host's only display"
+        );
+        let made = [Some(DisplayId(3)), Some(DisplayId(4))];
+        listed.push(Display {
+            id: DisplayId(4),
+            ..listed[0].clone()
+        });
+        assert_eq!(
+            at_connect(4, &made, &listed, DisplayId(3), &["right"]),
+            [
+                (DisplayId(4), Some("right")),
+                (DisplayId(5), None),
+                (DisplayId(1), None)
+            ],
+            "a made display opens once, listed by now or not"
+        );
+        assert_eq!(
+            at_connect(3, &made, &listed, DisplayId(3), &["right"]),
+            [(DisplayId(4), Some("right")), (DisplayId(5), None)],
+            "a set number takes the made ones first"
+        );
     }
 
     #[test]
