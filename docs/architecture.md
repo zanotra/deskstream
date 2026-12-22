@@ -1041,6 +1041,13 @@ points. The Windows host maps them to the display's rectangle on the virtual des
   bitrate, because in constant bitrate NVENC pads every H.264 frame with filler data up to the
   bitrate (87% of a live desktop stream), which FFmpeg's setting does not stop. On the RTX 4090 a 2560x1440 HEVC 4:4:4 10-bit frame
   encodes in about 3.8 ms, and opening the encoder takes about 30 ms.
+- Hosting needs an NVIDIA GPU because NVENC is the only encoder the Windows host has: the FFmpeg
+  build carries `hevc_nvenc` and `h264_nvenc` alone, against nv-codec-headers 13.0, whose NVENC
+  API needs driver 570 or later. NVENC encodes all four formats, 4:4:4 10-bit included, straight
+  from the D3D11 textures the capture already holds. Nothing else in the host is NVIDIA's: another GPU needs only an encoder
+  behind the same probe (AMD's AMF, Intel's Quick Sync, or x264 on the CPU as the Mac uses above
+  4K60), which offers the formats that encoder supports, and a client is refused only when none
+  of them is one it decodes.
 - Desktop Duplication hands over a picture each time the screen changes, at the display's refresh
   rate or below it. A picture goes as soon as it comes, unless it comes within 0.85 of the
   session's frame interval of the last one sent. A screen up to 18% faster than the session then
