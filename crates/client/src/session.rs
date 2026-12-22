@@ -2,7 +2,8 @@
 //! takes making the GPU's device to find out, and that outlasts the handshake. So the hello
 //! offers what was measured last time on the same GPU, driver and screen, and a device thread
 //! makes the device and measures again for the next session meanwhile. Only a first session, or
-//! one after a driver or screen change, waits for the device.
+//! one after a driver or screen change, waits for the device. The thread then makes what draws
+//! the pictures, so that is ready by the time the host accepts and its first frame arrives.
 
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -23,14 +24,19 @@ use crate::{View, this_computer};
 
 /// A platform's video decoding: its GPU device and what that decodes.
 pub trait Gpu {
-    /// The decoder device, made on the device thread and then used on the render thread.
-    type Device: Send + 'static;
+    /// The device that decodes and draws.
+    type Device;
+    /// What a session draws with, made on the device thread and then used on the render thread.
+    type Drawing: Send + 'static;
 
     /// Names the GPU and its driver, so a measurement is redone when either changes.
     fn identity() -> Result<String>;
     fn device() -> Result<Self::Device>;
     /// What `device` decodes and shows, and each format's frame limit at `screen`.
     fn measure(device: &Self::Device, gpu: String, screen: (u32, u32)) -> Result<Decoding>;
+    /// Makes everything drawing needs that takes neither a window nor the stream's format. Runs
+    /// after `measure`, which a first session's hello waits for.
+    fn drawing(device: Self::Device) -> Result<Self::Drawing>;
 }
 
 /// The display a session opens on, in pixels.
@@ -41,11 +47,11 @@ pub struct Screen {
     pub refresh: u32,
 }
 
-/// A session the host accepted, with the device to decode it on.
+/// A session the host accepted, with what draws it.
 pub struct Opened<D> {
     pub session: ClientSession,
     pub incoming: Incoming,
-    pub device: D,
+    pub drawing: D,
     /// The audio this client offered, which the host may have taken less of.
     pub offered: ClientAudio,
     /// What to ask for in each video mode, on the screen the session opened on.
@@ -209,7 +215,7 @@ pub fn open<G: Gpu>(
     mut startup: Startup,
     audio: impl FnOnce() -> ClientAudio,
     clipboard: Option<Arc<dyn Clipboard>>,
-) -> Result<Opened<G::Device>> {
+) -> Result<Opened<G::Drawing>> {
     let identity = data.identity()?;
     let size = (screen.width, screen.height);
     let cached = data.decoding().unwrap_or_else(|error| {
@@ -249,7 +255,8 @@ pub fn open<G: Gpu>(
                     .map(|measured| (measured.clone(), Instant::now()))
                     .map_err(|error| anyhow::anyhow!("{error:#}")),
             );
-            (device, made, measured)
+            let drawing = device.and_then(G::drawing);
+            (made, measured, drawing, Instant::now())
         })
         .context("could not start making the GPU device")?;
     eprintln!("Connecting to {} at {}...", host.name, host.address);
@@ -310,11 +317,23 @@ pub fn open<G: Gpu>(
     let joined = device.join();
     let (session, incoming, offered) = connected?;
     startup.accepted_ms = startup.at(accepted);
-    let (device, made, measured) =
-        joined.map_err(|_| anyhow::anyhow!("making the GPU device crashed"))?;
-    let device = device?;
-    startup.device_ms = startup.at(made);
-    let measured = measured.context("could not find out what the GPU decodes")?;
+    let prepared = joined
+        .map_err(|_| anyhow::anyhow!("making the GPU device crashed"))
+        .and_then(|(made, measured, drawing, ready)| {
+            // First, since without a device nothing was measured either.
+            let drawing = drawing?;
+            startup.device_ms = startup.at(made);
+            startup.prepared_ms = startup.at(ready);
+            let measured = measured.context("could not find out what the GPU decodes")?;
+            Ok((measured, drawing))
+        });
+    let (measured, drawing) = match prepared {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            session.close();
+            return Err(error);
+        }
+    };
     let stream = *session.stream.borrow();
     if !measured.decodes(stream.format) {
         session.close();
@@ -339,7 +358,7 @@ pub fn open<G: Gpu>(
         videos: Videos::new(measured, view, screen),
         session,
         incoming,
-        device,
+        drawing,
         offered,
         startup,
     })

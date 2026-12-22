@@ -1077,10 +1077,13 @@ be a refresh early or late, so the overlay and the summary mark the display and 
 stages with `*` and a note, and the JSON gives them `"estimated": true`. The first reported time
 replaces the estimates for the rest of the session and stops the display link.
 
-The report also says when each step of connecting finished, from the start: the handshake, Media
-Foundation's decoder list, the host accepting (after its capture starts), the GPU device, the
-renderer (swap chain and decoder), the first frame's last byte, the first picture presented and
-the first of the Mac's sound reaching the speaker.
+The report also says when each step of connecting finished, from the start: the handshake, the
+decoders listed, the host accepting (after its capture starts), the GPU device, that device prepared
+(what it decodes measured and, on a Mac, its shaders compiled), the renderer (the window with its
+swap chain or layers, and the decoder), the first frame's last byte, the first picture presented and
+the first of the host's sound reaching the speaker. The device thread makes and prepares the device
+while the client connects, and the window waits for the host to accept, so a refused session never
+shows one.
 The host logs QUIC's round trip, congestion window and losses when each session ends.
 
 Sound's latency runs from the capture time the tap gives a packet's first sample to when
