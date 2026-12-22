@@ -31,9 +31,10 @@ changing the protocol, pairing, or how frames and input flow.
   also run on pushes to main and manual CI runs.
 - After pushing, follow the pull request's runs (`gh run watch`). When a step fails, reproduce it
   locally with the command [`.github/ci-local.toml`](.github/ci-local.toml) lists for it.
-- Maintainers merge with `gh pr merge <n> --squash --match-head-commit <tested SHA>` once
-  `CI result` passes, then check the run on main and fix forward or revert a failure before other
-  work.
+- Maintainers merge their own pull requests with
+  `gh pr merge <n> --squash --admin --match-head-commit <tested SHA>` once `CI result` passes, then
+  check the run on main and fix forward or revert a failure before other work. `--admin` skips
+  only the approval that other authors' pull requests need; CI still has to pass.
 
 ## Security
 

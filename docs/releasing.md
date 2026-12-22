@@ -58,8 +58,10 @@ so a rerun preserves them. Artifact-only builds do not require notes.
    Tags containing a hyphen (for example, `v0.3.0-rc.1`) are automatically marked as prereleases.
    If the tag does not match `Cargo.toml`'s workspace version, the `Verify version` job fails
    immediately before building.
-4. Watch the **Release** workflow in GitHub Actions. Once the Windows cross-build, Windows smoke
-   test, and macOS build finish, the `Publish release` job generates and signs `SHA256SUMS.txt`
+4. Approve the release: the **Release** run's macOS build and then its `Publish release` job each
+   wait on the `signing` environment until the maintainer opens the run and chooses
+   **Review deployments > Approve and deploy**. Once the Windows
+   cross-build, Windows smoke test, and macOS build finish, the `Publish release` job generates and signs `SHA256SUMS.txt`
    and creates the GitHub Release with the reviewed release notes.
 5. Verify the published GitHub Release page lists all seven assets. Installed copies see a stable
    release as soon as it is published; a prerelease is never offered.
@@ -67,7 +69,10 @@ so a rerun preserves them. Artifact-only builds do not require notes.
 
 ## Test and draft builds (`workflow_dispatch`)
 
-You can run the **Release** workflow manually from the Actions tab or with `gh workflow run`:
+You can run the **Release** workflow manually from the Actions tab or with `gh workflow run`.
+Only a run of a `v*` tag can sign, so a run from a branch is always an artifact-only test whose
+Mac app is signed ad hoc, and a draft or published release runs from its pushed tag:
+`gh workflow run release.yml --ref v0.4.0 -f tag=v0.4.0` (add `-f publish=true` to publish).
 
 - **Artifact-only test run** (default: leave `tag` empty and `publish` unchecked): builds both
   platforms, runs the smoke tests and signature checks, generates `SHA256SUMS.txt`, and uploads
@@ -77,15 +82,24 @@ You can run the **Release** workflow manually from the Actions tab or with `gh w
 - **Published release** (set `tag` matching `Cargo.toml` and check `publish`): creates or updates
   a published GitHub Release for that tag.
 
+## Release secrets
+
+The signing secrets live in the `signing` environment (**Settings > Environments > signing**).
+GitHub enforces its rules whatever a workflow file says: only a job running for a `v*` tag can use
+it, and each such job waits until the maintainer approves it. A ruleset lets only repository
+admins create, move or delete `v*` tags. Keep no copies of these secrets under
+**Settings > Secrets and variables > Actions**, where every workflow run in the repository could
+read them.
+
 ## Update signing key
 
 Installed copies update only to a release whose `SHA256SUMS.txt` verifies against
 [`crates/update/release-key.pub`](../crates/update/release-key.pub), so the release workflow signs
-it with the matching secret key from the `UPDATE_SIGNING_KEY` repository secret. A tagged or
+it with the matching secret key from the `UPDATE_SIGNING_KEY` secret. A tagged or
 draft release fails without it; an artifact-only test run leaves the sums unsigned.
 
 - Store the whole secret key file (both lines, unencrypted, since CI cannot answer a password
-  prompt) as `UPDATE_SIGNING_KEY` under **Settings > Secrets and variables > Actions**, and keep
+  prompt) as `UPDATE_SIGNING_KEY` in the `signing` environment, and keep
   an offline copy, such as in a password manager. Delete any other copy.
 - Anyone with the key can make installed copies download their build. Windows copies would run
   it; Macs still refuse a bundle that is not signed by the running copy's certificate. Revoke a
@@ -107,7 +121,8 @@ on a developer Mac while supporting headless CI signing through environment vari
 (`DESKSTREAM_SIGN_KEYCHAIN`, `DESKSTREAM_SIGN_IDENTITY`, `DESKSTREAM_ADHOC_SIGN`,
 `DESKSTREAM_HARDENED_RUNTIME`).
 
-The release workflow selects one of three macOS signing modes from repository secrets:
+The release workflow selects one of three macOS signing modes from the `signing` environment's
+secrets:
 
 | Mode | Required secrets | Behavior |
 | --- | --- | --- |
@@ -148,7 +163,8 @@ rm -f /tmp/deskstream-signing.p12
 security lock-keychain ~/Library/Keychains/deskstream-signing.keychain-db
 ```
 
-Add the secrets under **Settings > Secrets and variables > Actions** in GitHub:
+Add the secrets to the `signing` environment under **Settings > Environments > signing** in
+GitHub:
 
 - `MACOS_CERT_P12`: the base64 output copied in step 3.
 - `MACOS_CERT_PASSWORD`: the `<choose-a-strong-export-password>` passed to `-P` in step 2.
@@ -167,7 +183,7 @@ To distribute `.dmg` releases that pass Gatekeeper on any Mac:
 1. Export your **Developer ID Application** certificate and private key as a `.p12` (via Keychain
    Access or `security export`) and store it in `MACOS_CERT_P12` and `MACOS_CERT_PASSWORD`
    (optionally setting `MACOS_SIGN_IDENTITY` to its full `Developer ID Application: ...` name).
-2. Add the three Apple notarization secrets under **Settings > Secrets and variables > Actions**:
+2. Add the three Apple notarization secrets to the `signing` environment:
    - `APPLE_ID`: your Apple Account email.
    - `APPLE_APP_PASSWORD`: an app-specific password created at
      [appleid.apple.com](https://appleid.apple.com).

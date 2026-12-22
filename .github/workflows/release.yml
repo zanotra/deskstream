@@ -44,6 +44,7 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
           INPUT_TAG: ${{ inputs.tag || '' }}
           INPUT_PUBLISH: ${{ inputs.publish || 'false' }}
         run: |
@@ -91,6 +92,11 @@ jobs:
               fi
               if [ "$tag_version" != "$cargo_version" ]; then
                 echo "::error::Tag input '$tag' does not match Cargo.toml workspace version '$cargo_version'"
+                exit 1
+              fi
+              # The signing secrets are open only to runs of a v* tag.
+              if [ "$REF_TYPE" != "tag" ] || [ "$REF_NAME" != "$tag" ]; then
+                echo "::error::Run a draft or published release from its tag: gh workflow run release.yml --ref $tag -f tag=$tag"
                 exit 1
               fi
               should_release="true"
@@ -226,6 +232,9 @@ jobs:
   macos-build:
     name: 'Build: macOS arm64'
     needs: [check]
+    # The signing environment holds the certificate, and GitHub lets only v* tags use it, each time
+    # after the maintainer approves. A branch run signs ad hoc.
+    environment: ${{ github.ref_type == 'tag' && 'signing' || '' }}
     runs-on: macos-15
     timeout-minutes: 45
     env:
@@ -414,7 +423,12 @@ jobs:
           # The updater unpacks deskstream.app and requires the running copy's signature of it.
           app="$unpacked/deskstream.app"
           codesign --verify --deep --strict --verbose=2 "$app"
-          requirement=$(codesign -d -r- "$app" 2>/dev/null | sed -n 's/^designated => //p')
+          # An ad-hoc signature's requirement is implicit, which codesign prints as "# designated => ...".
+          requirement=$(codesign -d -r- "$app" 2>/dev/null | sed -n 's/^\(# \)\{0,1\}designated => //p')
+          if [ -z "$requirement" ]; then
+            echo "::error::codesign reported no designated requirement for $app"
+            exit 1
+          fi
           codesign --verify --deep --strict -R "=$requirement" "$app"
           "$app/Contents/MacOS/deskstream" --version | grep -F "$VERSION"
       - name: Sign, notarize and staple .dmg
@@ -472,6 +486,8 @@ jobs:
   publish:
     name: 'Publish release'
     needs: [check, windows-build, windows-smoke, macos-build]
+    # The update signing key lives in the signing environment: v* tags only, after approval.
+    environment: ${{ github.ref_type == 'tag' && 'signing' || '' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -584,7 +600,7 @@ jobs:
 
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" --clobber "${assets[@]}"
-            edit_args=(--notes-file "$notes")
+            edit_args=(--title "$TAG" --notes-file "$notes")
             if [ "$DRAFT" = "false" ]; then
               edit_args+=(--draft=false)
             fi
@@ -598,7 +614,7 @@ jobs:
             create_args=(
               "$TAG"
               "${assets[@]}"
-              --title "deskstream $TAG"
+              --title "$TAG"
               --notes-file "$notes"
               --target "$GITHUB_SHA"
             )
