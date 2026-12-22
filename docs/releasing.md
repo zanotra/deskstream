@@ -58,8 +58,9 @@ so a rerun preserves them. Artifact-only builds do not require notes.
    Tags containing a hyphen (for example, `v0.3.0-rc.1`) are automatically marked as prereleases.
    If the tag does not match `Cargo.toml`'s workspace version, the `Verify version` job fails
    immediately before building.
-4. Approve the release: the **Release** run waits on the `release` environment until the
-   maintainer opens it and chooses **Review deployments > Approve and deploy**. Once the Windows
+4. Approve the release: the **Release** run's macOS build and then its `Publish release` job each
+   wait on the `signing` environment until the maintainer opens the run and chooses
+   **Review deployments > Approve and deploy**. Once the Windows
    cross-build, Windows smoke test, and macOS build finish, the `Publish release` job generates and signs `SHA256SUMS.txt`
    and creates the GitHub Release with the reviewed release notes.
 5. Verify the published GitHub Release page lists all seven assets. Installed copies see a stable
@@ -83,11 +84,12 @@ Mac app is signed ad hoc, and a draft or published release runs from its pushed 
 
 ## Release secrets
 
-The signing secrets live in the `signing` environment (**Settings > Environments > signing**),
-which only runs of a `v*` tag can use, so no branch, pull request or other workflow can read them.
-Every tag run first waits on the `release` environment for the maintainer's approval. Keep no
-copies of these secrets under **Settings > Secrets and variables > Actions**, where every workflow
-run in the repository could read them.
+The signing secrets live in the `signing` environment (**Settings > Environments > signing**).
+GitHub enforces its rules whatever a workflow file says: only a job running for a `v*` tag can use
+it, and each such job waits until the maintainer approves it. A ruleset lets only repository
+admins create, move or delete `v*` tags. Keep no copies of these secrets under
+**Settings > Secrets and variables > Actions**, where every workflow run in the repository could
+read them.
 
 ## Update signing key
 

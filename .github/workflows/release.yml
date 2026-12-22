@@ -26,9 +26,6 @@ permissions:
 jobs:
   check:
     name: 'Verify version'
-    # A tag's run waits here for the maintainer to approve the release; runs from a branch build
-    # artifacts only and need no approval.
-    environment: ${{ github.ref_type == 'tag' && 'release' || '' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
@@ -235,8 +232,8 @@ jobs:
   macos-build:
     name: 'Build: macOS arm64'
     needs: [check]
-    # The signing environment holds the certificate and only v* tags may use it; a branch run signs
-    # ad hoc.
+    # The signing environment holds the certificate, and GitHub lets only v* tags use it, each time
+    # after the maintainer approves. A branch run signs ad hoc.
     environment: ${{ github.ref_type == 'tag' && 'signing' || '' }}
     runs-on: macos-15
     timeout-minutes: 45
@@ -484,7 +481,7 @@ jobs:
   publish:
     name: 'Publish release'
     needs: [check, windows-build, windows-smoke, macos-build]
-    # The update signing key lives in the signing environment, open only to v* tags.
+    # The update signing key lives in the signing environment: v* tags only, after approval.
     environment: ${{ github.ref_type == 'tag' && 'signing' || '' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
