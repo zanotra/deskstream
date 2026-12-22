@@ -4,10 +4,16 @@
 
 use std::io::{Cursor, Write};
 
+use deskstream_proto::share::MAX_CLIPBOARD_BYTES;
+
 /// The most pixels a side may have to be converted.
 pub const MAX_SIDE: u32 = 16384;
 /// The most pixels an image may have to be converted: 256 MiB as RGBA.
 pub const MAX_PIXELS: u64 = 64 << 20;
+
+/// A PNG to send that is larger than this is encoded again for size. Half the limit on a copy
+/// leaves the text beside the image as much room.
+const LARGE_PNG: usize = MAX_CLIPBOARD_BYTES / 2;
 
 const BI_RGB: u32 = 0;
 const BI_BITFIELDS: u32 = 3;
@@ -57,7 +63,7 @@ pub fn checked_png(png: Vec<u8>) -> Result<Vec<u8>, LeftOut> {
 /// A bitmap an app copied, as the PNG to send.
 pub fn png_from_dib(dib: &[u8]) -> Result<Vec<u8>, LeftOut> {
     match Image::from_dib(dib) {
-        Some(image) => image.png().ok_or(LeftOut::Unreadable),
+        Some(image) => image.png_to_send(LARGE_PNG).ok_or(LeftOut::Unreadable),
         None => {
             let size = i32_at(dib, 4)
                 .and_then(|width| u32::try_from(width).ok())
@@ -270,6 +276,26 @@ impl Image {
 
     /// As PNG, without the alpha channel when every pixel is opaque.
     pub fn png(&self) -> Option<Vec<u8>> {
+        // Screenshots are large and copies should go at once; the bytes count less on a LAN.
+        self.encoded(png::Compression::Fastest)
+    }
+
+    /// As [`Image::png`], or slower and smaller when that takes more than `large` bytes, so an
+    /// image near the limit on a copy still goes.
+    fn png_to_send(&self, large: usize) -> Option<Vec<u8>> {
+        let quick = self.png()?;
+        if quick.len() <= large {
+            return Some(quick);
+        }
+        let small = self.encoded(png::Compression::Fast)?;
+        Some(if small.len() < quick.len() {
+            small
+        } else {
+            quick
+        })
+    }
+
+    fn encoded(&self, compression: png::Compression) -> Option<Vec<u8>> {
         let pixels = self.rgba.as_chunks::<4>().0;
         let opaque = pixels.iter().all(|pixel| pixel[3] == 255);
         let color = if opaque {
@@ -281,8 +307,7 @@ impl Image {
         let mut encoder = png::Encoder::new(&mut out, self.width, self.height);
         encoder.set_color(color);
         encoder.set_depth(png::BitDepth::Eight);
-        // Screenshots are large and copies should go at once; the bytes count less on a LAN.
-        encoder.set_compression(png::Compression::Fast);
+        encoder.set_compression(compression);
         let mut writer = encoder.write_header().ok()?;
         if opaque {
             let mut stream = writer.stream_writer().ok()?;
@@ -467,6 +492,24 @@ pub(crate) mod tests {
         let opaque = encoded(1, 1, png::ColorType::Rgba, png::BitDepth::Eight, &GREEN);
         let again = Image::from_png(&opaque).unwrap().png().unwrap();
         assert_eq!(Image::from_png(&again).unwrap().rgba(), GREEN);
+    }
+
+    #[test]
+    fn a_large_png_is_encoded_again_for_size() {
+        // Rows of one color each, unlike the row above, which only the slower encoding packs well.
+        let rgba: Vec<u8> = (0..64u8)
+            .flat_map(|row| [row.wrapping_mul(151), row.wrapping_mul(83), row, 255].repeat(64))
+            .collect();
+        let image = Image {
+            width: 64,
+            height: 64,
+            rgba,
+        };
+        let quick = image.png().unwrap();
+        assert_eq!(image.png_to_send(quick.len()).unwrap(), quick);
+        let small = image.png_to_send(quick.len() - 1).unwrap();
+        assert!(small.len() < quick.len());
+        assert_eq!(Image::from_png(&small).unwrap(), image);
     }
 
     #[test]

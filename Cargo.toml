@@ -77,3 +77,14 @@ opt-level = 3
 
 [profile.release.package.sha2]
 opt-level = 3
+
+# Copied images are converted, encoded and decoded here. A checksum crate or the binary's own crate
+# at 3 gains nothing measurable, and the latter adds far more size.
+[profile.release.package.deskstream-clipboard]
+opt-level = 3
+
+[profile.release.package.png]
+opt-level = 3
+
+[profile.release.package.fdeflate]
+opt-level = 3

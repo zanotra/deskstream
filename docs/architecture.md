@@ -509,7 +509,9 @@ clients their own.
   the other machine chose. It lands as PNG and `CF_DIBV5` on Windows, which also offers it as
   `CF_DIB` and `CF_BITMAP`, and as PNG and TIFF on the Mac. An image over 16384 pixels a side
   or 64 megapixels is left out like a representation over the limit. Windows converts a bitmap
-  after closing the clipboard, so other apps never wait on it.
+  after closing the clipboard, so other apps never wait on it. PNGs are encoded for speed; a
+  bitmap whose PNG comes out over 32 MiB is encoded again for size before it is sent, so an
+  image near the limit is not lost.
 - Files: only the list crosses when they are copied; a file's bytes cross when a paste on the
   other machine reads it, on a transfer stream of its own (`TransferOpening::File` with the
   copy's sequence number, the file's index in the list and where to start). The reader grants
