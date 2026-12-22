@@ -18,6 +18,11 @@ concurrency:
 permissions:
   contents: read
 
+# The Cargo caches hold compiled dependencies, never the workspace's own crates. Pull requests read
+# the entries main saves and save none, so they cannot crowd main's out of the repository's 10 GB.
+# rust-cache leaves the root Cargo.toml out of its key, so each `key` adds it: otherwise a changed
+# [profile] would rebuild every dependency on each run without ever saving the result. release.yml
+# restores no cache, and says why.
 jobs:
   rust:
     name: 'Rust: Linux'
@@ -32,6 +37,12 @@ jobs:
           persist-credentials: false
       - name: Install the pinned toolchain
         run: rustup toolchain install
+      - name: Cache the Cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ hashFiles('Cargo.toml') }}
+          cache-bin: false
+          save-if: ${{ github.event_name != 'pull_request' }}
       - name: Install fonts for headless UI tests
         run: |
           sudo apt-get update
@@ -66,6 +77,12 @@ jobs:
           persist-credentials: false
       - name: Install the pinned toolchain
         run: rustup toolchain install
+      - name: Cache the Cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.platform }}-${{ hashFiles('Cargo.toml', 'tools/cross.sh', 'tools/toolchain.env') }}
+          cache-bin: false
+          save-if: ${{ github.event_name != 'pull_request' }}
       # Reusing the pinned toolchain spares its downloads, so a download site being down cannot
       # fail CI. install-toolchain.sh still checks each piece's digest before cross.sh uses it.
       - name: Cache the cross toolchain
@@ -73,6 +90,15 @@ jobs:
         with:
           path: ${{ runner.tool_cache }}/deskstream-toolchain
           key: cross-toolchain-${{ matrix.platform }}-${{ hashFiles('tools/toolchain.env') }}
+      # Keep this after the Cargo cache: steps save in reverse order, and rust-cache empties every
+      # directory under target/ that is not Cargo's before it saves.
+      # FFmpeg links with the Rust toolchain's lld and LLVM tools, so that version is part of the key.
+      - name: Cache the built FFmpeg
+        if: matrix.platform == 'windows'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: target/${{ matrix.target }}/ffmpeg
+          key: ffmpeg-${{ matrix.platform }}-${{ hashFiles('tools/build-ffmpeg.sh', 'tools/ffmpeg/*.patch', 'tools/cross.sh', 'tools/toolchain.env', 'rust-toolchain.toml') }}
       # The shared crates too: their platform-specific paths (sockets, file permissions, the
       # clipboard) compile differently there.
       - name: Check warnings
@@ -97,14 +123,40 @@ jobs:
         run: |
           mkdir -p dist
           cp "target/${{ matrix.target }}/release/deskstream" dist/
-      - name: Include license notices
-        run: |
-          cp LICENSE dist/
-          bash tools/notices.sh > dist/THIRD-PARTY-NOTICES.txt
+      - name: Include the license
+        run: cp LICENSE dist/
       - name: Keep the binaries
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: deskstream-${{ matrix.platform }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  # One file covers both apps, and scanning every crate's license takes most of a minute, so it runs
+  # beside the builds rather than in each of them. It fails on a license about.toml does not accept.
+  notices:
+    name: License notices
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install the pinned toolchain
+        run: rustup toolchain install
+      - name: Generate the notices
+        run: |
+          mkdir -p dist
+          cp LICENSE dist/
+          bash tools/notices.sh > dist/THIRD-PARTY-NOTICES.txt
+      - name: Keep the notices
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: deskstream-notices
           path: dist/
           if-no-files-found: error
           retention-days: 7
@@ -123,12 +175,17 @@ jobs:
           persist-credentials: false
       - name: Install the pinned toolchain
         run: rustup toolchain install
+      - name: Cache the Cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ hashFiles('Cargo.toml') }}
+          cache-bin: false
       - name: Test
         run: cargo test --locked --workspace
 
   result:
     name: CI result
-    needs: [rust, cross, windows]
+    needs: [rust, cross, notices, windows]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5

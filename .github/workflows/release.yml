@@ -23,6 +23,9 @@ concurrency:
 permissions:
   contents: read
 
+# No job here may restore an Actions cache. An entry can hold compiled code no digest covers, and it
+# unpacks with paths that can leave its directory, so a check afterwards comes too late. What gets
+# signed is built in the same run from locked sources and downloads verified before they are unpacked.
 jobs:
   check:
     name: 'Verify version'
@@ -247,17 +250,6 @@ jobs:
           persist-credentials: false
       - name: Install the pinned toolchain
         run: rustup toolchain install
-      - name: Cache Cargo dependencies and build artifacts
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: |
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/
-          key: ${{ runner.os }}-arm64-release-cargo-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
-          restore-keys: |
-            ${{ runner.os }}-arm64-release-cargo-
       - name: Ensure build tools are available
         run: |
           set -euo pipefail

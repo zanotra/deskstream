@@ -5,10 +5,10 @@ DeskStream’s own code uses [GPL version 3 or later](../LICENSE). Third-party c
 ## Dependency notices
 
 The v0.2.1 downloads predate the addition of the GPL and combined notices to release assets.
-New releases include `THIRD-PARTY-NOTICES.txt` alongside the app downloads. The same file
-ships in both CI artifacts. It covers Rust dependencies for both platforms, x264, libopus, Lucide
-and Syne. To regenerate it from [Cargo.lock](../Cargo.lock) on x86-64 Linux with Cargo,
-curl and jq installed, run the following command from the repository root.
+New releases include `THIRD-PARTY-NOTICES.txt` alongside the app downloads. Each CI run keeps the
+same file for its builds in the `deskstream-notices` artifact. It covers Rust dependencies for both
+platforms, x264, libopus, Lucide and Syne. To regenerate it from [Cargo.lock](../Cargo.lock) on
+x86-64 Linux with Cargo, curl and jq installed, run the following command from the repository root.
 
 ```sh
 bash tools/notices.sh > THIRD-PARTY-NOTICES.txt

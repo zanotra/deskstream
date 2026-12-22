@@ -17,8 +17,7 @@ step = "Test"
 run = "cargo test --locked --workspace"
 
 [[check]]
-job = "Cross: *"
-step = "Include license notices"
+job = "License notices"
 run = "bash tools/notices.sh > /dev/null"
 
 [[check]]
