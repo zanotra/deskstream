@@ -15,7 +15,7 @@ use deskstream_proto::control::{
     VirtualMode,
 };
 use deskstream_proto::input::InputEvent;
-use deskstream_proto::share::{MAX_TRANSFERS, Sharing};
+use deskstream_proto::share::{MAX_TRANSFER_STREAMS, Sharing};
 use tokio::runtime::Handle;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tracing::{debug, info, warn};
@@ -875,7 +875,7 @@ impl Inner {
         let sound_packets = audio.sound.then_some(sound_packets);
         // Transfer streams, and the window to fill them, only for a paired client in session:
         // before this a connection may open the control stream alone.
-        connection.set_max_concurrent_bi_streams(quinn::VarInt::from_u32(1 + MAX_TRANSFERS));
+        connection.set_max_concurrent_bi_streams(quinn::VarInt::from_u32(1 + MAX_TRANSFER_STREAMS));
         connection.set_receive_window(quinn::VarInt::from_u32(transport::SESSION_RECEIVE_WINDOW));
         let allowed = *controls.mine.borrow();
         let send = match reply

@@ -3,6 +3,7 @@
 //! and at a lower priority than video and control, so it never delays a frame.
 
 mod deliver;
+mod fetch;
 mod files;
 
 use std::collections::HashMap;
@@ -23,7 +24,7 @@ use crate::framing;
 use crate::transport::TRANSFER_PRIORITY;
 
 pub use deliver::{FilesOutcome, Progress, ReceivedFiles};
-pub use files::RemoteFiles;
+pub use fetch::RemoteFiles;
 
 /// How long a copy that arrives as sharing starts waits for this side's clipboard to open. The
 /// other side starts sending once it hears sharing is on, which can be before this side opened.
@@ -217,6 +218,8 @@ struct State {
     cancels: watch::Sender<u64>,
     received: Option<ReceivedFiles>,
     clipboard: Option<Arc<dyn Clipboard>>,
+    asking: Arc<fetch::Asking>,
+    serving: files::Serving,
 }
 
 #[derive(Clone)]
@@ -375,6 +378,8 @@ pub(crate) async fn run(link: ShareLink) {
         cancels: watch::Sender::new(0),
         received,
         clipboard: clipboard.clone(),
+        asking: Arc::default(),
+        serving: files::Serving::default(),
     });
     let _closer = Closer(Arc::clone(&state));
     let receiving = tokio::spawn(receive(
@@ -786,10 +791,6 @@ struct Allowed {
 }
 
 impl Allowed {
-    fn both(&self) -> bool {
-        self.mine.borrow().with(*self.theirs.borrow()).clipboard
-    }
-
     /// Whether both sides share, as of now for [`Self::revoked`].
     fn both_from_now(&mut self) -> bool {
         let mine = *self.mine.borrow_and_update();
@@ -805,6 +806,12 @@ impl Allowed {
             _ = self.mine.changed() => {}
             _ = self.theirs.changed() => {}
         }
+    }
+
+    /// Whether [`Self::revoked`] would resolve now.
+    fn is_revoked(&self) -> bool {
+        let changed = |sharing: &watch::Receiver<Sharing>| sharing.has_changed().unwrap_or(true);
+        changed(&self.mine) || changed(&self.theirs)
     }
 }
 
@@ -853,7 +860,7 @@ async fn receive_one(
     allowed: Allowed,
     status: watch::Sender<ShareStatus>,
 ) {
-    let opening = match framing::recv::<TransferOpening>(&mut recv).await {
+    let opening = match framing::recv_brief::<TransferOpening>(&mut recv).await {
         Ok(Some(opening)) => opening,
         Ok(None) => return,
         Err(error) => {
@@ -877,7 +884,7 @@ async fn receive_one(
             let source = state
                 .offered(seq, index)
                 .filter(|_| allowed.both_from_now());
-            files::serve(send, recv, source, offset, allowed).await;
+            files::serve(send, recv, source, offset, allowed, &state.serving).await;
         }
     }
 }
@@ -887,7 +894,7 @@ async fn receive_item(
     mut recv: quinn::RecvStream,
     (seq, len): (u64, usize),
     state: Arc<State>,
-    allowed: Allowed,
+    mut allowed: Allowed,
     status: watch::Sender<ShareStatus>,
 ) {
     let refuse = |recv: &mut quinn::RecvStream| {
@@ -948,7 +955,7 @@ async fn receive_item(
         );
         return;
     };
-    if !allowed.both() {
+    if !allowed.both_from_now() {
         info!(seq, "dropped a copy: sharing stopped while it arrived");
         return;
     }
@@ -959,7 +966,8 @@ async fn receive_item(
     }
     let kinds = item.kinds();
     let files = item.files.take().map(|entries| {
-        Arc::new(files::QuicFiles::new(connection, seq, entries)) as Arc<dyn RemoteFiles>
+        let files = fetch::Listed::new(connection, Arc::clone(&state.asking), seq, entries);
+        Arc::new(fetch::PastedFiles::new(files, allowed)) as Arc<dyn RemoteFiles>
     });
     match tokio::task::spawn_blocking(move || local.write(&item, files)).await {
         Ok(Ok(())) => {
@@ -1014,6 +1022,8 @@ mod tests {
             cancels: watch::Sender::new(0),
             received: None,
             clipboard: None,
+            asking: Arc::default(),
+            serving: files::Serving::default(),
         };
         let (_mine, allowed) = watch::channel(Sharing { clipboard: true });
         let start = std::time::Instant::now();

@@ -7,7 +7,7 @@ use deskstream_proto::control::{
     SessionRequests, Slot, StreamInfo, Target, VideoFormat, VirtualMode, encode_datagram,
 };
 use deskstream_proto::input::InputEvent;
-use deskstream_proto::share::{MAX_TRANSFERS, Sharing};
+use deskstream_proto::share::{MAX_TRANSFER_STREAMS, Sharing};
 use deskstream_proto::video::{FrameHeader, HEADER_LEN, MAX_FRAME_BYTES, first_frame};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -422,7 +422,7 @@ impl Connected<'_> {
         let clock = Arc::new(SessionClock::new());
         let video_bytes = Arc::new(AtomicU64::new(0));
 
-        connection.set_max_concurrent_bi_streams(quinn::VarInt::from_u32(MAX_TRANSFERS));
+        connection.set_max_concurrent_bi_streams(quinn::VarInt::from_u32(MAX_TRANSFER_STREAMS));
         let (mine, mine_rx) = watch::channel(options.sharing);
         let (theirs_tx, theirs_rx) = watch::channel(theirs);
         let (share_status, share_status_rx) = watch::channel(ShareStatus::default());
