@@ -228,7 +228,7 @@ struct Formats {
     rtf: u32,
     /// What browsers and image apps put beside a bitmap.
     png: u32,
-    /// Marks what deskstream wrote, so the watcher does not report it back.
+    /// Marks what DeskStream wrote, so the watcher does not report it back.
     marker: u32,
     /// Set by password managers and similar apps on copies that clipboard histories and syncing
     /// must leave alone.
@@ -702,7 +702,7 @@ mod tests {
         local.write(&item, None).unwrap();
         std::thread::sleep(Duration::from_millis(300));
         assert!(!rx.has_changed().unwrap(), "our own copy was reported");
-        assert_eq!(local.read(), None, "what deskstream wrote reads as its own");
+        assert_eq!(local.read(), None, "what DeskStream wrote reads as its own");
 
         // Another app copies, here a second window that knows nothing of the marker.
         let other = std::thread::spawn(|| {
@@ -802,7 +802,7 @@ mod tests {
         local.write_files(&paths).unwrap();
         std::thread::sleep(Duration::from_millis(300));
         assert!(!rx.has_changed().unwrap(), "our own copy was reported");
-        assert_eq!(local.read(), None, "what deskstream wrote reads as its own");
+        assert_eq!(local.read(), None, "what DeskStream wrote reads as its own");
         assert_eq!(copied_files(), paths);
         let effect = std::thread::spawn(|| {
             let hwnd = create().unwrap();

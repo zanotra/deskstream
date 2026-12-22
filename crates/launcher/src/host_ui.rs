@@ -154,11 +154,11 @@ impl HostViewState {
 /// encodes only with NVENC.
 pub fn no_encoder(windows: bool) -> String {
     if windows {
-        "This PC has no video encoder deskstream can use, so it refuses every connection. Hosting \
+        "This PC has no video encoder DeskStream can use, so it refuses every connection. Hosting \
          on Windows needs an NVIDIA GPU with driver 570 or later."
             .to_owned()
     } else {
-        "This computer has no video encoder deskstream can use, so it refuses every connection."
+        "This computer has no video encoder DeskStream can use, so it refuses every connection."
             .to_owned()
     }
 }

@@ -67,7 +67,7 @@ pub struct General {
     pub on_open: OnOpen,
     /// Set once the first-run setup flow finishes or is skipped on an upgraded install.
     pub setup_completed: bool,
-    /// Persisted before macOS restarts deskstream to apply Screen Recording permission.
+    /// Persisted before macOS restarts DeskStream to apply Screen Recording permission.
     pub resume_mac_permissions: bool,
     /// Ask GitHub for a newer release at start and once a day.
     pub check_for_updates: bool,

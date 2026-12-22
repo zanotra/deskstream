@@ -1,4 +1,4 @@
-//! The deskstream protocol over QUIC, independent of platform: identities and pairing, the host's
+//! The DeskStream protocol over QUIC, independent of platform: identities and pairing, the host's
 //! accept loop and session, and the client's session. The host and client apps plug capture,
 //! encoding, decoding, input and the clipboard into it.
 

@@ -734,7 +734,7 @@ mod tests {
             .unwrap();
         std::thread::sleep(Duration::from_millis(300));
         assert!(!rx.has_changed().unwrap(), "the offer was reported back");
-        assert_eq!(local.read(), None, "the offer reads as deskstream's own");
+        assert_eq!(local.read(), None, "the offer reads as DeskStream's own");
 
         assert_eq!(read_from_1000(), photo[1000..]);
 

@@ -409,8 +409,8 @@ fn available() -> UpdateView {
     UpdateView {
         badge: true,
         stage: UpdateStage::Available,
-        title: "deskstream 9.0.0 is available".into(),
-        detail: "You have 0.3.0. deskstream restarts to finish.".into(),
+        title: "DeskStream 9.0.0 is available".into(),
+        detail: "You have 0.3.0. DeskStream restarts to finish.".into(),
         action: "Update".into(),
         can_act: true,
         ..Default::default()
@@ -485,7 +485,7 @@ fn check_now_opens_the_popup_beside_it_and_a_blocked_update_cannot_be_pressed() 
     let mut s = v.state().clone();
     s.update = UpdateView {
         can_act: false,
-        detail: "Updating restarts deskstream. End the session first.".into(),
+        detail: "Updating restarts DeskStream. End the session first.".into(),
         ..available()
     };
     v.set_state(s);

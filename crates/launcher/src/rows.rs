@@ -145,7 +145,7 @@ impl HostEntry {
                     NetError::Closed(CloseCode::NotPaired) => Reach::NotPaired,
                     NetError::VersionMismatch { host } => Reach::Outdated { host },
                     NetError::Closed(CloseCode::VersionMismatch) => Reach::Outdated { host: None },
-                    // A device that sleeps, quits deskstream or leaves the network all look alike
+                    // A device that sleeps, quits DeskStream or leaves the network all look alike
                     // from here, and so does a name that only resolves while it is awake.
                     error if error.is_unanswered() => Reach::Away {
                         seen: self.last_seen,
@@ -287,8 +287,8 @@ impl HostEntry {
             }
             Reach::Outdated { host } => {
                 row.detail = match host {
-                    Some(host) if *host > PROTOCOL_VERSION => "Update deskstream on this PC",
-                    _ => "Update deskstream on the device",
+                    Some(host) if *host > PROTOCOL_VERSION => "Update DeskStream on this PC",
+                    _ => "Update DeskStream on the device",
                 }
                 .into();
                 ("Update", Glyph::ArrowUp, Tone::Warn)
@@ -381,7 +381,7 @@ pub fn pairing_failure(address: &str, error: &NetError) -> String {
         }
         NetError::Resolve { .. } => format!("Could not find {address} on the network."),
         error if error.is_unanswered() => format!(
-            "Nothing answered at {address}. Check the address and that deskstream Host runs on the device."
+            "Nothing answered at {address}. Check the address and that DeskStream Host runs on the device."
         ),
         error => capitalized(&error.to_string()),
     }
@@ -612,14 +612,14 @@ mod tests {
             Observation::Failed(NetError::VersionMismatch { host: None }),
             at(0),
         );
-        assert_eq!(host.row(at(0)).detail, "Update deskstream on the device");
+        assert_eq!(host.row(at(0)).detail, "Update DeskStream on the device");
         host.observe(
             Observation::Failed(NetError::VersionMismatch {
                 host: Some(PROTOCOL_VERSION + 1),
             }),
             at(0),
         );
-        assert_eq!(host.row(at(0)).detail, "Update deskstream on this PC");
+        assert_eq!(host.row(at(0)).detail, "Update DeskStream on this PC");
         host.observe(
             Observation::Failed(NetError::Protocol("the host sent a malformed reply")),
             at(0),
@@ -685,7 +685,7 @@ mod tests {
         );
         assert_eq!(
             pairing_failure(address, &timed_out()),
-            "Nothing answered at 192.168.1.31. Check the address and that deskstream Host runs on the device."
+            "Nothing answered at 192.168.1.31. Check the address and that DeskStream Host runs on the device."
         );
         assert_eq!(
             pairing_failure(address, &NetError::HostNotAuthenticated),

@@ -90,9 +90,9 @@ pub trait KeepMadeDisplays: Send + Sync {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ControlError {
-    #[error("deskstream Host is already running")]
+    #[error("DeskStream Host is already running")]
     AlreadyRunning,
-    #[error("deskstream Host is not running")]
+    #[error("DeskStream Host is not running")]
     NotRunning,
     /// Another account made the channel first, so neither requests nor a host may use it.
     #[error("another account holds the control channel {0}; it is not this user's host")]

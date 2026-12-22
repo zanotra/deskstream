@@ -78,7 +78,7 @@ fn plist_path() -> Result<PathBuf> {
         .join(LAUNCH_AGENT))
 }
 
-/// Whether a LaunchAgent starts deskstream at sign-in.
+/// Whether a LaunchAgent starts DeskStream at sign-in.
 pub fn starts_at_sign_in() -> bool {
     plist_path().is_ok_and(|path| path.exists())
 }
@@ -100,7 +100,7 @@ pub fn start_at_sign_in(enabled: bool, data_dir: Option<&Path>) -> Result<()> {
             }
         }
     }
-    let exe = std::env::current_exe().context("could not find the deskstream executable")?;
+    let exe = std::env::current_exe().context("could not find the DeskStream executable")?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("could not create {}", parent.display()))?;
@@ -164,7 +164,7 @@ pub fn tell(text: &str, error: bool) {
     } else {
         NSAlertStyle::Informational
     });
-    alert.setMessageText(ns_string!("deskstream"));
+    alert.setMessageText(ns_string!("DeskStream"));
     alert.setInformativeText(&NSString::from_str(text));
     alert.addButtonWithTitle(ns_string!("OK"));
     alert.runModal();

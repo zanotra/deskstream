@@ -1,4 +1,4 @@
-//! The deskstream host. Pure decisions (bitstream conversion, sizing and what a session streams,
+//! The DeskStream host. Pure decisions (bitstream conversion, sizing and what a session streams,
 //! input sequencing and translation, pointer images, the machine's kind, encoder settings, the
 //! local control protocol) build and test on any OS; capture, encoding, input injection and the
 //! apps need macOS or Windows.

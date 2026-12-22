@@ -226,7 +226,7 @@ impl MenuController {
             .map(|client| (client.fingerprint, client.share_clipboard))
             .collect();
         menu.addItem(&NSMenuItem::separatorItem(mtm));
-        menu.addItem(&self.item("Quit deskstream Host", Some(sel!(quit:))));
+        menu.addItem(&self.item("Quit DeskStream Host", Some(sel!(quit:))));
     }
 
     /// The keep setting, and a submenu removing each made display there is.
@@ -345,11 +345,11 @@ pub(crate) fn run(mtm: MainThreadMarker, host: Host, made: MadeDisplays) {
         if let Some(image) = NSImage::initWithData(NSImage::alloc(), &data) {
             image.setSize(NSSize::new(18.0, 18.0));
             image.setTemplate(true);
-            image.setAccessibilityDescription(Some(ns_string!("deskstream Host")));
+            image.setAccessibilityDescription(Some(ns_string!("DeskStream Host")));
             button.setImage(Some(&image));
         } else {
             tracing::warn!("could not decode the embedded menu.png, using the app name");
-            button.setTitle(ns_string!("deskstream"));
+            button.setTitle(ns_string!("DeskStream"));
         }
     }
     item.setMenu(Some(&menu));

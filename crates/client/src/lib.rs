@@ -1,4 +1,4 @@
-//! The deskstream client: pairs with a computer running the host, then shows its screen in a
+//! The DeskStream client: pairs with a computer running the host, then shows its screen in a
 //! window and sends keyboard and mouse back. Sessions run on Windows and macOS; pairing and the
 //! host list work anywhere.
 

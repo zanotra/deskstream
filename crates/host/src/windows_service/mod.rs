@@ -7,9 +7,9 @@ use crate::control::pipe_policy::validate_sid;
 /// Windows Service name registered with the Service Control Manager.
 pub const SERVICE_NAME: &str = "DeskstreamHost";
 /// Display name shown in `services.msc`.
-pub const SERVICE_DISPLAY_NAME: &str = "deskstream Host";
+pub const SERVICE_DISPLAY_NAME: &str = "DeskStream Host";
 /// Service description stored in SCM.
-pub const SERVICE_DESCRIPTION: &str = "Streams this computer's display, sound, and input to paired deskstream clients, including across UAC prompts, lock screens, and sign-in screens.";
+pub const SERVICE_DESCRIPTION: &str = "Streams this computer's display, sound, and input to paired DeskStream clients, including across UAC prompts, lock screens, and sign-in screens.";
 
 /// Configuration recorded in the SCM binary path and forwarded to the active-session worker.
 #[derive(Clone, Debug, PartialEq, Eq)]

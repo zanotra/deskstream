@@ -120,7 +120,7 @@ pub fn client_name() -> String {
     ["COMPUTERNAME", "HOSTNAME"]
         .iter()
         .find_map(|name| std::env::var(name).ok().filter(|value| !value.is_empty()))
-        .unwrap_or_else(|| "deskstream client".to_owned())
+        .unwrap_or_else(|| "DeskStream client".to_owned())
 }
 
 #[cfg(test)]

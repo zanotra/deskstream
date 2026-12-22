@@ -1,4 +1,4 @@
-//! The data folder from before the rename to deskstream, moved once to the new name's place.
+//! The data folder from before the rename to DeskStream, moved once to the new name's place.
 
 use std::io;
 use std::path::Path;

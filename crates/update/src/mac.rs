@@ -13,7 +13,7 @@ use anyhow::{Context, Result, bail, ensure};
 use crate::{Release, download};
 
 const MOVE_TO_APPLICATIONS: &str =
-    "move deskstream to the Applications folder, open it from there and update again";
+    "move DeskStream to the Applications folder, open it from there and update again";
 
 /// A verified bundle beside the running one, removed unless it is swapped in.
 pub struct Staged {
@@ -29,7 +29,7 @@ pub struct Swapped {
 
 /// The running app bundle.
 fn bundle() -> Result<PathBuf> {
-    let exe = std::env::current_exe().context("could not find deskstream's executable")?;
+    let exe = std::env::current_exe().context("could not find DeskStream's executable")?;
     // <bundle>.app/Contents/MacOS/<exe>
     let bundle = exe
         .ancestors()
@@ -94,7 +94,7 @@ pub fn stage(release: &Release, progress: &mut dyn FnMut(u64, Option<u64>)) -> R
         .args(["--verify", "--deep", "--strict", "-R"])
         .arg(format!("={requirement}"))
         .arg(&staged.new))
-    .context("the new version is not signed by deskstream's publisher")?;
+    .context("the new version is not signed by DeskStream's publisher")?;
     Ok(staged)
 }
 
@@ -113,7 +113,7 @@ fn designated_requirement(bundle: &Path) -> Result<String> {
     // An ad-hoc signature names only this build's hash, which no other build has.
     if requirement.starts_with("cdhash ") {
         bail!(
-            "this copy of deskstream is signed for this build only, so it cannot update itself. \
+            "this copy of DeskStream is signed for this build only, so it cannot update itself. \
              Download the new version from the release page"
         );
     }

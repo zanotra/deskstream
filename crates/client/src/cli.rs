@@ -6,7 +6,7 @@ use deskstream_proto::control::{Codec, MAX_FPS, VideoFormat};
 
 use crate::displays::Choice;
 
-/// Remote desktop to a device running deskstream Host.
+/// Remote desktop to a device running DeskStream Host.
 #[derive(Debug, Parser)]
 #[command(name = "deskstream", version)]
 pub struct Cli {

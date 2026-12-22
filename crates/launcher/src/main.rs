@@ -138,7 +138,7 @@ fn run_app(background: bool, data_dir: Option<PathBuf>, updated_from: Option<u32
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             tracing::error!("{error:#}");
-            system::tell(&format!("deskstream could not start.\n\n{error:#}"), true);
+            system::tell(&format!("DeskStream could not start.\n\n{error:#}"), true);
             ExitCode::FAILURE
         }
     }

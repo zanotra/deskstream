@@ -15,11 +15,11 @@ pub fn on_request(runtime: &Handle, end: impl FnOnce(String) + Send + 'static) -
     runtime.spawn(async move {
         match requested {
             Ok(requested) => end(format!(
-                "deskstream was asked to stop ({})",
+                "DeskStream was asked to stop ({})",
                 requested.await
             )),
             Err(error) => {
-                warn!("stopping deskstream would lose the session's report: {error}");
+                warn!("stopping DeskStream would lose the session's report: {error}");
             }
         }
     })
@@ -112,6 +112,6 @@ mod tests {
             .block_on(async { tokio::time::timeout(Duration::from_secs(5), watching).await })
             .expect("the signal was not seen")
             .unwrap();
-        assert_eq!(rx.recv().unwrap(), "deskstream was asked to stop (SIGTERM)");
+        assert_eq!(rx.recv().unwrap(), "DeskStream was asked to stop (SIGTERM)");
     }
 }

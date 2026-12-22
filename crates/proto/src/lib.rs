@@ -1,4 +1,4 @@
-//! Wire types shared by the deskstream host and client: the messages on the control stream, the
+//! Wire types shared by the DeskStream host and client: the messages on the control stream, the
 //! header of each video frame, audio packets, input events, what the clipboard carries and the
 //! key code tables both ends translate through.
 //! Nothing here does I/O; `deskstream-net` carries these over QUIC.
