@@ -4,6 +4,7 @@
 use std::path::PathBuf;
 
 use anyhow::Result;
+use deskstream_net::Tokens;
 use deskstream_net::identity::Identity;
 use deskstream_net::store::{self, KnownHosts, PairedClients};
 
@@ -54,6 +55,11 @@ impl Data {
 
     pub fn identity(&self) -> Result<Identity> {
         Ok(Identity::load_or_create(&self.identity_dir)?)
+    }
+
+    /// What spares sessions with the hosts it connected to before a round trip.
+    pub fn tokens(&self) -> Tokens {
+        Tokens::new(self.dir.join(TOKENS_DIR))
     }
 
     pub fn paired_clients(&self) -> Result<PairedClients> {
@@ -108,6 +114,7 @@ impl Data {
     }
 }
 
+const TOKENS_DIR: &str = "tokens";
 const DECODING_FILE: &str = "decoding.json";
 const PERIODS_FILE: &str = "periods.json";
 

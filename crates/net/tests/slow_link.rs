@@ -258,7 +258,7 @@ async fn a_link_slower_than_the_video_keeps_the_picture_current() {
         max_bitrate: None,
         requests: SessionRequests::default(),
     };
-    let connecting = client::connect(&me, &known).await.unwrap();
+    let connecting = client::connect(&me, &known, None).await.unwrap();
     let (_session, incoming) = connecting.start(options).await.unwrap();
     let mut frames = incoming.frames;
 

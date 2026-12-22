@@ -50,7 +50,7 @@ impl PresenceWatch {
         // Outside the limit: a slow name server says nothing about the device.
         let remote = transport::resolve(&host.address).await?;
         let (connection, reader, presence) = tokio::time::timeout(ANSWER_LIMIT, async {
-            opening::Client::watch(endpoint, identity, remote, host.fingerprint)
+            opening::Client::watch(endpoint, identity, remote, host)
                 .await?
                 .presence()
                 .await

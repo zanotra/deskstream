@@ -106,7 +106,7 @@ async fn main() -> Result<()> {
             let paths = batch.write(dir)?;
             let identity = Identity::generate()?;
             let known = pair(&identity, address, "files bench", None, &pin).await?;
-            let (session, incoming) = client::connect(&identity, &known)
+            let (session, incoming) = client::connect(&identity, &known, None)
                 .await?
                 .start(options())
                 .await?;
@@ -182,7 +182,7 @@ async fn loopback(batch: Batch, round_trip: Duration) -> Result<()> {
     if !round_trip.is_zero() {
         known.address = relay(address, round_trip / 2).await?.to_string();
     }
-    let (session, incoming) = client::connect(&identity, &known)
+    let (session, incoming) = client::connect(&identity, &known, None)
         .await?
         .start(options())
         .await?;

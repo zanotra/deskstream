@@ -257,7 +257,7 @@ impl App {
         let (mode, rx) = watch::channel(WatchMode::Hidden);
         let network = Network {
             post: post.clone(),
-            endpoint: Arc::default(),
+            endpoint: Arc::new(PresenceEndpoint::collecting(data.tokens())),
             mode: rx,
             runtime: runtime.handle().clone(),
             identity,

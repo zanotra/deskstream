@@ -253,8 +253,9 @@ pub fn open<G: Gpu>(
         })
         .context("could not start making the GPU device")?;
     eprintln!("Connecting to {} at {}...", host.name, host.address);
+    let tokens = data.tokens();
     let connected = runtime.block_on(async {
-        let connected = deskstream_net::client::connect(&identity, host)
+        let connected = deskstream_net::client::connect(&identity, host, Some(&tokens))
             .await
             .with_context(|| format!("could not connect to {}", host.name))?;
         startup.handshake_ms = startup.at(Instant::now());

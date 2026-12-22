@@ -21,6 +21,7 @@ mod share;
 mod streams;
 mod switch;
 mod tls;
+mod tokens;
 
 pub mod client;
 pub mod host;
@@ -44,3 +45,4 @@ pub use share::{
     RemoteFiles, ShareStatus,
 };
 pub use tls::peer_fingerprint;
+pub use tokens::Tokens;

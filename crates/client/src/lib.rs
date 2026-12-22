@@ -55,7 +55,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use deskstream_net::presence::PresenceWatch;
+use deskstream_net::presence::{PresenceEndpoint, PresenceWatch};
 use deskstream_net::store::{KnownHost, LookupError};
 use deskstream_proto::control::{Presence, StreamInfo};
 use serde::{Deserialize, Serialize};
@@ -321,8 +321,9 @@ fn known_host(data: &Data, host: &str) -> Result<KnownHost> {
 /// What `host` says of itself, its displays among it, asked for without starting a session.
 fn host_presence(data: &Data, host: &KnownHost) -> Result<Presence> {
     let identity = data.identity()?;
+    let endpoint = PresenceEndpoint::collecting(data.tokens());
     let (_watch, presence) = runtime()?
-        .block_on(PresenceWatch::open(&identity, host))
+        .block_on(PresenceWatch::open_on(&endpoint, &identity, host))
         .with_context(|| format!("could not ask {} for its displays", host.name))?;
     Ok(presence)
 }

@@ -22,7 +22,7 @@ use deskstream_net::store::{KnownHost, PairedClients};
 use deskstream_net::{
     AudioSink, Clipboard, ClipboardChanges, Copied, EncodedAudio, EncodedFrame, FilesOutcome,
     FrameSink, Frames, LocalClipboard, MicrophonePacket, NetError, ReceivedFiles, RemoteFiles,
-    SoundPacket, VideoFrame, pair, transport,
+    SoundPacket, Tokens, VideoFrame, pair, transport,
 };
 use deskstream_proto::CloseCode;
 use deskstream_proto::audio::{ClientAudio, HostAudio};
@@ -706,6 +706,10 @@ struct Fixture {
 }
 
 fn start_host(platform: FakePlatform) -> Fixture {
+    start_host_on(platform, SocketAddr::from(([127, 0, 0, 1], 0)))
+}
+
+fn start_host_on(platform: FakePlatform, listen: SocketAddr) -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let host_identity = Identity::generate().unwrap();
     let clients = PairedClients::load(dir.path().join("clients.json")).unwrap();
@@ -719,8 +723,7 @@ fn start_host(platform: FakePlatform) -> Fixture {
         tokio::runtime::Handle::current(),
     );
     host.set_displays(fake_displays());
-    let endpoint =
-        transport::host_endpoint(&host_identity, SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+    let endpoint = transport::host_endpoint(&host_identity, listen).unwrap();
     let address = endpoint.local_addr().unwrap().to_string();
     let serving = host.clone();
     tokio::spawn(async move { serving.serve(endpoint).await });
@@ -772,7 +775,10 @@ async fn open_session(
     known: &KnownHost,
     options: client::SessionOptions,
 ) -> deskstream_net::Result<(client::ClientSession, client::Incoming)> {
-    client::connect(client, known).await?.start(options).await
+    client::connect(client, known, None)
+        .await?
+        .start(options)
+        .await
 }
 
 async fn next_frame(frames: &mut Frames) -> VideoFrame {
@@ -1889,6 +1895,187 @@ async fn strangers_cannot_crowd_out_a_paired_client() {
     drop(idle);
 }
 
+/// Carries one client's packets to a host and back, and counts the retries among them.
+struct Wire {
+    address: String,
+    retries: Arc<AtomicUsize>,
+}
+
+impl Wire {
+    /// The host sees the client at the loopback address of `host`'s family.
+    async fn to(host: SocketAddr) -> Self {
+        let near = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let far = tokio::net::UdpSocket::bind(SocketAddr::new(host.ip(), 0))
+            .await
+            .unwrap();
+        far.connect(host).await.unwrap();
+        let address = near.local_addr().unwrap().to_string();
+        let retries = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&retries);
+        // Ends with the test's runtime. A socket error here only loses a packet, as links do.
+        tokio::spawn(async move {
+            let (mut up, mut down) = ([0; 65_536], [0; 65_536]);
+            let mut client = None;
+            loop {
+                tokio::select! {
+                    Ok((len, from)) = near.recv_from(&mut up) => {
+                        client = Some(from);
+                        let _ = far.send(&up[..len]).await;
+                    }
+                    Ok(len) = far.recv(&mut down) => {
+                        // A long header of type 3, in QUIC version 1.
+                        if down[0] & 0xb0 == 0xb0 && down[1..5] == [0, 0, 0, 1] {
+                            counted.fetch_add(1, Ordering::AcqRel);
+                        }
+                        let _ = near.send_to(&down[..len], client.unwrap()).await;
+                    }
+                }
+            }
+        });
+        Self { address, retries }
+    }
+
+    /// Whether the host asked for a retry since this was last asked.
+    fn retried(&self) -> bool {
+        self.retries.swap(0, Ordering::AcqRel) > 0
+    }
+}
+
+/// A folder of tokens that only one host's are kept in.
+struct TokenDir(tempfile::TempDir);
+
+impl TokenDir {
+    fn new() -> Self {
+        Self(tempfile::tempdir().unwrap())
+    }
+
+    fn tokens(&self) -> Tokens {
+        Tokens::new(self.0.path().to_owned())
+    }
+
+    fn file(&self) -> Option<std::path::PathBuf> {
+        std::fs::read_dir(self.0.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            // One still being written.
+            .find(|path| path.extension().is_none())
+    }
+
+    fn token(&self) -> Vec<u8> {
+        std::fs::read(self.file().unwrap()).unwrap()
+    }
+
+    fn replace(&self, token: &[u8]) {
+        std::fs::write(self.file().unwrap(), token).unwrap();
+    }
+
+    async fn filled(&self) {
+        eventually("the host's token is kept", || self.file().is_some()).await;
+    }
+}
+
+/// Runs a session up to its first picture, and until the client has a token for the next one.
+async fn returning_session(
+    fixture: &Fixture,
+    client: &Identity,
+    known: &KnownHost,
+    dir: &TokenDir,
+) {
+    let tokens = dir.tokens();
+    let connected = client::connect(client, known, Some(&tokens)).await.unwrap();
+    let (session, incoming) = connected.start(options()).await.unwrap();
+    let mut frames = incoming.frames;
+    assert!(next_frame(&mut frames).await.keyframe);
+    dir.filled().await;
+    session.close();
+    no_session(fixture).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_returning_client_skips_the_retry() {
+    let fixture = start_host(FakePlatform::default());
+    let (client, mut known) = paired(&fixture).await;
+    let wire = Wire::to(fixture.address.parse().unwrap()).await;
+    known.address = wire.address.clone();
+    let dir = TokenDir::new();
+    returning_session(&fixture, &client, &known, &dir).await;
+    assert!(wire.retried(), "nothing vouches for an unknown client");
+    // Each connection leaves a token for the next.
+    for _ in 0..2 {
+        returning_session(&fixture, &client, &known, &dir).await;
+        assert!(!wire.retried(), "a returning client has a token");
+    }
+    let (_session, _incoming) = open_session(&client, &known, options()).await.unwrap();
+    assert!(wire.retried(), "being paired does not validate an address");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_token_that_is_not_valid_only_costs_the_retry() {
+    let any = SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 0));
+    let fixture = start_host_on(FakePlatform::default(), any);
+    let port = fixture.address.parse::<SocketAddr>().unwrap().port();
+    let wire = Wire::to(SocketAddr::from(([127, 0, 0, 1], port))).await;
+    let client = Identity::generate().unwrap();
+    let pin = fixture.host.open_pairing();
+    let known = pair(&client, &wire.address, "PC", None, &pin)
+        .await
+        .unwrap();
+    let dir = TokenDir::new();
+    returning_session(&fixture, &client, &known, &dir).await;
+    let used = dir.token();
+    returning_session(&fixture, &client, &known, &dir).await;
+    wire.retried();
+
+    dir.replace(&used);
+    returning_session(&fixture, &client, &known, &dir).await;
+    assert!(wire.retried(), "used twice");
+
+    let mut forged = dir.token();
+    forged[0] ^= 1;
+    dir.replace(&forged);
+    returning_session(&fixture, &client, &known, &dir).await;
+    assert!(wire.retried(), "changed by one bit");
+
+    dir.replace(&[7; 58]);
+    returning_session(&fixture, &client, &known, &dir).await;
+    assert!(wire.retried(), "made up");
+
+    let elsewhere = Wire::to(SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port))).await;
+    let moved = KnownHost {
+        address: elsewhere.address.clone(),
+        ..known.clone()
+    };
+    let moved_dir = TokenDir::new();
+    returning_session(&fixture, &client, &moved, &moved_dir).await;
+    elsewhere.retried();
+    moved_dir.replace(&dir.token());
+    returning_session(&fixture, &client, &moved, &moved_dir).await;
+    assert!(elsewhere.retried(), "given to another address");
+
+    // The host took none of it badly: the same token still works from its own address.
+    returning_session(&fixture, &client, &known, &dir).await;
+    assert!(!wire.retried(), "valid and unused");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn watches_leave_their_token_to_the_session() {
+    let fixture = start_host(FakePlatform::default());
+    let (client, mut known) = paired(&fixture).await;
+    let wire = Wire::to(fixture.address.parse().unwrap()).await;
+    known.address = wire.address.clone();
+    let dir = TokenDir::new();
+    let endpoint = PresenceEndpoint::collecting(dir.tokens());
+    for _ in 0..2 {
+        PresenceWatch::open_on(&endpoint, &client, &known)
+            .await
+            .unwrap();
+        dir.filled().await;
+        assert!(wire.retried(), "a watch uses no token");
+    }
+    returning_session(&fixture, &client, &known, &dir).await;
+    assert!(!wire.retried(), "the session uses the watch's");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn names_from_the_network_are_cleaned_where_they_arrive() {
     let fixture = start_host(FakePlatform::default());
@@ -1937,7 +2124,7 @@ async fn a_client_gone_before_its_session_is_accepted_leaves_no_stream() {
         ..FakePlatform::default()
     });
     let (client, known) = paired(&fixture).await;
-    let connected = client::connect(&client, &known).await.unwrap();
+    let connected = client::connect(&client, &known, None).await.unwrap();
     // Gone while stream 0 opens, so the host's answer cannot reach it.
     let _ = tokio::time::timeout(Duration::from_millis(200), connected.start(options())).await;
     tokio::time::sleep(Duration::from_secs(1)).await;

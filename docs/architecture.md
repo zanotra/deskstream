@@ -145,6 +145,14 @@ The first picture takes the longest over a VPN, where each round trip counts:
   is known of the path yet, so the size comes from links with a queue of 10 to 20 ms at 10 to
   100 Mbps as well as fast ones. 1 MiB saves one or two round trips more on a fast link, but
   overruns such a queue, and the first picture then comes later than with 256 KiB.
+- A client that connected before skips the retry that validates its address, one round trip, with
+  a token the host gave it on an earlier connection (see [connection limits](#connection-limits)).
+  The client keeps the newest token of each host address in `tokens` in its data folder
+  (`Tokens`), in files only its user can read, and never logs one. Those that have expired, such as
+  a forgotten host's, go the next time one is kept. They are files because the launcher runs each
+  session as a process of its own. The launcher's watches collect a token on each connection and use
+  none, since attempts at a device that is off would use them up. A session takes the token out of
+  its file before it uses it, and gets the next one as it connects.
 
 ## Pairing
 
@@ -238,7 +246,15 @@ to show whether it answers and who is streaming from it.
 
 The host serves one person, so it bounds what strangers on the network can make it hold:
 
-- A QUIC retry validates each client's address before any handshake work.
+- Each client's address is validated before any handshake work: by a QUIC retry, or by a token
+  from an earlier connection. Each connection gives the client one token, sealed by the host and
+  good for one connection from the same IP address within a week. A token that is forged, expired,
+  used before or from another address counts as none, so it costs the retry and never the
+  connection. A token shows that a client had the address, not who it is: strangers get them too,
+  and every limit below applies the same. The week covers a client that was away for a few days, and
+  a watch's token that waits as long for a session, and bounds how long an address that has changed
+  hands still passes. The key and the memory of used tokens (`BloomTokenLog`, about 1 MiB at most)
+  last as long as the host's endpoint, so its restart voids every token and none works twice.
 - At most 32 handshakes run at once, 4 per IPv4 address or IPv6 /64, each within 5 seconds.
 - After the handshake, paired clients go straight on. Unpaired peers can only pair; at most 4 are
   handled at once (more are closed with `CloseCode::Busy`), each within one 10-second deadline.
