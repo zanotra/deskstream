@@ -50,9 +50,10 @@ platform notes); the RTX 4090 decodes all of them through D3D11 (DXVA HEVC Main 
 7. Speed: the client connects while its GPU starts, so the first picture shows in about 140 ms
    instead of 400. Measured and left out because they gained nothing: presenting on vblank
    through a waitable swap chain (the display stage stayed about 5.7 ms in every present mode,
-   which points at Windows composition) and other congestion controllers or initial windows (on
-   the LAN the window is tens of megabytes and nothing is lost). Next: a 120 Hz virtual display
-   on the Mac (step 2 of displays below), and the 3.5 ms a frame takes to transfer.
+   which points at Windows composition) and other congestion controllers (on the LAN the window is
+   tens of megabytes and nothing is lost). A larger initial window gains nothing there either, but
+   does [over a VPN](#connection). Next: a 120 Hz virtual display on the Mac (step 2 of displays
+   below), and the 3.5 ms a frame takes to transfer.
 8. The other direction: a Windows host (DXGI Desktop Duplication, NVENC, SendInput, WASAPI
    loopback sound, and a Windows Service for the login and UAC screens) and a Mac client
    (VideoToolbox decoding, Metal). The protocol and `deskstream-net` already run anywhere, so this
@@ -136,6 +137,14 @@ trip, so the host gives each stream a file's credit, 4 MiB, and the credit alone
 file has on the way. `crates/clipboard/examples/files_bench.rs` measures a transfer
 and the video's latency during it, on loopback through a relay that delays packets, or between
 two machines.
+
+The first picture takes the longest over a VPN, where each round trip counts:
+
+- The host sends up to 256 KiB before the first acknowledgement (`INITIAL_WINDOW`). QUIC's usual
+  14 KB would make an opening keyframe of 1 MB wait six round trips, and this saves four. Nothing
+  is known of the path yet, so the size comes from links with a queue of 10 to 20 ms at 10 to
+  100 Mbps as well as fast ones. 1 MiB saves one or two round trips more on a fast link, but
+  overruns such a queue, and the first picture then comes later than with 256 KiB.
 
 ## Pairing
 
@@ -367,6 +376,9 @@ host captured and encoded on its own, in the session's formats.
   another. Once the link is late, the keyframe that starts a stream over waits until everything it
   was behind on has arrived. All of a session's streams count together, since they share the
   connection.
+- Older frames go first (`video_priority`). When packets of a frame are lost, QUIC would send them
+  again only after every frame queued behind it, though none of those can be decoded without it. On
+  a link with a short queue, that made the first picture come at 250 or at 650 ms by chance.
 - The streams' bitrate follows what the link carries (`Rate`), so frames seldom have to wait at all.
   Each acknowledgement says how long a frame waited for the ones before it and how fast the link
   carried it. When frames keep waiting for 150 ms and the wait does not shrink, the streams are

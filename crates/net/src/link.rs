@@ -14,6 +14,7 @@ use crate::error::{NetError, Result};
 use crate::frames::FrameSink;
 use crate::pipe::Pipe;
 use crate::rate::{Load, Rate};
+use crate::transport;
 
 pub(crate) struct Link {
     connection: quinn::Connection,
@@ -109,9 +110,10 @@ impl Link {
         }
     }
 
-    /// Counts a frame about to be written to `stream` until the client has all of it. A task of its
-    /// own waits for that, so a video stream that closes halfway through the write, or after it,
-    /// leaves no frame counted for good. The task ends with the connection at the latest.
+    /// Puts a frame about to be written to `stream` in its place behind the older ones, and counts
+    /// it until the client has all of it. A task of its own waits for that, so a video stream that
+    /// closes halfway through the write, or after it, leaves no frame counted for good. The task
+    /// ends with the connection at the latest.
     pub fn follow(
         self: &Arc<Self>,
         stream: &quinn::SendStream,
@@ -121,6 +123,8 @@ impl Link {
     ) {
         let now = Instant::now();
         let number = self.state().pipe.write(now, slot, bytes, keyframe);
+        // Fails only for a stream already closed, which sends nothing.
+        let _ = stream.set_priority(transport::video_priority(number));
         let link = Arc::clone(self);
         let stopped = stream.stopped();
         tokio::spawn(async move {
@@ -170,5 +174,93 @@ impl Link {
         } else if part == 1.0 {
             info!("the link carries the video at its full bitrate again");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{Ipv4Addr, SocketAddr};
+    use std::time::Duration;
+
+    use tokio::net::UdpSocket;
+
+    use super::*;
+    use crate::identity::Identity;
+
+    const FRAME: usize = 100_000;
+
+    /// Carries packets between one client and `host`, except the first past `lost` bytes from the
+    /// host. Returns where the client connects.
+    async fn losing(host: SocketAddr, lost: usize) -> SocketAddr {
+        let near = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let far = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        far.connect(host).await.unwrap();
+        let address = near.local_addr().unwrap();
+        // Ends with the test's runtime. A socket error here only loses a packet, as links do.
+        tokio::spawn(async move {
+            let (mut up, mut down) = ([0; 65_536], [0; 65_536]);
+            let (mut client, mut seen) = (None, 0);
+            loop {
+                tokio::select! {
+                    Ok((len, from)) = near.recv_from(&mut up) => {
+                        client = Some(from);
+                        let _ = far.send(&up[..len]).await;
+                    }
+                    Ok(len) = far.recv(&mut down) => {
+                        let before = seen;
+                        seen += len;
+                        if !(before..seen).contains(&lost) {
+                            let _ = near.send_to(&down[..len], client.unwrap()).await;
+                        }
+                    }
+                }
+            }
+        });
+        address
+    }
+
+    #[tokio::test]
+    async fn a_lost_piece_of_a_frame_goes_ahead_of_newer_frames() {
+        let host = Identity::generate().unwrap();
+        let client = Identity::generate().unwrap();
+        let endpoint =
+            transport::host_endpoint(&host, SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
+        let address = losing(endpoint.local_addr().unwrap(), FRAME / 2).await;
+        let address = address.to_string();
+        let (connected, accepted) = tokio::join!(
+            transport::connect(&client, &address, Some(host.fingerprint())),
+            async { endpoint.accept().await.unwrap().await.unwrap() }
+        );
+        let (connected, accepted) = (connected.unwrap(), accepted);
+        let link = Link::new(accepted.clone());
+        for number in 0..40u8 {
+            let mut stream = accepted.open_uni().await.unwrap();
+            link.follow(&stream, 0, FRAME, number == 0);
+            stream.write_all(&vec![number; FRAME]).await.unwrap();
+            stream.finish().unwrap();
+        }
+        let (arrived, mut arrivals) = tokio::sync::mpsc::unbounded_channel();
+        for _ in 0..40 {
+            let mut stream = connected.accept_uni().await.unwrap();
+            let arrived = arrived.clone();
+            tokio::spawn(async move {
+                let frame = stream.read_to_end(FRAME).await.unwrap();
+                let _ = arrived.send(frame[0]);
+            });
+        }
+        let mut before = 0;
+        while tokio::time::timeout(Duration::from_secs(10), arrivals.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            != 0
+        {
+            before += 1;
+        }
+        // Those already on their way when the loss showed arrive first.
+        assert!(
+            before < 20,
+            "{before} newer frames arrived before the first"
+        );
     }
 }

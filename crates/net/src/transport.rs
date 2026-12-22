@@ -24,13 +24,27 @@ const SOCKET_BUFFER: usize = 4 << 20;
 /// credit, and the control stream's window beside them.
 pub(crate) const SESSION_RECEIVE_WINDOW: u32 = (1 + MAX_TRANSFERS) * FILE_CREDIT;
 
+/// How much the host sends before the client's first acknowledgement says anything of the path.
+/// QUIC's usual 14 KB makes an opening keyframe of 1 MB wait six round trips. This saves four of
+/// them. More of it would save up to two more on a fast path, but on a slow one with a short queue
+/// most of a larger burst is lost, and the first picture comes later than it would have.
+const INITIAL_WINDOW: u64 = 256 << 10;
+
 /// QUIC stream priority for the control stream (input, keyframe requests, pings/pongs, cursor
-/// updates), above video frames (QUIC's default priority of 0).
+/// updates), above video frames.
 pub(crate) const CONTROL_PRIORITY: i32 = 1;
+
+/// QUIC stream priority for the session's video frame `number`: older ones first. Lost packets of
+/// a frame go to the back of their priority's queue, where the frames behind it, which cannot be
+/// decoded without it, would otherwise all go before them.
+pub(crate) fn video_priority(number: u64) -> i32 {
+    // Starts over after months of video, when it matters for one round trip.
+    -((number % (1 << 30)) as i32)
+}
 
 /// QUIC stream priority for background clipboard and file transfers, below both control messages
 /// and video frames.
-pub(crate) const TRANSFER_PRIORITY: i32 = -1;
+pub(crate) const TRANSFER_PRIORITY: i32 = i32::MIN;
 
 fn common_config() -> quinn::TransportConfig {
     let mut config = quinn::TransportConfig::default();
@@ -70,11 +84,12 @@ fn host_transport() -> quinn::TransportConfig {
     // first keyframe, even at the minimum MTU. Send individual video packets.
     #[cfg(windows)]
     config.enable_segmentation_offload(false);
-    // Drain same-priority streams in write order instead of round-robin interleaving: the
-    // client's sequencer cannot decode frame N+1 until frame N finishes, so completing N first
-    // avoids head-of-line delay while control (priority 1) still preempts video (0) and
-    // background transfers (-1) yield to both.
+    // Finish a stream before going on to the next, instead of interleaving those of the same
+    // priority. Control still preempts video, and transfers yield to both.
     config.send_fairness(false);
+    let mut congestion = quinn::congestion::CubicConfig::default();
+    congestion.initial_window(INITIAL_WINDOW);
+    config.congestion_controller_factory(Arc::new(congestion));
     config
 }
 
@@ -363,10 +378,10 @@ mod tests {
 
     #[test]
     fn stream_priorities_order_control_above_video_above_transfers() {
-        const {
-            assert!(CONTROL_PRIORITY > 0);
-            assert!(TRANSFER_PRIORITY < 0);
-        }
+        let frames = [0, 1, 2, (1 << 30) - 1].map(video_priority);
+        assert!(CONTROL_PRIORITY > frames[0]);
+        assert!(frames.is_sorted_by(|older, newer| older > newer));
+        assert!(TRANSFER_PRIORITY < frames[3]);
     }
 
     #[tokio::test]
