@@ -11,6 +11,12 @@ Needs macOS 14.2 or later.
 From [GitHub Releases](https://github.com/zanotra/deskstream/releases/latest), download `deskstream-<version>-macos-arm64.dmg`, open it, and drag
 `deskstream.app` to `Applications`.
 
+deskstream is signed with its own certificate rather than an Apple Developer ID, so the first time
+you open it macOS says it cannot check it for malware and does not open it. Close that message,
+open **System Settings > Privacy & Security**, scroll to the line about deskstream and click
+**Open Anyway**, then confirm with **Open Anyway** and your password. On macOS 14 you can instead
+Control-click deskstream in Applications and choose **Open**.
+
 To build from a checkout, install Rust (`rustup`), the Xcode command line tools and CMake
 (`brew install cmake`), which builds the Opus codec. Each fresh Mac build directory downloads a
 pinned copy of x264. The build verifies it and links it into the app. The packaged
@@ -49,6 +55,12 @@ Recording.
 Windows ships as a single standalone portable `deskstream.exe` with no installer: drop
 `deskstream.exe` anywhere and run it. It includes the tray icon, the device window, optional
 in-app hosting, and all CLI subcommands (`connect`, `pair`, `bench`, `host`).
+
+`deskstream.exe` has no Authenticode signature, so the first time you run it Microsoft Defender
+SmartScreen may show **Windows protected your PC**. Click **More info**, then **Run anyway**. On a
+Windows 11 PC with Smart App Control on, Windows blocks it with no such option: Smart App Control
+has no exception for a single app, so deskstream runs there only after it is turned off under
+**Windows Security > App & browser control > Smart App Control settings**.
 
 Download `deskstream-<version>-windows-x86_64.exe` from [GitHub Releases](https://github.com/zanotra/deskstream/releases/latest) (or the
 `deskstream-windows` artifact of the latest CI run), or cross-build it on Linux:

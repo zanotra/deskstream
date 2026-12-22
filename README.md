@@ -39,7 +39,7 @@
 
 ## Get started
 
-Install deskstream on both computers. On **Windows x64**, run the portable EXE. On **Apple silicon** with macOS 14.2 or later, open the DMG and drag deskstream into Applications.
+Install deskstream on both computers. On **Windows x64**, run the portable EXE. On **Apple silicon** with macOS 14.2 or later, open the DMG and drag deskstream into Applications. Neither download carries an Apple or Microsoft signature, so each warns the first time it opens: the guide's [Mac](docs/guide.md#install-on-a-mac) and [Windows](docs/guide.md#get-the-app-on-windows) steps get past it once.
 
 1. **On the computer you want to control**, open **Settings > Host** and enable **Allow connections to this device**. Choose **Pair a device** to see its address and a six-digit PIN.
 2. **On your other computer**, choose **Pair a device** and enter that address and PIN within two minutes.
