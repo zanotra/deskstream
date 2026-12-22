@@ -9,13 +9,29 @@ use deskstream_net::identity::Identity;
 use deskstream_net::presence::{PresenceEndpoint, PresenceWatch};
 use deskstream_net::store::KnownHost;
 use tokio::sync::watch;
+use tokio::time::{Instant, MissedTickBehavior, interval_at};
 
 use crate::rows::Observation;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum WatchMode {
-    Visible,
+    /// Every device's round trips are read on whole [`SAMPLE`]s from `since`.
+    Visible {
+        since: Instant,
+    },
     Hidden,
+}
+
+impl WatchMode {
+    pub fn visible_from_now() -> Self {
+        Self::Visible {
+            since: Instant::now(),
+        }
+    }
+
+    pub fn is_visible(&self) -> bool {
+        matches!(self, Self::Visible { .. })
+    }
 }
 
 const SAMPLE: Duration = Duration::from_secs(1);
@@ -42,7 +58,7 @@ async fn retry(
 ) -> bool {
     let mut delay = visible;
     loop {
-        if *mode.borrow_and_update() == WatchMode::Hidden {
+        if !mode.borrow_and_update().is_visible() {
             delay = HIDDEN_RETRIES[*failures];
             *failures = (*failures + 1).min(HIDDEN_RETRIES.len() - 1);
         } else {
@@ -52,7 +68,7 @@ async fn retry(
             () = tokio::time::sleep(delay) => return true,
             change = mode.changed() => {
                 if change.is_err() { return false; }
-                if *mode.borrow() == WatchMode::Visible {
+                if mode.borrow().is_visible() {
                     *failures = 0;
                     return true;
                 }
@@ -61,15 +77,27 @@ async fn retry(
     }
 }
 
+/// Samples at once when the window shows, then on the tick every device shares, so the readings of
+/// all of them arrive together and can share a repaint.
 async fn sample_while_visible(mode: &mut watch::Receiver<WatchMode>, sample: impl Fn()) {
     loop {
-        if mode.wait_for(|m| *m == WatchMode::Visible).await.is_err() {
-            return;
-        }
-        sample();
-        tokio::select! {
-            () = tokio::time::sleep(SAMPLE) => (),
-            change = mode.changed() => if change.is_err() { return; },
+        let WatchMode::Visible { since } = *mode.borrow_and_update() else {
+            if mode.changed().await.is_err() {
+                return;
+            }
+            continue;
+        };
+        let mut ticks = interval_at(since, SAMPLE);
+        // Skipping keeps a watch that opened late, or a late wake, on the shared tick.
+        ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                _ = ticks.tick() => sample(),
+                change = mode.changed() => {
+                    if change.is_err() { return; }
+                    break;
+                }
+            }
         }
     }
 }
@@ -90,10 +118,10 @@ pub async fn watch(
     });
     loop {
         // A silent address can still be in the handshake when the user reopens the window.
-        let hidden = *mode.borrow_and_update() == WatchMode::Hidden;
+        let hidden = !mode.borrow_and_update().is_visible();
         let opened = tokio::select! {
             opened = PresenceWatch::open_on(&endpoint, &identity, &host) => opened,
-            visible = mode.wait_for(|m| *m == WatchMode::Visible), if hidden => {
+            visible = mode.wait_for(WatchMode::is_visible), if hidden => {
                 if visible.is_err() { return; }
                 failures = 0;
                 continue;
@@ -150,7 +178,6 @@ mod tests {
     use deskstream_proto::control::{ExtensiblePresence, Os, Streaming, encode_json_frame};
     use deskstream_proto::{MIN_PROTOCOL_VERSION, PROTOCOL_VERSION};
     use tokio::sync::mpsc;
-    use tokio::time::Instant;
 
     use super::*;
 
@@ -171,7 +198,7 @@ mod tests {
                 address: silent.local_addr().unwrap().to_string(),
                 fingerprint: identity.fingerprint(),
             };
-            let (mode, seen) = watch::channel(WatchMode::Visible);
+            let (mode, seen) = watch::channel(WatchMode::visible_from_now());
             let (report, reports) = mpsc::unbounded_channel();
             let started = Instant::now();
             let client = Arc::new(Identity::generate().unwrap());
@@ -296,7 +323,7 @@ mod tests {
         let exercise = async {
             tokio::task::yield_now().await;
             assert!(received.try_recv().is_err());
-            sender.send(WatchMode::Visible).unwrap();
+            sender.send(WatchMode::visible_from_now()).unwrap();
             assert_eq!(received.recv().await, Some(()));
             sender.send(WatchMode::Hidden).unwrap();
             assert!(
@@ -304,7 +331,7 @@ mod tests {
                     .await
                     .is_err()
             );
-            sender.send(WatchMode::Visible).unwrap();
+            sender.send(WatchMode::visible_from_now()).unwrap();
             assert_eq!(received.recv().await, Some(()));
             drop(sender);
         };
@@ -313,13 +340,47 @@ mod tests {
             .unwrap();
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn devices_found_at_different_times_are_sampled_together() {
+        let (sender, mode) = watch::channel(WatchMode::visible_from_now());
+        let shown = Instant::now();
+        let (samples, mut received) = mpsc::unbounded_channel();
+        for (device, found) in [300, 1700].into_iter().enumerate() {
+            let (mut mode, samples) = (mode.clone(), samples.clone());
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(found)).await;
+                sample_while_visible(&mut mode, || {
+                    let _ = samples.send((shown.elapsed().as_millis(), device));
+                })
+                .await;
+            });
+        }
+        tokio::time::sleep(Duration::from_millis(3500)).await;
+        drop(sender);
+        let mut seen: Vec<_> = std::iter::from_fn(|| received.try_recv().ok()).collect();
+        seen.sort_unstable();
+        // Each device's first reading comes at once.
+        assert_eq!(
+            seen,
+            [
+                (300, 0),
+                (1000, 0),
+                (1700, 1),
+                (2000, 0),
+                (2000, 1),
+                (3000, 0),
+                (3000, 1),
+            ]
+        );
+    }
+
     #[tokio::test]
     async fn becoming_visible_interrupts_even_the_longest_retry() {
         let (sender, mut mode) = watch::channel(WatchMode::Hidden);
         let mut failures = 3;
         let reopen = async {
             tokio::task::yield_now().await;
-            sender.send(WatchMode::Visible).unwrap();
+            sender.send(WatchMode::visible_from_now()).unwrap();
         };
         let (retry, ()) = tokio::time::timeout(SAMPLE, async {
             tokio::join!(retry(&mut mode, &mut failures, REFUSED_RETRY), reopen)
