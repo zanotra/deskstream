@@ -39,7 +39,16 @@
 
 ## Get started
 
-Install deskstream on both computers. On **Windows x64**, run the portable EXE. On **Apple silicon** with macOS 14.2 or later, open the DMG and drag deskstream into Applications. Neither download carries an Apple or Microsoft signature, so each warns the first time it opens: the guide's [Mac](docs/guide.md#install-on-a-mac) and [Windows](docs/guide.md#get-the-app-on-windows) steps get past it once.
+Install deskstream on both computers. On **Windows x64**, run the portable EXE. On **Apple silicon** with macOS 14.2 or later, open the DMG and drag deskstream into Applications.
+
+### First launch
+
+Neither download is signed by Apple or Microsoft, so each warns the first time it opens. You get past it once on each computer.
+
+- **Mac:** macOS says it cannot check deskstream for malware and does not open it. Close the message, open **System Settings > Privacy & Security**, scroll to the line about deskstream and click **Open Anyway**, then confirm with **Open Anyway** and your password. On macOS 14 you can instead Control-click deskstream in Applications and choose **Open**.
+- **Windows:** if SmartScreen shows **Windows protected your PC**, click **More info**, then **Run anyway**. With Smart App Control on, Windows 11 blocks deskstream with no such option and allows no exception for one app, so it runs only after Smart App Control is turned off under **Windows Security > App & browser control > Smart App Control settings**.
+
+### Connect
 
 1. **On the computer you want to control**, open **Settings > Host** and enable **Allow connections to this device**. Choose **Pair a device** to see its address and a six-digit PIN.
 2. **On your other computer**, choose **Pair a device** and enter that address and PIN within two minutes.
@@ -51,6 +60,22 @@ Both computers need a direct network route. If the host stays offline, check tha
 | --- | --- |
 | Mac | Allow Screen & System Audio Recording and Accessibility when prompted. |
 | Windows | An NVIDIA GPU with NVENC and driver 570 or newer. See the [Windows service guide](docs/guide.md#host-on-windows-and-connect-from-a-mac) for sign-in screens and elevated apps. |
+
+## What works where
+
+Each column goes from the computer you sit at to the host, the computer you control.
+
+| | Windows to Mac | Mac to Windows | Mac to Mac | Windows to Windows |
+| --- | :---: | :---: | :---: | :---: |
+| Screen, keyboard and mouse | ✅ | ✅ | ✅ | ✅ |
+| Sound | ✅ | ✅ | ✅ | ✅ |
+| Your microphone on the host | ✅ with BlackHole | ❌ | ❌ | ❌ |
+| Clipboard text, rich text and images | ✅ | ✅ | ✅ | ✅ |
+| Files | ✅ both ways | Mac to PC only, by copy and paste | ❌ | ✅ sent to the host |
+| Several host displays at once | ✅ up to 4 windows | One window, switch displays | One window, switch displays | One window, switch displays |
+| Virtual displays sized to your monitor | ✅ | ❌ | ❌ | ❌ |
+
+A Windows host needs an NVIDIA GPU, and its Windows Service keeps sessions working across sign-in, lock and UAC screens. There is no download for Linux or Intel Macs.
 
 ## Inside a session
 

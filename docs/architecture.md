@@ -107,7 +107,7 @@ platform notes); the RTX 4090 decodes all of them through D3D11 (DXVA HEVC Main 
 | `deskstream-audio` | anywhere | Opus encoding from a device at any rate, the playout that turns packets back into sound for a device on its own clock, and keeping a device's stream open as devices come and go. |
 | `deskstream-host` | macOS 14.2 or later, Windows 10 or later | Host library and embeddable engine (`RunningHost`) plus `deskstream host` CLI. On the Mac: ScreenCaptureKit capture of the screen, a Core Audio process tap for the sound, VideoToolbox and x264 encoding, CGEvent input, macOS permission checks and the local control socket. On Windows: Desktop Duplication capture, NVENC encoding through FFmpeg, SendInput, and the local control pipe. |
 | `deskstream-ffmpeg` | Windows | Loading FFmpeg's DLLs at run time, and bindings to the parts of avcodec and avutil the client decodes and the host encodes with. |
-| `deskstream-client` | Windows, macOS | Client library. Shared: connecting, the render loop over each platform's decoder and presenter, stats, shortcuts, settings and key mapping. On Windows: FFmpeg decoding on D3D11VA, presentation through DXGI, sound through WASAPI, keyboard and mouse capture. On a Mac: VideoToolbox decoding, Metal presentation, the AppKit window and its keyboard and mouse; no sound, shared clipboard or display switching yet. |
+| `deskstream-client` | Windows, macOS | Client library. Shared: connecting, the render loop over each platform's decoder and presenter, stats, shortcuts, settings and key mapping. On Windows: FFmpeg decoding on D3D11VA, presentation through DXGI, sound through WASAPI, keyboard and mouse capture. On a Mac: VideoToolbox decoding, Metal presentation, the AppKit window and its keyboard and mouse, and sound through Core Audio; one window, no microphone and no files sent. |
 | `deskstream-app-icon` | build hosts | Renders the Shared pixel artwork into the Windows icon resource, the Mac `.icns` and the menu bar template. |
 | `deskstream-update` | Windows, macOS | Finding a newer release, checking its signed checksum, downloading it and putting it in place of the running copy. |
 | `deskstream-launcher` | Windows, macOS | The unified `deskstream` binary: a native tray or menu bar icon and lazy native window listing paired devices, optional in-app hosting (`RunningHost`), guided first-run and macOS permissions setup, and CLI subcommands (`connect`, `pair`, `bench`, `host`). Outgoing sessions run one at a time, each as a child `deskstream connect` process of the same executable. |
@@ -475,9 +475,8 @@ into it through Core Audio.
 Copying on one machine puts the copy on the other's clipboard, so a paste there pastes it. The
 engine is in `deskstream-net` (`share`), the same on host and client; each machine's clipboard
 plugs in through the `Clipboard` trait, which `deskstream-clipboard` implements for the Mac and
-for Windows. Both hosts offer their machine's clipboard through `HostPlatform::clipboard`, and a
-Mac client will reuse the engine and the Mac layer. Until it does, the Mac client offers no
-clipboard and allows no sharing, so its sessions share nothing.
+for Windows. Both hosts offer their machine's clipboard through `HostPlatform::clipboard`, and both
+clients their own.
 
 - What travels: one `ClipboardItem` per copy, holding each representation the copy had that
   both sides know: plain text (UTF-8, lines ending in `\n`), HTML (a document, as the Mac's
