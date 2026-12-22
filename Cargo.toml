@@ -49,6 +49,14 @@ dbg_macro = "warn"
 todo = "warn"
 unwrap_used = "warn"
 
+# Backtraces keep files and lines in the workspace's crates. Full debug info for everything more than
+# doubles target/ and slows every link; CONTRIBUTING.md shows how to turn it on for a debugger.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 # Tests and debug builds resample in real time.
 [profile.dev.package.rubato]
 opt-level = 3

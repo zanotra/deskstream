@@ -51,8 +51,11 @@ jobs:
         run: cargo fmt --all --check
       - name: Check warnings
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      # --tests leaves out the examples, which hold no tests and which the clippy steps check.
       - name: Test
-        run: cargo test --locked --workspace
+        run: cargo test --locked --workspace --tests
+      - name: Test the documentation examples
+        run: cargo test --locked --workspace --doc
 
   cross:
     name: 'Cross: ${{ matrix.platform }}'
@@ -180,8 +183,11 @@ jobs:
         with:
           key: ${{ hashFiles('Cargo.toml') }}
           cache-bin: false
+      # --tests leaves out the examples, which hold no tests and which the clippy steps check.
       - name: Test
-        run: cargo test --locked --workspace
+        run: cargo test --locked --workspace --tests
+      - name: Test the documentation examples
+        run: cargo test --locked --workspace --doc
 
   result:
     name: CI result

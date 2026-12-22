@@ -9,4 +9,4 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 # With no name given, rustup installs the toolchain rust-toolchain.toml pins.
 rustup toolchain install
 cargo fetch --locked
-cargo test --locked --workspace --no-run
+cargo test --locked --workspace --tests --no-run
