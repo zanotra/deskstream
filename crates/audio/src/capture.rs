@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use deskstream_proto::audio::SAMPLE_RATE;
 use rubato::audioadapter_buffers::direct::InterleavedSlice;
-use rubato::{Async, Resampler};
+use rubato::{Async, Resampler, Resizable};
 
 use crate::{AudioError, Encoder, frames_us};
 
@@ -21,10 +21,10 @@ pub struct Capture {
     channels: usize,
     /// None when the device already runs at [`SAMPLE_RATE`].
     resampler: Option<Async<f32>>,
-    /// Device frames the resampler takes at a time: 10 ms.
+    /// The most device frames the resampler takes at a time: 10 ms.
     chunk: usize,
-    /// Sent channels at the device's rate, not yet a whole chunk, interleaved.
-    pending: Vec<f32>,
+    /// The device's latest samples as the sent channels, interleaved.
+    mixed: Vec<f32>,
     resampled: Vec<f32>,
     encoder: Encoder,
 }
@@ -56,7 +56,7 @@ impl Capture {
             channels,
             resampler,
             chunk,
-            pending: Vec::with_capacity(chunk * channels),
+            mixed: Vec::with_capacity(chunk * channels),
             resampled,
             encoder: Encoder::new(channels, bitrate)?,
         })
@@ -70,46 +70,35 @@ impl Capture {
         captured_at: Instant,
         mut packet: impl FnMut(&[u8], Instant),
     ) -> Result<(), AudioError> {
-        let Some(resampler) = self.resampler.as_mut() else {
-            self.pending.clear();
-            take(
-                &mut self.pending,
-                samples,
-                self.device_channels,
-                self.channels,
-            );
-            return self.encoder.push(&self.pending, captured_at, packet);
-        };
         let channels = self.channels;
-        // As in the encoder, the newest capture time sets the timeline.
-        let pending = duration(self.pending.len() / channels, self.device_rate);
-        let mut start = captured_at.checked_sub(pending).unwrap_or(captured_at);
-        take(&mut self.pending, samples, self.device_channels, channels);
+        self.mixed.clear();
+        take(&mut self.mixed, samples, self.device_channels, channels);
+        let Some(resampler) = self.resampler.as_mut() else {
+            return self.encoder.push(&self.mixed, captured_at, packet);
+        };
         // The resampler hands out each sample this much later than it took it.
         let delay = duration(resampler.output_delay(), SAMPLE_RATE);
-        let mut taken = 0;
-        let whole = self.chunk * channels;
+        let mut start = captured_at.checked_sub(delay).unwrap_or(captured_at);
         let out_frames = self.resampled.len() / channels;
-        while self.pending.len() - taken >= whole {
-            let input = &self.pending[taken..taken + whole];
-            let input = InterleavedSlice::new(input, channels, self.chunk)?;
+        for input in self.mixed.chunks(self.chunk * channels) {
+            let frames = input.len() / channels;
+            // Samples held back to fill a fixed chunk would leave their packet a few short, to
+            // wait for the device's next block.
+            resampler.set_chunk_size(frames)?;
+            let input = InterleavedSlice::new(input, channels, frames)?;
             let mut output =
                 InterleavedSlice::new_mut(&mut self.resampled[..], channels, out_frames)?;
             let (_, produced) = resampler.process_into_buffer(&input, &mut output, None)?;
-            let at = start.checked_sub(delay).unwrap_or(start);
             self.encoder
-                .push(&self.resampled[..produced * channels], at, &mut packet)?;
-            taken += whole;
-            start += duration(self.chunk, self.device_rate);
+                .push(&self.resampled[..produced * channels], start, &mut packet)?;
+            start += duration(frames, self.device_rate);
         }
-        self.pending.drain(..taken);
         Ok(())
     }
 
     /// Forgets what was taken so far, so a capture that starts again after a pause sends
     /// nothing from before it.
     pub fn reset(&mut self) -> Result<(), AudioError> {
-        self.pending.clear();
         if let Some(resampler) = self.resampler.as_mut() {
             resampler.reset();
         }
@@ -233,5 +222,45 @@ mod tests {
             assert!((left - 440.0).abs() < 3.0, "{rate}: left {left} Hz");
             assert!((right - 660.0).abs() < 3.0, "{rate}: right {right} Hz");
         }
+    }
+
+    /// A packet leaves with the block that completes it: after its own 10 ms, the resampler's
+    /// delay and at most that block, whatever the device's rate and block size.
+    #[test]
+    fn a_packet_waits_for_no_sound_after_the_block_that_completes_it() {
+        let mut late = Vec::new();
+        for rate in [16_000, 44_100, 48_000, 96_000] {
+            for block in [128, rate as usize / 100] {
+                let mut capture = Capture::new(rate, 2, SOUND_CHANNELS, SOUND_BITRATE).unwrap();
+                let filter = capture
+                    .resampler
+                    .as_ref()
+                    .map_or(0, Resampler::output_delay);
+                // Rounding to whole frames and microseconds takes a little more.
+                let limit = duration(FRAME_SAMPLES + filter, SAMPLE_RATE)
+                    + duration(block + 2, rate)
+                    + Duration::from_micros(50);
+                let samples = vec![0.1; block * 2];
+                let start = Instant::now();
+                let mut waits = Vec::new();
+                for index in 0..rate as usize / block {
+                    let at = start + duration(index * block, rate);
+                    let handed_over = start + duration((index + 1) * block, rate);
+                    capture
+                        .push(&samples, at, |_, captured| {
+                            waits.push(handed_over - captured)
+                        })
+                        .unwrap();
+                }
+                assert!(waits.len() >= 98, "{rate}: {} packets", waits.len());
+                let longest = waits.into_iter().max().unwrap();
+                if longest > limit {
+                    late.push(format!(
+                        "{rate} Hz, {block} frames: {longest:?}, over {limit:?}"
+                    ));
+                }
+            }
+        }
+        assert!(late.is_empty(), "{late:#?}");
     }
 }
