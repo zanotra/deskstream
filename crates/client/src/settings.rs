@@ -388,7 +388,7 @@ pub enum Made {
 }
 
 /// The windows a session opens at connect, on a client that opens several: each shows one of
-/// the displays made at connect, or of the device's own when none were made.
+/// the device's displays, those made at connect first.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ConnectWindows {
     /// The session's window alone.
