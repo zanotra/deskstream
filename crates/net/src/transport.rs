@@ -445,9 +445,13 @@ mod tests {
             let kept = |entry: std::io::Result<std::fs::DirEntry>| {
                 entry.unwrap().path().extension().is_none()
             };
-            while !std::fs::read_dir(dir.path()).unwrap().any(kept) {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while !std::fs::read_dir(dir.path()).unwrap().any(kept) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the host's token is kept");
             retried
         };
         let lifetime = tokens::LIFETIME.as_secs();

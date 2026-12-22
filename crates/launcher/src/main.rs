@@ -107,10 +107,17 @@ fn handle_parse_error(error: clap::Error) -> ExitCode {
 
 fn log_filter(value: Option<&str>) -> tracing_subscriber::filter::Targets {
     use tracing_subscriber::filter::{LevelFilter, Targets};
-    value
+    // Traces every frame it receives whole, a host's address token among them.
+    const PRINTS_TOKENS: &str = "quinn_proto::connection";
+    let filter = value
         .filter(|s| !s.trim().is_empty())
         .and_then(|s| s.parse::<Targets>().ok())
-        .unwrap_or_else(|| Targets::new().with_default(LevelFilter::INFO))
+        .unwrap_or_else(|| Targets::new().with_default(LevelFilter::INFO));
+    if filter.would_enable(PRINTS_TOKENS, &tracing::Level::TRACE) {
+        filter.with_target(PRINTS_TOKENS, LevelFilter::DEBUG)
+    } else {
+        filter
+    }
 }
 
 fn init_client_logging() {
@@ -168,6 +175,24 @@ mod tests {
         let filter = log_filter(Some("warn,net=debug"));
         assert_eq!(filter.default_level(), Some(LevelFilter::WARN));
         assert_eq!(filter.iter().next(), Some(("net", LevelFilter::DEBUG)));
+    }
+
+    #[test]
+    fn no_log_level_prints_address_tokens() {
+        use tracing::Level;
+        for value in [
+            "trace",
+            "quinn_proto=trace",
+            "quinn_proto::connection=trace",
+        ] {
+            let filter = log_filter(Some(value));
+            assert!(!filter.would_enable("quinn_proto::connection", &Level::TRACE));
+            assert!(filter.would_enable("quinn_proto::connection", &Level::DEBUG));
+            assert!(
+                filter.would_enable("quinn_proto::endpoint", &Level::TRACE) != value.contains("::")
+            );
+        }
+        assert!(!log_filter(None).would_enable("quinn_proto::connection", &Level::DEBUG));
     }
 
     #[test]

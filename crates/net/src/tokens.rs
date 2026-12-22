@@ -23,8 +23,8 @@ use crate::store::{self, KnownHost};
 /// pass for validated.
 pub(crate) const LIFETIME: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
-/// Several times what a host sends. A token goes into the first packet of a connection, and one
-/// that filled it would keep the client from connecting.
+/// Several times what a host sends. A token goes into the first packet of a connection, and quinn
+/// gives up on the connection if one fills it.
 const MAX_BYTES: usize = 256;
 
 /// The newest token of each paired host, in a folder.
@@ -113,6 +113,10 @@ fn take(path: &Path) -> io::Result<Option<Bytes>> {
         Ok(token)
     });
     match taken {
+        Ok(token) if token.len() > MAX_BYTES => Err(io::Error::other(format!(
+            "it has {} bytes, more than {MAX_BYTES}",
+            token.len()
+        ))),
         Ok(token) => Ok(Some(Bytes::from(token))),
         // The host gave none, or another process was faster.
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -123,12 +127,6 @@ fn take(path: &Path) -> io::Result<Option<Bytes>> {
 /// Replaces the token in `path`, and clears out those of hosts not connected to for so long that
 /// they expired, such as forgotten ones.
 fn keep(path: &Path, token: &[u8]) -> io::Result<()> {
-    if token.len() > MAX_BYTES {
-        return Err(io::Error::other(format!(
-            "it has {} bytes, more than {MAX_BYTES}",
-            token.len()
-        )));
-    }
     let dir = path.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir)?;
     store::write_private(path, token)?;
@@ -180,10 +178,11 @@ mod tests {
     }
 
     #[test]
-    fn a_token_too_long_for_the_first_packet_is_not_kept() {
+    fn a_token_too_long_for_the_first_packet_is_dropped() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("token");
-        assert!(keep(&path, &[0; MAX_BYTES + 1]).is_err());
+        keep(&path, &[0; MAX_BYTES + 1]).unwrap();
+        assert!(take(&path).is_err());
         assert_eq!(take(&path).unwrap(), None);
     }
 

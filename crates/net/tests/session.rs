@@ -2036,9 +2036,12 @@ async fn a_token_that_is_not_valid_only_costs_the_retry() {
     returning_session(&fixture, &client, &known, &dir).await;
     assert!(wire.retried(), "changed by one bit");
 
-    dir.replace(&[7; 58]);
-    returning_session(&fixture, &client, &known, &dir).await;
-    assert!(wire.retried(), "made up");
+    // The long one would fill the first packet.
+    for made_up in [&[7; 58][..], &[7; 1200]] {
+        dir.replace(made_up);
+        returning_session(&fixture, &client, &known, &dir).await;
+        assert!(wire.retried(), "made up, {} bytes", made_up.len());
+    }
 
     let elsewhere = Wire::to(SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port))).await;
     let moved = KnownHost {
