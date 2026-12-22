@@ -228,6 +228,10 @@ async fn sending(
                         left_out,
                     };
                 }
+                // Hearing that sharing stopped, the other side can answer before this task looks.
+                Ok(Some(DeliveryReply::Refused(_))) if allowed.is_revoked() => {
+                    return FilesOutcome::NotShared;
+                }
                 Ok(Some(DeliveryReply::Refused(why))) => return FilesOutcome::Refused(why),
                 Ok(None) => return FilesOutcome::Failed,
                 Err(NetError::Read(quinn::ReadError::Reset(reset)))
