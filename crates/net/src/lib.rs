@@ -15,6 +15,7 @@ mod opening;
 mod pairing;
 mod pin;
 mod pipe;
+mod rate;
 mod renamed;
 mod share;
 mod streams;

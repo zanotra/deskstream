@@ -4,6 +4,8 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
 
+use deskstream_proto::control::Slot;
+
 /// How long past its round trip a frame may go unacknowledged before the next one waits.
 const BUDGET: Duration = Duration::from_millis(100);
 /// The most a keyframe may add to [`BUDGET`], which is also what one gets while nothing says how
@@ -14,18 +16,33 @@ const KEYFRAME_BUDGET: Duration = Duration::from_secs(1);
 const FREE: Duration = Duration::from_millis(30);
 /// How long a round trip counts as the shortest. Other traffic can fill the network's queues for
 /// good, and what it adds is then part of the trip, not something this video could avoid.
-const TRIP_LASTS: Duration = Duration::from_secs(2);
+pub(crate) const TRIP_LASTS: Duration = Duration::from_secs(2);
 /// How many arrivals it takes to say how long what is queued will need.
 const TELLING: usize = 4;
 /// How far back the link's speed is measured.
 const RECENT: Duration = Duration::from_millis(300);
 
+/// How a frame arrived.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Arrival {
+    pub written: Instant,
+    /// How long it waited for the frames before it, when it did.
+    pub waited: Option<Duration>,
+    /// Whether it waited on this machine, for the network to take the ones before it, rather
+    /// than in the network, where other traffic may have been what it waited for.
+    pub held: bool,
+    /// The bits a second the link carried lately while it had frames to carry.
+    pub speed: f64,
+}
+
 struct Sent {
+    slot: Slot,
     at: Instant,
     bytes: usize,
 }
 
 struct Carried {
+    slot: Slot,
     at: Instant,
     bytes: usize,
     /// How long the link was busy with it.
@@ -101,7 +118,7 @@ impl Pipe {
         self.written
     }
 
-    pub fn write(&mut self, now: Instant, bytes: usize, keyframe: bool) -> u64 {
+    pub fn write(&mut self, now: Instant, slot: Slot, bytes: usize, keyframe: bool) -> u64 {
         let number = self.written;
         if self.waiting.is_empty() {
             self.keyframes = 0;
@@ -110,33 +127,52 @@ impl Pipe {
             self.keyframes += bytes;
             self.last_keyframe = number;
         }
-        self.waiting.insert(number, Sent { at: now, bytes });
+        self.waiting.insert(
+            number,
+            Sent {
+                slot,
+                at: now,
+                bytes,
+            },
+        );
         self.written += 1;
         number
     }
 
     /// Takes in that the client has all of frame `number`. `trip` is what a packet's round trip
-    /// takes now, which leaves out any wait before it was sent.
-    pub fn acknowledge(&mut self, now: Instant, trip: Duration, number: u64) {
-        let Some(sent) = self.waiting.remove(&number) else {
-            return;
-        };
+    /// takes now, which leaves out any wait before it was sent. None when that says nothing about
+    /// how the link keeps up.
+    pub fn acknowledge(&mut self, now: Instant, trip: Duration, number: u64) -> Option<Arrival> {
+        let sent = self.waiting.remove(&number)?;
         self.trip.measure(now, trip);
         let reached = sent.at + self.trip.shortest();
+        let held = self.free_at.saturating_duration_since(sent.at + trip) > FREE;
         let started = self.free_at.max(reached);
         self.free_at = now;
         self.forget(now);
         self.recent.push_back(Carried {
+            slot: sent.slot,
             at: now,
             bytes: sent.bytes,
             took: now.saturating_duration_since(started),
         });
-        self.speed = Some(speed(self.recent.iter()));
-        // One taken in ahead of a frame it waited for tells nothing about the wait.
-        let free = started - reached <= FREE && self.has_delivered(number);
-        if number > self.last_keyframe && free {
+        let speed = speed(self.recent.iter());
+        self.speed = Some(speed);
+        // Its acknowledgement was only taken in before that of a frame it waited for.
+        if !self.has_delivered(number) {
+            return None;
+        }
+        let waited = started - reached;
+        let waited = (waited > FREE).then_some(waited);
+        if number > self.last_keyframe && waited.is_none() {
             self.keyframes = 0;
         }
+        Some(Arrival {
+            written: sent.at,
+            waited,
+            held,
+            speed,
+        })
     }
 
     fn forget(&mut self, now: Instant) {
@@ -146,6 +182,25 @@ impl Pipe {
             .is_some_and(|carried| now - carried.at > RECENT)
         {
             self.recent.pop_front();
+        }
+    }
+
+    /// The bits a second the link carried lately of stream `slot`.
+    pub fn carried(&self, now: Instant, slot: Slot) -> f64 {
+        let Some(first) = self.recent.front() else {
+            return 0.0;
+        };
+        let time = (now - first.at + first.took).as_secs_f64();
+        let bytes: usize = self
+            .recent
+            .iter()
+            .filter(|carried| carried.slot == slot)
+            .map(|carried| carried.bytes)
+            .sum();
+        if time > 0.0 {
+            bytes as f64 * 8.0 / time
+        } else {
+            0.0
         }
     }
 
@@ -213,7 +268,7 @@ mod tests {
         let start = Instant::now();
         let mut pipe = Pipe::new(start, TRIP);
         assert!(!pipe.is_late(after(start, 5000)), "nothing is on its way");
-        let first = pipe.write(start, 1000, false);
+        let first = pipe.write(start, 0, 1000, false);
         assert!(!pipe.is_late(after(start, 110)));
         assert!(pipe.is_late(after(start, 111)));
         let behind = pipe.written();
@@ -228,17 +283,17 @@ mod tests {
         let start = Instant::now();
         let mut pipe = Pipe::new(start, TRIP);
         // 1 MB in 100 ms.
-        let first = pipe.write(start, 1_000_000, false);
+        let first = pipe.write(start, 0, 1_000_000, false);
         pipe.acknowledge(after(start, 110), TRIP, first);
-        pipe.write(after(start, 200), 2_000_000, true);
-        let behind = pipe.write(after(start, 210), 1000, false);
+        pipe.write(after(start, 200), 0, 2_000_000, true);
+        let behind = pipe.write(after(start, 210), 0, 1000, false);
         assert!(!pipe.is_late(after(start, 505)));
         assert!(pipe.is_late(after(start, 515)));
         // What comes behind it had to wait for it too, so the allowance outlasts the keyframe.
         pipe.acknowledge(after(start, 410), TRIP, behind - 1);
         assert!(!pipe.is_late(after(start, 505)));
         pipe.acknowledge(after(start, 411), TRIP, behind);
-        pipe.write(after(start, 600), 1000, false);
+        pipe.write(after(start, 600), 0, 1000, false);
         assert!(pipe.is_late(after(start, 715)));
     }
 
@@ -247,46 +302,54 @@ mod tests {
         let start = Instant::now();
         let mut pipe = Pipe::new(start, TRIP);
         for frame in 0..4 {
-            let number = pipe.write(after(start, frame * 100), 100_000, false);
+            let number = pipe.write(after(start, frame * 100), 0, 100_000, false);
             // 100 kB in 40 ms.
             pipe.acknowledge(after(start, frame * 100 + 50), TRIP, number);
         }
         let now = after(start, 400);
         for _ in 0..3 {
-            pipe.write(now, 100_000, false);
+            pipe.write(now, 0, 100_000, false);
             assert!(!pipe.is_late(now));
         }
-        pipe.write(now, 100_000, false);
+        pipe.write(now, 0, 100_000, false);
         assert!(pipe.is_late(now));
     }
 
     #[test]
-    fn a_longer_trip_counts_once_it_lasts() {
+    fn a_wait_counts_from_the_shortest_trip_until_a_longer_one_lasts() {
         let start = Instant::now();
         let mut pipe = Pipe::new(start, TRIP);
         let longer = TRIP + Duration::from_millis(60);
+        let mut waits = Vec::new();
         for frame in 0..60 {
             let at = after(start, frame * 100);
-            let number = pipe.write(at, 1000, false);
-            let late = pipe.is_late(at + Duration::from_millis(120));
-            // It takes over somewhere in between.
-            if !(20..=40).contains(&frame) {
-                assert_eq!(late, frame < 20, "frame {frame}");
-            }
-            pipe.acknowledge(at + longer, longer, number);
+            // Written together, so the second waits for the first at least.
+            let (first, second) = (
+                pipe.write(at, 0, 1000, false),
+                pipe.write(at, 0, 1000, false),
+            );
+            pipe.acknowledge(at + longer, longer, first);
+            let arrival = pipe.acknowledge(at + longer, longer, second).unwrap();
+            assert!(!arrival.held, "it waited in the network");
+            waits.push(arrival.waited.is_some());
         }
+        assert!(waits[..20].iter().all(|&waited| waited));
+        assert!(waits[40..].iter().all(|&waited| !waited));
     }
 
     #[test]
-    fn an_acknowledgement_ahead_of_the_keyframes_keeps_its_allowance() {
+    fn an_acknowledgement_ahead_of_an_older_one_tells_nothing() {
         let start = Instant::now();
         let mut pipe = Pipe::new(start, TRIP);
-        let keyframe = pipe.write(start, 1_000_000, true);
-        let next = pipe.write(start, 1000, false);
-        pipe.write(start, 1000, false);
+        let keyframe = pipe.write(start, 0, 1_000_000, true);
+        let next = pipe.write(start, 0, 1000, false);
+        let last = pipe.write(start, 0, 1000, false);
         let now = after(start, 200);
-        pipe.acknowledge(now, TRIP, next);
-        pipe.acknowledge(now, TRIP, keyframe);
-        assert!(!pipe.is_late(after(start, 250)));
+        assert!(pipe.acknowledge(now, TRIP, next).is_none());
+        assert!(pipe.acknowledge(now, TRIP, keyframe).is_some());
+        let arrival = pipe.acknowledge(now, TRIP, last).unwrap();
+        assert_eq!(arrival.waited, Some(Duration::from_millis(190)));
+        assert!(arrival.held);
+        assert!(pipe.acknowledge(now, TRIP, last).is_none(), "counted twice");
     }
 }

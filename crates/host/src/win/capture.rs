@@ -313,6 +313,7 @@ fn run(
         let force = std::mem::take(&mut keyframe);
         // From the start of encoding, so the frame rate holds however long encoding takes.
         pacer.sent(Instant::now());
+        encoder.set_bitrate(source.sink.bitrate(encoder.bitrate));
         if let Err(error) = encoder.encode(&frame, force, &mut |packet| send(packet, presented)) {
             warn!("{error}");
             source.sink.lost();

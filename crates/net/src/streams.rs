@@ -36,6 +36,7 @@ pub(crate) struct Controller {
     messages: mpsc::Sender<HostMessage>,
     pub video: Video,
     pub displays: Displays,
+    link: Arc<Link>,
 }
 
 struct Requests {
@@ -121,10 +122,12 @@ impl Controller {
         *self.info.borrow()
     }
 
-    /// A successful platform call always publishes before the next change can start.
+    /// A successful platform call always publishes before the next change can start. `divisor` is
+    /// the bitrate divisor `work` leaves the stream with.
     pub async fn change(
         &mut self,
         gone: Option<String>,
+        divisor: u32,
         work: impl FnOnce(&dyn PlatformStream) -> Result<StreamInfo, String> + Send + 'static,
     ) -> Result<(), String> {
         // A close can race a ready request or arrive between format attempts.
@@ -135,6 +138,9 @@ impl Controller {
         let info = tokio::task::spawn_blocking(move || work(&*stream))
             .await
             .map_err(|_| format!("stream {} change did not finish", self.slot))??;
+        self.video.divisor = divisor;
+        let bitrate = u64::from(info.bitrate) * u64::from(divisor);
+        self.link.share(self.slot, &self.sink, bitrate);
         // A refit can succeed without replacing the encoder. An unchanged
         // stream may still be waiting for its retry.
         let previous = self.info.send_replace(info);
@@ -577,6 +583,7 @@ impl Streams {
             )
             .await;
         });
+        self.link.share(slot, &sink, info.borrow().bitrate.into());
         let controller = Controller {
             stream,
             slot,
@@ -589,6 +596,7 @@ impl Streams {
                 Arc::clone(&self.made),
                 self.makes_displays,
             ),
+            link: Arc::clone(&self.link),
         };
         let controller = tokio::spawn(controller.run(requests, opening, self.stopped.clone()));
         self.open.insert(
@@ -662,6 +670,7 @@ impl Streams {
         }
         if let Some(open) = self.open.remove(&slot) {
             info!(slot, "closed a stream");
+            self.link.leave(slot);
             let stopping = open.stop(slot);
             self.closing[usize::from(slot)] = Some(tokio::spawn(async move {
                 if let Some(stream) = stopping.await {
@@ -780,7 +789,7 @@ async fn send_video(
             headers.reserve(128 * HEADER_LEN);
         }
         headers.extend_from_slice(&header.encode());
-        link.follow(&stream, frame.data.len(), frame.keyframe);
+        link.follow(&stream, slot, frame.data.len(), frame.keyframe);
         let mut chunks = [headers.split_to(HEADER_LEN).freeze(), frame.data];
         stream.write_all_chunks(&mut chunks).await?;
         // Finishing only fails on a stream already reset, which ends the session anyway.

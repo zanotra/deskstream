@@ -92,6 +92,8 @@ struct SinkState {
     limits: Mutex<Limits>,
     /// What [`Limits`] leave one frame, `usize::MAX` for no limit.
     frame_limit: AtomicUsize,
+    /// The most bits a second the link has for the stream, `u32::MAX` for no limit.
+    bitrate_limit: AtomicU32,
     /// The size of the last frame too large for the client, 0 once the session has seen it.
     oversized: AtomicUsize,
     oversized_signal: Notify,
@@ -189,6 +191,7 @@ impl FrameSink {
                 restarting: None,
             }),
             frame_limit: AtomicUsize::new(usize::MAX),
+            bitrate_limit: AtomicU32::new(u32::MAX),
             oversized: AtomicUsize::new(0),
             oversized_signal: Notify::new(),
         });
@@ -321,6 +324,12 @@ impl FrameSink {
         self.request_keyframe();
     }
 
+    /// Reports a frame the encoder left out to stay within its bitrate. The ones after it refer to
+    /// the one before it, so nothing is missing for them.
+    pub fn skipped(&self) {
+        self.state.dropped.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Whether the encoder should make its next frame a keyframe. Clears the request.
     pub fn take_keyframe_request(&self) -> bool {
         self.state.keyframe_wanted.swap(false, Ordering::AcqRel)
@@ -328,6 +337,18 @@ impl FrameSink {
 
     pub fn request_keyframe(&self) {
         self.state.keyframe_wanted.store(true, Ordering::Release);
+    }
+
+    /// The bits a second an encoder set up for `configured` should spend on its next frame. Below
+    /// that while the network carries less than the session's streams make, and changing while
+    /// the encoder runs.
+    pub fn bitrate(&self, configured: u32) -> u32 {
+        configured.min(self.state.bitrate_limit.load(Ordering::Relaxed))
+    }
+
+    /// Holds [`FrameSink::bitrate`] to `limit` from here on.
+    pub fn limit_bitrate(&self, limit: u32) {
+        self.state.bitrate_limit.store(limit, Ordering::Relaxed);
     }
 
     pub fn control(&self) -> StreamControl {

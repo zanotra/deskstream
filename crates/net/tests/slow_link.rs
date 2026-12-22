@@ -5,8 +5,8 @@
 #![allow(clippy::unwrap_used)]
 
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -43,6 +43,7 @@ const KEYFRAME_BYTES: usize = 200_000;
 /// Every frame is a busy one, and starts with when it was made.
 struct BusyScreen {
     epoch: Instant,
+    sink: Arc<Mutex<Option<FrameSink>>>,
 }
 
 impl HostPlatform for BusyScreen {
@@ -60,7 +61,10 @@ impl HostPlatform for BusyScreen {
         _: CursorSink,
         _: AudioSink,
     ) -> Result<Box<dyn PlatformSession>, String> {
-        Ok(Box::new(Self { epoch: self.epoch }))
+        Ok(Box::new(Self {
+            epoch: self.epoch,
+            sink: Arc::clone(&self.sink),
+        }))
     }
 
     fn clipboard(&self) -> Option<Arc<dyn Clipboard>> {
@@ -90,6 +94,7 @@ impl PlatformSession for BusyScreen {
     }
 
     fn open(&self, _: Slot, _: &View, sink: FrameSink) -> Result<Box<dyn PlatformStream>, String> {
+        *self.sink.lock().unwrap() = Some(sink.clone());
         sink.begin_stream(1920, 1080);
         let stop = Arc::new(AtomicBool::new(false));
         let (stopped, epoch) = (Arc::clone(&stop), self.epoch);
@@ -99,7 +104,7 @@ impl PlatformSession for BusyScreen {
                 let bytes = if keyframe {
                     KEYFRAME_BYTES
                 } else {
-                    (VIDEO / FPS / 8) as usize
+                    (sink.bitrate(VIDEO) / FPS / 8) as usize
                 };
                 let mut data = vec![0; bytes];
                 data[..8].copy_from_slice(&(epoch.elapsed().as_micros() as u64).to_le_bytes());
@@ -195,12 +200,16 @@ async fn a_link_slower_than_the_video_keeps_the_picture_current() {
     let dir = tempfile::tempdir().unwrap();
     let identity = Identity::generate().unwrap();
     let epoch = Instant::now();
+    let sink = Arc::<Mutex<Option<FrameSink>>>::default();
     let host = Host::new(
         "Host".into(),
         Os::MacOs,
         None,
         PairedClients::load(dir.path().join("clients.json")).unwrap(),
-        Arc::new(BusyScreen { epoch }),
+        Arc::new(BusyScreen {
+            epoch,
+            sink: Arc::clone(&sink),
+        }),
         tokio::runtime::Handle::current(),
     );
     host.set_displays(vec![Display {
@@ -267,12 +276,14 @@ async fn a_link_slower_than_the_video_keeps_the_picture_current() {
     }
     ages.sort();
     let (typical, oldest) = (ages[ages.len() / 2], ages[ages.len() - 1]);
+    let bitrate = sink.lock().unwrap().as_ref().unwrap().bitrate(VIDEO);
     let summary = format!(
-        "{} frames in 3 s, {typical:?} old, at most {oldest:?}",
+        "{} frames in 3 s, {typical:?} old, at most {oldest:?}, at {bitrate} bits a second",
         ages.len()
     );
     println!("{summary}");
     assert!(oldest < Duration::from_millis(800), "{summary}");
-    assert!(typical < Duration::from_millis(500), "{summary}");
-    assert!(ages.len() > 20, "{summary}");
+    assert!(typical < Duration::from_millis(150), "{summary}");
+    assert!(ages.len() > 100, "{summary}");
+    assert!(bitrate < VIDEO / 2, "{summary}");
 }

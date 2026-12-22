@@ -1,0 +1,40 @@
+Subject: [PATCH] avcodec/nvenc: raise the bitrate without an IDR frame
+
+A lower bitrate needs the rate control reset, which takes an IDR frame: on an
+RTX 4090, HEVC at a quarter of its bitrate still made half of it without. A
+higher one does not, so a caller that follows a network's speed up in small
+steps does not have to pay for a keyframe at each.
+---
+ libavcodec/nvenc.c | 7 ++++---
+ 1 file changed, 4 insertions(+), 3 deletions(-)
+
+--- a/libavcodec/nvenc.c
++++ b/libavcodec/nvenc.c
+@@ -2849,7 +2849,7 @@
+     NV_ENC_RECONFIGURE_PARAMS params = { 0 };
+     int needs_reconfig = 0;
+     int needs_encode_config = 0;
+-    int reconfig_bitrate = 0, reconfig_dar = 0;
++    int reconfig_bitrate = 0, reconfig_dar = 0, lower_bitrate = 0;
+     int dw, dh;
+ 
+     params.version = NV_ENC_RECONFIGURE_PARAMS_VER;
+@@ -2876,6 +2876,7 @@
+                    params.reInitEncodeParams.encodeConfig->rcParams.averageBitRate,
+                    (uint32_t)avctx->bit_rate);
+ 
++            lower_bitrate = avctx->bit_rate < params.reInitEncodeParams.encodeConfig->rcParams.averageBitRate;
+             params.reInitEncodeParams.encodeConfig->rcParams.averageBitRate = avctx->bit_rate;
+             reconfig_bitrate = 1;
+         }
+@@ -2901,8 +2902,8 @@
+         }
+ 
+         if (reconfig_bitrate) {
+-            params.resetEncoder = 1;
+-            params.forceIDR = 1;
++            params.resetEncoder = lower_bitrate;
++            params.forceIDR = lower_bitrate;
+ 
+             needs_encode_config = 1;
+             needs_reconfig = 1;
