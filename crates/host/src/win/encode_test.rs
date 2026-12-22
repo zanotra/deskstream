@@ -34,6 +34,7 @@ pub(crate) fn encode_test(test: crate::cli::EncodeTest) -> anyhow::Result<()> {
         pattern,
         fps,
         frames,
+        held_percent,
     } = test;
     let size = (width, height);
     let source_size = source.unwrap_or(size);
@@ -127,6 +128,17 @@ pub(crate) fn encode_test(test: crate::cli::EncodeTest) -> anyhow::Result<()> {
             }
         }
     }
+    // As a session does: down at once, then up again in small steps. Away from the keyframe in the
+    // middle, so another one shows.
+    let (cut, climb) = (frames * 5 / 8, frames * 3 / 4);
+    let percent_at = |index: u32| match held_percent {
+        Some(percent) if index >= climb => {
+            (f64::from(percent) * 1.04f64.powf(f64::from((index - climb) / 6))).min(100.0)
+        }
+        Some(percent) if index >= cut => f64::from(percent),
+        _ => 100.0,
+    };
+    let mut asked = 0;
     for index in 0..frames {
         match pattern {
             Pattern::Desktop => test_pattern(&mut bgra, source_size, index),
@@ -169,11 +181,13 @@ pub(crate) fn encode_test(test: crate::cli::EncodeTest) -> anyhow::Result<()> {
                 frame
             }
         };
+        let bitrate = f64::from(encoder.bitrate) * percent_at(index) / 100.0;
+        encoder.set_bitrate(bitrate as u32);
         let started = Instant::now();
         // The first picture and one in the middle are keyframes, as a session's requests make.
-        encoder
-            .encode(&frame, index == 0 || index == frames / 2, &mut write)
-            .map_err(fail)?;
+        let keyframe = index == 0 || index == frames / 2;
+        asked += usize::from(keyframe);
+        encoder.encode(&frame, keyframe, &mut write).map_err(fail)?;
         times.push(started.elapsed());
     }
     encoder.finish(&mut write).map_err(fail)?;
@@ -194,6 +208,30 @@ pub(crate) fn encode_test(test: crate::cli::EncodeTest) -> anyhow::Result<()> {
     anyhow::ensure!(
         packets == frames as usize,
         "NVENC held back or dropped frames"
+    );
+    if held_percent.is_some() {
+        asked += 1;
+        for (name, part) in [
+            ("before", frames / 2..cut),
+            ("held", cut..climb),
+            ("climbing", climb..frames),
+        ] {
+            let pictures = part.len().max(1) as f64;
+            let bytes: usize = written[part.start as usize..part.end as usize]
+                .iter()
+                .map(Vec::len)
+                .sum();
+            let allowed = part.map(percent_at).sum::<f64>() / pictures / 100.0;
+            println!(
+                "{name}: {:.1} Mb/s of {:.1}",
+                bytes as f64 * 8.0 * f64::from(fps) / pictures / 1e6,
+                f64::from(config.bitrate) / 1e6 * allowed
+            );
+        }
+    }
+    anyhow::ensure!(
+        keyframes == asked,
+        "expected {asked} keyframes, got {keyframes}"
     );
     Ok(())
 }

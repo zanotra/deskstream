@@ -21,6 +21,7 @@ unsafe extern "C" {
         kbps: c_int,
         threads: c_int,
     ) -> *mut c_void;
+    fn deskstream_x264_set_bitrate(encoder: *mut c_void, kbps: c_int) -> c_int;
     fn deskstream_x264_encode(
         encoder: *mut c_void,
         buffer: *const CVImageBuffer,
@@ -35,6 +36,7 @@ unsafe extern "C" {
 struct Session {
     handle: NonNull<c_void>,
     pts: i64,
+    kbps: i32,
 }
 
 // SAFETY: access to the handle and its output is exclusive under the mutex.
@@ -51,33 +53,37 @@ impl Drop for Session {
 pub struct X264 {
     session: Mutex<Session>,
     size: (usize, usize),
+    /// The bitrate it was opened with, in bits per second.
+    bitrate: u32,
     frames: FrameSink,
+}
+
+fn kbps(bitrate: u32) -> i32 {
+    (bitrate / 1000).max(1) as i32
 }
 
 impl X264 {
     pub(super) fn new(config: &EncoderConfig, frames: FrameSink) -> Result<Self, String> {
         let (width, height, fps) = (config.width, config.height, config.fps);
-        let kbps = (config.bitrate / 1000).max(1);
+        let kbps = kbps(config.bitrate);
         // Limit concurrent slices even on a large host. More workers cost CPU
         // without improving the 120 Hz deadline on an M5 Pro.
         let threads = std::thread::available_parallelism().map_or(4, |n| n.get().min(8)) as i32;
         // SAFETY: these are the negotiated dimensions, rate and bounded worker count.
-        let handle = unsafe {
-            deskstream_x264_open(
-                width as i32,
-                height as i32,
-                fps as i32,
-                kbps as i32,
-                threads,
-            )
-        };
+        let handle =
+            unsafe { deskstream_x264_open(width as i32, height as i32, fps as i32, kbps, threads) };
         let handle = NonNull::new(handle).ok_or_else(|| {
             format!("x264 could not open {width}x{height} at {fps} fps and {kbps} kbps")
         })?;
         info!(width, height, fps, kbps, threads, "x264 encoder ready");
         Ok(Self {
-            session: Mutex::new(Session { handle, pts: 0 }),
+            session: Mutex::new(Session {
+                handle,
+                pts: 0,
+                kbps,
+            }),
             size: (width as usize, height as usize),
+            bitrate: config.bitrate,
             frames,
         })
     }
@@ -94,6 +100,15 @@ impl X264 {
             .session
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let kbps = kbps(self.frames.bitrate(self.bitrate));
+        if session.kbps != kbps {
+            session.kbps = kbps;
+            // SAFETY: the encoder is open, and the lock keeps this between two frames.
+            let status = unsafe { deskstream_x264_set_bitrate(session.handle.as_ptr(), kbps) };
+            if status != 0 {
+                warn!(status, kbps, "x264 did not take the new bitrate");
+            }
+        }
         let mut data = ptr::null();
         let mut keyframe = 0;
         // SAFETY: the retained NV12 buffer matches the encoder dimensions. The

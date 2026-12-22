@@ -3,6 +3,13 @@
 #include <stdint.h>
 #include <x264.h>
 
+static void set_rate(x264_param_t *p, int kbps) {
+    p->rc.i_bitrate = kbps;
+    p->rc.i_vbv_max_bitrate = kbps;
+    // Allow eight frames of bitrate for bursts such as a detailed desktop IDR.
+    p->rc.i_vbv_buffer_size = (kbps * 8 + (int)p->i_fps_num - 1) / (int)p->i_fps_num;
+}
+
 // Keep the versioned x264 structs on the C side. Each call returns one access unit.
 x264_t *deskstream_x264_open(int width, int height, int fps, int kbps, int threads) {
     x264_param_t p;
@@ -22,14 +29,18 @@ x264_t *deskstream_x264_open(int width, int height, int fps, int kbps, int threa
     p.vui.i_colmatrix = 1;
     p.vui.b_fullrange = 0;
     p.rc.i_rc_method = X264_RC_ABR;
-    p.rc.i_bitrate = kbps;
-    p.rc.i_vbv_max_bitrate = kbps;
-    // Allow eight frames of bitrate for bursts such as a detailed desktop IDR.
-    p.rc.i_vbv_buffer_size = (kbps * 8 + fps - 1) / fps;
+    set_rate(&p, kbps);
     p.i_log_level = X264_LOG_ERROR;
     if (x264_param_apply_profile(&p, "high") < 0)
         return NULL;
     return x264_encoder_open(&p);
+}
+
+int deskstream_x264_set_bitrate(x264_t *encoder, int kbps) {
+    x264_param_t p;
+    x264_encoder_parameters(encoder, &p);
+    set_rate(&p, kbps);
+    return x264_encoder_reconfig(encoder, &p);
 }
 
 int deskstream_x264_encode(x264_t *encoder, CVPixelBufferRef buffer, int64_t pts,

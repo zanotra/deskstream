@@ -7,6 +7,7 @@ mod software;
 use std::ffi::{c_int, c_void};
 use std::ptr::{self, NonNull};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use bytes::Bytes;
 use deskstream_net::{EncodedFrame, FrameSink};
@@ -171,6 +172,8 @@ pub struct EncoderConfig {
 struct Output {
     codec: Codec,
     frames: FrameSink,
+    /// The bitrate the session was set up for, in bits per second.
+    bitrate: u32,
     /// What the encoder actually produces, read from its first keyframe.
     shape: std::sync::OnceLock<StreamShape>,
 }
@@ -239,6 +242,8 @@ pub struct VideoToolbox {
     output: Arc<Output>,
     /// The pixel format every picture handed to the session has.
     pixel_format: u32,
+    /// The bitrate it was last given, in bits per second.
+    given: AtomicU32,
 }
 
 fn fourcc(code: u32) -> String {
@@ -302,6 +307,7 @@ impl VideoToolbox {
         let output = Arc::new(Output {
             codec,
             frames,
+            bitrate: config.bitrate,
             shape: std::sync::OnceLock::new(),
         });
         let mut session: *mut VTCompressionSession = ptr::null_mut();
@@ -331,10 +337,10 @@ impl VideoToolbox {
             session,
             output,
             pixel_format: capture_pixel_format(config.format),
+            given: AtomicU32::new(config.bitrate),
         };
 
         let no: &CFType = CFBoolean::new(false);
-        let bitrate = CFNumber::new_i64(i64::from(config.bitrate));
         let fps = CFNumber::new_i32(config.fps as i32);
         // Keyframes come only on request: the client asks when it needs one.
         let unlimited = CFNumber::new_i32(0);
@@ -343,7 +349,7 @@ impl VideoToolbox {
             encoder.set(kVTCompressionPropertyKey_RealTime, yes, true)?;
             encoder.set(kVTCompressionPropertyKey_AllowFrameReordering, no, true)?;
             encoder.set(kVTCompressionPropertyKey_ProfileLevel, &profile, true)?;
-            encoder.set(kVTCompressionPropertyKey_AverageBitRate, &bitrate, true)?;
+            encoder.set_bitrate(config.bitrate)?;
             encoder.set(kVTCompressionPropertyKey_ExpectedFrameRate, &fps, false)?;
             encoder.set(
                 kVTCompressionPropertyKey_MaxKeyFrameInterval,
@@ -373,6 +379,13 @@ impl VideoToolbox {
         Ok(encoder)
     }
 
+    fn set_bitrate(&self, bitrate: u32) -> Result<(), i32> {
+        let bitrate = CFNumber::new_i64(i64::from(bitrate));
+        // SAFETY: framework constant.
+        let key = unsafe { kVTCompressionPropertyKey_AverageBitRate };
+        self.set(key, &bitrate, true)
+    }
+
     /// Sets a property; an optional one the encoder rejects is only logged.
     fn set(&self, key: &CFString, value: &CFType, required: bool) -> Result<(), i32> {
         let session: &CFType = &self.session;
@@ -400,6 +413,13 @@ impl VideoToolbox {
             self.output.frames.lost();
             return;
         }
+        let bitrate = self.output.frames.bitrate(self.output.bitrate);
+        // Frames come from one queue, so nothing else changes it in between.
+        if self.given.swap(bitrate, Ordering::Relaxed) != bitrate
+            && let Err(status) = self.set_bitrate(bitrate)
+        {
+            warn!(status, bitrate, "the encoder did not take the new bitrate");
+        }
         let keyframe = self.output.frames.take_keyframe_request();
         let properties = keyframe.then(|| {
             // SAFETY: framework constant.
@@ -416,7 +436,8 @@ impl VideoToolbox {
                 properties
                     .as_deref()
                     .map(|properties| properties.as_opaque()),
-                ptr::null_mut(),
+                // Only a flag for the callback, never followed.
+                ptr::without_provenance_mut(usize::from(keyframe)),
                 ptr::null_mut(),
             )
         };
@@ -449,7 +470,7 @@ impl Drop for VideoToolbox {
 
 unsafe extern "C-unwind" fn output_callback(
     refcon: *mut c_void,
-    _frame_refcon: *mut c_void,
+    keyframe_wanted: *mut c_void,
     status: i32,
     _flags: VTEncodeInfoFlags,
     sample: *mut CMSampleBuffer,
@@ -461,9 +482,16 @@ unsafe extern "C-unwind" fn output_callback(
         output.frames.lost();
         return;
     }
-    // SAFETY: a null sample means the encoder dropped the frame.
+    // SAFETY: a null sample means the encoder dropped the frame, which it does before encoding it.
     let Some(sample) = (unsafe { sample.as_ref() }) else {
-        output.frames.lost();
+        // Held to less than its bitrate, it goes on without: a keyframe is what the link has the
+        // least room for, and it would leave out more frames to make up for one.
+        let held = output.frames.bitrate(output.bitrate) < output.bitrate;
+        if held && keyframe_wanted.is_null() {
+            output.frames.skipped();
+        } else {
+            output.frames.lost();
+        }
         return;
     };
     match frame_from(output, sample) {
@@ -631,10 +659,12 @@ fn parameter_sets(
 mod tests {
     use objc2_core_video::{
         CVPixelBuffer, CVPixelBufferCreate, CVPixelBufferGetBaseAddress,
-        CVPixelBufferGetBytesPerRow, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags,
-        CVPixelBufferUnlockBaseAddress, kCVImageBufferColorPrimaries_ITU_R_709_2,
-        kCVImageBufferTransferFunction_sRGB, kCVImageBufferYCbCrMatrix_ITU_R_709_2,
-        kCVPixelBufferIOSurfacePropertiesKey, kCVPixelFormatType_32BGRA,
+        CVPixelBufferGetBaseAddressOfPlane, CVPixelBufferGetBytesPerRow,
+        CVPixelBufferGetBytesPerRowOfPlane, CVPixelBufferGetHeightOfPlane,
+        CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress,
+        kCVImageBufferColorPrimaries_ITU_R_709_2, kCVImageBufferTransferFunction_sRGB,
+        kCVImageBufferYCbCrMatrix_ITU_R_709_2, kCVPixelBufferIOSurfacePropertiesKey,
+        kCVPixelFormatType_32BGRA,
     };
     use objc2_video_toolbox::{
         VTPixelTransferSession, kVTPixelTransferPropertyKey_DestinationColorPrimaries,
@@ -813,7 +843,7 @@ mod tests {
         let shape = encoder.output.shape.get().copied();
         drop(encoder);
 
-        let frames: Vec<EncodedFrame> = std::iter::from_fn(|| received.try_recv().ok()).collect();
+        let frames: Vec<EncodedFrame> = std::iter::from_fn(|| received.try_recv()).collect();
         assert_eq!(frames.len(), FRAMES as usize);
         let keyframes: Vec<usize> = (0..frames.len()).filter(|&i| frames[i].keyframe).collect();
         assert_eq!(keyframes, [0, REQUESTED_KEYFRAME]);
@@ -924,7 +954,7 @@ mod tests {
                 CMTime::new(index, 120)
             });
             if index == 2 {
-                assert!(received.try_recv().is_err());
+                assert!(received.try_recv().is_none());
                 continue;
             }
             let frame = received.try_recv().unwrap();
@@ -941,12 +971,194 @@ mod tests {
             }
         }
         encoder.finish();
-        assert!(received.try_recv().is_err());
+        assert!(received.try_recv().is_none());
     }
 
     #[test]
     fn encodes_h264_with_keyframes_on_request() {
         encode_clip(VideoFormat::H264, SMALL);
+    }
+
+    /// A busy grey picture in the pixel format of `format`: blocks of noise, `amplitude` of 255
+    /// strong, that all change with every frame.
+    fn busy(
+        format: VideoFormat,
+        (width, height): (usize, usize),
+        index: u32,
+        amplitude: u32,
+    ) -> CFRetained<CVPixelBuffer> {
+        const BLOCK: usize = 4;
+        let buffer = pixel_buffer(width, height, capture_pixel_format(format));
+        let columns = width / BLOCK;
+        let mut noise = index.wrapping_mul(0x9e37_79b9) | 1;
+        let blocks: Vec<u8> = (0..height / BLOCK * columns)
+            .map(|_| {
+                noise ^= noise << 13;
+                noise ^= noise >> 17;
+                noise ^= noise << 5;
+                (128 - amplitude / 2 + noise % amplitude) as u8
+            })
+            .collect();
+        // Two bytes a sample at 10 bits, in the high bits, and one at 8. Chroma has two samples
+        // a pixel, or as many a line as luma when subsampled.
+        let (sample, chroma) = if format.full_chroma() {
+            (2, (width * 4, height))
+        } else {
+            (1, (width, height / 2))
+        };
+        // SAFETY: each plane is written within its own size while the buffer is locked.
+        unsafe {
+            assert_eq!(
+                CVPixelBufferLockBaseAddress(&buffer, CVPixelBufferLockFlags(0)),
+                0
+            );
+            for (plane, (bytes, lines)) in [(0, (width * sample, height)), (1, chroma)] {
+                let stride = CVPixelBufferGetBytesPerRowOfPlane(&buffer, plane);
+                let base = CVPixelBufferGetBaseAddressOfPlane(&buffer, plane).cast::<u8>();
+                assert!(bytes <= stride && lines <= CVPixelBufferGetHeightOfPlane(&buffer, plane));
+                for y in 0..lines {
+                    let line = std::slice::from_raw_parts_mut(base.add(y * stride), bytes);
+                    let grey = |at: usize| match plane {
+                        0 => blocks[y / BLOCK * columns + at / BLOCK],
+                        _ => 128,
+                    };
+                    for (at, value) in line.iter_mut().enumerate() {
+                        let high = at % sample == sample - 1;
+                        *value = if high { grey(at / sample) } else { 0 };
+                    }
+                }
+            }
+            CVPixelBufferUnlockBaseAddress(&buffer, CVPixelBufferLockFlags(0));
+        }
+        buffer
+    }
+
+    /// Encodes `frames` busy pictures at 60 a second, held to `bitrate` bits a second, and
+    /// returns what came out.
+    fn hold(
+        encoder: &Encoder,
+        (sink, received): (&FrameSink, &mut deskstream_net::EncodedFrames),
+        pictures: &[CFRetained<CVPixelBuffer>],
+        (from, frames): (i64, i64),
+        bitrate: u32,
+    ) -> Vec<EncodedFrame> {
+        sink.limit_bitrate(bitrate);
+        let started = std::time::Instant::now();
+        for index in 0..frames {
+            let image = &pictures[(from + index) as usize % pictures.len()];
+            encoder.encode(image, unsafe { CMTime::new(from + index, 60) });
+            let due = started + std::time::Duration::from_secs(1) * (index as u32 + 1) / 60;
+            std::thread::sleep(due.saturating_duration_since(std::time::Instant::now()));
+        }
+        encoder.finish();
+        std::iter::from_fn(|| received.try_recv()).collect()
+    }
+
+    fn megabits_per_second(frames: &[EncodedFrame], pictures: i64) -> f64 {
+        let bytes: usize = frames.iter().map(|frame| frame.data.len()).sum();
+        bytes as f64 * 8.0 * 60.0 / pictures as f64 / 1e6
+    }
+
+    #[test]
+    fn a_new_bitrate_takes_effect_without_a_keyframe() {
+        // The last goes to x264.
+        for (format, size, fps) in [
+            (VideoFormat::HevcMain, (1280, 720), 60),
+            (VideoFormat::HevcMain444_10, (640, 360), 60),
+            (VideoFormat::H264, (1280, 720), 60),
+            (VideoFormat::H264, (3840, 2160), 120),
+        ] {
+            let bitrate = crate::sizing::bitrate(size, fps, format);
+            let config = EncoderConfig {
+                format,
+                width: size.0,
+                height: size.1,
+                fps,
+                bitrate,
+            };
+            let (sink, mut received) = FrameSink::new(FRAMES as usize);
+            let encoder = Encoder::new(&config, sink.clone()).unwrap();
+            let pictures: Vec<_> = (0..8)
+                .map(|index| busy(format, (size.0 as usize, size.1 as usize), index, 64))
+                .collect();
+            let mut rates = Vec::new();
+            for (step, limit) in [u32::MAX, bitrate / 2, u32::MAX].into_iter().enumerate() {
+                let from = step as i64 * FRAMES;
+                let frames = hold(
+                    &encoder,
+                    (&sink, &mut received),
+                    &pictures,
+                    (from, FRAMES),
+                    limit,
+                );
+                assert_eq!(frames.len(), FRAMES as usize, "{format:?} step {step}");
+                let keyframes = frames.iter().filter(|frame| frame.keyframe).count();
+                assert_eq!(keyframes, usize::from(step == 0), "{format:?} step {step}");
+                // The first half of each step still settles.
+                rates.push(megabits_per_second(
+                    &frames[FRAMES as usize / 2..],
+                    FRAMES / 2,
+                ));
+            }
+            println!("{format:?} at {size:?}, {fps} fps: {rates:.1?} Mb/s of {bitrate}");
+            assert!(
+                rates[1] < 0.7 * rates[0] && rates[2] > 1.4 * rates[1],
+                "{format:?}: {rates:?}"
+            );
+        }
+    }
+
+    /// Prints how many frames of a busy 3840x2160 stream at 60 fps the hardware keeps at a part
+    /// of its bitrate.
+    fn measure_busy_4k(format: VideoFormat) {
+        let size = (3840, 2160);
+        let bitrate = crate::sizing::bitrate(size, 60, format);
+        let config = EncoderConfig {
+            format,
+            width: size.0,
+            height: size.1,
+            fps: 60,
+            bitrate,
+        };
+        for amplitude in [48, 128] {
+            let (sink, mut received) = FrameSink::new(FRAMES as usize * 3);
+            let encoder = Encoder::new(&config, sink.clone()).unwrap();
+            let pictures: Vec<_> = (0..8)
+                .map(|index| busy(format, (size.0 as usize, size.1 as usize), index, amplitude))
+                .collect();
+            for (step, part) in [1, 2, 4].into_iter().enumerate() {
+                let count = FRAMES * 2;
+                let from = step as i64 * count;
+                let frames = hold(
+                    &encoder,
+                    (&sink, &mut received),
+                    &pictures,
+                    (from, count),
+                    bitrate / part,
+                );
+                println!(
+                    "{} noise {amplitude}, 1/{part} of {} Mb/s: {} of {count} frames, {:.0} Mb/s, {} keyframes",
+                    format.name(),
+                    bitrate / 1_000_000,
+                    frames.len(),
+                    megabits_per_second(&frames, count),
+                    frames.iter().filter(|frame| frame.keyframe).count()
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "measures the hardware encoder; run alone by name on an idle Mac"]
+    fn measures_busy_4k_at_parts_of_its_bitrate() {
+        measure_busy_4k(VideoFormat::HevcMain);
+        measure_busy_4k(VideoFormat::H264);
+    }
+
+    #[test]
+    #[ignore = "can panic the Mac; run alone by name on a Mac whose work is saved"]
+    fn measures_busy_4k_444_10_bit_at_parts_of_its_bitrate() {
+        measure_busy_4k(VideoFormat::HevcMain444_10);
     }
 
     /// The 10-bit 4:4:4 encoder at the sizes sessions use, which a fault in the hardware encoder

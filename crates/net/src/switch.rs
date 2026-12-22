@@ -97,7 +97,10 @@ impl Controller {
         );
         let shown = match checked {
             Ok(()) if target == Target::Display(self.current().display) => return,
-            Ok(()) => self.change(None, move |stream| stream.show(target)).await,
+            Ok(()) => {
+                self.change(None, self.video.divisor, move |stream| stream.show(target))
+                    .await
+            }
             Err(reason) => Err(reason),
         };
         if let Err(reason) = shown {
@@ -125,7 +128,7 @@ impl Controller {
             return Some(Stop::DisplayGone(gone));
         };
         match self
-            .change(Some(lost.name), move |stream| {
+            .change(Some(lost.name), self.video.divisor, move |stream| {
                 stream.show(Target::Display(main))
             })
             .await

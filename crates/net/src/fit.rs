@@ -21,7 +21,7 @@ pub(crate) struct Video {
     encodable: Vec<VideoFormat>,
     /// What the stream is sized to.
     fit: Fit,
-    divisor: u32,
+    pub divisor: u32,
     /// The 4:2:0 format to fall back to, if the client takes one and the stream is not in it.
     fallback: Option<VideoFormat>,
 }
@@ -68,7 +68,7 @@ impl Controller {
             "a frame was too large for the client's decoder; restarting the encoder"
         );
         match self.restart(format, self.video.fit, next_divisor).await {
-            Ok(()) => self.video.divisor = next_divisor,
+            Ok(()) => {}
             Err(reason) => {
                 warn!(slot = self.slot, %reason, "could not restart the encoder; carrying on as before");
                 if format != stream.format {
@@ -134,7 +134,7 @@ impl Controller {
     /// error the stream carries on at its own fit and limit.
     async fn restart(&mut self, format: VideoFormat, fit: Fit, divisor: u32) -> Result<(), String> {
         let sink = self.sink.clone();
-        self.change(None, move |stream| {
+        self.change(None, divisor, move |stream| {
             sink.restart_with_limit(&fit, || stream.restart(format, fit, divisor))
         })
         .await
