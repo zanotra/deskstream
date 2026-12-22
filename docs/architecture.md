@@ -133,9 +133,9 @@ Video endpoints ask for 4 MiB socket buffers. Linux's default, about 200 KB, hol
 gigabit transfer (the Mac's, 768 KB, about 6 ms), so packets arriving while the network task is
 busy are dropped, and the sender slows down at each drop as if the network were congested. A transfer stream moves at most its receive window each round
 trip, so the host gives each stream a file's credit, 4 MiB, and the credit alone bounds what a
-file has on the way. `crates/clipboard/examples/files_bench.rs` measures a transfer
-and the video's latency during it, on loopback through a relay that delays packets, or between
-two machines.
+file has on the way. `crates/clipboard/examples/files_bench.rs` measures files sent or read as a
+paste reads them, and the video's latency and bitrate meanwhile, on loopback through a relay that
+delays packets, or files sent between two machines.
 
 ## Pairing
 
@@ -235,8 +235,14 @@ The host serves one person, so it bounds what strangers on the network can make 
   handled at once (more are closed with `CloseCode::Busy`), each within one 10-second deadline.
 - The host lets a client open one bidirectional stream and no unidirectional ones, and have at
   most 512 KiB on the way unread across the connection. Once a paired client's session starts,
-  it may open four more bidirectional streams, for [transfers](#clipboard), and have 20 MiB on
-  the way, each transfer's credit and the control stream's window.
+  it may open 36 more bidirectional streams (`MAX_TRANSFER_STREAMS`), for
+  [transfers](#clipboard): four transfers and 32 small files. It may then have 28 MiB on the way:
+  4 MiB for each of the four, the same for the control stream, and 8 MiB for all the small files
+  together. The window follows those bytes, not the number of streams.
+- Whatever a paired peer asks for, either side sends it at most four files over 256 KiB at once,
+  and holds at most 8 MiB of smaller ones (`SMALL_FILES_BYTES`), each from when it is read until
+  the peer has it. The rest wait their turn. A peer that makes room for a small file in more than
+  1,024 pieces, each of which costs memory to track, gets no more of it.
 - A host holds at most 8 made displays at once (`MAX_MADE_DISPLAYS`), kept ones included, each
   of 640x480 to 7680x4320 pixels at 24 to 240 Hz (`VirtualMode::check`); a hello asking for
   more, counting a shown shape it does not list in `make`, or other shapes, is refused before the
@@ -576,9 +582,10 @@ clients their own.
   other machine reads it, on a transfer stream of its own (`TransferOpening::File` with the
   copy's sequence number, the file's index in the list and where to start). The reader grants
   credit as it takes the bytes, 4 MiB at first, so a paste that stalls holds no more than that
-  in flight and never holds up video; a loopback test stalls four pastes while frames keep
+  in flight and never holds up video; four files are read as they come at once, the rest waiting
+  their turn, and a loopback test stalls more pastes than that while frames keep
   coming. The side that copied serves only the files of its latest copy, so a paste still
-  running when that side copies again fails at its next file, and stops each file it is sending
+  running when that side copies again fails at the next file it has not asked for, and stops each file it is sending
   for good once either side stops sharing, even if sharing starts again. It opens a file, then checks that the opened file is the one copied (its
   device and inode on the Mac) with the size and modification time it had then, and checks again when it has sent it: a file that
   changed is refused (`TransferCode::Unavailable`) rather than sent as something else. The
@@ -591,6 +598,16 @@ clients their own.
   goes as its names alone. A receiver refuses a list with a path that could leave the folder it
   is pasted into (empty names, `.`, `..`, a backslash or NUL), so the Mac lists a backslash in a
   name as `_`.
+- Small files: a file waits a round trip for its first bytes, which over a VPN is most of the time
+  many small ones take. So whatever reads a list in order, a paste or a delivery, has the files of
+  at most 256 KiB that come next asked for before it reads them (`share::fetch`), up to the next
+  larger one: at most 32 (`MAX_SMALL_FILES`), so 8 MiB, across the session. They are held in
+  memory until they are read. Each may send no more than the list says it holds. A
+  paste that opens a file out of order lets go of those asked for and asks for no more until it
+  reads on in order from there; passing over a few files is in order. It also lets go after
+  reading nothing for five seconds, and once either side stops sharing, when nothing more of that
+  copy pastes. A peer from before this allows four streams, so the files then wait for one in turn,
+  and a copy or a file read now competes with one of them at a time.
 - Sending files: the PC sends files to the Mac now rather than when a paste asks, since Finder
   does not reliably paste files another app promises. The sender lists them as for a copy and
   opens a transfer stream with `TransferOpening::Delivery` (a sequence number shared with copies,
@@ -616,10 +633,13 @@ clients their own.
   change. A delivery starting deletes partial files left untouched for a week. Files and folders
   the sender cannot read, or whose names are not Unicode, are left out, and the sender is told
   how many.
-  While marking and linking a completed file, the receiver may request the next file
-  in the same folder if it fits in one 256 KiB chunk and has no known partial. Dropping
-  the delivery aborts that request. Only the delivery loop writes files, in order, and
-  it checks for a resume offset again before consuming the queued bytes.
+  Small files are asked for ahead, except those with a partial file to continue. Nothing is asked
+  for until the received-files folder is there and the whole list is checked, each file coming
+  after the folder that holds it. Files and folders are still written one at a time in list order,
+  so names that clash get their numbers in that order. A small file is written, dated, marked,
+  linked and its partial file deleted in one step on a blocking thread. A delivery that ends
+  early drops what it asked for and waits for the step under way, so nothing appears in the folder
+  afterwards.
   Once all have arrived, the top-level files and folders go on the receiver's clipboard through
   its clipboard handle, so they do not echo back, and a paste puts them where wanted.
   `ShareStatus` carries what is being sent and received and how the last sending ended, for the

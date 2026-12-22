@@ -622,8 +622,9 @@ mod tests {
         }
     }
 
-    /// Files held in memory, as the other machine would serve them.
-    struct Memory(Vec<FileEntry>, Vec<Vec<u8>>);
+    /// Files held in memory, as the other machine would serve them, and those opened from their
+    /// start, in order.
+    struct Memory(Vec<FileEntry>, Vec<Vec<u8>>, Arc<Mutex<Vec<u32>>>);
 
     impl RemoteFiles for Memory {
         fn entries(&self) -> &[FileEntry] {
@@ -631,6 +632,9 @@ mod tests {
         }
 
         fn open(&self, index: u32, offset: u64) -> Box<dyn Read + Send> {
+            if offset == 0 {
+                self.2.lock().unwrap().push(index);
+            }
             let bytes = self.1[index as usize][offset as usize..].to_vec();
             Box::new(io::Cursor::new(bytes))
         }
@@ -715,22 +719,39 @@ mod tests {
             text: Some("Photos\nnotes.txt".to_owned()),
             ..ClipboardItem::default()
         };
-        let listed = vec![
+        let mut listed = vec![
             entry("Photos", 0, true),
             entry("Photos/a.bin", photo.len(), false),
             entry("Photos/odd:name?.txt", 5, false),
             entry("empty.txt", 0, false),
             entry("notes.txt", notes.len(), false),
         ];
-        let served = vec![
+        let mut served = vec![
             Vec::new(),
             photo.clone(),
             b"hello".to_vec(),
             Vec::new(),
             notes.clone(),
         ];
+        // Many small ones, some in a folder between the others.
+        listed.push(entry("Notes", 0, true));
+        served.push(Vec::new());
+        for at in 0..60 {
+            let folder = if at < 30 { "Notes/" } else { "" };
+            listed.push(entry(&format!("{folder}{at:02}.txt"), 100 + at, false));
+            served.push(patterned(100 + at));
+        }
+        let files: Vec<u32> = (0u32..)
+            .zip(&listed)
+            .filter(|(_, entry)| !entry.folder && entry.size > 0)
+            .map(|(index, _)| index)
+            .collect();
+        let opened = Arc::new(Mutex::new(Vec::new()));
         local
-            .write(&item, Some(Arc::new(Memory(listed, served))))
+            .write(
+                &item,
+                Some(Arc::new(Memory(listed, served, Arc::clone(&opened)))),
+            )
             .unwrap();
         std::thread::sleep(Duration::from_millis(300));
         assert!(!rx.has_changed().unwrap(), "the offer was reported back");
@@ -753,6 +774,15 @@ mod tests {
         assert_eq!(read("Photos\\odd_name_.txt"), b"hello");
         assert_eq!(read("empty.txt"), b"");
         assert_eq!(read("notes.txt"), notes);
+        for at in 0..60 {
+            let folder = if at < 30 { "Notes\\" } else { "" };
+            assert_eq!(read(&format!("{folder}{at:02}.txt")), patterned(100 + at));
+        }
+        // Small files are fetched ahead only of a paste that opens them in list order. An empty
+        // one may be passed over.
+        let mut opened = opened.lock().unwrap().clone();
+        opened.retain(|index| files.contains(index));
+        assert_eq!(opened, files, "Explorer opened the files in another order");
         std::fs::remove_dir_all(&folder).unwrap();
 
         // Nothing could serve the files once the session ends.

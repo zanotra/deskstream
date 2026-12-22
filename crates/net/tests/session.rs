@@ -31,7 +31,11 @@ use deskstream_proto::control::{
     PairRefusal, SessionRequests, Slot, StreamInfo, Streaming, Target, VideoFormat, VirtualMode,
 };
 use deskstream_proto::input::{InputEvent, MouseButton};
-use deskstream_proto::share::{ClipboardItem, DeliveryRefusal, MAX_CLIPBOARD_BYTES, Sharing};
+use deskstream_proto::share::{
+    ClipboardItem, DeliveryRefusal, DeliveryReply, FILE_CREDIT, FileEntry, MAX_CLIPBOARD_BYTES,
+    MAX_SMALL_FILES, MAX_TRANSFER_STREAMS, MAX_TRANSFERS, SMALL_FILE, SMALL_FILES_BYTES, Sharing,
+    TransferCode, TransferOpening,
+};
 use deskstream_proto::video::first_frame;
 use tokio::sync::mpsc;
 
@@ -181,6 +185,9 @@ struct Board {
     /// Cannot be opened, as when the platform refuses access.
     broken: AtomicBool,
     marking_fails: AtomicBool,
+    /// Held by a test to keep a file from being marked, and how many got that far.
+    marking: Mutex<()>,
+    marking_begun: AtomicUsize,
     /// Files the other machine delivered, as marked, and each delivery as put on the clipboard.
     marked: Mutex<Vec<std::path::PathBuf>>,
     written_files: Mutex<Vec<Vec<std::path::PathBuf>>>,
@@ -272,6 +279,8 @@ impl Clipboard for FakeClipboard {
     }
 
     fn mark_received(&self, path: &std::path::Path) -> std::io::Result<()> {
+        self.0.marking_begun.fetch_add(1, Ordering::AcqRel);
+        let _turn = self.0.marking.lock().unwrap();
         if self.0.marking_fails.load(Ordering::Acquire) {
             return Err(std::io::Error::other("cannot mark the file"));
         }
@@ -4145,16 +4154,18 @@ async fn pastes_that_stall_never_hold_up_the_video() {
 
     // As many pastes as may run at once each take a byte and stop, as a paste to a stalled
     // disk would. Without credit, each could fill its stream's window, and together the
-    // connection's, which video needs.
+    // connection's, which video needs. So could the credit of all those that wait for a turn.
     let files = pc.remote_files().unwrap();
     let readers = tokio::task::spawn_blocking(move || {
-        (0..deskstream_proto::share::MAX_TRANSFERS)
+        let mut readers: Vec<_> = (0..MAX_TRANSFERS)
             .map(|_| {
                 let mut reader = files.open(0, 0);
                 std::io::Read::read_exact(&mut reader, &mut [0]).unwrap();
                 reader
             })
-            .collect::<Vec<_>>()
+            .collect();
+        readers.extend((0..MAX_SMALL_FILES).map(|_| files.open(0, 0)));
+        readers
     })
     .await
     .unwrap();
@@ -4310,37 +4321,629 @@ async fn files_sent_from_the_pc_are_kept_on_the_mac_and_put_on_its_clipboard() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn small_siblings_keep_their_order_and_contents_across_name_collisions() {
+async fn small_files_keep_their_order_and_contents_across_name_collisions() {
     let sent = tempfile::tempdir().unwrap();
     let kept = tempfile::tempdir().unwrap();
     let (mac, pc) = (FakeClipboard::default(), FakeClipboard::default());
     let (_fixture, _identity, session, _incoming) =
         delivering_session(mac.clone(), &pc, kept.path(), 1 << 30).await;
+    // More than are asked for at once, then a folder with a name of theirs, and more in it.
     let mut paths = Vec::new();
-    // Adjacent names must differ so a matching partial cannot suppress read-ahead.
-    for i in 0..4 {
+    let mut expected = Vec::new();
+    for i in 0..50 {
         let dir = sent.path().join(i.to_string());
         std::fs::create_dir(&dir).unwrap();
         let file = dir.join(format!("note-{}.txt", i % 2));
         std::fs::write(&file, [i as u8; 4096]).unwrap();
         paths.push(file);
+        expected.push(match i / 2 {
+            0 => format!("note-{i}.txt"),
+            n => format!("note-{} {}.txt", i % 2, n + 1),
+        });
     }
+    let folder = sent.path().join("note-0.txt");
+    std::fs::create_dir(&folder).unwrap();
+    for i in 0..50 {
+        std::fs::write(folder.join(format!("{i:02}")), [i as u8; 100]).unwrap();
+    }
+    paths.insert(40, folder);
+    expected.insert(40, "note-0.txt 2".to_owned());
     session.sharing.send_files(paths);
     assert_eq!(
         files_sent(&session, 1).await,
         FilesOutcome::Delivered {
-            files: 4,
+            files: 100,
             pasteable: true,
             left_out: 0
         }
     );
-    let written = mac.0.written_files.lock().unwrap();
-    assert_eq!(written[0].len(), 4);
-    for (index, path) in written[0].iter().enumerate() {
+    let written = mac.0.written_files.lock().unwrap()[0].clone();
+    let expected: Vec<_> = expected.iter().map(|name| kept.path().join(name)).collect();
+    assert_eq!(written, expected);
+    let files = written.iter().filter(|path| path.is_file());
+    for (index, path) in files.enumerate() {
         assert_eq!(std::fs::read(path).unwrap(), vec![index as u8; 4096]);
     }
-    assert_eq!(mac.0.marked.lock().unwrap().len(), 4);
+    for i in 0..50 {
+        let held = std::fs::read(expected[40].join(format!("{i:02}"))).unwrap();
+        assert_eq!(held, [i as u8; 100]);
+    }
+    assert_eq!(mac.0.marked.lock().unwrap().len(), 101);
     assert!(unfinished(kept.path()).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_small_file_left_unfinished_continues_among_others_asked_for_ahead() {
+    let sent = tempfile::tempdir().unwrap();
+    let kept = tempfile::tempdir().unwrap();
+    let (mac, pc) = (FakeClipboard::default(), FakeClipboard::default());
+    let (_fixture, _identity, session, _incoming) =
+        delivering_session(mac.clone(), &pc, kept.path(), 1 << 30).await;
+    let paths: Vec<_> = (0..10)
+        .map(|i| sent.path().join(format!("{i}.bin")))
+        .collect();
+    for path in &paths {
+        patterned(path, 5000);
+    }
+    mac.0.marking_fails.store(true, Ordering::Release);
+    session.sharing.send_files(vec![paths[4].clone()]);
+    let failed = FilesOutcome::Refused(DeliveryRefusal::Failed);
+    assert_eq!(files_sent(&session, 1).await, failed);
+    // Cut short and changed, so what is kept shows it was continued rather than sent again.
+    let part = unfinished(kept.path()).remove(0);
+    std::fs::write(&part, [7; 1000]).unwrap();
+    mac.0.marking_fails.store(false, Ordering::Release);
+
+    session.sharing.send_files(paths.clone());
+    let delivered = FilesOutcome::Delivered {
+        files: 10,
+        pasteable: true,
+        left_out: 0,
+    };
+    assert_eq!(files_sent(&session, 2).await, delivered);
+    for (index, path) in paths.iter().enumerate() {
+        let mut expected = std::fs::read(path).unwrap();
+        if index == 4 {
+            expected[..1000].fill(7);
+        }
+        let held = std::fs::read(kept.path().join(path.file_name().unwrap())).unwrap();
+        assert!(held == expected, "file {index}");
+    }
+    assert!(unfinished(kept.path()).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancel_waits_for_the_file_being_kept_and_leaves_no_other() {
+    let sent = tempfile::tempdir().unwrap();
+    let kept = tempfile::tempdir().unwrap();
+    let (mac, pc) = (FakeClipboard::default(), FakeClipboard::default());
+    let (fixture, _identity, session, _incoming) =
+        delivering_session(mac.clone(), &pc, kept.path(), 1 << 30).await;
+    let paths: Vec<_> = (0..50)
+        .map(|i| sent.path().join(format!("{i:02}.txt")))
+        .collect();
+    for path in &paths {
+        std::fs::write(path, "small").unwrap();
+    }
+    let receiving = || {
+        let status = fixture.host.share_status();
+        status.is_some_and(|status| status.receiving.is_some())
+    };
+    {
+        let marking = Arc::clone(&mac.0);
+        let (hold, held) = std::sync::mpsc::channel::<()>();
+        // Held on a thread of its own, as the test waits meanwhile.
+        let holding = std::thread::spawn(move || {
+            let _marking = marking.marking.lock().unwrap();
+            let _ = held.recv();
+        });
+        eventually("marking is held", || mac.0.marking.try_lock().is_err()).await;
+        session.sharing.send_files(paths);
+        eventually("the first file is being marked", || {
+            mac.0.marking_begun.load(Ordering::Acquire) == 1
+        })
+        .await;
+        session.sharing.cancel_files();
+        assert_eq!(files_sent(&session, 1).await, FilesOutcome::Cancelled);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(receiving(), "the delivery ended before its last file did");
+        drop(hold);
+        holding.join().unwrap();
+    }
+    eventually("the Mac stops receiving", || !receiving()).await;
+    assert!(unfinished(kept.path()).is_empty());
+    let names: Vec<_> = std::fs::read_dir(kept.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .filter(|name| name != ".deskstream-partial")
+        .collect();
+    assert_eq!(names, ["00.txt"], "the file being kept, whole");
+    assert_eq!(std::fs::read(kept.path().join("00.txt")).unwrap(), b"small");
+    assert_eq!(mac.0.marked.lock().unwrap().len(), 1);
+}
+
+/// A paired PC in session that speaks the protocol by hand, to see what the host asks of it and
+/// answer as it likes.
+struct PcByHand {
+    connection: quinn::Connection,
+    _control: (quinn::SendStream, quinn::RecvStream),
+}
+
+/// A file the host asked a [`PcByHand`] for.
+struct Asked {
+    index: u32,
+    send: quinn::SendStream,
+    _recv: quinn::RecvStream,
+}
+
+impl Asked {
+    async fn answer(mut self, bytes: &[u8]) {
+        self.send.write_all(bytes).await.unwrap();
+        self.send.finish().unwrap();
+    }
+
+    /// Waits for the host to want no more of it, or to have it whole.
+    async fn settled(&self) -> Option<quinn::VarInt> {
+        tokio::time::timeout(BULK_WAIT, self.send.stopped())
+            .await
+            .expect("the host lets go of a file it asked for")
+            .unwrap()
+    }
+}
+
+async fn send_frame<T: serde::Serialize>(send: &mut quinn::SendStream, message: &T) {
+    let frame = deskstream_proto::control::encode_frame(message).unwrap();
+    send.write_all(&frame).await.unwrap();
+}
+
+/// The next message on `recv`, or None when the other side ended or reset it.
+async fn next_message<T: serde::de::DeserializeOwned>(recv: &mut quinn::RecvStream) -> Option<T> {
+    let mut prefix = [0; 4];
+    recv.read_exact(&mut prefix).await.ok()?;
+    let mut body = vec![0; deskstream_proto::control::frame_len(prefix).unwrap()];
+    recv.read_exact(&mut body).await.ok()?;
+    Some(deskstream_proto::control::decode_body(&body).unwrap())
+}
+
+impl PcByHand {
+    /// Starts a session in which the host may open `streams` transfer streams.
+    async fn start(fixture: &Fixture, identity: &Identity, streams: u32) -> Self {
+        use deskstream_proto::control::{ClientHello, ClientOpening, HostHello};
+        let fingerprint = fixture.host_identity.fingerprint();
+        let connection = transport::connect(identity, &fixture.address, Some(fingerprint))
+            .await
+            .unwrap();
+        connection.set_max_concurrent_bi_streams(streams.into());
+        let (mut send, mut recv) = connection.open_bi().await.unwrap();
+        let hello = ClientHello {
+            protocol: 19,
+            formats: vec![VideoFormat::H264],
+            fit: FIT,
+            audio: ClientAudio::default(),
+            sharing: Sharing { clipboard: true },
+            show: None,
+            make: Vec::new(),
+            max_bitrate: None,
+            requests: SessionRequests::default(),
+        };
+        send_frame(&mut send, &ClientOpening::Session(hello)).await;
+        let reply = next_message::<HostHello>(&mut recv).await;
+        assert!(matches!(reply, Some(HostHello::Accepted { .. })));
+        let video = connection.clone();
+        tokio::spawn(async move { while video.accept_uni().await.is_ok() {} });
+        eventually("the host's clipboard opens", || {
+            fixture.platform.clipboard.is_open()
+        })
+        .await;
+        Self {
+            connection,
+            _control: (send, recv),
+        }
+    }
+
+    /// Opens a transfer stream with `opening`, then `bytes`, and ends its half.
+    async fn transfer(
+        &self,
+        opening: &TransferOpening,
+        bytes: &[u8],
+    ) -> (quinn::SendStream, quinn::RecvStream) {
+        let (mut send, recv) = self.connection.open_bi().await.unwrap();
+        send_frame(&mut send, opening).await;
+        send.write_all(bytes).await.unwrap();
+        send.finish().unwrap();
+        (send, recv)
+    }
+
+    /// Asks the host to keep `entries`; it answers on what this returns.
+    async fn deliver(&self, seq: u64, entries: &[FileEntry]) -> quinn::RecvStream {
+        let list = postcard::to_stdvec(entries).unwrap();
+        let len = list.len() as u32;
+        let opening = TransferOpening::Delivery { seq, len };
+        self.transfer(&opening, &list).await.1
+    }
+
+    /// Copies `entries`, and gives what a paste on the host reads them with.
+    async fn copy(
+        &self,
+        host: &FakeClipboard,
+        seq: u64,
+        entries: Vec<FileEntry>,
+    ) -> Arc<dyn RemoteFiles> {
+        let item = ClipboardItem {
+            files: Some(entries),
+            ..ClipboardItem::default()
+        };
+        let item = postcard::to_stdvec(&item).unwrap();
+        let len = item.len() as u32;
+        self.transfer(&TransferOpening::Clipboard { seq, len }, &item)
+            .await;
+        eventually("the copy reaches the host", || {
+            host.remote_files().is_some()
+        })
+        .await;
+        host.remote_files().unwrap()
+    }
+
+    /// Every file the host asks for until it asks for no more.
+    async fn asked(&self) -> Vec<Asked> {
+        let mut asked = Vec::new();
+        // The first may take a while on a busy machine.
+        let mut quiet = WAIT;
+        while let Ok(streams) = tokio::time::timeout(quiet, self.connection.accept_bi()).await {
+            let (send, mut recv) = streams.unwrap();
+            let opening = next_message::<TransferOpening>(&mut recv).await;
+            let Some(TransferOpening::File { index, .. }) = opening else {
+                panic!("expected a file to be asked for, not {opening:?}");
+            };
+            asked.push(Asked {
+                index,
+                send,
+                _recv: recv,
+            });
+            quiet = Duration::from_millis(300);
+        }
+        asked
+    }
+}
+
+fn indices(asked: &[Asked]) -> Vec<u32> {
+    let mut indices: Vec<u32> = asked.iter().map(|asked| asked.index).collect();
+    indices.sort_unstable();
+    indices
+}
+
+/// `count` files of `size` bytes.
+fn files_listed(count: u32, size: u64) -> Vec<FileEntry> {
+    (0..count)
+        .map(|index| FileEntry {
+            path: format!("{index:03}"),
+            size,
+            folder: false,
+            modified: Some(u64::from(index)),
+        })
+        .collect()
+}
+
+/// A Mac that keeps what it is sent in `folder`, with a PC paired with it.
+async fn keeping_host(folder: &std::path::Path) -> (Fixture, Identity) {
+    let fixture = start_host(FakePlatform {
+        received: Some(ReceivedFiles {
+            folder: folder.to_path_buf(),
+            largest: 1 << 30,
+        }),
+        ..FakePlatform::default()
+    });
+    let (identity, _) = paired(&fixture).await;
+    (fixture, identity)
+}
+
+/// The last thing the host says of a delivery.
+async fn last_reply(replies: &mut quinn::RecvStream) -> Option<DeliveryReply> {
+    let mut last = None;
+    while let Some(reply) = tokio::time::timeout(BULK_WAIT, next_message(replies))
+        .await
+        .expect("the delivery ends")
+    {
+        last = Some(reply);
+    }
+    last
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delivery_asks_for_small_files_ahead_up_to_the_limit() {
+    // A PC that allows any number, one as this version is, and one from before files were asked
+    // for ahead.
+    for (streams, at_once) in [
+        (100, 1 + MAX_SMALL_FILES),
+        (MAX_TRANSFER_STREAMS, 1 + MAX_SMALL_FILES),
+        (4, 4),
+    ] {
+        let kept = tempfile::tempdir().unwrap();
+        let (fixture, identity) = keeping_host(kept.path()).await;
+        let pc = PcByHand::start(&fixture, &identity, streams).await;
+        let mut replies = pc.deliver(1, &files_listed(60, 1000)).await;
+        let mut asked = pc.asked().await;
+        assert_eq!(asked.len(), at_once as usize);
+        // Those that wait for a stream may overtake each other.
+        if streams >= MAX_TRANSFER_STREAMS {
+            assert_eq!(indices(&asked), Vec::from_iter(0..at_once));
+        }
+        // Answered last first, and each as soon as it is asked for after that.
+        let answering = async {
+            loop {
+                while let Some(next) = asked.pop() {
+                    let bytes = [next.index as u8; 1000];
+                    next.answer(&bytes).await;
+                }
+                let (send, mut recv) = pc.connection.accept_bi().await.unwrap();
+                let opening = next_message::<TransferOpening>(&mut recv).await;
+                let Some(TransferOpening::File { index, .. }) = opening else {
+                    panic!("expected a file to be asked for, not {opening:?}");
+                };
+                asked.push(Asked {
+                    index,
+                    send,
+                    _recv: recv,
+                });
+            }
+        };
+        let last = tokio::select! {
+            last = last_reply(&mut replies) => last,
+            () = answering => None,
+        };
+        assert_eq!(last, Some(DeliveryReply::Delivered { pasteable: true }));
+        let written = fixture.platform.clipboard.0.written_files.lock().unwrap()[0].clone();
+        assert_eq!(written.len(), 60);
+        for (index, path) in written.iter().enumerate() {
+            assert_eq!(*path, kept.path().join(format!("{index:03}")));
+            assert_eq!(std::fs::read(path).unwrap(), [index as u8; 1000]);
+        }
+        assert!(unfinished(kept.path()).is_empty());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancelled_delivery_stops_every_file_it_asked_for() {
+    let kept = tempfile::tempdir().unwrap();
+    let (fixture, identity) = keeping_host(kept.path()).await;
+    let pc = PcByHand::start(&fixture, &identity, MAX_TRANSFER_STREAMS).await;
+    let mut replies = pc.deliver(1, &files_listed(60, 1000)).await;
+    let mut asked = pc.asked().await;
+    asked.sort_by_key(|asked| asked.index);
+    // The first is kept, and the third waits for the second.
+    let mut waiting = asked.split_off(1);
+    asked.remove(0).answer(&[0; 1000]).await;
+    waiting.remove(1).answer(&[2; 1000]).await;
+    let first = kept.path().join("000");
+    eventually("the first file is kept", || first.exists()).await;
+    replies
+        .stop((TransferCode::Cancelled as u32).into())
+        .unwrap();
+    for asked in waiting {
+        assert!(asked.settled().await.is_some(), "file {}", asked.index);
+    }
+    eventually("nothing unfinished is left", || {
+        unfinished(kept.path()).is_empty()
+    })
+    .await;
+    assert!(!kept.path().join("001").exists());
+    assert!(!kept.path().join("002").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_list_out_of_order_or_a_file_longer_than_listed_is_refused() {
+    let kept = tempfile::tempdir().unwrap();
+    let (fixture, identity) = keeping_host(kept.path()).await;
+    let pc = PcByHand::start(&fixture, &identity, MAX_TRANSFER_STREAMS).await;
+    let refused = Some(DeliveryReply::Refused(DeliveryRefusal::Failed));
+
+    // A file listed before its folder is noticed before any file is asked for.
+    let mut entries = files_listed(3, 10);
+    entries[2].path = "Trip/002".to_owned();
+    entries.push(FileEntry {
+        path: "Trip".to_owned(),
+        size: 0,
+        folder: true,
+        modified: None,
+    });
+    let mut replies = pc.deliver(1, &entries).await;
+    tokio::select! {
+        last = last_reply(&mut replies) => assert_eq!(last, refused),
+        _ = pc.connection.accept_bi() => panic!("a file was asked for"),
+    }
+
+    let mut replies = pc.deliver(2, &files_listed(3, 10)).await;
+    let mut asked = pc.asked().await;
+    let first = asked.iter().position(|asked| asked.index == 0).unwrap();
+    // The host lets go of the others as soon as it refuses this one.
+    asked.swap_remove(first).answer(&[0; 11]).await;
+    assert_eq!(last_reply(&mut replies).await, refused);
+    let names: Vec<_> = std::fs::read_dir(kept.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(names, [".deskstream-partial"]);
+    assert!(unfinished(kept.path()).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_paste_reads_ahead_only_in_order_while_it_reads_and_sharing_lasts() {
+    let kept = tempfile::tempdir().unwrap();
+    let (fixture, identity) = keeping_host(kept.path()).await;
+    let pc = PcByHand::start(&fixture, &identity, 100).await;
+    let mac = &fixture.platform.clipboard;
+    let files = pc.copy(mac, 1, files_listed(100, 10)).await;
+
+    let first = files.open(0, 0);
+    let asked = pc.asked().await;
+    assert_eq!(indices(&asked), Vec::from_iter(0..1 + MAX_SMALL_FILES));
+    // A file from elsewhere in the list lets the others go, and says nothing of what follows it.
+    let elsewhere = files.open(50, 0);
+    for asked in asked.iter().filter(|asked| asked.index > 0) {
+        assert!(asked.settled().await.is_some(), "file {}", asked.index);
+    }
+    assert_eq!(indices(&pc.asked().await), [50]);
+    drop((first, elsewhere, asked));
+
+    // Read on from there, it asks ahead again, and lets go once nothing is read.
+    let next = files.open(51, 0);
+    let asked = pc.asked().await;
+    assert_eq!(indices(&asked), Vec::from_iter(51..52 + MAX_SMALL_FILES));
+    for asked in asked.iter().filter(|asked| asked.index > 51) {
+        assert!(asked.settled().await.is_some(), "file {}", asked.index);
+    }
+    drop((next, asked));
+
+    // Files that came whole before sharing stopped do not paste after it.
+    let reading = Arc::clone(&files);
+    let read = tokio::spawn(async move { read_file(&reading, 52, 0).await });
+    for mut asked in pc.asked().await {
+        asked
+            .send
+            .write_all(&[asked.index as u8; 10])
+            .await
+            .unwrap();
+        asked.send.finish().unwrap();
+        assert_eq!(asked.settled().await, None);
+    }
+    assert_eq!(read.await.unwrap().unwrap(), [52; 10]);
+    // Nor does the rest of one a paste is in the middle of.
+    let reading = Arc::clone(&files);
+    let mut begun = on_a_thread(move || {
+        let mut reader = reading.open(53, 0);
+        std::io::Read::read_exact(&mut reader, &mut [0]).unwrap();
+        reader
+    })
+    .await;
+    for clipboard in [false, true] {
+        fixture
+            .host
+            .set_sharing(identity.fingerprint(), Sharing { clipboard })
+            .unwrap();
+    }
+    let (rest, taken) = on_a_thread(move || {
+        let mut taken = [0; 9];
+        (std::io::Read::read(&mut begun, &mut taken), taken)
+    })
+    .await;
+    assert!(rest.is_err());
+    assert_eq!(taken, [0; 9], "bytes came after sharing stopped");
+    assert!(read_file(&files, 54, 0).await.is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn files_read_as_they_come_take_turns() {
+    let kept = tempfile::tempdir().unwrap();
+    let (fixture, identity) = keeping_host(kept.path()).await;
+    let pc = PcByHand::start(&fixture, &identity, 100).await;
+    let large = files_listed(10, u64::from(SMALL_FILE) + 1);
+    let files = pc.copy(&fixture.platform.clipboard, 1, large).await;
+    let mut readers: Vec<_> = (0..10).map(|index| files.open(index, 0)).collect();
+    let mut asked = pc.asked().await;
+    assert_eq!(asked.len(), MAX_TRANSFERS as usize);
+    let ended = asked.pop().unwrap();
+    drop(readers.remove(ended.index as usize));
+    assert!(ended.settled().await.is_some());
+    assert_eq!(pc.asked().await.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_paired_pc_gets_the_agreed_streams_and_bytes_and_no_more() {
+    let dir = tempfile::tempdir().unwrap();
+    let (large, small) = (dir.path().join("large"), dir.path().join("small"));
+    patterned(&large, 1 << 20);
+    let small_bytes = patterned(&small, SMALL_FILE as usize);
+    let (fixture, identity) = keeping_host(dir.path()).await;
+    let pc = PcByHand::start(&fixture, &identity, 100).await;
+    fixture.platform.clipboard.copy_files(&[&large, &small]);
+    let (_, mut recv) = pc.connection.accept_bi().await.unwrap();
+    let copied = next_message::<TransferOpening>(&mut recv).await;
+    let Some(TransferOpening::Clipboard { seq, .. }) = copied else {
+        panic!("expected the host's copy, not {copied:?}");
+    };
+    let ask = async |index: u32, credit: u32| {
+        let (mut send, recv) = pc.connection.open_bi().await.unwrap();
+        let opening = TransferOpening::File {
+            seq,
+            index,
+            offset: 0,
+        };
+        send_frame(&mut send, &opening).await;
+        send_frame(&mut send, &credit).await;
+        (send, recv)
+    };
+    let within = Duration::from_millis(500);
+
+    // The host holds as many small files as fit the bytes agreed, here for want of credit, and
+    // another waits until one is let go.
+    let mut held = Vec::new();
+    for _ in 0..MAX_SMALL_FILES {
+        held.push(ask(1, 1000).await);
+    }
+    tokio::time::sleep(within).await;
+    let (_send, mut another) = ask(1, SMALL_FILE).await;
+    let mut bytes = vec![0; SMALL_FILE as usize];
+    let early = tokio::time::timeout(within, another.read_exact(&mut bytes[..1])).await;
+    assert!(early.is_err(), "more small files than agreed are held");
+    held.pop();
+    let rest = tokio::time::timeout(BULK_WAIT, another.read_exact(&mut bytes)).await;
+    rest.unwrap().unwrap();
+    assert!(bytes == small_bytes);
+    drop(held);
+
+    // It sends as many large files at once as before, however many are asked for.
+    let (sending, mut waiting) = {
+        let mut asked = Vec::new();
+        for _ in 0..MAX_TRANSFERS + 4 {
+            asked.push(ask(0, 1000).await);
+        }
+        let (mut sending, mut waiting) = (Vec::new(), Vec::new());
+        for mut streams in asked {
+            let mut bytes = [0; 1000];
+            match tokio::time::timeout(within, streams.1.read_exact(&mut bytes)).await {
+                Ok(read) => {
+                    read.unwrap();
+                    sending.push(streams);
+                }
+                Err(_) => waiting.push(streams),
+            }
+        }
+        (sending, waiting)
+    };
+
+    assert_eq!((sending.len(), waiting.len()), (MAX_TRANSFERS as usize, 4));
+    // Small files do not wait behind them.
+    let (_send, mut recv) = ask(1, SMALL_FILE).await;
+    let bytes = tokio::time::timeout(BULK_WAIT, recv.read_to_end(1 << 20)).await;
+    assert!(bytes.unwrap().unwrap() == small_bytes);
+
+    // Those waiting count towards what may be open. QUIC gives streams back an eighth at a time.
+    while let Ok(streams) = tokio::time::timeout(within, ask(0, 1000)).await {
+        waiting.push(streams);
+    }
+    let (open, most) = (sending.len() + waiting.len(), MAX_TRANSFER_STREAMS as usize);
+    assert!(
+        open <= most && open >= most - most / 8,
+        "a PC has {open} streams open"
+    );
+
+    // Bytes the host does not read stop at the bytes agreed, not at what the streams could hold.
+    let mut sent = 0;
+    let junk = vec![0; 1 << 20];
+    for (send, _) in &mut waiting {
+        let before = sent;
+        while let Ok(written) = tokio::time::timeout(within, send.write(&junk)).await {
+            sent += written.unwrap();
+        }
+        if sent == before {
+            break;
+        }
+    }
+    let window = ((1 + MAX_TRANSFERS) * FILE_CREDIT + SMALL_FILES_BYTES) as usize;
+    assert!(
+        sent <= window && sent > window - (1 << 20),
+        "{sent} bytes on the way"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

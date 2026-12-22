@@ -1,18 +1,23 @@
-//! Measures how fast files go from a client to a host, and how the video fares meanwhile.
+//! Measures how fast files go from a client to a host, or from a host to a paste on a client, and
+//! how the video fares meanwhile.
 //!
 //! cargo run --release -p deskstream-clipboard --example files_bench -- loopback <MiB> [round trip ms] [file count]
+//! cargo run --release -p deskstream-clipboard --example files_bench -- paste <MiB> [round trip ms] [file count]
 //! cargo run --release -p deskstream-clipboard --example files_bench -- host <listen address> <folder> [--no-video]
 //! cargo run --release -p deskstream-clipboard --example files_bench -- send <host address> <PIN> <MiB> [file count]
 //!
-//! The host streams made-up frames of `FRAME_BYTES` at `FPS`, and keeps its identity and the
-//! files it receives in the folder, marked as this machine marks downloads; it never touches the
-//! clipboard. The sender sends a file of made-up bytes, deleted afterwards, and reports
-//! the transfer's rate and each frame's latency, from the host starting to send it to its last
-//! byte arriving, before and during the transfer. `loopback` runs both here, the client going
-//! through a relay that holds each packet for half the round trip. Pass --no-video on the
-//! host to measure a file transfer without competing video traffic.
+//! The host streams made-up frames of `FRAME_BYTES` at `FPS`, smaller while the session is held to
+//! less than their bitrate, and keeps its identity and the files it receives in the folder, marked
+//! as this machine marks downloads; it never touches the clipboard. The sender sends a file of
+//! made-up bytes, deleted afterwards, and reports the transfer's rate, the bitrate the video is
+//! held to and each frame's latency, from the host starting to send it to its last byte arriving,
+//! before and during the transfer. `loopback` runs both here, the client going through a relay that
+//! holds each packet for half the round trip; the round trip it reports adds what the two ends
+//! take. `paste` does the same with files the host copied, which the client reads in order, one
+//! after the other, as a paste would; what the pasting app and its disk take is not in it. Pass
+//! --no-video on the host to measure a file transfer without competing video traffic.
 
-use std::net::SocketAddr;
+use std::net::{SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -37,12 +42,11 @@ use deskstream_proto::control::{
 };
 use deskstream_proto::input::InputEvent;
 use deskstream_proto::share::{ClipboardItem, MAX_FILES, Sharing};
-use tokio::net::UdpSocket;
-use tokio::sync::mpsc;
 
 const FPS: u32 = 120;
 /// About 100 Mbit/s at `FPS`, as a busy desktop at 4K takes.
 const FRAME_BYTES: usize = 100_000;
+const BITRATE: u32 = FRAME_BYTES as u32 * 8 * FPS;
 const KEYFRAME_BYTES: usize = 1_000_000;
 const SIZE: (u32, u32) = (3840, 2160);
 /// How long the video runs alone before the transfer, to compare with.
@@ -68,7 +72,7 @@ async fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match args.as_slice() {
-        ["loopback", mib, rest @ ..] => {
+        [mode @ ("loopback" | "paste"), mib, rest @ ..] => {
             let ms = rest
                 .first()
                 .unwrap_or(&"0")
@@ -76,7 +80,7 @@ async fn main() -> Result<()> {
                 .context("ms is a number")?;
             let round_trip = Duration::try_from_secs_f64(ms / 1e3)?;
             let batch = Batch::parse(mib, rest.get(1..).unwrap_or_default())?;
-            loopback(batch, round_trip).await
+            loopback(batch, round_trip, *mode == "paste").await
         }
         ["host", listen, folder, flags @ ..] => {
             let video = match flags {
@@ -87,7 +91,8 @@ async fn main() -> Result<()> {
             let listen: SocketAddr = listen.parse().context("listen address is IP:port")?;
             let dir = PathBuf::from(folder);
             std::fs::create_dir_all(&dir)?;
-            let (host, endpoint) = start_host(&dir, listen, dir.join("received"), video)?;
+            let received = dir.join("received");
+            let (host, endpoint) = start_host(&dir, listen, received, video, Board::default())?;
             println!(
                 "listening on {}; pairing PIN {}",
                 endpoint.local_addr()?,
@@ -108,14 +113,15 @@ async fn main() -> Result<()> {
             let known = pair(&identity, address, "files bench", None, &pin).await?;
             let (session, incoming) = client::connect(&identity, &known)
                 .await?
-                .start(options())
+                .start(options(Board::default()))
                 .await?;
-            let result = measure(&session, incoming, paths, batch.bytes).await;
+            let sending = send_files(&session, paths);
+            let result = measure(&session, incoming, sending, batch.bytes).await;
             temp.close()?;
             result
         }
         _ => bail!(
-            "loopback <MiB> [round trip ms] [file count] | host <listen> <folder> [--no-video] | send <host> <PIN> <MiB> [file count]"
+            "loopback|paste <MiB> [round trip ms] [file count] | host <listen> <folder> [--no-video] | send <host> <PIN> <MiB> [file count]"
         ),
     }
 }
@@ -160,11 +166,13 @@ impl Batch {
     }
 }
 
-async fn loopback(batch: Batch, round_trip: Duration) -> Result<()> {
+async fn loopback(batch: Batch, round_trip: Duration, paste: bool) -> Result<()> {
     let temp = tempfile::tempdir()?;
     let dir = temp.path();
     let received = dir.join("received");
-    let (host, endpoint) = start_host(dir, SocketAddr::from(([127, 0, 0, 1], 0)), received, true)?;
+    let (mac, pc) = (Board::default(), Board::default());
+    let listen = SocketAddr::from(([127, 0, 0, 1], 0));
+    let (host, endpoint) = start_host(dir, listen, received, true, mac.clone())?;
     let address = endpoint.local_addr()?;
     let serving = host.clone();
     tokio::spawn(async move { serving.serve(endpoint).await });
@@ -180,13 +188,21 @@ async fn loopback(batch: Batch, round_trip: Duration) -> Result<()> {
     )
     .await?;
     if !round_trip.is_zero() {
-        known.address = relay(address, round_trip / 2).await?.to_string();
+        known.address = relay(address, round_trip / 2)?.to_string();
     }
     let (session, incoming) = client::connect(&identity, &known)
         .await?
-        .start(options())
+        .start(options(pc.clone()))
         .await?;
-    measure(&session, incoming, paths.clone(), batch.bytes).await?;
+    if paste {
+        let files = copy_across(&mac, &pc, &paths).await?;
+        let sizes = files.entries().iter().map(|entry| entry.size).collect();
+        measure(&session, incoming, read_in_order(files, sizes), batch.bytes).await?;
+        temp.close()?;
+        return Ok(());
+    }
+    let sending = send_files(&session, paths.clone());
+    measure(&session, incoming, sending, batch.bytes).await?;
     for path in paths {
         let kept = dir
             .join("received")
@@ -204,6 +220,69 @@ async fn loopback(batch: Batch, round_trip: Duration) -> Result<()> {
     Ok(())
 }
 
+/// Sends `paths` to the host, until it has them all.
+async fn send_files(session: &client::ClientSession, paths: Vec<PathBuf>) -> Result<()> {
+    let count = paths.len();
+    let mut status = session.sharing.watch();
+    session.sharing.send_files(paths);
+    let ended = status.wait_for(|status| status.files_sent > 0);
+    let outcome = ended.await.context("the session ended")?.last_sent;
+    println!("outcome: {outcome:?}");
+    match outcome {
+        Some(FilesOutcome::Delivered {
+            files, left_out: 0, ..
+        }) if files as usize == count => Ok(()),
+        _ => bail!("the files did not arrive"),
+    }
+}
+
+/// Copies `paths` on the host, and waits for the client to have what a paste of them reads.
+async fn copy_across(mac: &Board, pc: &Board, paths: &[PathBuf]) -> Result<Arc<dyn RemoteFiles>> {
+    let lock = |board: &Board| -> (Option<ClipboardChanges>, Option<Arc<dyn RemoteFiles>>) {
+        let held = board.0.lock().unwrap_or_else(PoisonError::into_inner);
+        (held.changes.clone(), held.files.clone())
+    };
+    let started = Instant::now();
+    let mut copied = false;
+    loop {
+        anyhow::ensure!(
+            started.elapsed() < Duration::from_secs(30),
+            "the copy did not reach the client"
+        );
+        if let (Some(changes), Some(_), false) = (lock(mac).0, lock(pc).0, copied) {
+            changes.copied(Copied::Files {
+                paths: paths.to_vec(),
+                text: None,
+            });
+            copied = true;
+        }
+        if let Some(files) = lock(pc).1 {
+            return Ok(files);
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+}
+
+/// Reads each file to its end before opening the next.
+async fn read_in_order(files: Arc<dyn RemoteFiles>, sizes: Vec<u64>) -> Result<()> {
+    tokio::task::spawn_blocking(move || {
+        let mut buffer = vec![0; 256 << 10];
+        for (index, size) in (0u32..).zip(sizes) {
+            let mut reader = files.open(index, 0);
+            let mut read = 0;
+            loop {
+                match std::io::Read::read(&mut reader, &mut buffer)? {
+                    0 => break,
+                    len => read += len as u64,
+                }
+            }
+            anyhow::ensure!(read == size, "file {index} came as {read} bytes of {size}");
+        }
+        Ok(())
+    })
+    .await?
+}
+
 /// Which part of the run a frame arrived in.
 const BEFORE: u8 = 0;
 const DURING: u8 = 1;
@@ -212,17 +291,18 @@ const AFTER: u8 = 2;
 async fn measure(
     session: &client::ClientSession,
     incoming: client::Incoming,
-    paths: Vec<PathBuf>,
+    transfer: impl Future<Output = Result<()>>,
     size: u64,
 ) -> Result<()> {
-    let count = paths.len();
     let phase = Arc::new(AtomicU8::new(BEFORE));
     let latencies: Arc<Mutex<[Vec<i64>; 2]>> = Arc::default();
+    let rates: Arc<Mutex<[Vec<f64>; 2]>> = Arc::default();
     let skipped = Arc::new(Mutex::new([0u64; 2]));
     let mut frames = incoming.frames;
     let clock = Arc::clone(&session.clock);
-    let (seen, seen_phase, seen_skipped) = (
+    let (seen, seen_rates, seen_phase, seen_skipped) = (
         Arc::clone(&latencies),
+        Arc::clone(&rates),
         Arc::clone(&phase),
         Arc::clone(&skipped),
     );
@@ -240,6 +320,11 @@ async fn measure(
                     frame.number.saturating_sub(last.saturating_add(1));
             }
             last = Some(frame.number);
+            if !frame.keyframe {
+                let bits = frame.data.len() as f64 * 8.0;
+                seen_rates.lock().unwrap_or_else(PoisonError::into_inner)[at]
+                    .push(bits * f64::from(FPS) / 1e6);
+            }
             if let Some(sent) = clock.from_host(frame.timing.sent_us) {
                 seen.lock().unwrap_or_else(PoisonError::into_inner)[at]
                     .push(frame.timing.received_us as i64 - sent);
@@ -249,22 +334,15 @@ async fn measure(
 
     tokio::time::sleep(IDLE).await;
     let idle_round_trip = session.clock.round_trip_us();
-    let mut status = session.sharing.watch();
     phase.store(DURING, Ordering::Release);
     let started = Instant::now();
-    session.sharing.send_files(paths);
+    tokio::pin!(transfer);
     let mut loaded_round_trip = Vec::new();
     let every = Duration::from_millis(500);
     let mut sampling = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
-    let outcome = loop {
+    let ended = loop {
         tokio::select! {
-            changed = status.changed() => {
-                changed.context("the session ended")?;
-                let now = *status.borrow_and_update();
-                if now.files_sent > 0 {
-                    break now.last_sent;
-                }
-            }
+            ended = &mut transfer => break ended,
             _ = sampling.tick() => {
                 loaded_round_trip.extend(session.clock.round_trip_us());
             }
@@ -274,11 +352,7 @@ async fn measure(
     phase.store(AFTER, Ordering::Release);
     session.close();
 
-    println!("outcome: {outcome:?}");
-    if !matches!(outcome, Some(FilesOutcome::Delivered {files, left_out: 0, .. }) if files as usize == count)
-    {
-        bail!("the files did not arrive");
-    }
+    ended?;
     println!(
         "{size} bytes in {:.2} s: {:.1} MB/s ({:.0} Mbit/s)",
         elapsed.as_secs_f64(),
@@ -296,6 +370,14 @@ async fn measure(
         .unwrap_or_else(PoisonError::into_inner)
         .clone();
     let skipped = *skipped.lock().unwrap_or_else(PoisonError::into_inner);
+    let rates = rates.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    for (name, rates) in ["before", "during"].into_iter().zip(rates) {
+        println!(
+            "bitrate {name}: mean {:.1} Mbit/s, lowest {:.1} Mbit/s",
+            rates.iter().sum::<f64>() / rates.len() as f64,
+            rates.iter().copied().fold(f64::NAN, f64::min)
+        );
+    }
     for (name, (mut latency, skipped)) in ["before", "during"]
         .into_iter()
         .zip(latencies.into_iter().zip(skipped))
@@ -321,7 +403,7 @@ async fn measure(
     Ok(())
 }
 
-fn options() -> SessionOptions {
+fn options(board: Board) -> SessionOptions {
     SessionOptions {
         formats: VideoFormat::ALL.to_vec(),
         fit: Fit {
@@ -335,7 +417,7 @@ fn options() -> SessionOptions {
             microphone: false,
         },
         sharing: Sharing { clipboard: true },
-        clipboard: Some(Arc::new(Marking)),
+        clipboard: Some(Arc::new(board)),
         show: None,
         make: Vec::new(),
         max_bitrate: None,
@@ -348,6 +430,7 @@ fn start_host(
     listen: SocketAddr,
     folder: PathBuf,
     video: bool,
+    board: Board,
 ) -> Result<(Host, quinn::Endpoint)> {
     let identity = Identity::generate()?;
     let clients = PairedClients::load(dir.join("clients.json"))?;
@@ -356,7 +439,11 @@ fn start_host(
         Os::MacOs,
         Some(Machine::Laptop),
         clients,
-        Arc::new(Bench { folder, video }),
+        Arc::new(Bench {
+            folder,
+            video,
+            board,
+        }),
         tokio::runtime::Handle::current(),
     );
     host.set_displays(vec![Display {
@@ -381,6 +468,7 @@ fn start_host(
 struct Bench {
     video: bool,
     folder: PathBuf,
+    board: Board,
 }
 
 impl HostPlatform for Bench {
@@ -405,7 +493,7 @@ impl HostPlatform for Bench {
     }
 
     fn clipboard(&self) -> Option<Arc<dyn Clipboard>> {
-        Some(Arc::new(Marking))
+        Some(Arc::new(self.board.clone()))
     }
 
     fn lock_screen(&self) -> Result<(), String> {
@@ -444,18 +532,22 @@ impl PlatformSession for Session {
         let stop = Arc::new(AtomicBool::new(false));
         if self.video {
             let stopped = Arc::clone(&stop);
-            let (frame, keyframe) = (
-                Bytes::from(vec![0u8; FRAME_BYTES]),
-                Bytes::from(vec![0u8; KEYFRAME_BYTES]),
-            );
+            let frame = Bytes::from(vec![0u8; FRAME_BYTES]);
+            let keyframe = Bytes::from(vec![0u8; KEYFRAME_BYTES]);
             std::thread::spawn(move || {
                 let started = Instant::now();
                 let mut sent = 0u64;
                 while !stopped.load(Ordering::Acquire) && !sink.is_closed() {
                     let key = sink.take_keyframe_request();
+                    // As large as an encoder makes them at the bitrate the session is held to.
+                    let len = sink.bitrate(BITRATE) / 8 / FPS;
                     sink.push(EncodedFrame {
                         codec: format.codec(),
-                        data: if key { keyframe.clone() } else { frame.clone() },
+                        data: if key {
+                            keyframe.clone()
+                        } else {
+                            frame.slice(..len as usize)
+                        },
                         keyframe: key,
                         encode_us: 0,
                         encoded_at: Instant::now(),
@@ -474,7 +566,7 @@ impl PlatformSession for Session {
                 height: SIZE.1,
                 fps: FPS,
                 display: DisplayId(1),
-                bitrate: FRAME_BYTES as u32 * 8 * FPS,
+                bitrate: BITRATE,
             },
         }))
     }
@@ -507,12 +599,24 @@ impl PlatformStream for Streaming {
     fn set_paused(&self, _: bool) {}
 }
 
-/// Marks received files as this machine marks downloads, but leaves its clipboard alone.
-struct Marking;
+/// Stands in for a machine's clipboard, which it leaves alone, but marks received files as the
+/// machine marks downloads.
+#[derive(Clone, Default)]
+struct Board(Arc<Mutex<Held>>);
 
-impl Clipboard for Marking {
+#[derive(Default)]
+struct Held {
+    /// Where to report copies. Dropped, it would tell the engine the clipboard stopped.
+    changes: Option<ClipboardChanges>,
+    /// The files of the other machine's copy.
+    files: Option<Arc<dyn RemoteFiles>>,
+}
+
+impl Clipboard for Board {
     fn open(&self, changes: ClipboardChanges) -> Result<Box<dyn LocalClipboard>, String> {
-        Ok(Box::new(Untouched { _changes: changes }))
+        let mut held = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        held.changes = Some(changes);
+        Ok(Box::new(self.clone()))
     }
 
     fn mark_received(&self, path: &Path) -> std::io::Result<()> {
@@ -524,17 +628,13 @@ impl Clipboard for Marking {
     }
 }
 
-struct Untouched {
-    /// Dropped, it would tell the engine the clipboard stopped reporting copies.
-    _changes: ClipboardChanges,
-}
-
-impl LocalClipboard for Untouched {
+impl LocalClipboard for Board {
     fn read(&self) -> Option<Copied> {
         None
     }
 
-    fn write(&self, _: &ClipboardItem, _: Option<Arc<dyn RemoteFiles>>) -> Result<(), String> {
+    fn write(&self, _: &ClipboardItem, files: Option<Arc<dyn RemoteFiles>>) -> Result<(), String> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).files = files;
         Ok(())
     }
 
@@ -543,59 +643,76 @@ impl LocalClipboard for Untouched {
     }
 }
 
-/// A relay on loopback to `host` that holds each packet for `one_way` in each direction.
-async fn relay(host: SocketAddr, one_way: Duration) -> Result<SocketAddr> {
-    let front = Arc::new(relay_socket()?);
-    let back = Arc::new(relay_socket()?);
-    back.connect(host).await?;
+/// A relay on loopback to `host` that holds each packet for `one_way` in each direction. On threads
+/// of its own, as the runtime's timers only tell milliseconds, which would make a short round trip
+/// several times longer than asked.
+fn relay(host: SocketAddr, one_way: Duration) -> Result<SocketAddr> {
+    let (front, back) = (relay_socket()?, relay_socket()?);
+    back.connect(host)?;
     let address = front.local_addr()?;
     let client = Arc::new(Mutex::new(None::<SocketAddr>));
 
-    let (to_host, mut for_host) = mpsc::unbounded_channel::<(Instant, Vec<u8>)>();
-    let (reading, known) = (Arc::clone(&front), Arc::clone(&client));
-    tokio::spawn(async move {
-        let mut buffer = vec![0u8; 65536];
-        while let Ok((len, from)) = reading.recv_from(&mut buffer).await {
+    let (from_client, to_host) = (front.try_clone()?, back.try_clone()?);
+    let known = Arc::clone(&client);
+    hold(
+        one_way,
+        move |buffer| {
+            let (len, from) = from_client.recv_from(buffer)?;
             *known.lock().unwrap_or_else(PoisonError::into_inner) = Some(from);
-            let _ = to_host.send((Instant::now() + one_way, buffer[..len].to_vec()));
-        }
-    });
-    let sending = Arc::clone(&back);
-    tokio::spawn(async move {
-        while let Some((due, packet)) = for_host.recv().await {
-            tokio::time::sleep_until(due.into()).await;
-            let _ = sending.send(&packet).await;
-        }
-    });
-
-    let (to_client, mut for_client) = mpsc::unbounded_channel::<(Instant, Vec<u8>)>();
-    tokio::spawn(async move {
-        let mut buffer = vec![0u8; 65536];
-        while let Ok(len) = back.recv(&mut buffer).await {
-            let _ = to_client.send((Instant::now() + one_way, buffer[..len].to_vec()));
-        }
-    });
-    tokio::spawn(async move {
-        while let Some((due, packet)) = for_client.recv().await {
-            tokio::time::sleep_until(due.into()).await;
-            let to = *client.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(to) = to {
-                let _ = front.send_to(&packet, to).await;
-            }
-        }
-    });
+            Ok(len)
+        },
+        move |packet| to_host.send(packet),
+    );
+    hold(
+        one_way,
+        move |buffer| back.recv(buffer),
+        move |packet| match *client.lock().unwrap_or_else(PoisonError::into_inner) {
+            Some(to) => front.send_to(packet, to),
+            None => Ok(0),
+        },
+    );
     Ok(address)
 }
 
-/// A socket with room for the bursts the relay's millisecond timer lets out, so the relay
-/// delays packets without losing them.
+/// Passes each packet `receive` gives to `send` once it was held for `one_way`, until the process
+/// ends.
+fn hold(
+    one_way: Duration,
+    receive: impl Fn(&mut [u8]) -> std::io::Result<usize> + Send + 'static,
+    send: impl Fn(&[u8]) -> std::io::Result<usize> + Send + 'static,
+) {
+    let (held, due) = std::sync::mpsc::channel::<(Instant, Vec<u8>)>();
+    std::thread::spawn(move || {
+        let mut buffer = vec![0u8; 65536];
+        loop {
+            // A socket reports an earlier send nobody took as an error; the next packet is fine.
+            let Ok(len) = receive(&mut buffer) else {
+                continue;
+            };
+            if held
+                .send((Instant::now() + one_way, buffer[..len].to_vec()))
+                .is_err()
+            {
+                return;
+            }
+        }
+    });
+    std::thread::spawn(move || {
+        while let Ok((at, packet)) = due.recv() {
+            std::thread::sleep(at.saturating_duration_since(Instant::now()));
+            // Lost, as a network may lose it.
+            let _ = send(&packet);
+        }
+    });
+}
+
+/// A socket with room for bursts, so the relay delays packets without losing them.
 fn relay_socket() -> Result<UdpSocket> {
     let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None)?;
     socket.set_recv_buffer_size(4 << 20)?;
     socket.set_send_buffer_size(4 << 20)?;
-    socket.set_nonblocking(true)?;
     socket.bind(&SocketAddr::from(([127, 0, 0, 1], 0)).into())?;
-    Ok(UdpSocket::from_std(socket.into())?)
+    Ok(socket.into())
 }
 
 /// A file of `len` bytes that does not compress, so no layer can make it smaller.

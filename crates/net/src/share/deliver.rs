@@ -1,22 +1,26 @@
 //! Deliveries: files one side asks the other to fetch now and keep, rather than when a paste asks.
-//! The side keeping them fetches each file as a paste would, into a part file it renames into
-//! place only once whole, so its folder never shows half a file. A part left by a lost connection
-//! is continued when the same file comes again; a cancel deletes it.
+//! The side keeping them fetches each file as a paste would, into a part file it links into place
+//! only once whole, so its folder never shows half a file. A part left by a lost connection is
+//! continued when the same file comes again; a cancel deletes it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
+use bytes::Bytes;
 use deskstream_proto::share::{
-    DeliveryRefusal, DeliveryReply, FileEntry, MAX_CLIPBOARD_BYTES, MAX_FILES, TransferCode,
-    TransferOpening,
+    DeliveryRefusal, DeliveryReply, FileEntry, MAX_CLIPBOARD_BYTES, MAX_FILES, SMALL_FILE,
+    TransferCode, TransferOpening,
 };
 use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 use tracing::{info, warn};
 
+use super::fetch::{Download, Listed, ReadAhead};
+use super::files::code;
 use super::{Allowed, ShareStatus, State, TRANSFER_PRIORITY, files, local_clipboard};
 use crate::error::NetError;
 use crate::framing;
@@ -84,10 +88,6 @@ const PROGRESS_EVERY: Duration = Duration::from_millis(200);
 const PARTIAL: &str = ".deskstream-partial";
 /// Unfinished files no delivery continued for this long are deleted.
 const STALE: Duration = Duration::from_secs(7 * 24 * 3600);
-
-fn code(code: TransferCode) -> quinn::VarInt {
-    quinn::VarInt::from_u32(code as u32)
-}
 
 /// Sends the files and folders at `paths` to the other side to keep, until it has them, either
 /// side cancels, or sharing stops.
@@ -278,17 +278,14 @@ pub(super) async fn receive(
         });
     });
     let (progress, mut progressed) = watch::channel(0u64);
-    let current = Arc::new(Mutex::new(None));
-    let fetching = fetch_all(
-        &connection,
-        seq,
-        &entries,
-        &received,
-        &*clipboard,
-        &progress,
-        &current,
-    );
-    tokio::pin!(fetching);
+    let peer = peer_fingerprint(&connection).map(|fingerprint| fingerprint.0);
+    let listed = Listed::new(connection, Arc::clone(&state.asking), seq, entries);
+    let disk = Disk {
+        platform: clipboard,
+        unfinished: Arc::default(),
+    };
+    // Boxed so that it can be dropped once the delivery ended, which stops what it asked for.
+    let mut fetching = Box::pin(fetch_all(listed, peer, &received.folder, &disk, &progress));
     let stopped = send.stopped();
     tokio::pin!(stopped);
     // The first bytes are said at once, so the sender sees the files start arriving.
@@ -322,6 +319,9 @@ pub(super) async fn receive(
             }
         }
     };
+    drop(fetching);
+    // Waits for a step still running on disk, so nothing appears in the folder after this.
+    let unfinished = disk.unfinished.lock().await.take();
     status.send_modify(|status| status.receiving = None);
     let top = match ended {
         Ended::Fetched(Ok(top)) => top,
@@ -339,10 +339,12 @@ pub(super) async fn receive(
         }
         Ended::CancelledHere | Ended::CancelledThere => {
             info!(seq, "receiving files was cancelled");
-            let part = current.lock().unwrap_or_else(|p| p.into_inner()).take();
-            if let Some(part) = part {
-                // What a cancel leaves is not continued.
-                let _ = tokio::fs::remove_file(part).await;
+            // What a cancel leaves is not continued.
+            if let Some(part) = unfinished
+                && let Err(error) = tokio::fs::remove_file(part).await
+                && error.kind() != io::ErrorKind::NotFound
+            {
+                warn!(%error, "could not delete a cancelled file");
             }
             let _ = send.reset(code(TransferCode::Cancelled));
             return;
@@ -418,13 +420,16 @@ async fn accept(
         Ok(bytes) if bytes.len() == len => postcard::from_bytes::<Vec<FileEntry>>(&bytes).ok(),
         _ => None,
     };
-    // A list a delivery could follow out of the folder it is kept in is not taken at all.
+    // A list a delivery could follow out of the folder it is kept in is not taken at all. Checked
+    // whole before any file is asked for, so a file asked for ahead has a folder to go in.
     let Some(entries) = entries.filter(|entries| {
-        entries.len() <= MAX_FILES && entries.iter().all(|entry| entry.names().is_some())
+        entries.len() <= MAX_FILES
+            && entries.iter().all(|entry| entry.names().is_some())
+            && folders_come_first(entries)
     }) else {
         warn!(
             bytes = len,
-            "the other machine sent a list of files that does not decode"
+            "the other machine sent a list of files that does not decode or keep its order"
         );
         return Err(DeliveryRefusal::Failed);
     };
@@ -461,100 +466,188 @@ async fn accept(
     }
 }
 
-/// Fetches every file and makes every folder of `entries`, saying bytes written on `progress`.
-/// The path of the file being fetched is in `current` while it is. Returns where the copy's
-/// top-level files and folders went.
-async fn fetch_all(
-    connection: &quinn::Connection,
-    seq: u64,
-    entries: &[FileEntry],
-    received: &ReceivedFiles,
-    platform: &dyn super::Clipboard,
-    progress: &watch::Sender<u64>,
-    current: &Mutex<Option<PathBuf>>,
-) -> Result<Vec<PathBuf>, DeliveryRefusal> {
-    let failed = |what: &str, error: io::Error| {
+/// Whether each file and folder comes after the folder that holds it.
+fn folders_come_first(entries: &[FileEntry]) -> bool {
+    let mut folders = HashSet::new();
+    entries.iter().all(|entry| {
+        let held = match entry.path.rsplit_once('/') {
+            Some((parent, _)) => folders.contains(parent),
+            None => true,
+        };
+        if entry.folder {
+            folders.insert(entry.path.as_str());
+        }
+        held
+    })
+}
+
+/// Logs why a delivery failed, for `map_err`.
+fn failed(what: &'static str) -> impl FnOnce(io::Error) -> DeliveryRefusal {
+    move |error| {
         warn!(%error, "{what}");
         DeliveryRefusal::Failed
-    };
-    let partial = received.folder.join(PARTIAL);
-    tokio::fs::create_dir_all(&partial)
+    }
+}
+
+/// Where a delivery's files are written, one step at a time and in list order.
+struct Disk {
+    platform: Arc<dyn super::Clipboard>,
+    /// The part of the file being written. Held by each step until it is done, so locking it
+    /// waits for one that outlived the delivery that started it.
+    unfinished: Arc<tokio::sync::Mutex<Option<PathBuf>>>,
+}
+
+impl Disk {
+    /// Runs one step on a blocking thread, all of a small file's work together.
+    async fn step<T: Send + 'static>(
+        &self,
+        step: impl FnOnce(&dyn super::Clipboard, &mut Option<PathBuf>) -> Result<T, DeliveryRefusal>
+        + Send
+        + 'static,
+    ) -> Result<T, DeliveryRefusal> {
+        let mut unfinished = Arc::clone(&self.unfinished).lock_owned().await;
+        let platform = Arc::clone(&self.platform);
+        tokio::task::spawn_blocking(move || step(&*platform, &mut unfinished))
+            .await
+            .map_err(io::Error::other)
+            .map_err(failed("writing received files crashed"))?
+    }
+
+    async fn make_folder(&self, parent: PathBuf, name: String) -> Result<PathBuf, DeliveryRefusal> {
+        self.step(move |platform, _| {
+            let made = place(&parent, &name, true, |path| std::fs::create_dir(path))
+                .map_err(failed("could not make a received folder"))?;
+            // An app is a folder, and macOS checks the mark on the folder itself.
+            platform
+                .mark_received(&made)
+                .map_err(failed("could not mark a received folder"))?;
+            Ok(made)
+        })
         .await
-        .map_err(|error| failed("could not make the folder for unfinished files", error))?;
-    remove_stale(&partial).await;
-    let peer = peer_fingerprint(connection).map(|fingerprint| fingerprint.0);
+    }
+
+    /// Keeps the whole of a small file, by way of `part`, which must not exist.
+    async fn keep_whole(
+        &self,
+        bytes: Bytes,
+        modified: Option<u64>,
+        part: PathBuf,
+        to: (PathBuf, String),
+    ) -> Result<PathBuf, DeliveryRefusal> {
+        self.step(move |platform, unfinished| {
+            *unfinished = Some(part.clone());
+            // Only a new file: a part that could not be deleted is linked to a file kept before.
+            let mut file = std::fs::File::create_new(&part)
+                .map_err(failed("could not write a received file"))?;
+            io::Write::write_all(&mut file, &bytes)
+                .map_err(failed("could not write a received file"))?;
+            date(&file, modified);
+            drop(file);
+            keep(platform, unfinished, &part, &to)
+        })
+        .await
+    }
+
+    /// Keeps the file whose bytes are all in `part`.
+    async fn keep_part(
+        &self,
+        part: PathBuf,
+        to: (PathBuf, String),
+    ) -> Result<PathBuf, DeliveryRefusal> {
+        self.step(move |platform, unfinished| keep(platform, unfinished, &part, &to))
+            .await
+    }
+}
+
+/// Moves the whole file at `part` to a free name in its folder.
+fn keep(
+    platform: &dyn super::Clipboard,
+    unfinished: &mut Option<PathBuf>,
+    part: &Path,
+    (parent, name): &(PathBuf, String),
+) -> Result<PathBuf, DeliveryRefusal> {
+    // Marked before it appears, and the link shares the mark, so no way out of this leaves a file
+    // the system would not warn about.
+    platform
+        .mark_received(part)
+        .map_err(failed("could not mark a received file"))?;
+    let placed = place(parent, name, false, |path| std::fs::hard_link(part, path))
+        .map_err(failed("could not keep a received file"))?;
+    // Left there, it would be taken for the start of the next file like it.
+    std::fs::remove_file(part).map_err(failed("could not delete a received file's part"))?;
+    *unfinished = None;
+    Ok(placed)
+}
+
+/// Gives a received file the time it was last changed on the other side.
+fn date(file: &std::fs::File, modified: Option<u64>) {
+    let time =
+        modified.and_then(|ms| SystemTime::UNIX_EPOCH.checked_add(Duration::from_millis(ms)));
+    if let Some(time) = time {
+        // Only the time shown; the file is whole either way.
+        let _ = file.set_modified(time);
+    }
+}
+
+/// Fetches every file and makes every folder of `listed` in `folder`, saying bytes written on
+/// `progress`. Returns where the copy's top-level files and folders went.
+async fn fetch_all(
+    listed: Listed,
+    peer: Option<[u8; 32]>,
+    folder: &Path,
+    disk: &Disk,
+    progress: &watch::Sender<u64>,
+) -> Result<Vec<PathBuf>, DeliveryRefusal> {
+    let received = folder.to_path_buf();
+    let partial = received.join(PARTIAL);
+    let parts = partial.clone();
+    let held = disk
+        .step(move |_, _| {
+            unfinished_parts(&parts)
+                .map_err(failed("could not open the folder for unfinished files"))
+        })
+        .await?;
+    // A small file is fetched whole before it is written, unless a part of it is here to continue.
+    let whole = |entry: &FileEntry| {
+        entry.size <= u64::from(SMALL_FILE)
+            && (held.is_empty() || !held.contains(OsStr::new(&part_name(peer, entry))))
+    };
+    let mut ahead = ReadAhead::new(listed.clone());
     let mut folders: HashMap<&str, PathBuf> = HashMap::new();
     let mut top = Vec::new();
     let mut done = 0u64;
-    let mut upcoming = None;
-    for (index, entry) in entries.iter().enumerate() {
+    for (index, entry) in (0u32..).zip(listed.entries()) {
         let (parent, name) = match entry.path.rsplit_once('/') {
-            Some((parent, name)) => match folders.get(parent) {
-                Some(parent) => (parent.clone(), name),
-                None => {
-                    warn!("a delivery lists a file before the folder that holds it");
-                    return Err(DeliveryRefusal::Failed);
-                }
-            },
-            None => (received.folder.clone(), entry.path.as_str()),
+            // `accept` took no list with a file before its folder.
+            Some((parent, name)) => (folders.get(parent).ok_or(DeliveryRefusal::Failed)?, name),
+            None => (&received, entry.path.as_str()),
         };
-        let name = file_name(name);
+        let to = (parent.clone(), file_name(name));
         let placed = if entry.folder {
-            let made = place(&parent, &name, true, |path| std::fs::create_dir(path)).await;
-            let made = made.map_err(|error| failed("could not make a received folder", error))?;
+            let made = disk.make_folder(to.0, to.1).await?;
             folders.insert(&entry.path, made.clone());
-            // An app is a folder, and macOS checks the mark on the folder itself.
-            if let Err(error) = platform.mark_received(&made) {
-                return Err(failed("could not mark a received folder", error));
-            }
             made
         } else {
             let part = partial.join(part_name(peer, entry));
-            *current.lock().unwrap_or_else(|p| p.into_inner()) = Some(part.clone());
-            fetch_file(
-                connection,
-                (seq, index as u32),
-                entry,
-                &part,
-                upcoming.take(),
-                done,
-                progress,
-            )
-            .await?;
-            // Overlap one network request with marking and linking. Only this loop writes
-            // files. If we cannot rule out a partial, wait for the normal resume check.
-            if let Some(next) = entries
-                .get(index + 1)
-                .filter(|next| small_sibling(entry, next))
-                && matches!(
-                    tokio::fs::try_exists(partial.join(part_name(peer, next))).await,
-                    Ok(false)
-                )
-            {
-                upcoming = Some(files::Download::start(
-                    &tokio::runtime::Handle::current(),
-                    connection,
-                    seq,
-                    index as u32 + 1,
-                    0,
-                ));
+            if whole(entry) {
+                let mut download = ahead.take(index, 0, whole);
+                let bytes = download
+                    .whole()
+                    .await
+                    .map_err(failed("a delivered file did not come"))?;
+                disk.keep_whole(bytes, entry.modified, part, to).await?
+            } else {
+                *disk.unfinished.lock().await = Some(part.clone());
+                let offset = continue_from(&part, entry).await?;
+                let download = ahead.take(index, offset, whole);
+                write_part(download, entry, &part, offset, done, progress).await?;
+                disk.keep_part(part, to).await?
             }
-            // Marked before it appears, and the link shares the mark, so no way out of this
-            // leaves a file the system would not warn about.
-            if let Err(error) = platform.mark_received(&part) {
-                return Err(failed("could not mark a received file", error));
-            }
-            let whole = part.clone();
-            let placed = place(&parent, &name, false, move |path| {
-                std::fs::hard_link(&whole, path)
-            });
-            let placed = placed.await;
-            let placed = placed.map_err(|error| failed("could not keep a received file", error))?;
-            let _ = tokio::fs::remove_file(&part).await;
-            *current.lock().unwrap_or_else(|p| p.into_inner()) = None;
-            done += entry.size;
-            placed
         };
+        if !entry.folder {
+            done += entry.size;
+            progress.send_replace(done);
+        }
         if !entry.path.contains('/') {
             top.push(placed);
         }
@@ -562,43 +655,35 @@ async fn fetch_all(
     Ok(top)
 }
 
-fn small_sibling(current: &FileEntry, next: &FileEntry) -> bool {
-    !next.folder
-        && next.size <= files::CHUNK as u64
-        && next.path.rsplit_once('/').map(|(p, _)| p)
-            == current.path.rsplit_once('/').map(|(p, _)| p)
+/// How much of `entry` its part already holds. Deletes a part that is not the start of it.
+async fn continue_from(part: &Path, entry: &FileEntry) -> Result<u64, DeliveryRefusal> {
+    match tokio::fs::metadata(part).await {
+        // Named by the file's path, size and time, so what it holds is the start of this file.
+        Ok(held) if entry.modified.is_some() && held.len() <= entry.size => {
+            info!(
+                offset = held.len(),
+                "continuing a file a delivery left unfinished"
+            );
+            Ok(held.len())
+        }
+        // What comes is added to the part, so one that stays would spoil the file.
+        Ok(_) => tokio::fs::remove_file(part)
+            .await
+            .map(|()| 0)
+            .map_err(failed("could not delete a part of another file")),
+        Err(_) => Ok(0),
+    }
 }
 
-/// Fetches the file at `index` of delivery `seq` into `part`, continuing what it holds when
-/// it is that same file.
-async fn fetch_file(
-    connection: &quinn::Connection,
-    (seq, index): (u64, u32),
+/// Writes `download`, which starts at `offset` of `entry`, to the end of `part`.
+async fn write_part(
+    mut download: Download,
     entry: &FileEntry,
     part: &Path,
-    upcoming: Option<files::Download>,
+    offset: u64,
     done: u64,
     progress: &watch::Sender<u64>,
 ) -> Result<(), DeliveryRefusal> {
-    let failed = |what: &str, error: io::Error| {
-        warn!(%error, "{what}");
-        DeliveryRefusal::Failed
-    };
-    let held = tokio::fs::metadata(part)
-        .await
-        .map(|metadata| metadata.len());
-    let offset = match held {
-        // Named by the file's path, size and time, so what it holds is the start of this file.
-        Ok(held) if entry.modified.is_some() && held <= entry.size => held,
-        Ok(_) => {
-            let _ = tokio::fs::remove_file(part).await;
-            0
-        }
-        Err(_) => 0,
-    };
-    if offset > 0 {
-        info!(offset, "continuing a file a delivery left unfinished");
-    }
     // Written in place rather than on a blocking thread: a cancel drops this future, and a write
     // still running elsewhere would land after the cancel deleted the part, or after the next
     // delivery read how much of it there is. A chunk is small enough not to hold the runtime up.
@@ -606,35 +691,24 @@ async fn fetch_file(
         .create(true)
         .append(true)
         .open(part)
-        .map_err(|error| failed("could not write a received file", error))?;
-    let mut download = upcoming.filter(|_| offset == 0).unwrap_or_else(|| {
-        files::Download::start(
-            &tokio::runtime::Handle::current(),
-            connection,
-            seq,
-            index,
-            offset,
-        )
-    });
+        .map_err(failed("could not write a received file"))?;
     let mut position = offset;
     while let Some(chunk) = download.received.recv().await {
         let chunk = match chunk {
             Ok(chunk) => chunk,
             Err(error) => {
-                if error.kind() == io::ErrorKind::NotFound {
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::InvalidData
+                ) {
                     // The file changed on the other side: what is here is of the old one.
                     let _ = tokio::fs::remove_file(part).await;
                 }
-                return Err(failed("a delivered file did not come", error));
+                return Err(failed("a delivered file did not come")(error));
             }
         };
-        if position + chunk.len() as u64 > entry.size {
-            let _ = tokio::fs::remove_file(part).await;
-            warn!("a delivered file came longer than listed");
-            return Err(DeliveryRefusal::Failed);
-        }
         io::Write::write_all(&mut file, &chunk)
-            .map_err(|error| failed("could not write a received file", error))?;
+            .map_err(failed("could not write a received file"))?;
         position += chunk.len() as u64;
         progress.send_replace(done + position);
     }
@@ -642,11 +716,7 @@ async fn fetch_file(
         warn!("a delivered file ended short");
         return Err(DeliveryRefusal::Failed);
     }
-    if let Some(modified) = entry.modified {
-        let time = SystemTime::UNIX_EPOCH + Duration::from_millis(modified);
-        // Only the time shown; the file is whole either way.
-        let _ = file.set_modified(time);
-    }
+    date(&file, entry.modified);
     Ok(())
 }
 
@@ -667,61 +737,57 @@ fn part_name(peer: Option<[u8; 32]>, entry: &FileEntry) -> String {
 
 /// Makes `name` in `parent` with `make`, which fails if the path is taken, adding " 2", " 3"
 /// and so on until a name is free, so nothing already there is replaced.
-async fn place(
+fn place(
     parent: &Path,
     name: &str,
     folder: bool,
-    make: impl Fn(&Path) -> io::Result<()> + Send + 'static,
+    make: impl Fn(&Path) -> io::Result<()>,
 ) -> io::Result<PathBuf> {
-    let (parent, name) = (parent.to_path_buf(), name.to_owned());
-    tokio::task::spawn_blocking(move || {
-        // A file's number goes before its extension; a folder's and a dot file's at the end.
-        let (stem, extension) = match name.rfind('.') {
-            Some(at) if !folder && at > 0 => name.split_at(at),
-            _ => (name.as_str(), ""),
+    // A file's number goes before its extension; a folder's and a dot file's at the end.
+    let (stem, extension) = match name.rfind('.') {
+        Some(at) if !folder && at > 0 => name.split_at(at),
+        _ => (name, ""),
+    };
+    for number in 1u32.. {
+        let path = if number == 1 {
+            parent.join(name)
+        } else {
+            parent.join(format!("{stem} {number}{extension}"))
         };
-        for number in 1u32.. {
-            let path = if number == 1 {
-                parent.join(&name)
-            } else {
-                parent.join(format!("{stem} {number}{extension}"))
-            };
-            match make(&path) {
-                Ok(()) => return Ok(path),
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(error) => return Err(error),
-            }
+        match make(&path) {
+            Ok(()) => return Ok(path),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
         }
-        Err(io::Error::other("no free name"))
-    })
-    .await
-    .map_err(io::Error::other)?
+    }
+    Err(io::Error::other("no free name"))
 }
 
-/// Deletes parts no delivery continued for [`STALE`].
-async fn remove_stale(partial: &Path) {
-    let partial = partial.to_path_buf();
-    let _ = tokio::task::spawn_blocking(move || {
-        for entry in std::fs::read_dir(partial)?.flatten() {
-            let old = entry
-                .metadata()
-                .and_then(|metadata| metadata.modified())
-                .is_ok_and(|modified| modified.elapsed().is_ok_and(|age| age > STALE));
-            if old {
-                let _ = std::fs::remove_file(entry.path());
-            }
+/// Makes the folder for unfinished files at `partial` if it is not there, deletes the parts in it
+/// no delivery continued for [`STALE`], and names the others.
+fn unfinished_parts(partial: &Path) -> io::Result<HashSet<OsString>> {
+    std::fs::create_dir_all(partial)?;
+    let mut parts = HashSet::new();
+    for entry in std::fs::read_dir(partial)? {
+        let entry = entry?;
+        let old = entry
+            .metadata()
+            .and_then(|metadata| metadata.modified())
+            .is_ok_and(|modified| modified.elapsed().is_ok_and(|age| age > STALE));
+        // One that stays is continued like any other.
+        if !old || std::fs::remove_file(entry.path()).is_err() {
+            parts.insert(entry.file_name());
         }
-        io::Result::Ok(())
-    })
-    .await;
+    }
+    Ok(parts)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn a_taken_name_gets_a_number_before_its_extension() {
+    #[test]
+    fn a_taken_name_gets_a_number_before_its_extension() {
         let dir = tempfile::tempdir().unwrap();
         let make = |path: &Path| {
             std::fs::OpenOptions::new()
@@ -731,16 +797,16 @@ mod tests {
                 .map(drop)
         };
         for expected in ["a.txt", "a 2.txt", "a 3.txt"] {
-            let placed = place(dir.path(), "a.txt", false, make).await.unwrap();
+            let placed = place(dir.path(), "a.txt", false, make).unwrap();
             assert_eq!(placed, dir.path().join(expected));
         }
-        let placed = place(dir.path(), ".env", false, make).await.unwrap();
+        let placed = place(dir.path(), ".env", false, make).unwrap();
         assert_eq!(placed, dir.path().join(".env"));
-        let placed = place(dir.path(), ".env", false, make).await.unwrap();
+        let placed = place(dir.path(), ".env", false, make).unwrap();
         assert_eq!(placed, dir.path().join(".env 2"));
         let folder = |path: &Path| std::fs::create_dir(path);
         std::fs::create_dir(dir.path().join("v1.2")).unwrap();
-        let placed = place(dir.path(), "v1.2", true, folder).await.unwrap();
+        let placed = place(dir.path(), "v1.2", true, folder).unwrap();
         assert_eq!(placed, dir.path().join("v1.2 2"));
     }
 }
