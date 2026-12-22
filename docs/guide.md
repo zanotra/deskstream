@@ -196,8 +196,8 @@ same lower frame rate, down to 30 fps, and a window that would take them below t
 open. Ctrl+Alt+Shift+W opens the next display no window shows, and the window icon beside a
 display in the session menu opens that one. Windows at connect in Settings > Displays opens
 more as the session starts, with or without made displays: One for each display, or a set number
-from 2 to 4 counting the first window. They show the displays made as the session starts, or the
-Mac's own in its order when none are made, filling each of this PC's other monitors in turn, then
+from 2 to 4 counting the first window. They show the displays made as the session starts, then
+the Mac's others in its order, filling each of this PC's other monitors in turn, then
 beside the first window once every monitor has one. Closing the first window ends the session; closing another closes only its
 display's stream. The trash icon beside a display the Mac made for this PC, kept ones included,
 removes it: the first window moves to the Mac's main display, and another window showing it
