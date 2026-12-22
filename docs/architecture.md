@@ -173,7 +173,22 @@ from the host. The export binds the proof to this TLS session and so to both cer
 
 Presence watches share a UDP socket per address family with 64 KiB send and receive buffers.
 The launcher samples RTT once a second while visible and outside a session. In the tray it
-continues to receive status changes and spaces retries up to a minute apart.
+continues to receive status changes.
+
+The launcher checks each device in repeated attempts until one is answered:
+
+- An attempt gives up when the device has not sent its first `Presence` within 4 seconds. QUIC
+  sends to a silent address at 0, 1 and 3 seconds and would next at 7, so a fresh attempt reaches a
+  device that just woke sooner than waiting on. This limit is separate from the 20 second idle
+  timeout below, which an open watch keeps. Looking up the device's name does not count towards it.
+- A device that has not answered its first check after 2 seconds shows as offline, "Not answering
+  yet". The attempt goes on, so a slow link can still answer it, and Connect stays available until
+  the attempt fails.
+- While the window is visible, the next attempt starts 1 second after a silent one or after a watch
+  is lost, so a silent device gets a packet at least every 2 seconds. Any other failure, such as a
+  refusal or a name that does not resolve, comes at once, so the next attempt waits 5 seconds.
+- In the tray, or during a session, the pauses grow from 5 to 10, 20 and 60 seconds. Showing the
+  window starts an attempt at once.
 
 The launcher keeps a connection open to each paired Mac, opened with `ClientOpening::Presence`,
 to show whether it answers and who is streaming from it.

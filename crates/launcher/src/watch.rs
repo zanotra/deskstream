@@ -1,5 +1,7 @@
 //! Keeping an eye on one paired device for as long as the launcher runs.
 
+use std::convert::Infallible;
+use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,10 +19,28 @@ pub enum WatchMode {
 }
 
 const SAMPLE: Duration = Duration::from_secs(1);
-const HIDDEN_RETRIES: [u64; 4] = [5, 10, 20, 60];
+/// How long the first check may go unanswered before the card says so.
+const ANSWER_WAIT: Duration = Duration::from_secs(2);
+/// Pause after an attempt nothing answered, or after losing the device: it may be waking.
+const VISIBLE_RETRY: Duration = Duration::from_secs(1);
+/// Pause after an attempt that failed for another reason. Such failures come at once, so a shorter
+/// pause would flood the device or the name server.
+const REFUSED_RETRY: Duration = Duration::from_secs(5);
+const HIDDEN_RETRIES: [Duration; 4] = [
+    Duration::from_secs(5),
+    Duration::from_secs(10),
+    Duration::from_secs(20),
+    Duration::from_secs(60),
+];
 
-async fn retry(mode: &mut watch::Receiver<WatchMode>, failures: &mut usize, lost: bool) -> bool {
-    let mut delay = if lost { 1 } else { 5 };
+/// Waits before the next attempt: `visible` long while the window shows, longer each time while it
+/// does not. False once the launcher is gone.
+async fn retry(
+    mode: &mut watch::Receiver<WatchMode>,
+    failures: &mut usize,
+    visible: Duration,
+) -> bool {
+    let mut delay = visible;
     loop {
         if *mode.borrow_and_update() == WatchMode::Hidden {
             delay = HIDDEN_RETRIES[*failures];
@@ -29,7 +49,7 @@ async fn retry(mode: &mut watch::Receiver<WatchMode>, failures: &mut usize, lost
             *failures = 0;
         }
         tokio::select! {
-            () = tokio::time::sleep(Duration::from_secs(delay)) => return true,
+            () = tokio::time::sleep(delay) => return true,
             change = mode.changed() => {
                 if change.is_err() { return false; }
                 if *mode.borrow() == WatchMode::Visible {
@@ -62,6 +82,12 @@ pub async fn watch(
     report: impl Fn(Observation),
 ) {
     let mut failures = 0;
+    // Runs beside the attempts, so speaking up neither ends one nor starts over with the next.
+    let mut unanswered = pin!(async {
+        tokio::time::sleep(ANSWER_WAIT).await;
+        report(Observation::Unanswered);
+        std::future::pending::<Infallible>().await
+    });
     loop {
         // A silent address can still be in the handshake when the user reopens the window.
         let hidden = *mode.borrow_and_update() == WatchMode::Hidden;
@@ -72,8 +98,9 @@ pub async fn watch(
                 failures = 0;
                 continue;
             }
+            never = &mut unanswered => match never {},
         };
-        let lost = match opened {
+        let pause = match opened {
             Ok((mut watch, presence)) => {
                 failures = 0;
                 report(Observation::Presence(presence));
@@ -95,14 +122,19 @@ pub async fn watch(
                     error = lost => report(Observation::Failed(error)),
                     () = sampling => return,
                 }
-                true
+                VISIBLE_RETRY
             }
             Err(error) => {
+                let pause = if error.is_unanswered() {
+                    VISIBLE_RETRY
+                } else {
+                    REFUSED_RETRY
+                };
                 report(Observation::Failed(error));
-                false
+                pause
             }
         };
-        if !retry(&mut mode, &mut failures, lost).await {
+        if !retry(&mut mode, &mut failures, pause).await {
             return;
         }
     }
@@ -110,7 +142,151 @@ pub async fn watch(
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use std::net::{SocketAddr, UdpSocket};
+
+    use deskstream_net::transport::host_endpoint;
+    use deskstream_proto::control::{ExtensiblePresence, Os, Streaming, encode_json_frame};
+    use deskstream_proto::{MIN_PROTOCOL_VERSION, PROTOCOL_VERSION};
+    use tokio::sync::mpsc;
+    use tokio::time::Instant;
+
     use super::*;
+
+    /// A device whose address is taken but silent until it wakes, and what a watch says of it.
+    struct Sleeper {
+        identity: Identity,
+        silent: UdpSocket,
+        mode: watch::Sender<WatchMode>,
+        reports: mpsc::UnboundedReceiver<(Duration, Observation)>,
+    }
+
+    impl Sleeper {
+        fn watched() -> Self {
+            let identity = Identity::generate().unwrap();
+            let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let host = KnownHost {
+                name: "Device".into(),
+                address: silent.local_addr().unwrap().to_string(),
+                fingerprint: identity.fingerprint(),
+            };
+            let (mode, seen) = watch::channel(WatchMode::Visible);
+            let (report, reports) = mpsc::unbounded_channel();
+            let started = Instant::now();
+            let client = Arc::new(Identity::generate().unwrap());
+            tokio::spawn(super::watch(
+                Arc::default(),
+                client,
+                host,
+                seen,
+                move |observation| {
+                    // Round trips come once a second and say nothing about the pace of attempts.
+                    if !matches!(observation, Observation::RoundTrip(_)) {
+                        let _ = report.send((started.elapsed(), observation));
+                    }
+                },
+            ));
+            Self {
+                identity,
+                silent,
+                mode,
+                reports,
+            }
+        }
+
+        /// The next report, and the whole seconds the watch had run by then.
+        async fn next(&mut self) -> (u64, Observation) {
+            let (at, observation) = self.reports.recv().await.unwrap();
+            ((at + Duration::from_millis(100)).as_secs(), observation)
+        }
+
+        async fn failure(&mut self) -> u64 {
+            let (at, observation) = self.next().await;
+            assert!(
+                matches!(&observation, Observation::Failed(error) if error.is_unanswered()),
+                "{observation:?}"
+            );
+            at
+        }
+
+        /// The device starts answering at the same address. Time runs normally from here on:
+        /// paused time would jump ahead of packets on their way.
+        fn wake(self) -> mpsc::UnboundedReceiver<(Duration, Observation)> {
+            let address = self.silent.local_addr().unwrap();
+            drop(self.silent);
+            tokio::time::resume();
+            tokio::spawn(answer(self.identity, address, self.mode));
+            self.reports
+        }
+    }
+
+    async fn answer(
+        identity: Identity,
+        address: SocketAddr,
+        // The watch ends once the mode's sender is gone.
+        _mode: watch::Sender<WatchMode>,
+    ) {
+        let endpoint = host_endpoint(&identity, address).unwrap();
+        let connection = endpoint.accept().await.unwrap().await.unwrap();
+        let (mut send, _recv) = connection.accept_bi().await.unwrap();
+        let presence = ExtensiblePresence {
+            protocol: PROTOCOL_VERSION,
+            min_protocol: MIN_PROTOCOL_VERSION,
+            max_protocol: PROTOCOL_VERSION,
+            host_name: "Device".into(),
+            streaming: Streaming::Nobody,
+            os: Os::MacOs,
+            machine: None,
+            displays: Vec::new(),
+            makes_displays: false,
+            capabilities: Vec::new(),
+        };
+        send.write_all(&encode_json_frame(&presence).unwrap())
+            .await
+            .unwrap();
+        connection.closed().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_device_is_reported_at_once_and_tried_often_while_visible() {
+        let mut device = Sleeper::watched();
+        assert!(matches!(device.next().await, (2, Observation::Unanswered)));
+        // Said once: later attempts only repeat that the device is away.
+        for at in [4, 9, 14] {
+            assert_eq!(device.failure().await, at);
+        }
+        device.mode.send(WatchMode::Hidden).unwrap();
+        for at in [23, 37, 61, 125, 189] {
+            assert_eq!(device.failure().await, at);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_answer_still_counts_after_the_device_was_reported_silent() {
+        let mut device = Sleeper::watched();
+        assert!(matches!(device.next().await, (2, Observation::Unanswered)));
+        let mut reports = device.wake();
+        // The same attempt goes on, so no failure comes between.
+        let (at, observation) = reports.recv().await.unwrap();
+        assert!(
+            matches!(observation, Observation::Presence(_)),
+            "{observation:?} after {at:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_device_that_wakes_is_noticed_by_the_next_attempt() {
+        let mut device = Sleeper::watched();
+        device.next().await;
+        device.failure().await;
+        let mut reports = device.wake();
+        let (at, observation) = reports.recv().await.unwrap();
+        assert!(
+            matches!(observation, Observation::Presence(_)),
+            "{observation:?} after {at:?}"
+        );
+    }
 
     #[tokio::test]
     async fn hidden_sampling_sleeps_until_visible_and_stops_on_close() {
@@ -146,7 +322,7 @@ mod tests {
             sender.send(WatchMode::Visible).unwrap();
         };
         let (retry, ()) = tokio::time::timeout(SAMPLE, async {
-            tokio::join!(retry(&mut mode, &mut failures, false), reopen)
+            tokio::join!(retry(&mut mode, &mut failures, REFUSED_RETRY), reopen)
         })
         .await
         .unwrap();

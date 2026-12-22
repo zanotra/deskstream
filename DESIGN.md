@@ -341,6 +341,7 @@ Restrained and solid; a label, led by a 16px icon in the label's color when the 
 ### Status Chips
 - **Style:** 20px tall, 4px radius, 1px border, Status type, a 12px glyph 4px before the word in the chip's text color. 8px padding each side, 6px on the left when a glyph leads. Each tone uses its matched surface, border and text.
 - **States:** neutral for CHECKING and CONNECTING (a turning loader) and OFFLINE (wifi-off); ok for ONLINE (wifi); warn for IN USE and STREAMING (cast) and UPDATE (an up arrow); error for NOT PAIRED (a broken link) and PROBLEM (a warning triangle). `rows.rs` picks the glyph in the same match arm as the word and tone.
+- **Silence:** CHECKING lasts at most two seconds. After that the chip is OFFLINE over the detail "Not answering yet", with Connect still enabled because the first check goes on. When the check fails, the detail becomes "Not answering", or "Last seen 3 min ago" for a device that answered earlier, and Connect is disabled.
 - **Placement:** right side of a card, vertically centered, only when there is no reading.
 
 ### Host Card (signature component)
@@ -383,7 +384,7 @@ Use a label and one control. Reserve captions for tradeoffs, limits or shortcuts
 - **Footer:** the version, "v" and the number ("v0.1.0"), without the name the title bar already shows.
 
 ### Tray Icon and Menu
-A native Windows system tray icon with the app icon and the tooltip "DeskStream". A left click opens the window. The menu is the operating system's own: Open DeskStream, a separator, one entry per device by its name or nickname ("Connect to Mac Studio" when it answers or is still being checked, "Mac Studio (connected)" when streaming here, "Mac Studio (offline)" greyed out otherwise), a separator, Quit. The menu is not themed; it follows Windows.
+A native Windows system tray icon with the app icon and the tooltip "DeskStream". A left click opens the window. The menu is the operating system's own: Open DeskStream, a separator, one entry per device by its name or nickname ("Connect to Mac Studio" when it answers or its first check is still open, "Mac Studio (connected)" when streaming here, "Mac Studio (offline)" greyed out otherwise), a separator, Quit. The menu is not themed; it follows Windows.
 
 ### Session Overlay
 Cards over the picture in the corner Settings name, always dark whatever the theme, since they sit on someone's screen. Each is an opaque Graphite Card with a 1px `border-strong` hairline, 10px radius, 8px from the window's edges and 6px apart. Sizes are in points on the Mac and DIPs on Windows, so both clients draw them the same size to the eye. Use the 12px system UI font for words and monospace for measurements. Colour the round trip by connection health.

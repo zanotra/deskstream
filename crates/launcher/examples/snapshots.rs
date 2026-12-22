@@ -180,6 +180,16 @@ fn main() -> Result<()> {
     ui.hosts = rows(&pending);
     ui.selected = 0;
     camera.save(ui, "checking")?;
+    // Silent for a moment, but the check goes on, so it still takes one.
+    pending[0].observe(Observation::Unanswered, now);
+    ui.hosts = rows(&pending);
+    camera.save(ui, "unanswered")?;
+    pending[0].observe(
+        Observation::Failed(NetError::Connection(quinn_timed_out())),
+        now,
+    );
+    ui.hosts = rows(&pending);
+    camera.save(ui, "not-answering")?;
 
     ui.hosts = rows(&[]);
     camera.save(ui, "empty")?;

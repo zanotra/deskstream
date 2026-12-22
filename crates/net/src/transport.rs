@@ -219,10 +219,9 @@ impl PresenceEndpoint {
     pub(crate) async fn connect(
         &self,
         identity: &Identity,
-        address: &str,
+        remote: SocketAddr,
         expected: Fingerprint,
     ) -> Result<quinn::Connection> {
-        let remote = resolve(address).await?;
         let (cell, local) = match remote {
             SocketAddr::V4(_) => (&self.v4, SocketAddr::from(([0, 0, 0, 0], 0))),
             SocketAddr::V6(_) => (&self.v6, SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))),
@@ -305,9 +304,9 @@ mod tests {
         let host = Identity::generate().unwrap();
         let client = Identity::generate().unwrap();
         let server = host_endpoint(&host, SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
-        let address = server.local_addr().unwrap().to_string();
+        let address = server.local_addr().unwrap();
         let endpoint = PresenceEndpoint::default();
-        let connect = || endpoint.connect(&client, &address, host.fingerprint());
+        let connect = || endpoint.connect(&client, address, host.fingerprint());
         let accept = || async { server.accept().await.unwrap().await.unwrap() };
         let (one, first) = tokio::join!(connect(), accept());
         let _one = one.unwrap();
