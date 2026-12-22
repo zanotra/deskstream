@@ -701,7 +701,10 @@ clients their own.
   read in between makes that app's copy fail. The Mac's files go on the clipboard as virtual
   files (`FileGroupDescriptorW` and `FileContents` as one `IStream` per file) through
   `OleSetClipboard`, from a second thread, since OLE serves a paste on the thread that offered
-  it and each read waits on the network. Files pasted this way carry no Mark of the Web, unlike
+  it and each read waits on the network. The offer lets the shell copy in the background
+  (`IDataObjectAsyncCapability`), or the window pasted into would take no input until the last
+  byte had crossed. A paste under way goes on when something newer is copied on the PC, since it
+  holds the offer; one still running when the session ends fails. Files pasted this way carry no Mark of the Web, unlike
   files the Mac receives, which it quarantines: Explorer writes no `Zone.Identifier` on files
   it pastes from virtual files, and it reads the shell's `ZoneIdentifier` format
   (`CFSTR_ZONEIDENTIFIER`) but writes no mark from it. One more virtual file per file, named
