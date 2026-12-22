@@ -12,7 +12,7 @@ use deskstream_host::engine::{
     set_sharing_offline, unpair_offline,
 };
 use deskstream_launcher::core::{HostControl, HostSnapshot};
-use deskstream_launcher::host_ui::{HostViewState, format_pin};
+use deskstream_launcher::host_ui::{HostViewState, format_pin, no_encoder};
 use deskstream_net::PairedPeer;
 use deskstream_net::identity::Fingerprint;
 use deskstream_net::store::KnownHost;
@@ -222,7 +222,12 @@ impl HostControl for HostController {
                 address: display_address(lan_address().as_deref(), port),
                 session_client: status.session.map(|client| client.name),
                 pairing_pin: status.pairing_pin.as_ref().map(format_pin),
-                error: self.error.clone(),
+                error: self.error.clone().or_else(|| {
+                    self.running
+                        .as_ref()
+                        .is_some_and(|running| running.host().formats().is_empty())
+                        .then(|| no_encoder(cfg!(windows)))
+                }),
                 ..Default::default()
             },
         }
