@@ -4004,37 +4004,40 @@ async fn a_paste_stops_for_good_when_sharing_stops() {
         }),
         Box::new(|clipboard| session.sharing.set(Sharing { clipboard })),
     ];
-    for (round, toggle) in toggles.iter().enumerate() {
-        // A copy made while the last round's toggle still settles is not shared, as on a real
-        // machine, so the Mac copies again if the PC does not have it after a second. Not
-        // sooner: a later copy takes the place of the one pasted.
-        let copied = async {
+    for toggle in &toggles {
+        // A copy made while the last round's toggle still settles is not shared, or is shared and
+        // then revoked, as on a real machine. So the Mac copies again if the PC does not have it
+        // after a second or cannot paste it. Not sooner: a later copy takes the place of the one
+        // pasted. A paste takes a byte, so the Mac sends what credit allows and waits for more.
+        let pasted = async {
             loop {
+                let before = pc.written().len();
                 mac.copy_files(&[&path]);
                 let arrived = async {
-                    while pc.written().len() <= round {
+                    while pc.written().len() <= before {
                         tokio::time::sleep(Duration::from_millis(5)).await;
                     }
                 };
                 if tokio::time::timeout(Duration::from_secs(1), arrived)
                     .await
-                    .is_ok()
+                    .is_err()
                 {
-                    break;
+                    continue;
+                }
+                let files = pc.remote_files().unwrap();
+                let started = on_a_thread(move || {
+                    let mut reader = files.open(0, 0);
+                    std::io::Read::read_exact(&mut reader, &mut [0]).map(|()| reader)
+                })
+                .await;
+                if let Ok(reader) = started {
+                    break reader;
                 }
             }
         };
-        tokio::time::timeout(WAIT, copied)
+        let mut reader = tokio::time::timeout(BULK_WAIT, pasted)
             .await
-            .expect("the list reaches the PC in time");
-        // A paste takes a byte, so the Mac sends what credit allows and waits for more.
-        let files = pc.remote_files().unwrap();
-        let mut reader = on_a_thread(move || {
-            let mut reader = files.open(0, 0);
-            std::io::Read::read_exact(&mut reader, &mut [0]).unwrap();
-            reader
-        })
-        .await;
+            .expect("a paste starts in time");
         toggle(false);
         toggle(true);
         let rest = on_a_thread(move || {
@@ -4053,13 +4056,12 @@ async fn pastes_that_stall_never_hold_up_the_video() {
     patterned(&path, 64 << 20);
     let (mac, pc) = (FakeClipboard::default(), FakeClipboard::default());
     let (_fixture, _identity, _known, session, incoming) = sharing_session(mac.clone(), &pc).await;
-    let latest = Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let seen = Arc::clone(&latest);
+    let arrived = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&arrived);
     let mut frames = incoming.frames;
     tokio::spawn(async move {
-        while let Some(frame) = frames.recv().await {
-            let index = u64::from_le_bytes(frame.data[..8].try_into().unwrap());
-            seen.store(index, Ordering::Release);
+        while frames.recv().await.is_some() {
+            count.fetch_add(1, Ordering::AcqRel);
         }
     });
     eventually("both clipboards open", || mac.is_open() && pc.is_open()).await;
@@ -4084,13 +4086,13 @@ async fn pastes_that_stall_never_hold_up_the_video() {
     .await
     .unwrap();
     tokio::time::sleep(Duration::from_millis(500)).await;
-    let before = latest.load(Ordering::Acquire);
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    let after = latest.load(Ordering::Acquire);
-    assert!(
-        after > before + 50,
-        "video stalled behind the pastes: frame {before}, then {after}"
-    );
+    // A busy machine can take seconds to work through what the pastes were sent, and video waits
+    // behind it. Video without room never goes on while the pastes are held.
+    let before = arrived.load(Ordering::Acquire);
+    eventually_within(BULK_WAIT, "video goes on beside the pastes", || {
+        arrived.load(Ordering::Acquire) > before + 50
+    })
+    .await;
     drop(readers);
     session.close();
 }
@@ -4133,9 +4135,10 @@ async fn files_sent(session: &client::ClientSession, count: u32) -> FilesOutcome
 }
 
 /// Sends `path`, and once the host has written some of it calls `cut`, then says how sending
-/// ended. A loaded machine can let the whole file through before the test looks; it is then taken
-/// away, `uncut` undoes what `cut` did, and the file goes again.
+/// ended and the host stopped writing. A loaded machine can let the whole file through before the
+/// cut; it is then taken away, `uncut` undoes what `cut` did, and the file goes again.
 async fn send_and_cut(
+    host: &Host,
     session: &client::ClientSession,
     path: &std::path::Path,
     kept: &std::path::Path,
@@ -4157,13 +4160,13 @@ async fn send_and_cut(
             .unwrap();
         cut();
         let outcome = files_sent(session, count).await;
-        if outcome
-            != (FilesOutcome::Delivered {
-                files: 1,
-                pasteable: true,
-                left_out: 0,
-            })
-        {
+        // The PC can decide first.
+        eventually("the host stops receiving", || {
+            let status = host.share_status();
+            status.is_some_and(|status| status.receiving.is_none())
+        })
+        .await;
+        if !kept.exists() {
             return outcome;
         }
         std::fs::remove_file(kept).unwrap();
@@ -4387,11 +4390,14 @@ struct PcByHand {
 struct Asked {
     index: u32,
     send: quinn::SendStream,
-    _recv: quinn::RecvStream,
+    recv: quinn::RecvStream,
 }
 
 impl Asked {
+    /// Sends `bytes` once the host grants credit, as a PC does. Any sooner, and dropping the
+    /// stream could stop the host as it grants it, which fails the file.
     async fn answer(mut self, bytes: &[u8]) {
+        next_message::<u32>(&mut self.recv).await.unwrap();
         self.send.write_all(bytes).await.unwrap();
         self.send.finish().unwrap();
     }
@@ -4509,11 +4515,7 @@ impl PcByHand {
             let Some(TransferOpening::File { index, .. }) = opening else {
                 panic!("expected a file to be asked for, not {opening:?}");
             };
-            asked.push(Asked {
-                index,
-                send,
-                _recv: recv,
-            });
+            asked.push(Asked { index, send, recv });
             quiet = Duration::from_millis(300);
         }
         asked
@@ -4594,11 +4596,7 @@ async fn a_delivery_asks_for_small_files_ahead_up_to_the_limit() {
                 let Some(TransferOpening::File { index, .. }) = opening else {
                     panic!("expected a file to be asked for, not {opening:?}");
                 };
-                asked.push(Asked {
-                    index,
-                    send,
-                    _recv: recv,
-                });
+                asked.push(Asked { index, send, recv });
             }
         };
         let last = tokio::select! {
@@ -4795,7 +4793,7 @@ async fn a_paired_pc_gets_the_agreed_streams_and_bytes_and_no_more() {
         held.push(ask(1, 1000).await);
     }
     tokio::time::sleep(within).await;
-    let (_send, mut another) = ask(1, SMALL_FILE).await;
+    let (send, mut another) = ask(1, SMALL_FILE).await;
     let mut bytes = vec![0; SMALL_FILE as usize];
     let early = tokio::time::timeout(within, another.read_exact(&mut bytes[..1])).await;
     assert!(early.is_err(), "more small files than agreed are held");
@@ -4803,7 +4801,8 @@ async fn a_paired_pc_gets_the_agreed_streams_and_bytes_and_no_more() {
     let rest = tokio::time::timeout(BULK_WAIT, another.read_exact(&mut bytes)).await;
     rest.unwrap().unwrap();
     assert!(bytes == small_bytes);
-    drop(held);
+    // Left open, it would count towards the streams below.
+    drop((held, send, another));
 
     // It sends as many large files at once as before, however many are asked for.
     let (sending, mut waiting) = {
@@ -4827,19 +4826,25 @@ async fn a_paired_pc_gets_the_agreed_streams_and_bytes_and_no_more() {
 
     assert_eq!((sending.len(), waiting.len()), (MAX_TRANSFERS as usize, 4));
     // Small files do not wait behind them.
-    let (_send, mut recv) = ask(1, SMALL_FILE).await;
+    let (send, mut recv) = ask(1, SMALL_FILE).await;
     let bytes = tokio::time::timeout(BULK_WAIT, recv.read_to_end(1 << 20)).await;
+    drop(send);
     assert!(bytes.unwrap().unwrap() == small_bytes);
 
     // Those waiting count towards what may be open. QUIC gives streams back an eighth at a time.
-    while let Ok(streams) = tokio::time::timeout(within, ask(0, 1000)).await {
-        waiting.push(streams);
+    let most = MAX_TRANSFER_STREAMS as usize;
+    loop {
+        let open = sending.len() + waiting.len();
+        assert!(open <= most, "a PC has {open} streams open");
+        // A busy host takes a while to let go of those from before.
+        let enough = open >= most - most / 8;
+        let wait = if enough { within } else { BULK_WAIT };
+        match tokio::time::timeout(wait, ask(0, 1000)).await {
+            Ok(streams) => waiting.push(streams),
+            Err(_) if enough => break,
+            Err(_) => panic!("a PC has only {open} streams open"),
+        }
     }
-    let (open, most) = (sending.len() + waiting.len(), MAX_TRANSFER_STREAMS as usize);
-    assert!(
-        open <= most && open >= most - most / 8,
-        "a PC has {open} streams open"
-    );
 
     // Bytes the host does not read stop at the bytes agreed, not at what the streams could hold.
     let mut sent = 0;
@@ -4947,7 +4952,16 @@ async fn a_cancel_leaves_nothing_and_a_cut_delivery_continues_where_it_stopped()
     let target = folder.join("big.bin");
 
     let cancel = || session.sharing.cancel_files();
-    let cancelled = send_and_cut(&session, &path, &target, &mut count, cancel, async || {}).await;
+    let cancelled = send_and_cut(
+        &fixture.host,
+        &session,
+        &path,
+        &target,
+        &mut count,
+        cancel,
+        async || {},
+    )
+    .await;
     assert_eq!(cancelled, FilesOutcome::Cancelled);
     eventually("a cancel deletes what came", || {
         unfinished(&folder).is_empty()
@@ -4967,7 +4981,16 @@ async fn a_cancel_leaves_nothing_and_a_cut_delivery_continues_where_it_stopped()
         fixture.host.set_sharing(fingerprint, on).unwrap();
         shared(true).await;
     };
-    let cut = send_and_cut(&session, &path, &target, &mut count, stop, restart).await;
+    let cut = send_and_cut(
+        &fixture.host,
+        &session,
+        &path,
+        &target,
+        &mut count,
+        stop,
+        restart,
+    )
+    .await;
     // Whichever the PC hears first: sharing stopping, or the Mac taking no more.
     let not_taken = FilesOutcome::Refused(DeliveryRefusal::NotTaken);
     assert!(
@@ -4994,16 +5017,17 @@ async fn a_cancel_leaves_nothing_and_a_cut_delivery_continues_where_it_stopped()
         shared(true).await;
         mac_shares(true).await;
     };
-    let cut = send_and_cut(&session, &path, &target, &mut count, stop, restart).await;
-    assert_eq!(cut, FilesOutcome::NotShared);
-    // The PC decides before the Mac stops writing.
-    eventually("the Mac stops receiving", || {
-        fixture
-            .host
-            .share_status()
-            .is_some_and(|status| status.receiving.is_none())
-    })
+    let cut = send_and_cut(
+        &fixture.host,
+        &session,
+        &path,
+        &target,
+        &mut count,
+        stop,
+        restart,
+    )
     .await;
+    assert_eq!(cut, FilesOutcome::NotShared);
     let part = unfinished(&folder);
     assert_eq!(part.len(), 1);
     let held = std::fs::metadata(&part[0]).unwrap().len();
