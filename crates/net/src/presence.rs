@@ -5,12 +5,17 @@ use std::time::Duration;
 use deskstream_proto::CloseCode;
 use deskstream_proto::control::{Presence, Streaming};
 
-use crate::error::Result;
+use crate::error::{NetError, Result};
 use crate::identity::Identity;
 use crate::names::{clean_displays, clean_name};
-use crate::opening;
 use crate::store::KnownHost;
 pub use crate::transport::PresenceEndpoint;
+use crate::{opening, transport};
+
+/// How long a device has to give its first presence. Packets to a silent one go out at 0, 1 and
+/// 3 seconds and would next at 7, so a new attempt reaches a device that just woke sooner. Left to
+/// itself, quinn waits out the idle timeout, which is far longer to keep an open watch cheap.
+const ANSWER_LIMIT: Duration = Duration::from_secs(4);
 
 /// An open line to a paired host that reports its presence as it changes. Dropping it closes the
 /// connection.
@@ -42,10 +47,16 @@ impl PresenceWatch {
         identity: &Identity,
         host: &KnownHost,
     ) -> Result<(Self, Presence)> {
-        let (connection, reader, presence) = opening::Client::watch(endpoint, identity, host)
-            .await?
-            .presence()
-            .await?;
+        // Outside the limit: a slow name server says nothing about the device.
+        let remote = transport::resolve(&host.address).await?;
+        let (connection, reader, presence) = tokio::time::timeout(ANSWER_LIMIT, async {
+            opening::Client::watch(endpoint, identity, remote, host.fingerprint)
+                .await?
+                .presence()
+                .await
+        })
+        .await
+        .unwrap_or(Err(NetError::Connection(quinn::ConnectionError::TimedOut)))?;
         Ok((Self { connection, reader }, tidy(presence)))
     }
 

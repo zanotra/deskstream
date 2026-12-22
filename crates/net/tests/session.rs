@@ -2280,18 +2280,85 @@ async fn presence_is_only_for_paired_clients() {
     assert!(not_paired(&error), "{error}");
 }
 
-#[tokio::test(flavor = "multi_thread")]
+// Paused time jumps to the next timer whenever nothing else can happen, which against a silent
+// socket is always, so the real handshake runs its full wait at once.
+#[tokio::test(start_paused = true)]
 async fn presence_reports_an_unanswered_address() {
     let client = Identity::generate().unwrap();
-    // Nothing listens here, so the handshake waits out the idle timeout.
     let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     let known = KnownHost {
         name: "Gone Mac".into(),
         address: silent.local_addr().unwrap().to_string(),
         fingerprint: Fingerprint([4; 32]),
     };
+    let started = tokio::time::Instant::now();
     let error = PresenceWatch::open(&client, &known).await.err().unwrap();
     assert!(error.is_unanswered(), "{error}");
+    // Past the packets sent at 1 and 3 seconds, and well short of an open watch's idle timeout.
+    let waited = started.elapsed();
+    assert!(
+        (Duration::from_millis(3_500)..Duration::from_secs(5)).contains(&waited),
+        "{waited:?}"
+    );
+}
+
+/// A device can fall asleep between the handshake and its first word.
+#[tokio::test]
+async fn presence_gives_up_on_a_device_that_connects_and_says_nothing() {
+    let client = Identity::generate().unwrap();
+    let host = Identity::generate().unwrap();
+    let endpoint = transport::host_endpoint(&host, SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+    let known = KnownHost {
+        name: "Drowsy Mac".into(),
+        address: endpoint.local_addr().unwrap().to_string(),
+        fingerprint: host.fingerprint(),
+    };
+    let started = tokio::time::Instant::now();
+    let mute = async {
+        let _connection = endpoint.accept().await.unwrap().await.unwrap();
+        tokio::time::pause();
+        std::future::pending::<()>().await
+    };
+    let error = tokio::select! {
+        opened = PresenceWatch::open(&client, &known) => opened.err().unwrap(),
+        () = mute => unreachable!(),
+    };
+    assert!(error.is_unanswered(), "{error}");
+    let waited = started.elapsed();
+    assert!(waited < Duration::from_secs(5), "{waited:?}");
+}
+
+/// An open watch rides out silence that would fail a new one, so a brief outage does not turn the
+/// card offline and keep-alives can stay far apart.
+#[test]
+fn an_open_watch_waits_out_a_long_silence() {
+    let hosting = tokio::runtime::Runtime::new().unwrap();
+    let (_fixture, client, known) = hosting.block_on(async {
+        let fixture = start_host(FakePlatform::default());
+        let (client, known) = paired(&fixture).await;
+        (fixture, client, known)
+    });
+    let watching = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (mut watch, _) = watching
+        .block_on(PresenceWatch::open(&client, &known))
+        .unwrap();
+    // The host vanishes without a word: its tasks stop before they can close the connection.
+    hosting.shutdown_timeout(WAIT);
+    let waited = watching.block_on(async {
+        tokio::time::pause();
+        let started = tokio::time::Instant::now();
+        let error = watch.changed().await.err().unwrap();
+        assert!(error.is_unanswered(), "{error}");
+        started.elapsed()
+    });
+    // The first unanswered keep-alive restarts the 20 second timeout.
+    assert!(
+        (Duration::from_secs(19)..Duration::from_secs(27)).contains(&waited),
+        "{waited:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

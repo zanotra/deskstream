@@ -1,6 +1,8 @@
 //! The first control exchange. The opening selects the reply codec, even when the
 //! negotiated version is 19. After it, only presence updates keep that codec.
 
+use std::net::SocketAddr;
+
 use deskstream_proto::audio::HostAudio;
 use deskstream_proto::control::{
     ClientHello, ClientOpening, Display, DisplayId, ExtensibleClientHello, ExtensibleHostHello,
@@ -15,7 +17,7 @@ use deskstream_proto::{
 
 use crate::client::SessionOptions;
 use crate::error::{NetError, Result};
-use crate::identity::Identity;
+use crate::identity::{Fingerprint, Identity};
 use crate::store::KnownHost;
 use crate::{framing, names, transport};
 
@@ -77,7 +79,7 @@ pub(crate) struct Client<'a> {
 enum Destination<'a> {
     Pair(&'a str),
     Session(&'a KnownHost),
-    Presence(&'a transport::PresenceEndpoint, &'a KnownHost),
+    Presence(&'a transport::PresenceEndpoint, SocketAddr, Fingerprint),
 }
 
 impl Destination<'_> {
@@ -87,10 +89,8 @@ impl Destination<'_> {
             Self::Session(host) => {
                 transport::connect(identity, &host.address, Some(host.fingerprint)).await
             }
-            Self::Presence(endpoint, host) => {
-                endpoint
-                    .connect(identity, &host.address, host.fingerprint)
-                    .await
+            Self::Presence(endpoint, remote, expected) => {
+                endpoint.connect(identity, *remote, *expected).await
             }
         }
     }
@@ -104,9 +104,10 @@ impl<'a> Client<'a> {
     pub async fn watch(
         endpoint: &'a transport::PresenceEndpoint,
         identity: &'a Identity,
-        host: &'a KnownHost,
+        remote: SocketAddr,
+        expected: Fingerprint,
     ) -> Result<Self> {
-        Self::dial(identity, Destination::Presence(endpoint, host)).await
+        Self::dial(identity, Destination::Presence(endpoint, remote, expected)).await
     }
 
     async fn dial(identity: &'a Identity, destination: Destination<'a>) -> Result<Self> {

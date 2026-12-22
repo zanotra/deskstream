@@ -29,6 +29,9 @@ const SLOW: Duration = Duration::from_millis(50);
 pub enum Observation {
     Presence(Presence),
     RoundTrip(Duration),
+    /// The device has had time to answer, and the check goes on. Only news to a card whose first
+    /// check is still open.
+    Unanswered,
     /// The watch could not start, or it ended.
     Failed(NetError),
 }
@@ -36,6 +39,8 @@ pub enum Observation {
 #[derive(Clone, Debug, PartialEq)]
 enum Reach {
     Checking,
+    /// The first check has waited long enough to say so, and may still be answered.
+    Unanswered,
     Answering {
         streaming: Streaming,
     },
@@ -138,6 +143,11 @@ impl HostEntry {
                     self.last_seen = Some(now);
                 }
             }
+            Observation::Unanswered => {
+                if self.reach == Reach::Checking {
+                    self.reach = Reach::Unanswered;
+                }
+            }
             Observation::Failed(error) => {
                 self.round_trips.clear();
                 self.host_protocol = None;
@@ -183,7 +193,7 @@ impl HostEntry {
             _ if self.session_here => Some(Action::Disconnect),
             // Started from a terminal, so this launcher cannot end it.
             _ if self.streaming_here() => None,
-            Reach::Checking | Reach::Answering { .. } => Some(Action::Connect),
+            Reach::Checking | Reach::Unanswered | Reach::Answering { .. } => Some(Action::Connect),
             Reach::NotPaired => Some(Action::PairAgain),
             _ => None,
         }
@@ -273,6 +283,10 @@ impl HostEntry {
                 row.action = "Take over".into();
                 row.action_glyph = Glyph::Swap;
                 ("In use", Glyph::Cast, Tone::Warn)
+            }
+            Reach::Unanswered => {
+                row.detail = "Not answering yet".into();
+                ("Offline", Glyph::WifiOff, Tone::Neutral)
             }
             Reach::Away { seen } => {
                 row.detail = match seen {
@@ -499,8 +513,19 @@ mod tests {
         host.session_here = true;
         assert_eq!(host.row(at(0)).status, "CONNECTING");
         assert_eq!(host.action(), Some(Action::Disconnect));
-        // A device that turns out not to answer cannot be connected to until it does.
+        // A slow link may still answer, so a check that takes long leaves Connect alone.
         host.session_here = false;
+        host.observe(Observation::Unanswered, at(2));
+        let row = host.row(at(2));
+        assert_eq!(
+            (row.status.as_str(), row.glyph),
+            ("OFFLINE", Glyph::WifiOff)
+        );
+        assert_eq!(row.detail, "Not answering yet");
+        assert!(row.can_act);
+        assert_eq!(host.action(), Some(Action::Connect));
+        assert_eq!(host.tray_title(), "Connect to Studio");
+        // A device that turns out not to answer cannot be connected to until it does.
         host.observe(Observation::Failed(timed_out()), at(5));
         assert_eq!(host.action(), None);
         assert!(!host.row(at(5)).can_act);
