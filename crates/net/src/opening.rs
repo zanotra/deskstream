@@ -17,8 +17,9 @@ use deskstream_proto::{
 
 use crate::client::SessionOptions;
 use crate::error::{NetError, Result};
-use crate::identity::{Fingerprint, Identity};
+use crate::identity::Identity;
 use crate::store::KnownHost;
+use crate::tokens::Tokens;
 use crate::{framing, names, transport};
 
 #[derive(Clone, Copy)]
@@ -78,36 +79,38 @@ pub(crate) struct Client<'a> {
 
 enum Destination<'a> {
     Pair(&'a str),
-    Session(&'a KnownHost),
-    Presence(&'a transport::PresenceEndpoint, SocketAddr, Fingerprint),
+    Session(&'a KnownHost, Option<&'a Tokens>),
+    Presence(&'a transport::PresenceEndpoint, SocketAddr, &'a KnownHost),
 }
 
 impl Destination<'_> {
     async fn connect(&self, identity: &Identity) -> Result<quinn::Connection> {
         match self {
             Self::Pair(address) => transport::connect(identity, address, None).await,
-            Self::Session(host) => {
-                transport::connect(identity, &host.address, Some(host.fingerprint)).await
-            }
-            Self::Presence(endpoint, remote, expected) => {
-                endpoint.connect(identity, *remote, *expected).await
+            Self::Session(host, tokens) => transport::connect_paired(identity, host, *tokens).await,
+            Self::Presence(endpoint, remote, host) => {
+                endpoint.connect(identity, *remote, host).await
             }
         }
     }
 }
 
 impl<'a> Client<'a> {
-    pub async fn connect(identity: &'a Identity, host: &'a KnownHost) -> Result<Self> {
-        Self::dial(identity, Destination::Session(host)).await
+    pub async fn connect(
+        identity: &'a Identity,
+        host: &'a KnownHost,
+        tokens: Option<&'a Tokens>,
+    ) -> Result<Self> {
+        Self::dial(identity, Destination::Session(host, tokens)).await
     }
 
     pub async fn watch(
         endpoint: &'a transport::PresenceEndpoint,
         identity: &'a Identity,
         remote: SocketAddr,
-        expected: Fingerprint,
+        host: &'a KnownHost,
     ) -> Result<Self> {
-        Self::dial(identity, Destination::Presence(endpoint, remote, expected)).await
+        Self::dial(identity, Destination::Presence(endpoint, remote, host)).await
     }
 
     async fn dial(identity: &'a Identity, destination: Destination<'a>) -> Result<Self> {

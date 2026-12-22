@@ -30,6 +30,7 @@ use crate::identity::Identity;
 use crate::opening;
 use crate::share::{self, Announcements, Clipboard, FilesCommand, ShareLink, ShareStatus};
 use crate::store::KnownHost;
+use crate::tokens::Tokens;
 
 /// Pings that start a session, close together so the clocks relate within its first moments,
 /// and the pace after them.
@@ -388,9 +389,15 @@ impl InputSender {
 pub struct Connected<'a>(opening::Client<'a>);
 
 /// Connects to a paired host. Splitting this from [`Connected::start`] lets the client get its
-/// decoders ready while the handshake runs.
-pub async fn connect<'a>(identity: &'a Identity, host: &'a KnownHost) -> Result<Connected<'a>> {
-    Ok(Connected(opening::Client::connect(identity, host).await?))
+/// decoders ready while the handshake runs. The host's token in `tokens`, if there is one, saves
+/// the round trip that validates this client's address.
+pub async fn connect<'a>(
+    identity: &'a Identity,
+    host: &'a KnownHost,
+    tokens: Option<&'a Tokens>,
+) -> Result<Connected<'a>> {
+    let client = opening::Client::connect(identity, host, tokens).await?;
+    Ok(Connected(client))
 }
 
 impl Connected<'_> {

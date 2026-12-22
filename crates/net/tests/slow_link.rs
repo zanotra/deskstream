@@ -271,7 +271,7 @@ async fn busy_session() -> (ClientSession, Incoming, BusyScreen) {
         max_bitrate: None,
         requests: SessionRequests::default(),
     };
-    let connecting = client::connect(&me, &known).await.unwrap();
+    let connecting = client::connect(&me, &known, None).await.unwrap();
     let (session, incoming) = connecting.start(options).await.unwrap();
     (session, incoming, screen)
 }

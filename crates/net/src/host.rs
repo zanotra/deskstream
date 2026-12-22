@@ -472,8 +472,9 @@ impl Host {
         let handshakes = Arc::new(HandshakeLimiter::default());
         let unpaired = Arc::new(Semaphore::new(MAX_UNPAIRED));
         while let Some(incoming) = endpoint.accept().await {
-            // A retry round trip proves the client owns its source address before the host does
-            // any handshake work for it.
+            // A client proves it owns its source address before the host does any handshake work
+            // for it: by a retry's round trip, or by a token from an earlier connection. A token
+            // that is not valid counts as none.
             if !incoming.remote_address_validated() {
                 // Fails only for an address already validated, which this branch excludes.
                 let _ = incoming.retry();

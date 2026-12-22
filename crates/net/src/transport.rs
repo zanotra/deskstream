@@ -11,7 +11,9 @@ use tracing::warn;
 
 use crate::error::{NetError, Result};
 use crate::identity::{Fingerprint, Identity};
+use crate::store::KnownHost;
 use crate::tls;
+use crate::tokens::{self, Tokens};
 
 /// The name every client connects to. Certificates are pinned by fingerprint, so it is never
 /// checked; it only has to be a valid DNS name for the TLS handshake.
@@ -20,19 +22,36 @@ const SERVER_NAME: &str = "deskstream";
 /// Room in each endpoint socket for packets the network task has not read yet.
 const SOCKET_BUFFER: usize = 4 << 20;
 
+/// About the most memory a host spends on which tokens were used.
+const TOKEN_LOG: usize = 1 << 20;
+
 /// What the host lets a paired client in session have on the way at once: every transfer's
 /// credit, the small files asked for ahead, and the control stream's window beside them. It
 /// follows the bytes agreed on, not the number of streams.
 pub(crate) const SESSION_RECEIVE_WINDOW: u32 =
     (1 + MAX_TRANSFERS) * FILE_CREDIT + SMALL_FILES_BYTES;
 
+/// How much the host sends before the client's first acknowledgement says anything of the path.
+/// QUIC's usual 14 KB makes an opening keyframe of 1 MB wait six round trips. This saves four of
+/// them. More of it would save up to two more on a fast path, but on a slow one with a short queue
+/// most of a larger burst is lost, and the first picture comes later than it would have.
+const INITIAL_WINDOW: u64 = 256 << 10;
+
 /// QUIC stream priority for the control stream (input, keyframe requests, pings/pongs, cursor
-/// updates), above video frames (QUIC's default priority of 0).
+/// updates), above video frames.
 pub(crate) const CONTROL_PRIORITY: i32 = 1;
+
+/// QUIC stream priority for the session's video frame `number`: older ones first. Lost packets of
+/// a frame go to the back of their priority's queue, where the frames behind it, which cannot be
+/// decoded without it, would otherwise all go before them.
+pub(crate) fn video_priority(number: u64) -> i32 {
+    // Starts over after months of video, when it matters for one round trip.
+    -((number % (1 << 30)) as i32)
+}
 
 /// QUIC stream priority for background clipboard and file transfers, below both control messages
 /// and video frames.
-pub(crate) const TRANSFER_PRIORITY: i32 = -1;
+pub(crate) const TRANSFER_PRIORITY: i32 = i32::MIN;
 
 fn common_config() -> quinn::TransportConfig {
     let mut config = quinn::TransportConfig::default();
@@ -72,11 +91,12 @@ fn host_transport() -> quinn::TransportConfig {
     // first keyframe, even at the minimum MTU. Send individual video packets.
     #[cfg(windows)]
     config.enable_segmentation_offload(false);
-    // Drain same-priority streams in write order instead of round-robin interleaving: the
-    // client's sequencer cannot decode frame N+1 until frame N finishes, so completing N first
-    // avoids head-of-line delay while control (priority 1) still preempts video (0) and
-    // background transfers (-1) yield to both.
+    // Finish a stream before going on to the next, instead of interleaving those of the same
+    // priority. Control still preempts video, and transfers yield to both.
     config.send_fairness(false);
+    let mut congestion = quinn::congestion::CubicConfig::default();
+    congestion.initial_window(INITIAL_WINDOW);
+    config.congestion_controller_factory(Arc::new(congestion));
     config
 }
 
@@ -157,7 +177,23 @@ pub fn default_listen_addr() -> SocketAddr {
     )
 }
 
-pub fn host_endpoint(identity: &Identity, listen: SocketAddr) -> Result<quinn::Endpoint> {
+/// The tokens a host gives each client, for one later connection to skip the retry. quinn seals
+/// them with a key it makes for the endpoint, and remembers the used ones in memory, so both are
+/// gone together when the host stops and no token works twice.
+fn host_tokens() -> quinn::ValidationTokenConfig {
+    let mut config = quinn::ValidationTokenConfig::default();
+    // Each connection uses at most one, so one each keeps a client supplied.
+    config.sent(1);
+    config.lifetime(tokens::LIFETIME);
+    // Past the memory, a filter takes some unused tokens for used ones, which costs those clients
+    // the retry.
+    config.log(Arc::new(quinn::BloomTokenLog::new_expected_items(
+        TOKEN_LOG, 100_000,
+    )));
+    config
+}
+
+fn host_config(identity: &Identity) -> Result<quinn::ServerConfig> {
     let crypto = QuicServerConfig::try_from(tls::server_config(identity)?)
         .map_err(|_| NetError::Protocol("TLS configuration has no QUIC cipher suite"))?;
     let mut config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
@@ -165,11 +201,16 @@ pub fn host_endpoint(identity: &Identity, listen: SocketAddr) -> Result<quinn::E
     // Connections waiting for the host to accept them. The host accepts as fast as they arrive and
     // bounds handshakes itself, so this only caps a burst.
     config.max_incoming(64);
+    config.validation_token_config(host_tokens());
+    Ok(config)
+}
+
+pub fn host_endpoint(identity: &Identity, listen: SocketAddr) -> Result<quinn::Endpoint> {
     let runtime = quinn::default_runtime()
         .ok_or(NetError::Protocol("no async runtime for the QUIC endpoint"))?;
     Ok(quinn::Endpoint::new(
         quinn::EndpointConfig::default(),
-        Some(config),
+        Some(host_config(identity)?),
         bind(listen)?,
         runtime,
     )?)
@@ -181,6 +222,28 @@ pub async fn connect(
     identity: &Identity,
     address: &str,
     expected: Option<Fingerprint>,
+) -> Result<quinn::Connection> {
+    connect_with(identity, address, expected, Arc::new(quinn::NoneTokenStore)).await
+}
+
+/// Connects to a paired host for a session, using the token it gave last.
+pub(crate) async fn connect_paired(
+    identity: &Identity,
+    host: &KnownHost,
+    tokens: Option<&Tokens>,
+) -> Result<quinn::Connection> {
+    let token: Arc<dyn quinn::TokenStore> = match tokens {
+        Some(tokens) => tokens.spend(host).await,
+        None => Arc::new(quinn::NoneTokenStore),
+    };
+    connect_with(identity, &host.address, Some(host.fingerprint), token).await
+}
+
+async fn connect_with(
+    identity: &Identity,
+    address: &str,
+    expected: Option<Fingerprint>,
+    token: Arc<dyn quinn::TokenStore>,
 ) -> Result<quinn::Connection> {
     let remote = resolve(address).await?;
     let local = match remote {
@@ -195,7 +258,8 @@ pub async fn connect(
         bind(local)?,
         runtime,
     )?;
-    dial(&endpoint, identity, remote, expected, client_transport()).await
+    let transport = client_transport();
+    dial(&endpoint, identity, remote, expected, transport, token).await
 }
 
 fn presence_transport() -> quinn::TransportConfig {
@@ -213,16 +277,26 @@ fn presence_transport() -> quinn::TransportConfig {
 /// Watches share one small socket per address family, bound on first use.
 #[derive(Default)]
 pub struct PresenceEndpoint {
+    tokens: Option<Tokens>,
     v4: tokio::sync::OnceCell<quinn::Endpoint>,
     v6: tokio::sync::OnceCell<quinn::Endpoint>,
 }
 
 impl PresenceEndpoint {
+    /// Watches collect the hosts' tokens in `tokens` for the sessions that follow, and use none:
+    /// one tried every second or so on a device that is off would use up its token.
+    pub fn collecting(tokens: Tokens) -> Self {
+        Self {
+            tokens: Some(tokens),
+            ..Self::default()
+        }
+    }
+
     pub(crate) async fn connect(
         &self,
         identity: &Identity,
         remote: SocketAddr,
-        expected: Fingerprint,
+        host: &KnownHost,
     ) -> Result<quinn::Connection> {
         let (cell, local) = match remote {
             SocketAddr::V4(_) => (&self.v4, SocketAddr::from(([0, 0, 0, 0], 0))),
@@ -240,14 +314,13 @@ impl PresenceEndpoint {
                 )?)
             })
             .await?;
-        dial(
-            endpoint,
-            identity,
-            remote,
-            Some(expected),
-            presence_transport(),
-        )
-        .await
+        let token: Arc<dyn quinn::TokenStore> = match &self.tokens {
+            Some(tokens) => tokens.collect(host),
+            None => Arc::new(quinn::NoneTokenStore),
+        };
+        let expected = Some(host.fingerprint);
+        let transport = presence_transport();
+        dial(endpoint, identity, remote, expected, transport, token).await
     }
 }
 
@@ -257,11 +330,13 @@ async fn dial(
     remote: SocketAddr,
     expected: Option<Fingerprint>,
     transport: quinn::TransportConfig,
+    token: Arc<dyn quinn::TokenStore>,
 ) -> Result<quinn::Connection> {
     let crypto = QuicClientConfig::try_from(tls::client_config(identity, expected)?)
         .map_err(|_| NetError::Protocol("TLS configuration has no QUIC cipher suite"))?;
     let mut config = quinn::ClientConfig::new(Arc::new(crypto));
     config.transport_config(Arc::new(transport));
+    config.token_store(token);
     let connecting = endpoint.connect_with(config, remote, SERVER_NAME)?;
     connecting.await.map_err(NetError::from_connection)
 }
@@ -297,9 +372,20 @@ pub async fn resolve(address: &str) -> Result<SocketAddr> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::Ordering;
+    use std::time::SystemTime;
+
     use deskstream_proto::CloseCode;
 
     use super::*;
+
+    fn known(host: &Identity, endpoint: &quinn::Endpoint) -> KnownHost {
+        KnownHost {
+            name: "Host".into(),
+            address: endpoint.local_addr().unwrap().to_string(),
+            fingerprint: host.fingerprint(),
+        }
+    }
 
     #[tokio::test]
     async fn presence_connections_share_a_source_port() {
@@ -307,8 +393,9 @@ mod tests {
         let client = Identity::generate().unwrap();
         let server = host_endpoint(&host, SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
         let address = server.local_addr().unwrap();
+        let known = known(&host, &server);
         let endpoint = PresenceEndpoint::default();
-        let connect = || endpoint.connect(&client, address, host.fingerprint());
+        let connect = || endpoint.connect(&client, address, &known);
         let accept = || async { server.accept().await.unwrap().await.unwrap() };
         let (one, first) = tokio::join!(connect(), accept());
         let _one = one.unwrap();
@@ -316,6 +403,65 @@ mod tests {
         let _two = two.unwrap();
         assert_eq!(first.remote_address(), second.remote_address());
         assert_ne!(first.stable_id(), second.stable_id());
+    }
+
+    /// The real time and some more.
+    #[derive(Default)]
+    struct Ahead(std::sync::atomic::AtomicU64);
+
+    impl quinn::TimeSource for Ahead {
+        fn now(&self) -> SystemTime {
+            SystemTime::now() + Duration::from_secs(self.0.load(Ordering::Acquire))
+        }
+    }
+
+    #[tokio::test]
+    async fn an_expired_token_only_costs_the_retry() {
+        let host = Identity::generate().unwrap();
+        let client = Identity::generate().unwrap();
+        let clock = Arc::new(Ahead::default());
+        let mut config = host_config(&host).unwrap();
+        config.time_source(Arc::clone(&clock) as Arc<dyn quinn::TimeSource>);
+        let endpoint =
+            quinn::Endpoint::server(config, SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        let known = known(&host, &endpoint);
+        let dir = tempfile::tempdir().unwrap();
+        let tokens = Tokens::new(dir.path().to_owned());
+        // Connects as `Host::serve` accepts, and says whether that took a retry.
+        let retried = async || {
+            let accept = async {
+                let mut retried = false;
+                loop {
+                    let incoming = endpoint.accept().await.unwrap();
+                    if incoming.remote_address_validated() {
+                        return (incoming.await.unwrap(), retried);
+                    }
+                    incoming.retry().unwrap();
+                    retried = true;
+                }
+            };
+            let connect = connect_paired(&client, &known, Some(&tokens));
+            let (connection, (_accepted, retried)) = tokio::join!(connect, accept);
+            let _connection = connection.unwrap();
+            // Kept on a blocking thread once it arrives, under another name while it is written.
+            let kept = |entry: std::io::Result<std::fs::DirEntry>| {
+                entry.unwrap().path().extension().is_none()
+            };
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while !std::fs::read_dir(dir.path()).unwrap().any(kept) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the host's token is kept");
+            retried
+        };
+        let lifetime = tokens::LIFETIME.as_secs();
+        assert!(retried().await, "a new client");
+        clock.0.fetch_add(lifetime - 60, Ordering::AcqRel);
+        assert!(!retried().await, "a minute before the token expires");
+        clock.0.fetch_add(lifetime + 60, Ordering::AcqRel);
+        assert!(retried().await, "a minute after");
     }
 
     #[tokio::test]
@@ -365,10 +511,10 @@ mod tests {
 
     #[test]
     fn stream_priorities_order_control_above_video_above_transfers() {
-        const {
-            assert!(CONTROL_PRIORITY > 0);
-            assert!(TRANSFER_PRIORITY < 0);
-        }
+        let frames = [0, 1, 2, (1 << 30) - 1].map(video_priority);
+        assert!(CONTROL_PRIORITY > frames[0]);
+        assert!(frames.is_sorted_by(|older, newer| older > newer));
+        assert!(TRANSFER_PRIORITY < frames[3]);
     }
 
     #[tokio::test]

@@ -50,9 +50,10 @@ platform notes); the RTX 4090 decodes all of them through D3D11 (DXVA HEVC Main 
 7. Speed: the client connects while its GPU starts, so the first picture shows in about 140 ms
    instead of 400. Measured and left out because they gained nothing: presenting on vblank
    through a waitable swap chain (the display stage stayed about 5.7 ms in every present mode,
-   which points at Windows composition) and other congestion controllers or initial windows (on
-   the LAN the window is tens of megabytes and nothing is lost). Next: a 120 Hz virtual display
-   on the Mac (step 2 of displays below), and the 3.5 ms a frame takes to transfer.
+   which points at Windows composition) and other congestion controllers (on the LAN the window is
+   tens of megabytes and nothing is lost). A larger initial window gains nothing there either, but
+   does [over a VPN](#connection). Next: a 120 Hz virtual display on the Mac (step 2 of displays
+   below), and the 3.5 ms a frame takes to transfer.
 8. The other direction: a Windows host (DXGI Desktop Duplication, NVENC, SendInput, WASAPI
    loopback sound, and a Windows Service for the login and UAC screens) and a Mac client
    (VideoToolbox decoding, Metal). The protocol and `deskstream-net` already run anywhere, so this
@@ -136,6 +137,22 @@ trip, so the host gives each stream a file's credit, 4 MiB, and the credit alone
 file has on the way. `crates/clipboard/examples/files_bench.rs` measures files sent or read as a
 paste reads them, and the video's latency and bitrate meanwhile, on loopback through a relay that
 delays packets, or files sent between two machines.
+
+The first picture takes the longest over a VPN, where each round trip counts:
+
+- The host sends up to 256 KiB before the first acknowledgement (`INITIAL_WINDOW`). QUIC's usual
+  14 KB would make an opening keyframe of 1 MB wait six round trips, and this saves four. Nothing
+  is known of the path yet, so the size comes from links with a queue of 10 to 20 ms at 10 to
+  100 Mbps as well as fast ones. 1 MiB saves one or two round trips more on a fast link, but
+  overruns such a queue, and the first picture then comes later than with 256 KiB.
+- A client that connected before skips the retry that validates its address, one round trip, with
+  a token the host gave it on an earlier connection (see [connection limits](#connection-limits)).
+  The client keeps the newest token of each host address in `tokens` in its data folder
+  (`Tokens`), in files only its user can read, and never logs one. Those that have expired, such as
+  a forgotten host's, go the next time one is kept. They are files because the launcher runs each
+  session as a process of its own. The launcher's watches collect a token on each connection and use
+  none, since attempts at a device that is off would use them up. A session takes the token out of
+  its file before it uses it, and gets the next one as it connects.
 
 ## Pairing
 
@@ -230,7 +247,15 @@ to show whether it answers and who is streaming from it.
 
 The host serves one person, so it bounds what strangers on the network can make it hold:
 
-- A QUIC retry validates each client's address before any handshake work.
+- Each client's address is validated before any handshake work: by a QUIC retry, or by a token
+  from an earlier connection. Each connection gives the client one token, sealed by the host and
+  good for one connection from the same IP address within a week. A token that is forged, expired,
+  used before or from another address counts as none, so it costs the retry and never the
+  connection. A token shows that a client had the address, not who it is: strangers get them too,
+  and every limit below applies the same. The week covers a client that was away for a few days, and
+  a watch's token that waits as long for a session, and bounds how long an address that has changed
+  hands still passes. The key and the memory of used tokens (`BloomTokenLog`, about 1 MiB at most)
+  last as long as the host's endpoint, so its restart voids every token and none works twice.
 - At most 32 handshakes run at once, 4 per IPv4 address or IPv6 /64, each within 5 seconds.
 - After the handshake, paired clients go straight on. Unpaired peers can only pair; at most 4 are
   handled at once (more are closed with `CloseCode::Busy`), each within one 10-second deadline.
@@ -406,6 +431,9 @@ client pauses it.
   another. Once the link is late, the keyframe that starts a stream over waits until everything it
   was behind on has arrived. All of a session's streams count together, since they share the
   connection.
+- Older frames go first (`video_priority`). When packets of a frame are lost, QUIC would send them
+  again only after every frame queued behind it, though none of those can be decoded without it. On
+  a link with a short queue, that made the first picture come at 250 or at 650 ms by chance.
 - The streams' bitrate follows what the link carries (`Rate`), so frames seldom have to wait at all.
   Each acknowledgement says how long a frame waited for the ones before it and how fast the link
   carried it. When frames keep waiting for 150 ms and the wait does not shrink, the streams are

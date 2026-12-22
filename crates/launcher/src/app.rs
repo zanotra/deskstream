@@ -112,17 +112,10 @@ fn log_to(data: &Data) -> Result<()> {
     let path = data.dir().join("launcher.log");
     let file = std::fs::File::create(&path)
         .with_context(|| format!("could not create {}", path.display()))?;
-    use tracing_subscriber::prelude::*;
+    use tracing_subscriber::util::SubscriberInitExt;
 
     let filter = crate::log_filter(std::env::var("RUST_LOG").ok().as_deref());
-    tracing_subscriber::registry()
-        .with(filter)
-        .with(
-            tracing_subscriber::fmt::layer()
-                .with_writer(Mutex::new(file))
-                .with_ansi(false),
-        )
-        .init();
+    crate::log_subscriber(filter, Mutex::new(file), false).init();
     Ok(())
 }
 
@@ -257,7 +250,7 @@ impl App {
         let (mode, rx) = watch::channel(WatchMode::Hidden);
         let network = Network {
             post: post.clone(),
-            endpoint: Arc::default(),
+            endpoint: Arc::new(PresenceEndpoint::collecting(data.tokens())),
             mode: rx,
             runtime: runtime.handle().clone(),
             identity,

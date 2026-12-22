@@ -281,7 +281,7 @@ async fn record(
         requests: SessionRequests::default(),
     };
     let started = Instant::now();
-    let (session, incoming) = client::connect(identity, host)
+    let (session, incoming) = client::connect(identity, host, None)
         .await
         .map_err(|error| error.to_string())?
         .start(options)
