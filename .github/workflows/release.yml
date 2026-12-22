@@ -595,7 +595,7 @@ jobs:
 
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" --clobber "${assets[@]}"
-            edit_args=(--notes-file "$notes")
+            edit_args=(--title "$TAG" --notes-file "$notes")
             if [ "$DRAFT" = "false" ]; then
               edit_args+=(--draft=false)
             fi
@@ -609,7 +609,7 @@ jobs:
             create_args=(
               "$TAG"
               "${assets[@]}"
-              --title "deskstream $TAG"
+              --title "$TAG"
               --notes-file "$notes"
               --target "$GITHUB_SHA"
             )
