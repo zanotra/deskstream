@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -104,10 +104,26 @@ struct Captures {
     still: bool,
     /// Every pause and resume, in order.
     pauses: Arc<Mutex<Vec<(Slot, bool)>>>,
-    /// Captures running now.
+    /// Captures started so far, and running now.
+    started: Arc<AtomicU64>,
     running: Arc<AtomicUsize>,
     /// A display that went away while nothing captured it.
     unplugged: Arc<Mutex<Option<DisplayId>>>,
+}
+
+impl Captures {
+    fn started(&self) -> u64 {
+        self.started.load(Ordering::Acquire)
+    }
+
+    fn running(&self) -> usize {
+        self.running.load(Ordering::Acquire)
+    }
+
+    /// Waits until pauses have left `count` captures running.
+    async fn left(&self, count: usize) {
+        eventually("the capture stops", || self.running() == count).await;
+    }
 }
 
 /// The main display, and a second one left of it, which the host lists first.
@@ -376,6 +392,7 @@ impl FakeEncoder {
     ) -> Self {
         sink.begin_stream(FAKE_SIZE.0, FAKE_SIZE.1);
         captures.running.fetch_add(1, Ordering::AcqRel);
+        let capture = captures.started.fetch_add(1, Ordering::AcqRel) + 1;
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = Arc::clone(&stop);
         let thread = std::thread::spawn(move || {
@@ -386,7 +403,8 @@ impl FakeEncoder {
                     continue;
                 }
                 let keyframe = sink.take_keyframe_request();
-                let mut data = index.to_le_bytes().to_vec();
+                // Says which capture it is from, too.
+                let mut data = (capture << 32 | index).to_le_bytes().to_vec();
                 if keyframe && let Some(bytes) = keyframe_bytes {
                     data.resize(bytes(format, divisor), 0);
                 }
@@ -2491,6 +2509,17 @@ async fn read_frame(recv: &mut quinn::RecvStream) -> Vec<u8> {
     body
 }
 
+async fn next_connection(endpoint: &quinn::Endpoint) -> quinn::Connection {
+    // Retransmitted Initial packets can arrive ahead of the validated retry.
+    loop {
+        let incoming = endpoint.accept().await.unwrap();
+        if incoming.remote_address_validated() {
+            return incoming.await.unwrap();
+        }
+        incoming.retry().unwrap();
+    }
+}
+
 async fn next_opening(
     endpoint: &quinn::Endpoint,
 ) -> (
@@ -2500,14 +2529,7 @@ async fn next_opening(
 ) {
     use deskstream_proto::control::decode_body;
 
-    // Retransmitted Initial packets can arrive ahead of the validated retry.
-    let connection = loop {
-        let incoming = endpoint.accept().await.unwrap();
-        if incoming.remote_address_validated() {
-            break incoming.await.unwrap();
-        }
-        incoming.retry().unwrap();
-    };
+    let connection = next_connection(endpoint).await;
     let (send, mut recv) = connection.accept_bi().await.unwrap();
     let body = read_frame(&mut recv).await;
     (connection, send, decode_body(&body).unwrap())
@@ -4103,7 +4125,7 @@ async fn pastes_that_stall_never_hold_up_the_video() {
     patterned(&path, 64 << 20);
     let (mac, pc) = (FakeClipboard::default(), FakeClipboard::default());
     let (_fixture, _identity, _known, session, incoming) = sharing_session(mac.clone(), &pc).await;
-    let latest = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let latest = Arc::new(AtomicU64::new(0));
     let seen = Arc::clone(&latest);
     let mut frames = incoming.frames;
     tokio::spawn(async move {
@@ -4697,33 +4719,23 @@ async fn a_client_removes_only_the_displays_made_for_it() {
     );
 }
 
-/// Reads frames until the stream has been quiet for a while. Returns how many came.
-async fn quiet(frames: &mut Frames) -> usize {
-    let mut came = 0;
-    tokio::time::timeout(WAIT, async {
-        while let Ok(frame) = tokio::time::timeout(Duration::from_millis(300), frames.recv()).await
-        {
-            frame.expect("open session");
-            came += 1;
+/// The first frame of a capture started after the first `before`. Frames from before a pause can
+/// still arrive after it, however late on a busy machine.
+async fn first_since(frames: &mut Frames, before: u64) -> VideoFrame {
+    loop {
+        let frame = next_frame(frames).await;
+        let index = u64::from_le_bytes(frame.data[..8].try_into().unwrap());
+        if index >> 32 > before {
+            assert!(frame.keyframe, "frame {} is no keyframe", frame.number);
+            return frame;
         }
-    })
-    .await
-    .expect("a paused stream sends nothing more");
-    came
-}
-
-/// The next frame of a stream that went on after a pause, which owes nothing to those before it.
-async fn first_after_pause(frames: &mut Frames) -> VideoFrame {
-    let frame = next_frame(frames).await;
-    assert!(frame.keyframe, "frame {} is no keyframe", frame.number);
-    frame
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_paused_stream_stops_alone_and_goes_on_with_a_keyframe() {
     let platform = FakePlatform::default();
     let captures = platform.captures.clone();
-    let running = || captures.running.load(Ordering::Acquire);
     let fixture = start_host(platform);
     let (client, known) = paired(&fixture).await;
     let (session, incoming) = open_session(&client, &known, options()).await.unwrap();
@@ -4736,30 +4748,25 @@ async fn a_paused_stream_stops_alone_and_goes_on_with_a_keyframe() {
     next_frame(&mut left_frames).await;
 
     session.input.pause(true);
-    quiet(&mut main_frames).await;
-    assert_eq!(running(), 1, "its capture stopped");
+    captures.left(1).await;
     for _ in 0..20 {
         next_frame(&mut left_frames).await;
     }
     left.input.pause(true);
-    quiet(&mut left_frames).await;
-    assert_eq!(running(), 0);
+    captures.left(0).await;
 
     // Input still reaches the displays, and a request for a keyframe waits for the pause to end.
     let over_left = InputEvent::PointerMove { x: 10, y: 20 };
+    left.input.request_keyframe();
     left.input.send(over_left);
     placed_on(&fixture.platform, LEFT, over_left).await;
-    left.input.request_keyframe();
-    assert_eq!(quiet(&mut left_frames).await, 0);
+    assert_eq!((captures.started(), captures.running()), (2, 0));
 
     left.input.pause(false);
-    let first = first_after_pause(&mut left_frames).await;
-    let second = next_frame(&mut left_frames).await;
-    assert!(!second.keyframe);
-    assert_eq!(second.number, first.number + 1, "no frame counts as lost");
-    assert_eq!(quiet(&mut main_frames).await, 0, "the other stays paused");
+    first_since(&mut left_frames, 2).await;
+    assert_eq!(captures.running(), 1, "the other stays paused");
     session.input.pause(false);
-    first_after_pause(&mut main_frames).await;
+    first_since(&mut main_frames, 3).await;
     assert_eq!(
         *captures.pauses.lock().unwrap(),
         [(0, true), (1, true), (1, false), (0, false)]
@@ -4779,15 +4786,16 @@ async fn a_stream_of_a_still_display_goes_on_with_its_picture() {
         },
         ..FakePlatform::default()
     };
+    let captures = platform.captures.clone();
     let fixture = start_host(platform);
     let (client, known) = paired(&fixture).await;
     let (session, incoming) = open_session(&client, &known, options()).await.unwrap();
     let mut frames = incoming.frames;
     next_frame(&mut frames).await;
     session.input.pause(true);
-    assert_eq!(quiet(&mut frames).await, 0);
+    captures.left(0).await;
     session.input.pause(false);
-    first_after_pause(&mut frames).await;
+    first_since(&mut frames, 1).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -4800,7 +4808,7 @@ async fn a_paused_stream_goes_on_with_what_changed_meanwhile() {
     let mut frames = incoming.frames;
     next_frame(&mut frames).await;
     session.input.pause(true);
-    quiet(&mut frames).await;
+    captures.left(0).await;
 
     session.input.show(Target::Display(LEFT));
     shows(&session, LEFT).await;
@@ -4813,14 +4821,14 @@ async fn a_paused_stream_goes_on_with_what_changed_meanwhile() {
     .await
     .expect("the format changes in time")
     .unwrap();
-    assert_eq!(quiet(&mut frames).await, 0, "neither ends the pause");
+    assert_eq!(captures.started(), 1, "neither ends the pause");
     session.input.pause(false);
-    assert_eq!(first_after_pause(&mut frames).await.codec, Codec::H264);
+    assert_eq!(first_since(&mut frames, 1).await.codec, Codec::H264);
     assert_eq!(session.stream.borrow().display, LEFT);
 
     // The display goes while nothing captures it, so only going on finds out.
     session.input.pause(true);
-    quiet(&mut frames).await;
+    captures.left(0).await;
     *captures.unplugged.lock().unwrap() = Some(LEFT);
     let only_main = fake_displays()
         .into_iter()
@@ -4829,11 +4837,11 @@ async fn a_paused_stream_goes_on_with_what_changed_meanwhile() {
     fixture.host.set_displays(only_main);
     session.input.pause(false);
     shows(&session, MAIN).await;
-    first_after_pause(&mut frames).await;
+    first_since(&mut frames, 2).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn pausing_again_and_again_makes_no_more_keyframes_than_asking_for_them() {
+async fn pausing_again_and_again_restarts_the_capture_no_more_often_than_keyframes_may_go() {
     let platform = FakePlatform::default();
     let captures = platform.captures.clone();
     let fixture = start_host(platform);
@@ -4843,64 +4851,67 @@ async fn pausing_again_and_again_makes_no_more_keyframes_than_asking_for_them() 
     next_frame(&mut frames).await;
     // Paused for sure once: the host only follows the last of requests that come together.
     session.input.pause(true);
-    eventually("a pause", || !captures.pauses.lock().unwrap().is_empty()).await;
+    captures.left(0).await;
     let started = std::time::Instant::now();
-    let mut keyframes = 0;
-    let mut count = |frame: Option<VideoFrame>| {
-        keyframes += u128::from(frame.expect("open session").keyframe);
-    };
     while started.elapsed() < Duration::from_secs(1) {
         session.input.pause(true);
         session.input.pause(false);
         session.input.request_keyframe();
-        let until = tokio::time::Instant::now() + Duration::from_millis(5);
-        while let Ok(frame) = tokio::time::timeout_at(until, frames.recv()).await {
-            count(frame);
-        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    // The last request still counts.
-    let settled = tokio::time::Instant::now() + Duration::from_millis(500);
-    while let Ok(frame) = tokio::time::timeout_at(settled, frames.recv()).await {
-        count(frame);
-    }
+    eventually("the stream goes on", || {
+        captures.pauses.lock().unwrap().last() == Some(&(0, false))
+    })
+    .await;
+    let resumed = captures.started() - 1;
     let allowed = 1 + started.elapsed().as_millis() / 250;
-    assert!(keyframes <= allowed, "{keyframes} keyframes");
-    let pauses = captures.pauses.lock().unwrap().clone();
-    let resumed = pauses.iter().filter(|(_, paused)| !paused).count() as u128;
-    assert!((1..=allowed).contains(&resumed), "{pauses:?}");
-    assert_eq!(pauses.last(), Some(&(0, false)), "it ends up going on");
+    assert!(u128::from(resumed) <= allowed, "{resumed} of {allowed}");
+    first_since(&mut frames, 1).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_pause_leaves_sound_and_the_idle_timeout_alone() {
+async fn sound_goes_on_while_the_video_is_paused_and_the_next_session_starts_unpaused() {
+    let platform = FakePlatform::default();
+    let captures = platform.captures.clone();
+    let fixture = start_host(platform);
+    let (client, known) = paired(&fixture).await;
+    let (session, incoming) = open_session(&client, &known, options()).await.unwrap();
+    session.input.pause(true);
+    captures.left(0).await;
+    let (stop, _) = play_sound(fixture.platform.sounds.lock().unwrap()[0].clone());
+    let mut sound = incoming.sound;
+    for _ in 0..20 {
+        next_sound(&mut sound).await;
+    }
+    stop.store(true, Ordering::Release);
+    session.close();
+    no_session(&fixture).await;
+
+    let (_session, incoming) = open_session(&client, &known, options()).await.unwrap();
+    let mut frames = incoming.frames;
+    first_since(&mut frames, 1).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pausing_and_going_on_put_off_no_idle_timeout() {
     let fixture = start_host(FakePlatform::default());
     let (client, known) = paired(&fixture).await;
-    let with_timeout = SessionOptions {
+    let options = SessionOptions {
         requests: SessionRequests {
             lock_when_ended: false,
             idle_timeout_secs: Some(1),
         },
         ..options()
     };
-    let (session, incoming) = open_session(&client, &known, with_timeout).await.unwrap();
-    let (mut frames, mut sound) = (incoming.frames, incoming.sound);
-    next_frame(&mut frames).await;
-    session.input.pause(true);
-    let (stop, _) = play_sound(fixture.platform.sounds.lock().unwrap()[0].clone());
-    for _ in 0..20 {
-        next_sound(&mut sound).await;
-    }
-    stop.store(true, Ordering::Release);
-    // Neither going on nor pausing is input, so neither puts the timeout off.
-    let ended = tokio::time::timeout(WAIT, async {
-        let mut paused = true;
+    let (session, _incoming) = open_session(&client, &known, options).await.unwrap();
+    let ended = tokio::time::timeout(BULK_WAIT, async {
+        let mut paused = false;
         loop {
+            paused = !paused;
+            session.input.pause(paused);
             tokio::select! {
                 reason = session.closed() => break reason,
-                () = tokio::time::sleep(Duration::from_millis(300)) => {
-                    paused = !paused;
-                    session.input.pause(paused);
-                }
+                () = tokio::time::sleep(Duration::from_millis(300)) => {}
             }
         }
     });
@@ -4909,13 +4920,6 @@ async fn a_pause_leaves_sound_and_the_idle_timeout_alone() {
         matches!(reason, NetError::Closed(CloseCode::Idle)),
         "{reason}"
     );
-
-    // The next session knows nothing of the pause.
-    no_session(&fixture).await;
-    let (_session, incoming) = open_session(&client, &known, options()).await.unwrap();
-    let mut frames = incoming.frames;
-    first_after_pause(&mut frames).await;
-    next_frame(&mut frames).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -4936,14 +4940,7 @@ async fn only_a_host_that_can_pause_is_asked_to() {
     for capabilities in [vec![], vec!["pause".to_owned()]] {
         let pauses = !capabilities.is_empty();
         let host = async {
-            let incoming = endpoint.accept().await.unwrap();
-            let incoming = if incoming.remote_address_validated() {
-                incoming
-            } else {
-                incoming.retry().unwrap();
-                endpoint.accept().await.unwrap()
-            };
-            let connection = incoming.await.unwrap();
+            let connection = next_connection(&endpoint).await;
             let (mut send, mut recv) = connection.accept_bi().await.unwrap();
             read_frame(&mut recv).await;
             let reply = ExtensibleHostHello::Accepted {

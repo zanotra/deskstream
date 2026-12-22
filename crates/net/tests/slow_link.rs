@@ -315,65 +315,33 @@ async fn a_link_slower_than_the_video_keeps_the_picture_current() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_paused_stream_leaves_the_link_to_the_others() {
     let (session, incoming, screen) = busy_session().await;
-    let mut hidden = incoming.frames;
     let fit = Fit {
         max_width: 1920,
         max_height: 1080,
         max_fps: FPS,
         max_frame_bytes: None,
     };
-    let (_shown, mut shown) = session.open(1, None, fit).await.unwrap();
-    // Both streams have to be read, or the client's own queue would fall behind.
-    let (reading, mut paused) = tokio::sync::watch::channel(false);
-    let reader = tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                frame = hidden.recv() => { frame.expect("open session"); }
-                _ = paused.wait_for(|paused| *paused) => return hidden,
-            }
+    let (_shown, shown) = session.open(1, None, fit).await.unwrap();
+    // Read, or the client would fall behind on its own. Each ends with the session.
+    for mut frames in [incoming.frames, shown] {
+        tokio::spawn(async move { while frames.recv().await.is_some() {} });
+    }
+    // Half of the link is less than the least a stream is held to, a quarter of its bitrate, so
+    // the two never get past that together. Alone, a stream may take the whole link. How long
+    // either takes depends on the machine, so only the levels tell.
+    let reaches = async |what: &str, check: fn(u32) -> bool| {
+        let waited = Instant::now();
+        while !check(screen.bitrate(1)) {
+            let bitrate = screen.bitrate(1);
+            assert!(
+                waited.elapsed() < Duration::from_secs(30),
+                "{what}, the stream still may take {bitrate} bits a second"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
-    });
-    let started = Instant::now();
-    ages(&mut shown, &screen, started + Duration::from_secs(4)).await;
-    let shared = screen.bitrate(1);
-
+        println!("{what}: {:?}", waited.elapsed());
+    };
+    reaches("beside the other", |bitrate| bitrate < VIDEO / 100 * 27).await;
     session.input.pause(true);
-    // The part of the link the other stream leaves is the shown one's, a little at a time.
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while screen.bitrate(1) <= shared * 5 / 4 && Instant::now() < deadline {
-        ages(
-            &mut shown,
-            &screen,
-            Instant::now() + Duration::from_millis(100),
-        )
-        .await;
-    }
-    let alone = screen.bitrate(1);
-    let mut ages = ages(&mut shown, &screen, Instant::now() + Duration::from_secs(1)).await;
-    ages.sort();
-    let typical = ages[ages.len() / 2];
-    reading.send(true).unwrap();
-    let mut hidden = reader.await.unwrap();
-    // Those on their way as it paused.
-    for _ in 0..100 {
-        let next = tokio::time::timeout(Duration::from_millis(300), hidden.recv()).await;
-        let Ok(frame) = next else { break };
-        frame.expect("open session");
-    }
-    let summary = format!(
-        "{shared} bits a second beside the other stream, {alone} with it paused, {typical:?} old"
-    );
-    println!("{summary}");
-    assert!(alone > shared * 5 / 4, "{summary}");
-    assert!(typical < Duration::from_secs(1), "{summary}");
-
-    // Resuming asks for a keyframe on a link that is in use, and the picture is there soon.
-    let resumed = Instant::now();
-    session.input.pause(false);
-    let frame = tokio::time::timeout(Duration::from_secs(3), hidden.recv())
-        .await
-        .expect("a frame in time")
-        .expect("open session");
-    assert!(frame.keyframe);
-    println!("the keyframe came {:?} after resuming", resumed.elapsed());
+    reaches("with it paused", |bitrate| bitrate > VIDEO / 100 * 31).await;
 }

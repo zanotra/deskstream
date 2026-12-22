@@ -366,7 +366,8 @@ client pauses it.
   the client asks only a host that did. An older host would end the session over a message it cannot
   decode; it streams to a hidden window as before, and so does a host asked by an older client.
 - Pausing stops the stream's capture and encoder, rather than only what they send
-  (`PlatformStream::set_paused`), and its part of the link goes to the other streams (`Link::leave`).
+  (`PlatformStream::set_paused`). What it leaves of the link goes to the other streams, as with a
+  still one.
   Going on starts the capture anew. A new capture gives the whole picture first, so a screen that
   is still, or that changed or was resized meanwhile, comes back as it is now, as a keyframe. A
   request to show another display, switch video mode or share the pixel rate again takes effect

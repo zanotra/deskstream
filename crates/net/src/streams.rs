@@ -144,8 +144,8 @@ impl Controller {
         *self.info.borrow()
     }
 
-    /// Stops the capture and gives the stream's part of the link to the others, or takes both
-    /// up again. A capture that cannot start again reports that as one that stopped.
+    /// Stops the capture or starts it again. One that cannot start reports that as one that
+    /// stopped. What the link carries of a stream that sends nothing goes to the others by itself.
     async fn set_paused(&mut self, paused: bool) {
         if self.paused == paused || self.info.is_closed() {
             return;
@@ -153,10 +153,8 @@ impl Controller {
         self.paused = paused;
         if paused {
             self.sink.pause();
-            self.link.leave(self.slot);
         } else {
             self.sink.resume();
-            self.share_link();
         }
         let stream = Arc::clone(&self.stream);
         let done = tokio::task::spawn_blocking(move || stream.set_paused(paused)).await;
@@ -171,11 +169,6 @@ impl Controller {
             );
             self.sink.capture_stopped();
         }
-    }
-
-    fn share_link(&self) {
-        let bitrate = u64::from(self.current().bitrate) * u64::from(self.video.divisor);
-        self.link.share(self.slot, &self.sink, bitrate);
     }
 
     /// A successful platform call always publishes before the next change can start. `divisor` is
@@ -195,12 +188,11 @@ impl Controller {
             .await
             .map_err(|_| format!("stream {} change did not finish", self.slot))??;
         self.video.divisor = divisor;
+        let bitrate = u64::from(info.bitrate) * u64::from(divisor);
+        self.link.share(self.slot, &self.sink, bitrate);
         // A refit can succeed without replacing the encoder. An unchanged
         // stream may still be waiting for its retry.
         let previous = self.info.send_replace(info);
-        if !self.paused {
-            self.share_link();
-        }
         if previous != info {
             self.video.retry = None;
         }

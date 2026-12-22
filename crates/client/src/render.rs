@@ -1423,35 +1423,39 @@ mod tests {
                 stats.summary(1_000_000, 0, None)
             })
         };
-        // What happened since the last look, once it ends with `last`. One picture is presented
-        // again for each thing that wakes the loop, such as the session's channels closing.
-        let until = |last: &str| {
+        // What happened since the last look, once that includes all of `wanted`. One picture is
+        // presented again for each thing that wakes the loop, such as the session's channels closing.
+        let until = |wanted: &[&str]| {
             let deadline = Instant::now() + Duration::from_secs(10);
             loop {
                 let mut events = events.lock().unwrap();
                 events.retain(|event| !matches!(*event, "collect" | "presented"));
                 events.dedup();
-                if events.last() == Some(&last) {
+                if wanted.iter().all(|event| events.contains(event)) {
                     return std::mem::take(&mut *events);
                 }
-                assert!(Instant::now() < deadline, "no {last} in {events:?}");
+                assert!(
+                    Instant::now() < deadline,
+                    "not all of {wanted:?} in {events:?}"
+                );
                 drop(events);
                 std::thread::sleep(Duration::from_millis(5));
             }
         };
         tx.blocking_send(video_frame(0, true)).unwrap();
-        assert_eq!(until("present"), ["decode", "present"]);
+        assert_eq!(until(&["present"]), ["decode", "present"]);
         shared.set_hidden(true);
         // Frames still on their way keep the decoder in step.
         tx.blocking_send(video_frame(1, false)).unwrap();
-        let hidden = until("pause");
+        let hidden = until(&["decode", "pause"]);
+        // The first picture may be presented once more just before the window is hidden.
         assert!(
-            hidden.ends_with(&["decode", "pause"]),
+            !hidden[1..].contains(&"present"),
             "it presents none of them: {hidden:?}"
         );
         shared.set_hidden(false);
         assert_eq!(
-            until("present"),
+            until(&["present"]),
             ["resume", "present"],
             "the last picture shows without waiting for the host"
         );
