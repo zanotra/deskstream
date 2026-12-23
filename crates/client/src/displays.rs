@@ -80,15 +80,11 @@ pub fn to_make(made: MadeDisplays, monitors: &[Screen]) -> Vec<VirtualMode> {
         .collect()
 }
 
-/// What to tell the person when the host made fewer of the `asked` displays than asked for,
-/// `made` being what it made of each, or None when it made them all.
-pub fn made_notice(
-    asked: usize,
-    makes_displays: bool,
-    made: &[Option<DisplayId>],
-) -> Option<String> {
-    let count = made.iter().flatten().count();
-    if asked == 0 || count >= asked {
+/// What to tell the person when the host made fewer displays than asked for, `made` being what it
+/// made of each, or None when it made them all.
+pub fn made_notice(makes_displays: bool, made: &[Option<DisplayId>]) -> Option<String> {
+    let (asked, count) = (made.len(), made.iter().flatten().count());
+    if count == asked {
         None
     } else if !makes_displays {
         Some("This device cannot make displays; the session shows its own".to_owned())
@@ -174,31 +170,67 @@ pub fn next_free(
     next(&free, current)
 }
 
-/// The displays that open in windows of their own at connect, `windows` in all with the
-/// session's, which shows `shown`, and where each opens: full screen on each of `free`, the
-/// monitors with no window, in turn, then beside the session's window, as None. The displays
-/// `made` at connect come first, then the others `listed`, in the host's order. The host may
-/// list a made one already or not yet.
-pub fn at_connect<M: Copy>(
+/// Which displays open in windows of their own at connect, and where, as the host makes those
+/// asked for: full screen on each monitor with no window, in turn, then beside the session's
+/// window, as None. The made ones come first, in the order asked for, then the host's others in
+/// its order, once it has said what became of every one asked for.
+pub struct AtConnect<M> {
+    /// Displays asked for, and how many of them the host has answered.
+    asked: usize,
+    answered: usize,
+    /// Windows still to open.
     windows: usize,
-    made: &[Option<DisplayId>],
-    listed: &[Display],
-    shown: DisplayId,
-    free: &[M],
-) -> Vec<(DisplayId, Option<M>)> {
-    let made: Vec<DisplayId> = made.iter().flatten().copied().collect();
-    let others = listed
-        .iter()
-        .map(|display| display.id)
-        .filter(|id| !made.contains(id));
-    let mut free = free.iter().copied();
-    made.iter()
-        .copied()
-        .chain(others)
-        .filter(|&id| id != shown)
-        .take(windows.saturating_sub(1))
-        .map(|id| (id, free.next()))
-        .collect()
+    free: std::vec::IntoIter<M>,
+    all_answered: bool,
+}
+
+/// What [`AtConnect::next`] found due.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Due<M> {
+    pub windows: Vec<(DisplayId, Option<M>)>,
+    /// The host has just answered the last display asked for.
+    pub last: bool,
+}
+
+impl<M> AtConnect<M> {
+    /// `windows` in all with the session's, for a session that asked for `asked` displays, on
+    /// the monitors `free`.
+    pub fn new(windows: usize, asked: usize, free: Vec<M>) -> Self {
+        Self {
+            asked,
+            answered: 0,
+            windows: windows.saturating_sub(1),
+            free: free.into_iter(),
+            all_answered: false,
+        }
+    }
+
+    /// What is due now that the host answered `made` of the displays asked for and lists
+    /// `listed`, which may have a made one already or not yet. A display among `shown` has a
+    /// window. Each is due once.
+    pub fn next(
+        &mut self,
+        made: &[Option<DisplayId>],
+        listed: &[Display],
+        shown: &[DisplayId],
+    ) -> Due<M> {
+        let last = !self.all_answered && made.len() >= self.asked;
+        let answers = made.iter().skip(self.answered).flatten().copied();
+        let others = listed
+            .iter()
+            .map(|display| display.id)
+            .filter(|&id| last && !made.contains(&Some(id)));
+        let due: Vec<DisplayId> = answers
+            .chain(others)
+            .filter(|id| !shown.contains(id))
+            .take(self.windows)
+            .collect();
+        self.answered = made.len();
+        self.all_answered |= last;
+        self.windows -= due.len();
+        let windows = due.into_iter().map(|id| (id, self.free.next())).collect();
+        Due { windows, last }
+    }
 }
 
 /// The display numbered `number` from 1, if the host has that many.
@@ -323,6 +355,79 @@ mod tests {
             next_free(&displays, DisplayId(5), &[DisplayId(1), DisplayId(7)]),
             None,
             "every other display has a window"
+        );
+    }
+
+    /// What opens at connect when the host has answered every display asked for by then.
+    fn at_connect<M: Clone>(
+        windows: usize,
+        made: &[Option<DisplayId>],
+        listed: &[Display],
+        shown: DisplayId,
+        free: &[M],
+    ) -> Vec<(DisplayId, Option<M>)> {
+        let mut at_connect = AtConnect::new(windows, made.len(), free.to_vec());
+        let due = at_connect.next(made, listed, &[shown]);
+        assert!(due.last);
+        due.windows
+    }
+
+    #[test]
+    fn windows_open_as_the_displays_asked_for_are_made() {
+        let mut listed = displays();
+        let (first, second, fourth) = (DisplayId(100), DisplayId(101), DisplayId(103));
+        let mut at_connect = AtConnect::new(4, 4, vec!["right", "left"]);
+        let mut made = vec![Some(first)];
+        let due = |windows, last| Due { windows, last };
+        assert_eq!(
+            at_connect.next(&made, &listed, &[first]),
+            due(vec![], false),
+            "the host's own wait until it is known how many are made"
+        );
+        made.push(Some(second));
+        listed.push(Display {
+            id: second,
+            ..listed[0].clone()
+        });
+        assert_eq!(
+            at_connect.next(&made, &listed, &[first]),
+            due(vec![(second, Some("right"))], false)
+        );
+        assert_eq!(
+            at_connect.next(&made, &listed, &[first, second]),
+            due(vec![], false),
+            "nothing twice"
+        );
+        made.push(None);
+        assert_eq!(
+            at_connect.next(&made, &listed, &[first, second]),
+            due(vec![], false),
+            "one that was not made leaves no monitor empty"
+        );
+        made.push(Some(fourth));
+        assert_eq!(
+            at_connect.next(&made, &listed, &[first, second]),
+            due(vec![(fourth, Some("left")), (DisplayId(5), None)], true),
+            "the last one made, then the host's own up to four windows"
+        );
+        assert_eq!(
+            at_connect.next(&made, &listed, &[first]),
+            due(vec![], false),
+            "a window closed since stays closed"
+        );
+    }
+
+    #[test]
+    fn a_made_display_given_a_window_meanwhile_gets_no_other() {
+        let (first, second) = (DisplayId(100), DisplayId(101));
+        let mut at_connect = AtConnect::new(2, 2, vec!["right"]);
+        at_connect.next(&[Some(first)], &displays(), &[first]);
+        assert_eq!(
+            at_connect
+                .next(&[Some(first), Some(second)], &displays(), &[second])
+                .windows,
+            [(DisplayId(5), Some("right"))],
+            "the session's window moved on to the second"
         );
     }
 
@@ -482,14 +587,14 @@ mod tests {
     #[test]
     fn a_notice_says_when_fewer_displays_were_made() {
         let made = Some(DisplayId(100));
-        assert_eq!(made_notice(0, false, &[]), None);
-        assert_eq!(made_notice(2, true, &[made, made]), None);
+        assert_eq!(made_notice(false, &[]), None);
+        assert_eq!(made_notice(true, &[made, made]), None);
         assert_eq!(
-            made_notice(2, true, &[made, None]).as_deref(),
+            made_notice(true, &[made, None]).as_deref(),
             Some("The device made 1 of the 2 displays asked for")
         );
         assert_eq!(
-            made_notice(2, false, &[None, None]).as_deref(),
+            made_notice(false, &[None, None]).as_deref(),
             Some("This device cannot make displays; the session shows its own")
         );
     }

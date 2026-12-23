@@ -1,6 +1,5 @@
 //! Moving a stream to another display, and what a session may show.
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use deskstream_proto::control::{
@@ -19,7 +18,7 @@ const LIST_CATCHES_UP: Duration = Duration::from_secs(3);
 
 pub(crate) struct Displays {
     listed: watch::Receiver<Vec<Display>>,
-    made: Arc<[DisplayId]>,
+    made: watch::Receiver<Vec<DisplayId>>,
     makes_displays: bool,
     lost: Option<Lost>,
 }
@@ -33,7 +32,7 @@ struct Lost {
 impl Displays {
     pub fn new(
         listed: watch::Receiver<Vec<Display>>,
-        made: Arc<[DisplayId]>,
+        made: watch::Receiver<Vec<DisplayId>>,
         makes_displays: bool,
     ) -> Self {
         Self {
@@ -92,7 +91,7 @@ impl Controller {
         let checked = check_target(
             &target,
             &displays.listed.borrow(),
-            &displays.made,
+            &displays.made.borrow(),
             displays.makes_displays,
         );
         let shown = match checked {
@@ -158,8 +157,8 @@ pub(crate) fn check_make(make: &[VirtualMode], show: Option<&Target>) -> Result<
     make.iter().try_for_each(VirtualMode::check)
 }
 
-/// Whether a session may show `target`, among the host's `displays` and those `made` for it at
-/// the start, which the host may not list yet, or why not, in lower case.
+/// Whether a session may show `target`, among the host's `displays` and those `made` for its
+/// hello, which the host may not list yet, or why not, in lower case.
 pub(crate) fn check_target(
     target: &Target,
     displays: &[Display],

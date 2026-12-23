@@ -97,10 +97,6 @@ impl PlatformSession for BusyScreen {
 
     fn microphone(&self, _: MicrophonePacket) {}
 
-    fn made(&self) -> Vec<Option<DisplayId>> {
-        Vec::new()
-    }
-
     fn open(
         &self,
         slot: Slot,

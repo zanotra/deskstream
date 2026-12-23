@@ -68,6 +68,8 @@ pub(super) enum Event {
     },
     /// The host did not remove a display.
     RemoveRefused(DisplayId, String),
+    /// The host made another of the displays asked for at connect, or could not.
+    DisplayMade,
 }
 
 /// Queues `event` for the session's window, from any thread.
@@ -77,6 +79,33 @@ pub(super) fn tell_main(events: &Mutex<Vec<Event>>, main: WindowHandle, event: E
         .unwrap_or_else(PoisonError::into_inner)
         .push(event);
     post(main, WM_EVENTS);
+}
+
+/// Opens the windows due at connect, of the displays the host has made and lists by now, and says
+/// so once it made fewer than asked for.
+pub(super) fn open_at_connect() {
+    let due = with_app(|app| {
+        let session = &app.common.session;
+        let made = session.made.borrow().clone();
+        let due = app
+            .at_connect
+            .next(&made, &session.displays.borrow(), &app.shown.shown());
+        let main = app.common.main;
+        if due.last
+            && let Some(notice) = displays::made_notice(session.makes_displays, &made)
+        {
+            app.tell(main, notice);
+        }
+        (main, due.windows)
+    });
+    let Some((main, windows)) = due else {
+        return;
+    };
+    for (display, monitor) in windows {
+        let beside = Place::Beside(handle(main));
+        let place = monitor.map_or(beside, |monitor| Place::filling(&monitor));
+        open_window(main, Some(display), place);
+    }
 }
 
 /// Asks the host for stream of `display`, or with None its next display no window shows, for a
@@ -205,6 +234,7 @@ pub(super) fn handle_events() {
                     close_window(window);
                 }
             }
+            Event::DisplayMade => open_at_connect(),
             Event::RemoveRefused(display, reason) => {
                 with_app(|app| {
                     let asked = app.removing.take().unwrap_or(app.common.main);

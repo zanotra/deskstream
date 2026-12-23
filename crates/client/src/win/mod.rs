@@ -204,7 +204,6 @@ pub fn connect(data: &Data, host: KnownHost, network: &Network, view: View) -> R
         },
         settings.overlay,
         Some(Arc::clone(&shown)),
-        crate::displays::made_notice(asked, session.makes_displays, &session.made),
     );
     let outcome = window::run(
         &network.runtime,
@@ -217,6 +216,7 @@ pub fn connect(data: &Data, host: KnownHost, network: &Network, view: View) -> R
             work_area: monitor.work_area,
             made,
             videos,
+            asked,
             free_monitors: monitors[1..].to_vec(),
         },
         data,

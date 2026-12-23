@@ -300,11 +300,6 @@ impl PlatformSession for WinSession {
 
     fn microphone(&self, _packet: MicrophonePacket) {}
 
-    fn made(&self) -> Vec<Option<DisplayId>> {
-        // Never asked to make any: it does not make displays.
-        Vec::new()
-    }
-
     fn open(
         &self,
         slot: Slot,

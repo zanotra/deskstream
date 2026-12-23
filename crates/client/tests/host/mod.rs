@@ -79,10 +79,6 @@ impl PlatformSession for FakeSession {
 
     fn microphone(&self, _: MicrophonePacket) {}
 
-    fn made(&self) -> Vec<Option<DisplayId>> {
-        Vec::new()
-    }
-
     fn open(
         &self,
         _: Slot,

@@ -140,7 +140,6 @@ pub fn connect(data: &Data, host: KnownHost, network: &Network, view: View) -> R
         },
         settings.overlay,
         None,
-        None,
     );
     let outcome = window::run(
         mtm,

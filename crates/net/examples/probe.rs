@@ -10,8 +10,8 @@
 //! `1280x720@120,hidpi` instead of an id, for a display the host makes for the session. Each
 //! `--make` asks the host to make a display of that shape as the session starts. Each `--open`
 //! streams another display at the same time, in streams 1, 2 and 3, written to `<out>.1` and so
-//! on, and reports each stream's host capture and encode times and longest gap between frames. `--open made` streams the next
-//! display made at the start that no stream shows yet.
+//! on, and reports each stream's host capture and encode times and longest gap between frames.
+//! `--open made` streams the next display made for `--make` that no stream shows yet, once it is made.
 //! Omit the output path to time delivery without retaining or saving the video.
 //! The identity and known hosts live in `--dir`, so the probe never touches a real client's data.
 //! `record` with an output path writes Annex B as received, ready for ffprobe or a decoder test, and stops
@@ -255,6 +255,49 @@ async fn pause_for(
     }
 }
 
+/// Says when the host reported each display asked for with `--make`, or that it made none.
+async fn report_made(
+    mut made: tokio::sync::watch::Receiver<Vec<Option<DisplayId>>>,
+    make: Vec<VirtualMode>,
+    started: Instant,
+) {
+    let mut reported = 0;
+    while reported < make.len() {
+        let after = started.elapsed().as_millis();
+        let now = made.borrow_and_update().clone();
+        for (made, mode) in now.iter().zip(&make).skip(reported) {
+            match made {
+                Some(id) => println!("made display {} of {mode} after {after} ms", id.0),
+                None => println!("no display of {mode}, said after {after} ms"),
+            }
+        }
+        reported = now.len();
+        if reported < make.len() && made.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// Waits for a display made of the `asked` that is not among `shown`.
+async fn next_made(
+    session: &client::ClientSession,
+    asked: usize,
+    shown: &[DisplayId],
+) -> Result<DisplayId, String> {
+    let mut made = session.made.clone();
+    let unshown = |made: &[Option<DisplayId>]| {
+        made.iter()
+            .flatten()
+            .copied()
+            .find(|id| !shown.contains(id))
+    };
+    let made = made
+        .wait_for(|made| made.len() >= asked || unshown(made).is_some())
+        .await
+        .map_err(|_| "the session ended before the displays were made")?;
+    unshown(&made).ok_or_else(|| "--open made names more displays than were made".to_owned())
+}
+
 async fn record(
     identity: &Identity,
     host: &deskstream_net::store::KnownHost,
@@ -311,34 +354,21 @@ async fn record(
         stream.fps,
         stream.display.0
     );
-    if !displays.make.is_empty() {
-        let made: Vec<String> = session
-            .made
-            .iter()
-            .zip(&displays.make)
-            .map(|(made, mode)| {
-                made.map_or_else(
-                    || format!("{mode}: not made"),
-                    |id| format!("{mode}: {}", id.0),
-                )
-            })
-            .collect();
-        println!("made {}", made.join(", "));
-    }
-    let mut unshown = session
-        .made
-        .iter()
-        .flatten()
-        .filter(|&&made| made != first_display);
+    tokio::spawn(report_made(
+        session.made.clone(),
+        displays.make.clone(),
+        started,
+    ));
+    let mut shown = vec![first_display];
     let mut others = Vec::new();
     for (slot, target) in (1..).zip(&displays.also) {
         let target = match target {
             Some(target) => *target,
-            None => Target::Display(
-                *unshown
-                    .next()
-                    .ok_or("--open made names more displays than were made")?,
-            ),
+            None => {
+                let made = next_made(&session, displays.make.len(), &shown).await?;
+                shown.push(made);
+                Target::Display(made)
+            }
         };
         let (stream, frames) = session
             .open(slot, Some(target), FIT)
