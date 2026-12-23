@@ -194,6 +194,15 @@ pub trait HostPlatform: Send + Sync + 'static {
         sound: AudioSink,
     ) -> Result<Box<dyn PlatformSession>, String>;
 
+    /// What the running session's streams hold that is slow to make again, such as a graphics
+    /// device, for the session about to take over to start on. The host keeps it until that
+    /// session's first stream is open or the session fails, and drops it on a blocking thread.
+    /// Called on the network's thread before the running session stops, so it must not block. It
+    /// hands over only what is in use already and never makes anything.
+    fn hand_over(&self) -> Option<Box<dyn Send>> {
+        None
+    }
+
     /// This machine's clipboard, which sessions share while both sides allow it, or None when
     /// the platform has none to offer.
     fn clipboard(&self) -> Option<Arc<dyn Clipboard>>;
@@ -255,26 +264,40 @@ struct Active {
 }
 
 /// A session's place as the host's one active session. Dropping it tears down in order on a
-/// blocking thread: its streams, the platform session, then the active entry, then the signal
-/// a replacing session waits on. Every way out of a session, early or not, goes through here.
+/// blocking thread: its streams, the platform session, what was handed over to it, then the
+/// active entry, then the signal a replacing session waits on. Every way out of a session, early
+/// or not, goes through here.
 struct Registration {
     inner: Arc<Inner>,
     id: u64,
     streams: Vec<Arc<dyn PlatformStream>>,
     platform: Option<Arc<dyn PlatformSession>>,
+    /// What the session it took over from left it, until its first stream is open.
+    handed_over: Option<Box<dyn Send>>,
     ended: Option<watch::Sender<()>>,
+}
+
+impl Registration {
+    /// The first stream is open and holds what it uses of what was handed over.
+    fn started(&mut self) {
+        if let Some(handed_over) = self.handed_over.take() {
+            tokio::task::spawn_blocking(move || drop(handed_over));
+        }
+    }
 }
 
 impl Drop for Registration {
     fn drop(&mut self) {
         let streams = std::mem::take(&mut self.streams);
         let platform = self.platform.take();
+        let handed_over = self.handed_over.take();
         let ended = self.ended.take();
         let inner = Arc::clone(&self.inner);
         let id = self.id;
         let teardown = move || {
             drop(streams);
             drop(platform);
+            drop(handed_over);
             // Once the capture has stopped and the input is released. A session another took
             // over is no longer active, and leaves the screen to it.
             if inner.locks_when_ended(id) {
@@ -879,6 +902,7 @@ impl Inner {
                 return refuse(&connection, reply, reason).await;
             }
         };
+        registration.started();
         let audio = platform.audio().within(hello.audio);
         // Without sound the packets are dropped before the client hears, which closes the
         // platform's sink.
@@ -1072,8 +1096,11 @@ impl Inner {
             };
             (client, previous, controls)
         };
+        let mut handed_over = None;
         if let Some(mut previous) = previous {
             info!("a new session replaces the current one");
+            // Before the close, which stops the streams that hold it.
+            handed_over = self.platform.hand_over();
             close(&previous.connection, CloseCode::Replaced);
             // Errors once the old session's registration is gone, which is the signal.
             let _ = previous.ended.changed().await;
@@ -1083,6 +1110,7 @@ impl Inner {
             id,
             streams: Vec::new(),
             platform: None,
+            handed_over,
             ended: Some(ended),
         };
         Some((client, registration, sharing))

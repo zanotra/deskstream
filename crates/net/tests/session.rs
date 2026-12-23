@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -100,6 +100,41 @@ struct FakePlatform {
     /// Streams opened and not dropped yet, across sessions.
     live: Arc<AtomicUsize>,
     captures: Captures,
+    devices: Arc<Devices>,
+}
+
+/// The graphics device its streams share, as the Windows host's do.
+#[derive(Default)]
+struct Devices {
+    last: Mutex<Weak<()>>,
+    made: AtomicUsize,
+    /// Times a session was handed one.
+    handed_over: AtomicUsize,
+}
+
+impl Devices {
+    fn open(&self) -> Arc<()> {
+        let mut last = self.last.lock().unwrap();
+        last.upgrade().unwrap_or_else(|| {
+            self.made.fetch_add(1, Ordering::AcqRel);
+            let device = Arc::new(());
+            *last = Arc::downgrade(&device);
+            device
+        })
+    }
+
+    fn made(&self) -> usize {
+        self.made.load(Ordering::Acquire)
+    }
+
+    fn handed_over(&self) -> usize {
+        self.handed_over.load(Ordering::Acquire)
+    }
+
+    /// How many hold the device: each open stream, and a session taking over.
+    fn holders(&self) -> usize {
+        self.last.lock().unwrap().strong_count()
+    }
 }
 
 /// How streams capture, and what became of it.
@@ -380,6 +415,7 @@ impl Default for FakePlatform {
             opening: Duration::ZERO,
             live: Arc::default(),
             captures: Captures::default(),
+            devices: Arc::default(),
         }
     }
 }
@@ -471,6 +507,7 @@ struct FakeSession {
     /// The display each open stream shows.
     shown: Arc<Mutex<HashMap<Slot, DisplayId>>>,
     captures: Captures,
+    devices: Arc<Devices>,
 }
 
 impl PlatformSession for FakeSession {
@@ -511,6 +548,7 @@ impl PlatformSession for FakeSession {
         std::thread::sleep(self.opening);
         self.views.lock().unwrap().push((slot, *view));
         self.sinks.lock().unwrap().push(sink.clone());
+        let device = self.devices.open();
         let display = view.target.map_or(MAIN, |target| shown(target, &self.made));
         if self.unshowable == Some(display) {
             return Err("the display went away".into());
@@ -556,6 +594,7 @@ impl PlatformSession for FakeSession {
             shown: Arc::clone(&self.shown),
             captures: self.captures.clone(),
             paused: AtomicBool::new(false),
+            _device: device,
         }))
     }
 }
@@ -591,6 +630,7 @@ struct FakeStream {
     shown: Arc<Mutex<HashMap<Slot, DisplayId>>>,
     captures: Captures,
     paused: AtomicBool,
+    _device: Arc<()>,
 }
 
 impl FakeStream {
@@ -777,6 +817,7 @@ impl HostPlatform for FakePlatform {
             sinks: Arc::clone(&self.sinks),
             shown: Arc::default(),
             captures: self.captures.clone(),
+            devices: Arc::clone(&self.devices),
         }))
     }
 
@@ -786,6 +827,12 @@ impl HostPlatform for FakePlatform {
 
     fn received_files(&self) -> Option<ReceivedFiles> {
         self.received.clone()
+    }
+
+    fn hand_over(&self) -> Option<Box<dyn Send>> {
+        let device = self.devices.last.lock().unwrap().upgrade()?;
+        self.devices.handed_over.fetch_add(1, Ordering::AcqRel);
+        Some(Box::new(device))
     }
 }
 
@@ -1258,6 +1305,8 @@ async fn a_takeover_that_fails_still_locks_as_the_session_it_replaced_asked() {
         "{reason}"
     );
     locked(&fixture, 1).await;
+    let devices = &fixture.platform.devices;
+    assert_eq!((devices.handed_over(), devices.holders()), (1, 0));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1320,6 +1369,79 @@ async fn a_new_session_replaces_the_current_one() {
         "the second capture started before the first stopped"
     );
     assert_eq!(fixture.platform.running.load(Ordering::Acquire), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_starts_on_the_device_of_the_one_it_takes_over() {
+    let fixture = start_host(FakePlatform::default());
+    let devices = &fixture.platform.devices;
+    let (client, known) = paired(&fixture).await;
+    let (first, mut incoming) = open_session(&client, &known, options()).await.unwrap();
+    next_frame(&mut incoming.frames).await;
+    assert_eq!(devices.handed_over(), 0, "it took over from nobody");
+    let (second, mut incoming) = open_session(&client, &known, options()).await.unwrap();
+    next_frame(&mut incoming.frames).await;
+    first.closed().await;
+    assert!(!fixture.platform.overlapped.load(Ordering::Acquire));
+    assert_eq!(devices.made(), 1);
+    eventually("only the stream holds it", || devices.holders() == 1).await;
+    second.close();
+    no_session(&fixture).await;
+    assert_eq!(devices.holders(), 0, "no session is open");
+    let (_third, mut incoming) = open_session(&client, &known, options()).await.unwrap();
+    next_frame(&mut incoming.frames).await;
+    assert_eq!(devices.made(), 2, "nothing was left to start on");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn takeovers_all_at_once_share_one_device() {
+    let fixture = start_host(FakePlatform {
+        opening: Duration::from_millis(50),
+        ..FakePlatform::default()
+    });
+    let devices = &fixture.platform.devices;
+    let (client, known) = paired(&fixture).await;
+    let (_first, mut incoming) = open_session(&client, &known, options()).await.unwrap();
+    next_frame(&mut incoming.frames).await;
+    let mut takeovers = tokio::task::JoinSet::new();
+    for _ in 0..4 {
+        let (client, known) = (client.clone(), known.clone());
+        takeovers.spawn(async move { open_session(&client, &known, options()).await.ok() });
+    }
+    // The last stays open and the others end as replaced.
+    let sessions = tokio::time::timeout(WAIT, takeovers.join_all())
+        .await
+        .unwrap();
+    assert!(sessions.iter().any(Option::is_some));
+    assert!(!fixture.platform.overlapped.load(Ordering::Acquire));
+    assert_eq!(devices.made(), 1);
+    eventually("one stream holds it", || devices.holders() == 1).await;
+    for (session, _) in sessions.into_iter().flatten() {
+        session.close();
+    }
+    no_session(&fixture).await;
+    assert_eq!(devices.holders(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_paired_clients_session_touches_the_device() {
+    let fixture = start_host(FakePlatform::default());
+    let devices = &fixture.platform.devices;
+    let (client, known) = paired(&fixture).await;
+    let stranger = Identity::generate().unwrap();
+    let others_knock = async || {
+        let refused = open_session(&stranger, &known, options()).await;
+        assert!(refused.is_err(), "a stranger got a session");
+        let (_watch, _) = PresenceWatch::open(&client, &known).await.unwrap();
+        paired(&fixture).await;
+    };
+    others_knock().await;
+    assert_eq!(devices.made(), 0, "no session was asked for");
+    let (_session, mut incoming) = open_session(&client, &known, options()).await.unwrap();
+    next_frame(&mut incoming.frames).await;
+    others_knock().await;
+    assert_eq!((devices.made(), devices.handed_over()), (1, 0));
+    assert_eq!(devices.holders(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]

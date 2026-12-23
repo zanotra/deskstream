@@ -273,6 +273,10 @@ The host serves one person, so it bounds what strangers on the network can make 
   of 640x480 to 7680x4320 pixels at 24 to 240 Hz (`VirtualMode::check`); a hello asking for
   more, counting a shown shape it does not list in `make`, or other shapes, is refused before the
   host makes anything, and a shape asked of a Mac that already holds 8 is not made.
+- Only a paired client's session makes the host create a graphics device: a pairing attempt, a
+  presence watch or a stranger never does. Sessions start one at a time, and one that takes over
+  from another is handed the device in use rather than a second one, so a paired client that keeps
+  reconnecting cannot pile them up.
 - A session has at most 4 streams (`MAX_STREAMS`), taking at most 400 Mbps together
   (`MAX_SESSION_BITRATE`): each stream that opens gets what the open ones leave, and none opens
   with less than 8 Mbps left. The Mac host also bounds the pixels a second a session's streams
@@ -311,7 +315,9 @@ The host serves one person, so it bounds what strangers on the network can make 
    chose, the audio it will send and take, its displays, and the ids of the displays it made. It wakes the Mac's display first and keeps it awake until the session ends, since a
    display that is off gives the capture nothing and a quiet session would otherwise let it sleep.
    One session runs at a time: a new one closes the old with `CloseCode::Replaced` and starts only
-   once the old capture has stopped and its input is released.
+   once the old capture has stopped and its input is released. What the old one's streams used that
+   is slow to make again goes to the new one (`HostPlatform::hand_over`), which holds it until its
+   first stream is open or it fails.
 3. Video: each encoded frame goes on its own unidirectional stream: a 33-byte `FrameHeader`, then
    the frame as Annex B with parameter sets ahead of every keyframe. Streams make each frame
    reliable without making one late frame hold up the connection. The header's last byte is the
@@ -1217,8 +1223,23 @@ points. The Windows host maps them to the display's rectangle on the virtual des
   after Parsec closes, streams that display rather than a monitor.
 - Sessions start only while a display is attached to the session the host runs in. Started over
   SSH (session 0) the host pairs and answers presence, lists no displays, then refuses sessions,
-  saying Windows lists no primary display. A switch to a display on another GPU opens a D3D11
-  device on that GPU.
+  saying Windows lists no primary display.
+- A session's stream needs a D3D11 device on the GPU of the display it shows, and a stream starts
+  far sooner on one already in use (`Devices`): a process's only device on a GPU loads the driver
+  again, and NVENC sets up anew on each device. So a switch to a display on the same GPU keeps the
+  device, and a session that takes over from another starts on that one's
+  (`HostPlatform::hand_over`). On an RTX 4090 in a PC busy with other work, from the start to an
+  encoder's first packet, a switch took 17 to 26 ms rather than 60 to 72, and a takeover 16 to 28 ms
+  rather than 166 to 280.
+  - Nothing holds a device while no session is open or starting, since even an idle one can keep a
+    laptop's GPU awake. So the first session, and any that starts after the last one ended, makes its
+    own.
+  - Making it as soon as the client is known would gain nothing. A client sends its certificate and
+    its request together, so the host reads the request within a millisecond or so of knowing who
+    asks, at a round trip of 1 ms as at 50 ms.
+  - A driver update or reset leaves a device unusable, and may give the GPU another identifier. A
+    device is checked for both before another stream uses it, and a new one is made if either
+    changed. A display on another GPU gets a device there.
 - `deskstream host` on Windows (and in-app hosting inside `deskstream.exe`) takes control commands
   through the named pipe `\\.\pipe\deskstream-host-<user SID>`, which that user owns (or
   `NT AUTHORITY\SYSTEM` owns when running as the Windows Service), whose protected DACL grants

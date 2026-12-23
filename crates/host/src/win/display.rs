@@ -1,8 +1,8 @@
-//! The monitors the host can share, and a D3D11 device on the GPU that drives one: Desktop
+//! The monitors the host can share, and the D3D11 device on the GPU that drives one: Desktop
 //! Duplication hands over textures only on that GPU, and NVENC reads them there.
 
 use std::collections::HashMap;
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, PoisonError, Weak, mpsc};
 
 use deskstream_net::host::Host;
 use deskstream_proto::control::{self, DisplayBounds, DisplayId};
@@ -13,7 +13,8 @@ use windows::Win32::Devices::Display::{
     GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
 };
 use windows::Win32::Foundation::{
-    ERROR_CLASS_ALREADY_EXISTS, ERROR_SUCCESS, GetLastError, HMODULE, HWND, LPARAM, LRESULT, WPARAM,
+    ERROR_CLASS_ALREADY_EXISTS, ERROR_SUCCESS, GetLastError, HMODULE, HWND, LPARAM, LRESULT, LUID,
+    WPARAM,
 };
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
@@ -418,9 +419,51 @@ pub fn virtual_screen() -> Rect {
     }
 }
 
+/// The device the streams share. A stream starts far sooner on one in use than on a new one: the
+/// driver need not load, and NVENC has already set up on it. It is held weakly, because even an
+/// idle device can keep a laptop's GPU awake.
+#[derive(Default)]
+pub struct Devices {
+    last: Mutex<Weak<Device>>,
+}
+
+impl Devices {
+    /// The device in use on `adapter`, else a new one, as after a driver update or a reset, which
+    /// leaves the old one unusable.
+    pub fn on(&self, adapter: &IDXGIAdapter1) -> Result<Arc<Device>, String> {
+        let gpu = luid(adapter)?;
+        if let Some(device) = self.in_use()
+            && device.gpu == gpu
+            && !device.removed()
+        {
+            return Ok(device);
+        }
+        let device = Arc::new(Device::new(adapter)?);
+        *self.last.lock().unwrap_or_else(PoisonError::into_inner) = Arc::downgrade(&device);
+        Ok(device)
+    }
+
+    /// The device made last, while a stream or a session taking over still holds it.
+    pub fn in_use(&self) -> Option<Arc<Device>> {
+        self.last
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .upgrade()
+    }
+}
+
+/// Names the GPU until Windows or its driver restarts.
+fn luid(adapter: &IDXGIAdapter1) -> Result<LUID, String> {
+    // SAFETY: plain query on a live adapter.
+    unsafe { adapter.GetDesc1() }
+        .map(|desc| desc.AdapterLuid)
+        .map_err(|error| format!("could not identify the display's GPU: {error}"))
+}
+
 pub struct Device {
     pub device: ID3D11Device,
     pub context: ID3D11DeviceContext,
+    gpu: LUID,
 }
 
 // SAFETY: a D3D11 device is free-threaded, and its immediate context is multithread protected
@@ -431,6 +474,7 @@ unsafe impl Sync for Device {}
 impl Device {
     /// A hardware device on `adapter` that FFmpeg and the video processor can use.
     pub fn new(adapter: &IDXGIAdapter1) -> Result<Self, String> {
+        let gpu = luid(adapter)?;
         let mut device = None;
         let mut context = None;
         // SAFETY: the out pointers live across the call and the feature level slice is valid.
@@ -458,6 +502,37 @@ impl Device {
             .map_err(|error| format!("the D3D11 device has no multithread protection: {error}"))?;
         // SAFETY: plain COM call; it returns the previous setting, not a status.
         let _ = unsafe { multithread.SetMultithreadProtected(true) };
-        Ok(Self { device, context })
+        Ok(Self {
+            device,
+            context,
+            gpu,
+        })
+    }
+
+    /// Whether Windows took the GPU away from it, after which every call on it fails.
+    fn removed(&self) -> bool {
+        // SAFETY: plain query on a live device.
+        unsafe { self.device.GetDeviceRemovedReason() }.is_err()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    #[test]
+    #[ignore = "needs a GPU with video support, which Windows' software one lacks"]
+    fn streams_share_a_device_only_while_one_holds_it() {
+        let devices = Devices::default();
+        assert!(devices.in_use().is_none());
+        let first = devices.on(&largest_adapter().unwrap()).unwrap();
+        let second = devices.on(&largest_adapter().unwrap()).unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        drop(first);
+        assert!(Arc::ptr_eq(&second, &devices.in_use().unwrap()));
+        drop(second);
+        assert!(devices.in_use().is_none(), "nothing keeps an idle device");
     }
 }
