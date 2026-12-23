@@ -15,7 +15,7 @@ use tracing::{info, warn};
 use windows::Win32::System::Shutdown::LockWorkStation;
 
 use super::capture::{Capture, Source};
-use super::display::{self, Device, Display};
+use super::display::{self, Device, Devices, Display};
 use super::encoder::{Config, Encoder};
 use super::input::Injector;
 use super::sound::SoundCapture;
@@ -29,6 +29,7 @@ pub struct WinPlatform {
     /// Overrides the bitrate [`crate::sizing::bitrate`] would pick, in bits per second.
     bitrate: Option<u32>,
     encoders: Arc<Encoders>,
+    devices: Arc<Devices>,
 }
 
 struct Encoders {
@@ -52,6 +53,7 @@ impl WinPlatform {
                 cached: AtomicBool::new(cached),
                 formats: Mutex::new(formats),
             }),
+            devices: Arc::default(),
         }
     }
 }
@@ -150,6 +152,7 @@ struct Running {
 
 struct WinSession {
     encoders: Arc<Encoders>,
+    devices: Arc<Devices>,
     /// The formats both sides support, in the client's order.
     formats: Vec<VideoFormat>,
     /// Overrides the bitrate [`crate::sizing::bitrate`] would pick, in bits per second.
@@ -170,6 +173,7 @@ struct WinSession {
 struct WinStream {
     /// Overrides the bitrate [`crate::sizing::bitrate`] would pick, in bits per second.
     bitrate: Option<u32>,
+    devices: Arc<Devices>,
     running: Mutex<Running>,
     injector: Arc<Injector>,
 }
@@ -243,19 +247,20 @@ fn encoder(source: &Source, format: VideoFormat, bitrate_divisor: u32) -> Result
     )
 }
 
-/// Everything a capture of `screen` needs, sized for the client.
+/// Everything a capture of `screen` on `device`, its GPU's, needs, sized for the client.
 fn source(
     screen: &Display,
+    device: Arc<Device>,
     view: &View,
     bitrate: Option<u32>,
     sink: FrameSink,
     cursor: CursorSink,
     desktop_epoch: Arc<AtomicU64>,
-) -> Result<Source, String> {
+) -> Source {
     let pixels = (screen.rect.width as u32, screen.rect.height as u32);
     let settings = Settings::new(screen.id, pixels, screen.refresh_hz, view, bitrate);
-    Ok(Source {
-        device: Arc::new(Device::new(&screen.adapter)?),
+    Source {
+        device,
         output: screen.output.clone(),
         pixels,
         refresh_hz: screen.refresh_hz,
@@ -265,7 +270,7 @@ fn source(
         sink,
         cursor,
         desktop_epoch,
-    })
+    }
 }
 
 /// `old`'s display on the same device, sized to `fit` instead.
@@ -310,14 +315,17 @@ impl PlatformSession for WinSession {
             return Err("this host streams one display at a time".to_owned());
         }
         let screen = display::find(view.target.map(listed).transpose()?)?;
+        let device = self.devices.on(&screen.adapter)?;
+        self.devices.moved_to(&device);
         let source = Arc::new(source(
             &screen,
+            device,
             view,
             self.bitrate,
             sink,
             self.cursor.clone(),
             Arc::clone(&self.desktop_epoch),
-        )?);
+        ));
         let settings = &source.settings;
         source.sink.begin_stream(settings.width, settings.height);
         let (format, encoder) = stream::first_encoder(&self.formats, |format| {
@@ -331,6 +339,7 @@ impl PlatformSession for WinSession {
             .set_monitor(screen.rect, display::virtual_screen());
         Ok(Box::new(WinStream {
             bitrate: self.bitrate,
+            devices: Arc::clone(&self.devices),
             running: Mutex::new(Running {
                 source,
                 format,
@@ -385,14 +394,16 @@ impl PlatformStream for WinStream {
         let old = &running.source;
         let source = Arc::new(source(
             &screen,
+            self.devices.on(&screen.adapter)?,
             &old.view,
             self.bitrate,
             old.sink.clone(),
             old.cursor.clone(),
             Arc::clone(&old.desktop_epoch),
-        )?);
+        ));
         let next = encoder(&source, format, divisor)?;
         Self::replace(&mut running, Arc::clone(&source), format, divisor, next)?;
+        self.devices.moved_to(&source.device);
         // Under the lock, so input follows the capture in step.
         self.injector
             .set_monitor(screen.rect, display::virtual_screen());
@@ -459,6 +470,11 @@ impl HostPlatform for WinPlatform {
         deskstream_clipboard::received_files()
     }
 
+    fn hand_over(&self) -> Option<Box<dyn Send>> {
+        let device = self.devices.in_use()?;
+        Some(Box::new(device))
+    }
+
     fn start_session(
         &self,
         request: &SessionRequest,
@@ -485,6 +501,7 @@ impl HostPlatform for WinPlatform {
         let injector = Arc::new(Injector::new(desktop, desktop, Arc::clone(&desktop_epoch))?);
         Ok(Box::new(WinSession {
             encoders: Arc::clone(&self.encoders),
+            devices: Arc::clone(&self.devices),
             formats: request.formats.clone(),
             bitrate: self.bitrate,
             audio,
