@@ -325,7 +325,9 @@ The host serves one person, so it bounds what strangers on the network can make 
    position too, so a lost move never misplaces a click. Every control-stream event carries the
    last move's sequence number, and a button supersedes the moves sent before it, so a late move
    cannot turn a click into a drag. Each event and move names the stream it came through, and its
-   position lands on the display that stream shows.
+   position lands on the display that stream shows. Buttons held belong to the session, so a drag
+   can start on one stream and go on through another; `ReleaseAll` lets go where the pointer last
+   was, whichever stream sends it.
 5. When the client closes, or the connection drops, the host drops the `PlatformSession`, which
    stops capture and releases every key and button the client held. If the capture stops on its
    own, for example when someone stops sharing on the Mac, the session ends with
@@ -381,9 +383,11 @@ host captured and encoded on its own, in the session's formats.
   other than the first window's in turn, left to right, then beside the first window once each
   has one. A Windows host refuses each, and its window says why. No two windows show one
   display: Ctrl+Alt+Shift+D steps past displays other windows show, and a number or a menu row
-  naming one leaves the window as it is with a notice. The video choice applies to every window's stream. A stream the host closes, or one
-  that cannot be shown, closes its window with a notice in the first. Only the first window's
-  picture keeps the sound in step.
+  naming one leaves the window as it is with a notice. A drag follows the pointer from one window
+  to another: the window it began in keeps the mouse captured, and sends each position through the
+  stream of the session window under the pointer, or the last one it was over. The video choice
+  applies to every window's stream. A stream the host closes, or one that cannot be shown, closes
+  its window with a notice in the first. Only the first window's picture keeps the sound in step.
 
 ### Hidden windows
 
