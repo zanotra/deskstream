@@ -50,6 +50,7 @@ struct D3d;
 
 impl Gpu for D3d {
     type Device = d3d::Device;
+    type Drawing = d3d::Device;
 
     fn identity() -> Result<String> {
         d3d::adapter_identity()
@@ -69,6 +70,12 @@ impl Gpu for D3d {
             screen,
             formats,
         })
+    }
+
+    // Drawing compiles nothing, and the swap chain and the decoder need the window and the
+    // stream's codec.
+    fn drawing(device: d3d::Device) -> Result<d3d::Device> {
+        Ok(device)
     }
 }
 
@@ -132,7 +139,7 @@ pub fn connect(data: &Data, host: KnownHost, network: &Network, view: View) -> R
     let session::Opened {
         session,
         incoming,
-        device,
+        drawing: device,
         offered,
         videos,
         startup,
