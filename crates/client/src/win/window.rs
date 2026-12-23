@@ -19,7 +19,8 @@ use tokio::sync::watch;
 use tracing::debug;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromWindow, ScreenToClient,
+    ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromWindow,
+    ScreenToClient,
 };
 use windows::Win32::Media::{TIMERR_NOERROR, timeBeginPeriod, timeEndPeriod};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -44,7 +45,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
     WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
     WM_SETCURSOR, WM_SIZE, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WS_EX_ACCEPTFILES,
-    WS_OVERLAPPEDWINDOW, WS_POPUP, XBUTTON1,
+    WS_OVERLAPPEDWINDOW, WS_POPUP, WindowFromPoint, XBUTTON1,
 };
 use windows_core::{HSTRING, PCWSTR, w};
 
@@ -58,14 +59,14 @@ use super::monitor::Monitor;
 use super::render::{WinPipeline, WindowHandle};
 use crate::data::Data;
 use crate::displays;
-use crate::geometry::Rect;
+use crate::geometry::{Rect, normalize};
 use crate::menu::Menu;
 use crate::pointer;
 use crate::render::{self, Feed, Shared};
 use crate::session::Videos;
 use crate::settings::{SessionSettings, Window as WindowSettings};
 use crate::stats::Summary;
-use crate::window::{Command, Delta, Ending, Event as WindowEvent, Position, Show, Window};
+use crate::window::{Command, Delta, Ending, Event as WindowEvent, Position, Show, Spot, Window};
 use crate::windows::Windows;
 use crate::{Ended, View};
 
@@ -198,6 +199,8 @@ struct App {
     videos: Videos,
     /// The window that asked to remove a display last, which hears if the host would not.
     removing: Option<HWND>,
+    /// The session window a drag is over, or was last while it is over anything else.
+    dragged_over: Option<HWND>,
     /// Render threads of windows that closed, joined once the session ends.
     closed: Vec<std::thread::JoinHandle<Summary>>,
 }
@@ -321,6 +324,7 @@ pub fn run(runtime: &tokio::runtime::Runtime, start: Start, data: &Data) -> Resu
             shown,
             videos,
             removing: None,
+            dragged_over: None,
             closed: Vec::new(),
         })
     });
@@ -637,12 +641,51 @@ fn dispatch(hwnd: HWND, event: impl FnOnce(&Window) -> WindowEvent) -> bool {
     true
 }
 
-fn position(controls: &Window, lparam: LPARAM) -> Position {
+fn position(hwnd: HWND, controls: &Window, lparam: LPARAM) -> Position {
     let pixel = client(lparam);
     Position {
         point: controls.shared.units(pixel),
         pixel,
+        elsewhere: elsewhere(hwnd, pixel),
     }
+}
+
+/// Where `pixel` of window `hwnd` is on the picture of the other session window a drag from
+/// `hwnd` is over. Off every session window the drag stays with the last one, at its edge, so
+/// passing a gap or another app never takes it back to where it began.
+fn elsewhere(hwnd: HWND, (x, y): (i32, i32)) -> Option<Spot> {
+    // SAFETY: plain query.
+    if unsafe { GetCapture() } != hwnd {
+        with_app(|app| app.dragged_over = None);
+        return None;
+    }
+    let mut at = POINT { x, y };
+    // SAFETY: plain calls on our own window. WindowFromPoint can ask this thread's windows what
+    // is there, so it stays outside the state's borrow.
+    let under = unsafe {
+        ClientToScreen(hwnd, &mut at)
+            .as_bool()
+            .then(|| WindowFromPoint(at))
+    }?;
+    with_app(|app| {
+        if app.window(under).is_some() {
+            app.dragged_over = Some(under);
+        }
+        let over = app.dragged_over.filter(|&over| over != hwnd)?;
+        // None once that window closed, which leaves the drag with its own.
+        let state = app.window(over)?;
+        // SAFETY: plain conversion on our own window; it sends no messages.
+        if !unsafe { ScreenToClient(over, &mut at) }.as_bool() {
+            return None;
+        }
+        let (x, y) = normalize(state.controls.video_rect(), at.x, at.y);
+        Some(Spot {
+            slot: state.slot(),
+            x,
+            y,
+        })
+    })
+    .flatten()
 }
 
 impl App {
@@ -822,7 +865,7 @@ unsafe extern "system" fn window_proc(
         dispatch(hwnd, |controls| WindowEvent::Button {
             button: which,
             down,
-            at: position(controls, lparam),
+            at: position(hwnd, controls, lparam),
         });
         // X buttons report having handled the message by returning TRUE.
         return LRESULT(i32::from(matches!(message, WM_XBUTTONDOWN | WM_XBUTTONUP)) as isize);
@@ -839,7 +882,7 @@ unsafe extern "system" fn window_proc(
         WM_MOUSEMOVE => {
             with_state(hwnd, State::track_leave);
             dispatch(hwnd, |controls| {
-                WindowEvent::Move(position(controls, lparam))
+                WindowEvent::Move(position(hwnd, controls, lparam))
             });
             LRESULT(0)
         }

@@ -376,6 +376,8 @@ impl SessionView {
                 (point.x * scale).floor() as i32,
                 (point.y * scale).floor() as i32,
             ),
+            // The session has one window here.
+            elsewhere: None,
         }
     }
 
