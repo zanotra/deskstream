@@ -34,7 +34,7 @@ use deskstream_net::{
 use deskstream_proto::audio::HostAudio;
 use deskstream_proto::control::{
     Codec, Display, DisplayBounds, DisplayId, Fit, Machine, Os, Slot, StreamInfo, Target,
-    VideoFormat,
+    VideoFormat, VirtualMode,
 };
 use deskstream_proto::input::InputEvent;
 
@@ -58,7 +58,6 @@ struct FileSession {
     audio: HostAudio,
     stop: Arc<AtomicBool>,
     microphone: Option<Arc<Speaker>>,
-    made: Vec<Option<DisplayId>>,
 }
 
 impl PlatformSession for FileSession {
@@ -76,8 +75,9 @@ impl PlatformSession for FileSession {
         }
     }
 
-    fn made(&self) -> Vec<Option<DisplayId>> {
-        self.made.clone()
+    fn make(&self, mode: VirtualMode) -> Result<DisplayId, String> {
+        println!("making a display {mode}");
+        Ok(MADE)
     }
 
     fn open(
@@ -92,9 +92,7 @@ impl PlatformSession for FileSession {
         );
         let display = match view.target {
             Some(target) => shown(target),
-            // The main display, or the first made, as the host would.
-            None if self.made.is_empty() => DisplayId(1),
-            None => MADE,
+            None => DisplayId(1),
         };
         let stop = Arc::new(AtomicBool::new(false));
         stream_file(
@@ -371,9 +369,6 @@ impl HostPlatform for FilePlatform {
             .microphone
             .then(|| Speaker::start(Arc::clone(&stop)))
             .transpose()?;
-        for mode in &request.make {
-            println!("making a display {mode}");
-        }
         Ok(Box::new(FileSession {
             units: Arc::clone(&self.units),
             format: self.format,
@@ -385,7 +380,6 @@ impl HostPlatform for FilePlatform {
             },
             stop,
             microphone,
-            made: vec![Some(MADE); request.make.len()],
         }))
     }
 }

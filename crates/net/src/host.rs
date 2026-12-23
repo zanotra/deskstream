@@ -7,7 +7,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use deskstream_proto::CloseCode;
 use deskstream_proto::audio::{AudioPacket, ClientAudio, HostAudio, MAX_PACKET_BYTES};
 use deskstream_proto::control::{
     ClientHello, ClientMessage, CursorImage, Datagram, Display, DisplayId, Fit, HostMessage,
@@ -16,6 +15,7 @@ use deskstream_proto::control::{
 };
 use deskstream_proto::input::InputEvent;
 use deskstream_proto::share::{MAX_TRANSFER_STREAMS, Sharing};
+use deskstream_proto::{CAPABILITY_MADE_LATER, CloseCode};
 use tokio::runtime::Handle;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tracing::{debug, info, warn};
@@ -26,6 +26,7 @@ use crate::error::{NetError, Result};
 use crate::frames::FrameSink;
 use crate::framing;
 use crate::identity::Fingerprint;
+use crate::making::Making;
 use crate::opening::{self, Reply, Request, close};
 use crate::pairing::{self, PAIRING_WINDOW, PairedPeer, PairingGate, PairingSlot, Ticket};
 use crate::pin::Pin;
@@ -50,6 +51,8 @@ const MAX_HANDSHAKES_PER_ADDRESS: usize = 4;
 /// Unpaired peers handled at once. They can only pair, so a stranger filling these delays pairing
 /// but never a paired client, which needs no slot.
 const MAX_UNPAIRED: usize = 4;
+/// How long the first picture may take before the displays still to make no longer wait for it.
+const FIRST_PICTURE_WITHIN: Duration = Duration::from_secs(1);
 
 /// What a client asked of its session as a whole.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -58,9 +61,6 @@ pub struct SessionRequest {
     /// the first one it can start, and never one outside this list.
     pub formats: Vec<VideoFormat>,
     pub audio: ClientAudio,
-    /// Displays to make as the session starts, each checked, on a platform that
-    /// [`HostPlatform::makes_displays`]; empty on any other.
-    pub make: Vec<VirtualMode>,
     /// Who the session is for, so a display made for it can carry the client's name and be
     /// recognised by the OS the next time.
     pub client: SessionClient,
@@ -96,9 +96,16 @@ pub trait PlatformSession: Send + Sync + 'static {
     /// Called on the network's thread, so it must not block.
     fn microphone(&self, packet: MicrophonePacket);
 
-    /// The displays made for [`SessionRequest::make`], in its order: None for each the platform
-    /// could not make.
-    fn made(&self) -> Vec<Option<DisplayId>>;
+    /// Makes a display of `mode`, which passed [`VirtualMode::check`], for the session's hello, or
+    /// takes one kept from an earlier session that this did not return yet, and returns it once
+    /// it can be shown. Each new one goes right of every display there already. Called on a
+    /// blocking thread, for one display at a time and also while streams run, and only on a
+    /// platform that [`HostPlatform::makes_displays`]. The host waits for it before it drops the
+    /// session, which removes the display. The error is a lower-case reason for the log.
+    fn make(&self, mode: VirtualMode) -> Result<DisplayId, String> {
+        let _ = mode;
+        Err("this host makes no displays".to_owned())
+    }
 
     /// Whether display `id` was made for this session's client, in this session or kept from an
     /// earlier one, so the client may remove it. Called on the network's thread, so it must not
@@ -143,7 +150,9 @@ pub trait PlatformStream: Send + Sync + 'static {
     /// Starts encoding again in `format`, one of the formats requested, sized to `fit`, at the
     /// bitrate it would choose divided by `bitrate_divisor`, and returns the new stream. Every
     /// frame from before reaches the sink before [`FrameSink::begin_stream`], which comes before
-    /// any frame from after. Called on a blocking thread. On an error the stream carries on as it
+    /// any frame from after. When only the frame rate and the bitrate that follows from it change,
+    /// the platform may change them in the encoder it runs instead, beginning no stream and
+    /// sending no keyframe. Called on a blocking thread. On an error the stream carries on as it
     /// was.
     fn restart(
         &self,
@@ -178,8 +187,8 @@ pub trait HostPlatform: Send + Sync + 'static {
     /// that cannot are never asked to.
     fn makes_displays(&self) -> bool;
 
-    /// Starts a session, making the displays it asks for, before any stream opens. Called on a
-    /// blocking thread, and never while another session is still running. The error is a
+    /// Starts a session, before it makes any display or opens any stream. Called on a blocking
+    /// thread, and never while another session is still running. The error is a
     /// lower-case reason shown to the client after a colon.
     ///
     /// A platform that can leave the pointer out of the video reports its shape to `cursor`, and
@@ -662,8 +671,11 @@ impl Inner {
                 self.finish_pairing(&connection, deadline, reply, recv, start)
                     .await
             }
-            Request::Session(hello) => {
-                self.session(connection, fingerprint, reply, recv, hello)
+            Request::Session {
+                hello,
+                capabilities,
+            } => {
+                self.session(connection, fingerprint, (reply, recv), hello, &capabilities)
                     .await
             }
             Request::Presence => self.presence(connection, fingerprint, reply).await,
@@ -781,9 +793,9 @@ impl Inner {
         self: Arc<Self>,
         connection: quinn::Connection,
         fingerprint: Fingerprint,
-        reply: Reply,
-        recv: quinn::RecvStream,
+        (reply, recv): (Reply, quinn::RecvStream),
         hello: ClientHello,
+        capabilities: &[String],
     ) -> Result<()> {
         // Before registering, which would end the session already running.
         let encodable = self.platform.formats();
@@ -832,15 +844,10 @@ impl Inner {
         }
 
         let (cursor, cursor_updates) = CursorSink::new();
-        let (sound, sound_packets) = AudioSink::new();
+        let (sound, mut sound_packets) = AudioSink::new();
         let request = SessionRequest {
             formats: formats.clone(),
             audio: hello.audio,
-            make: if self.platform.makes_displays() {
-                hello.make.clone()
-            } else {
-                Vec::new()
-            },
             client: SessionClient {
                 name: client.name.clone(),
                 fingerprint,
@@ -864,11 +871,34 @@ impl Inner {
             }
         };
         registration.platform = Some(Arc::clone(&platform));
-        let made = if self.platform.makes_displays() {
-            platform.made()
+        let makes_displays = self.platform.makes_displays();
+        let mut making = Making::new(if makes_displays {
+            hello.make.clone()
+        } else {
+            Vec::new()
+        });
+        let made = if makes_displays {
+            let hears_later = capabilities.iter().any(|can| can == CAPABILITY_MADE_LATER);
+            let made = tokio::select! {
+                // First, so a session taken over starts on no more displays.
+                biased;
+                error = connection.closed() => Err(NetError::from_connection(error)),
+                made = making.first(&platform, hello.show, hears_later) => Ok(made),
+            };
+            match made {
+                Ok(made) => made,
+                Err(error) => {
+                    making.end().await;
+                    drop(platform);
+                    drop(registration);
+                    return Err(error);
+                }
+            }
         } else {
             vec![None; hello.make.len()]
         };
+        // Sound from before the displays were ready would only play late.
+        while sound_packets.try_recv().is_ok() {}
         let first_made = made.iter().flatten().next().copied().map(Target::Display);
 
         // The host's clock for this session; the client relates frame times to it by pinging.
@@ -886,7 +916,7 @@ impl Inner {
             epoch,
             displays: self.displays.subscribe(),
             made: made.iter().flatten().copied().collect(),
-            makes_displays: self.platform.makes_displays(),
+            makes_displays,
             messages: messages.clone(),
             max_bitrate: hello.max_bitrate,
         });
@@ -920,7 +950,7 @@ impl Inner {
                 audio,
                 sharing: allowed,
                 displays: marked(&*platform, displays),
-                makes_displays: self.platform.makes_displays(),
+                makes_displays,
                 made,
                 capabilities: deskstream_proto::local_capabilities(),
             })
@@ -985,7 +1015,7 @@ impl Inner {
             order: &order,
             activity: &activity,
             replies: Replies {
-                tx: messages,
+                tx: messages.clone(),
                 epoch,
             },
             sound_on,
@@ -995,7 +1025,14 @@ impl Inner {
             .requests
             .idle_timeout_secs
             .map(|secs| Duration::from_secs(secs.into()));
+        // Making a display keeps macOS's window server busy, which could hold up the first
+        // picture, so the rest wait for it, though not for long: a capture may give none.
+        let first_picture = tokio::time::timeout(FIRST_PICTURE_WITHIN, streams.first_picture());
+        let mut first_picture = std::pin::pin!(first_picture);
+        let mut pictured = false;
         let (result, code) = loop {
+            // The next display is not started on once the session is over.
+            let makes = pictured && !making.is_done() && connection.close_reason().is_none();
             tokio::select! {
                 message = from_client.recv() => match message {
                     Some(Ok(message)) => control.act(message, &mut streams).await,
@@ -1007,6 +1044,14 @@ impl Inner {
                         warn!(client = %client.name, reason = code.reason(), "the capture stopped");
                         break (Err(NetError::Closed(code)), code);
                     }
+                }
+                _ = &mut first_picture, if !pictured => pictured = true,
+                made = making.next(&platform), if makes => {
+                    if let Some(id) = made {
+                        streams.add_made(id);
+                    }
+                    // A client gone meanwhile ends the session on its own.
+                    let _ = messages.send(HostMessage::Made(made)).await;
                 }
                 () = idle(&activity, idle_timeout) => {
                     info!(client = %client.name, "the client sent no input for its idle timeout");
@@ -1027,7 +1072,21 @@ impl Inner {
         // registration holds the last references, so the captures stop on its blocking thread.
         let _ = datagrams.await;
         let _ = control_out.await;
+        if making.is_making() {
+            // That can take seconds, and a stream may be waiting for it too, so what the client
+            // held is let go of first.
+            platform.input(0, InputEvent::ReleaseAll);
+        }
         registration.streams = streams.end().await;
+        if making.is_making() {
+            // The captures do not wait for it either. The platform session does, since it takes
+            // every display made for it along.
+            let streams = std::mem::take(&mut registration.streams);
+            if let Err(error) = tokio::task::spawn_blocking(move || drop(streams)).await {
+                warn!(client = %client.name, %error, "stopping the captures crashed");
+            }
+        }
+        making.end().await;
         drop(control);
         drop(platform);
         drop(registration);

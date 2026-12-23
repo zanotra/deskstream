@@ -90,6 +90,9 @@ struct Entry {
     /// The running session made or showed it, so turning keeping off leaves it until the
     /// session ends.
     used: bool,
+    /// Given to the running session for one of the shapes its hello listed, so another of the
+    /// same shape gets a display of its own.
+    given: bool,
     /// Removed while the session shows it: it goes once the stream has moved off it.
     removing: bool,
 }
@@ -386,6 +389,7 @@ impl Shared {
                     held: display,
                     client: next.client,
                     used: false,
+                    given: false,
                     removing: false,
                 }),
                 Err(error) => {
@@ -452,6 +456,7 @@ impl Shared {
             held: display,
             client: Some(client.fingerprint),
             used: true,
+            given: false,
             removing: false,
         });
         Ok(shown)
@@ -510,30 +515,27 @@ impl SessionDisplays {
         self.left(id);
     }
 
-    /// The displays for a request's `make`, in its order: kept ones of the same shape first,
-    /// then made ones, one at a time, each placed right of every display there already.
-    pub fn start(&self, make: &[VirtualMode]) -> Vec<Option<DisplayId>> {
-        if make.is_empty() {
-            return Vec::new();
-        }
+    /// The display for the next shape the session's hello listed: one there already, kept or
+    /// made since for a stream that asked for the shape, else a new one, placed right of every
+    /// display there. None is given twice.
+    pub fn give(&self, mode: VirtualMode) -> Result<DisplayId, String> {
         let _making = self.shared.making();
-        let ids = make
-            .iter()
-            .map(|&mode| {
-                if let Some(kept) = self.reuse(|entry| !entry.used && entry.held.mode() == mode) {
-                    return Some(DisplayId(kept.id));
-                }
-                match self.shared.make(mode, &self.client) {
-                    Ok(display) => Some(DisplayId(display.id)),
-                    Err(error) => {
-                        warn!(%mode, %error, "could not make a display for the session");
-                        None
-                    }
-                }
-            })
-            .collect();
-        self.shared.save(&self.shared.lock());
-        ids
+        let there = |entry: &Entry| !entry.given && entry.held.mode() == mode;
+        let display = match self.reuse(there) {
+            Some(display) => display,
+            None => self.shared.make(mode, &self.client)?,
+        };
+        let mut state = self.shared.lock();
+        // Gone already when its process exited meanwhile, which the streams showing it hear.
+        if let Some(entry) = state
+            .displays
+            .iter_mut()
+            .find(|entry| entry.id() == display.id)
+        {
+            entry.given = true;
+        }
+        self.shared.save(&state);
+        Ok(DisplayId(display.id))
     }
 
     /// The display `target` names. A made display in the shape asked for is shown again while
@@ -627,6 +629,7 @@ impl Drop for SessionDisplays {
         state.displays = stay;
         for entry in &mut state.displays {
             entry.used = false;
+            entry.given = false;
         }
         self.shared.save(&state);
         drop(state);
@@ -806,6 +809,11 @@ mod tests {
         }
     }
 
+    /// The displays for a hello listing `make`, as the host asks for them.
+    fn give(session: &SessionDisplays, make: &[VirtualMode]) -> Vec<Option<DisplayId>> {
+        make.iter().map(|&mode| session.give(mode).ok()).collect()
+    }
+
     fn watch(
         session: &SessionDisplays,
         slot: Slot,
@@ -824,11 +832,11 @@ mod tests {
         let os = Arc::new(Fake::default());
         let made = os.host();
         made.set_keep(true).unwrap();
-        let ids = made.begin(client()).start(&[MODE; 7]);
+        let ids = give(&made.begin(client()), &[MODE; 7]);
         assert!(ids.iter().all(Option::is_some));
         let session = made.begin(client());
         assert_eq!(
-            session.start(&[MODE, OTHER, OTHER]),
+            give(&session, &[MODE, OTHER, OTHER]),
             [ids[0], Some(DisplayId(8)), None]
         );
         assert!(
@@ -849,17 +857,35 @@ mod tests {
     }
 
     #[test]
+    fn a_shape_a_stream_asked_for_before_its_turn_is_given_rather_than_made_twice() {
+        let os = Arc::new(Fake::default());
+        let made = os.host();
+        let session = made.begin(client());
+        assert_eq!(session.give(OTHER), Ok(DisplayId(1)));
+        assert_eq!(session.resolve(Target::Virtual(MODE)).unwrap().id, 2);
+        assert_eq!(session.give(MODE), Ok(DisplayId(2)));
+        assert_eq!(
+            session.give(MODE),
+            Ok(DisplayId(3)),
+            "each of one shape is a display of its own"
+        );
+        assert_eq!(session.resolve(Target::Virtual(MODE)).unwrap().id, 2);
+        drop(session);
+        assert!(os.live.lock().unwrap().is_empty());
+    }
+
+    #[test]
     fn serials_use_little_endian_prefix_but_removal_requires_the_whole_fingerprint() {
         let os = Arc::new(Fake::default());
         let made = os.host();
         made.set_keep(true).unwrap();
-        made.begin(client()).start(&[MODE, MODE]);
+        give(&made.begin(client()), &[MODE, MODE]);
         assert!(os.is_made_with(1, 0x04030201));
         assert!(os.is_made_with(2, 0x04030202));
         let mut other = client();
         other.fingerprint.0[31] = 1;
         let session = made.begin(other);
-        session.start(&[MODE, OTHER]);
+        give(&session, &[MODE, OTHER]);
         assert!(!session.yours(1));
         assert!(session.remove(1).is_err());
         assert!(session.yours(3));
@@ -920,7 +946,7 @@ mod tests {
         let updates_from_host = Arc::new(Updates(made.clone(), send));
         made.set_publisher(Arc::downgrade(&updates_from_host) as Weak<dyn Publisher>);
         let first = made.begin(client());
-        first.start(&[MODE; 3]);
+        give(&first, &[MODE; 3]);
         made.set_keep(true).unwrap();
         assert!(!updates.try_recv().unwrap());
         drop(first);
@@ -997,7 +1023,7 @@ mod tests {
     fn restart(os: &Arc<Fake>) -> MadeDisplays {
         let made = os.host();
         made.set_keep(true).unwrap();
-        made.begin(client()).start(&[MODE, OTHER]);
+        give(&made.begin(client()), &[MODE, OTHER]);
         made.shutdown();
         assert!(os.live.lock().unwrap().is_empty());
         os.host()
@@ -1017,7 +1043,7 @@ mod tests {
         assert!(made.shared.making.try_lock().is_err());
         resume.send(()).unwrap();
         assert_eq!(
-            session.start(&[OTHER, MODE]),
+            give(&session, &[OTHER, MODE]),
             [Some(DisplayId(4)), Some(DisplayId(id))]
         );
         assert!(!session.yours(id));

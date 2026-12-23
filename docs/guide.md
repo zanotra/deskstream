@@ -181,7 +181,8 @@ per point) one of that shape. Ctrl+Alt+Shift+0 asks for the monitor-sized one mi
 displays are numbered after the Mac's own, so Ctrl+Alt+Shift+D and the numbers reach them too, and
 they stay until the session ends. Settings > Displays can have the Mac make them as each session
 starts: one for each of this PC's monitors, at its size and refresh rate, or a set number of up
-to 8 of one size; the session opens on the one for the monitor its window opens on. A Windows host
+to 8 of one size; the session opens on the one for the monitor its window opens on, and the Mac
+makes the others, about one a second, once that shows. A Windows host
 cannot make displays; the session then shows its own and says so once.
 
 With **Keep made displays** on under Settings > Host on the Mac (or
@@ -196,8 +197,8 @@ same lower frame rate, down to 30 fps, and a window that would take them below t
 open. Ctrl+Alt+Shift+W opens the next display no window shows, and the window icon beside a
 display in the session menu opens that one. Windows at connect in Settings > Displays opens
 more as the session starts, with or without made displays: One for each display, or a set number
-from 2 to 4 counting the first window. They show the displays made as the session starts, then
-the Mac's others in its order, filling each of this PC's other monitors in turn, then
+from 2 to 4 counting the first window. They show the displays made as the session starts, each as
+the Mac makes it, then the Mac's others in its order, filling each of this PC's other monitors in turn, then
 beside the first window once every monitor has one. Closing the first window ends the session; closing another closes only its
 display's stream. The trash icon beside a display the Mac made for this PC, kept ones included,
 removes it: the first window moves to the Mac's main display, and another window showing it

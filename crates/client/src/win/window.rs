@@ -51,14 +51,14 @@ use windows_core::{HSTRING, PCWSTR, w};
 
 mod others;
 
-use others::{Event, Place, close_window, handle_events, open_window, tell_main};
+use others::{Event, Place, close_window, handle_events, open_at_connect, open_window, tell_main};
 
 use super::cursor::OwnedCursor;
 use super::d3d::Device;
 use super::monitor::Monitor;
 use super::render::{WinPipeline, WindowHandle};
 use crate::data::Data;
-use crate::displays;
+use crate::displays::AtConnect;
 use crate::geometry::{Rect, normalize};
 use crate::menu::Menu;
 use crate::pointer;
@@ -197,6 +197,8 @@ struct App {
     shown: Arc<Windows>,
     /// What each video mode asks for on the session's screen.
     videos: Videos,
+    /// The windows to open at connect, as the host makes displays for them.
+    at_connect: AtConnect<Monitor>,
     /// The window that asked to remove a display last, which hears if the host would not.
     removing: Option<HWND>,
     /// The session window a drag is over, or was last while it is over anything else.
@@ -230,6 +232,8 @@ pub struct Start {
     pub shown: Arc<Windows>,
     pub made: Option<VirtualMode>,
     pub videos: Videos,
+    /// How many displays the session asked the host to make.
+    pub asked: usize,
     /// The monitors other than the one the session's window opens on, which the windows opened
     /// at connect fill.
     pub free_monitors: Vec<Monitor>,
@@ -275,9 +279,9 @@ pub fn run(runtime: &tokio::runtime::Runtime, start: Start, data: &Data) -> Resu
         shown,
         made,
         videos,
+        asked,
         free_monitors,
     } = start;
-    let stream = *session.stream.borrow();
     let shared = Arc::new(new_shared(&view.settings, &feed, videos.clone()));
     let hwnd = create(&title(&session.host_name), work_area.centered(1280, 720))?;
     // Enter borderless fullscreen before creating the swap chain so DXGI allocates at the full
@@ -323,6 +327,7 @@ pub fn run(runtime: &tokio::runtime::Runtime, start: Start, data: &Data) -> Resu
             }],
             shown,
             videos,
+            at_connect: AtConnect::new(view.settings.connect_windows, asked, free_monitors),
             removing: None,
             dragged_over: None,
             closed: Vec::new(),
@@ -333,6 +338,14 @@ pub fn run(runtime: &tokio::runtime::Runtime, start: Start, data: &Data) -> Resu
         runtime.spawn(async move {
             while changes.changed().await.is_ok() {
                 post(window, WM_POINTER_CHANGED);
+            }
+        })
+    };
+    let made_displays = {
+        let (mut made, events) = (session.made.clone(), Arc::clone(&events));
+        runtime.spawn(async move {
+            while made.changed().await.is_ok() {
+                tell_main(&events, window, Event::DisplayMade);
             }
         })
     };
@@ -380,17 +393,7 @@ pub fn run(runtime: &tokio::runtime::Runtime, start: Start, data: &Data) -> Resu
         // SAFETY: plain calls on our own window.
         let _ = unsafe { ShowWindow(hwnd, SW_SHOW) };
         let _ = unsafe { SetForegroundWindow(hwnd) };
-        let others = displays::at_connect(
-            view.settings.connect_windows,
-            &session.made,
-            &session.displays.borrow(),
-            stream.display,
-            &free_monitors,
-        );
-        for (display, monitor) in others {
-            let place = monitor.map_or(Place::Beside(window), |monitor| Place::filling(&monitor));
-            open_window(hwnd, Some(display), place);
-        }
+        open_at_connect();
         // SAFETY: standard message loop on the thread that owns the windows.
         unsafe {
             let mut message = MSG::default();
@@ -404,6 +407,7 @@ pub fn run(runtime: &tokio::runtime::Runtime, start: Start, data: &Data) -> Resu
     // goes on running, and this one is about to exit.
     let _ = unsafe { UnhookWindowsHookEx(hook) };
     pointer_changes.abort();
+    made_displays.abort();
     remove_refusals.abort();
     for task in tasks {
         task.abort();

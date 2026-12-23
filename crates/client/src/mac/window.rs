@@ -33,11 +33,12 @@ use objc2_foundation::{
     NSNotification, NSObjectProtocol, NSPoint, NSRect, NSRunLoop, NSRunLoopCommonModes, NSSize,
     NSString,
 };
-use objc2_metal::{MTLDevice, MTLPixelFormat};
+use objc2_metal::MTLPixelFormat;
 use objc2_quartz_core::{CADisplayLink, CAMetalLayer};
 use tokio::sync::watch;
 use tracing::debug;
 
+use super::convert::Converter;
 use super::cursor::{around, cursor, invisible_cursor};
 use super::render::{Layers, MacPipeline, OVERLAY_LAYERS, Refreshed, overlay_layer};
 use super::tap::Tap;
@@ -556,7 +557,7 @@ pub fn run(
     mtm: MainThreadMarker,
     runtime: &tokio::runtime::Runtime,
     session: &ClientSession,
-    device: Retained<ProtocolObject<dyn MTLDevice>>,
+    converter: Converter,
     feed: Feed,
     view: View,
     screen: SessionScreen,
@@ -614,7 +615,7 @@ pub fn run(
     let scale = window.backingScaleFactor();
 
     let video = CAMetalLayer::new();
-    video.setDevice(Some(&device));
+    video.setDevice(Some(&converter.device));
     video.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
     video.setFramebufferOnly(true);
     // Present as soon as a frame is drawn rather than at the next refresh, unless asked.
@@ -681,7 +682,7 @@ pub fn run(
         refreshed,
     };
     let renderer = render::spawn(
-        move |codec| MacPipeline::new(&device, layers, codec),
+        move |codec| Ok(MacPipeline::new(converter, layers, codec)),
         runtime.handle().clone(),
         feed,
         Arc::clone(&shared),
