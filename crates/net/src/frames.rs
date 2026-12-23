@@ -110,6 +110,8 @@ struct SinkState {
     /// A frame was dropped, so nothing but a keyframe can be decoded until one is sent.
     broken: AtomicBool,
     keyframe_wanted: AtomicBool,
+    /// Streams begun so far, each of which starts with a keyframe.
+    begun: AtomicU32,
     dropped: AtomicU32,
     limits: Mutex<Limits>,
     /// What [`Limits`] leave one frame, `usize::MAX` for no limit.
@@ -136,7 +138,7 @@ struct Signals {
     display_gone: Mutex<Option<DisplayId>>,
     /// The platform wants the stream on the main display.
     main_wanted: Notify,
-    /// The platform wants the stream restarted as it is, to apply a changed limit.
+    /// The platform wants to apply a changed limit to the stream.
     refit_wanted: Notify,
 }
 
@@ -210,6 +212,7 @@ impl FrameSink {
         let state = Arc::new(SinkState {
             broken: AtomicBool::new(true),
             keyframe_wanted: AtomicBool::new(true),
+            begun: AtomicU32::new(0),
             dropped: AtomicU32::new(0),
             limits: Mutex::new(Limits {
                 current: fit,
@@ -237,7 +240,13 @@ impl FrameSink {
     pub fn begin_stream(&self, width: u32, height: u32) {
         let limit = self.limits().begin(width, height);
         self.state.frame_limit.store(limit, Ordering::Release);
+        self.state.begun.fetch_add(1, Ordering::AcqRel);
         self.request_fresh_keyframe();
+    }
+
+    /// How often [`FrameSink::begin_stream`] was called.
+    pub(crate) fn streams_begun(&self) -> u32 {
+        self.state.begun.load(Ordering::Acquire)
     }
 
     /// Only frames from the new encoder or after the retry should drive adaptation.
@@ -458,9 +467,9 @@ impl StreamControl {
         self.0.main_wanted.notified().await;
     }
 
-    /// Asks for the stream to restart in its format and bitrate, for the platform to apply a
-    /// limit that changed, such as a frame rate shared with the session's other streams, and
-    /// tells the client what changed.
+    /// Asks for [`PlatformStream::restart`](crate::host::PlatformStream::restart) as the stream
+    /// is, for the platform to apply a limit that changed, such as a frame rate shared with the
+    /// session's other streams, and tells the client what changed.
     pub fn refit(&self) {
         self.0.refit_wanted.notify_one();
     }

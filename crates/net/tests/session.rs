@@ -69,6 +69,8 @@ struct FakePlatform {
     restarts: Arc<Mutex<Vec<(VideoFormat, u32)>>>,
     changes: Option<mpsc::UnboundedSender<Change>>,
     refuse_restart: bool,
+    /// Takes a new frame rate in the encoder it runs, without a new stream or a keyframe.
+    changes_rate_in_place: bool,
     fits: Arc<Mutex<Vec<Fit>>>,
     /// Sessions running now, and whether a session ever started while another still ran.
     running: Arc<AtomicUsize>,
@@ -361,6 +363,7 @@ impl Default for FakePlatform {
             restarts: Arc::default(),
             changes: None,
             refuse_restart: false,
+            changes_rate_in_place: false,
             fits: Arc::default(),
             running: Arc::default(),
             overlapped: AtomicBool::default(),
@@ -456,6 +459,7 @@ struct FakeSession {
     restarts: Arc<Mutex<Vec<(VideoFormat, u32)>>>,
     changes: Option<mpsc::UnboundedSender<Change>>,
     refuse_restart: bool,
+    changes_rate_in_place: bool,
     fits: Arc<Mutex<Vec<Fit>>>,
     audio: HostAudio,
     inputs: Arc<Mutex<Vec<InputEvent>>>,
@@ -549,6 +553,7 @@ impl PlatformSession for FakeSession {
             restarts: Arc::clone(&self.restarts),
             changes: self.changes.clone(),
             refuse_restart: self.refuse_restart,
+            changes_rate_in_place: self.changes_rate_in_place,
             fits: Arc::clone(&self.fits),
             unshowable: self.unshowable,
             made: Arc::clone(&self.made),
@@ -584,6 +589,7 @@ struct FakeStream {
     restarts: Arc<Mutex<Vec<(VideoFormat, u32)>>>,
     changes: Option<mpsc::UnboundedSender<Change>>,
     refuse_restart: bool,
+    changes_rate_in_place: bool,
     fits: Arc<Mutex<Vec<Fit>>>,
     unshowable: Option<DisplayId>,
     made: Arc<Mutex<Vec<VirtualMode>>>,
@@ -640,13 +646,24 @@ impl PlatformStream for FakeStream {
             return Err("the encoder could not restart".into());
         }
         let mut stream = self.stream.lock().unwrap();
-        if let Some(encoder) = stream.1.take() {
-            encoder.finish();
-        }
+        let was = stream.0;
         stream.0.format = format;
         stream.0.width = fit.max_width.min(FAKE_DISPLAY.0);
         stream.0.height = fit.max_height.min(FAKE_DISPLAY.1);
         stream.0.fps = fit.max_fps.min(FAKE_DISPLAY.2);
+        let only_rate = StreamInfo {
+            fps: stream.0.fps,
+            ..was
+        } == stream.0
+            && *self.divisor.lock().unwrap() == bitrate_divisor;
+        if self.changes_rate_in_place && only_rate {
+            let info = stream.0;
+            drop(stream);
+            return Ok(self.finish_change(info));
+        }
+        if let Some(encoder) = stream.1.take() {
+            encoder.finish();
+        }
         *self.divisor.lock().unwrap() = bitrate_divisor;
         stream.1 = self.capture(&stream.0, bitrate_divisor);
         let info = stream.0;
@@ -762,6 +779,7 @@ impl HostPlatform for FakePlatform {
             restarts: Arc::clone(&self.restarts),
             changes: self.changes.clone(),
             refuse_restart: self.refuse_restart,
+            changes_rate_in_place: self.changes_rate_in_place,
             fits: Arc::clone(&self.fits),
             // Claims everything it can, as a careless platform might; the host narrows it.
             audio: self.audio,
@@ -1796,6 +1814,54 @@ async fn stream_changes_continue_during_keyframe_backoff() {
         &fixture.platform.restarts.lock().unwrap()[4..],
         &[(VideoFormat::HevcMain, 4), (VideoFormat::H264, 4)]
     );
+    session.close();
+}
+
+/// A new frame rate taken in place brings no keyframe of its own, so the picture depends on the
+/// one the retry asks for.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rate_changed_in_place_keeps_the_keyframe_retry() {
+    static AT_FLOOR: AtomicBool = AtomicBool::new(false);
+    static SIMPLER: AtomicBool = AtomicBool::new(false);
+    let fixture = start_host(FakePlatform {
+        keyframe_bytes: Some(|_, divisor| {
+            if SIMPLER.load(Ordering::Acquire) {
+                return 600;
+            }
+            if divisor == 4 {
+                AT_FLOOR.store(true, Ordering::Release);
+            }
+            1_500
+        }),
+        changes_rate_in_place: true,
+        ..FakePlatform::default()
+    });
+    let (client, known) = paired(&fixture).await;
+    // The fake starts at the size this fit gives, so only the rate changes below.
+    let (mut session, incoming) = open_session(&client, &known, limited_options())
+        .await
+        .unwrap();
+    let mut frames = incoming.frames;
+    eventually("the last setting makes an oversized keyframe", || {
+        AT_FLOOR.load(Ordering::Acquire)
+    })
+    .await;
+    // Give the controller time to receive the last oversized frame and arm its timer.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    SIMPLER.store(true, Ordering::Release);
+    let started = fixture.platform.captures.started();
+    let slower = Fit {
+        max_fps: 30,
+        ..limited_options().fit
+    };
+    session.input.video(vec![VideoFormat::HevcMain], slower);
+    tokio::time::timeout(WAIT, session.stream.wait_for(|s| s.fps == 30))
+        .await
+        .unwrap()
+        .unwrap();
+    // Only the retry asks for it.
+    keyframe_of(&mut frames, 600).await;
+    assert_eq!(fixture.platform.captures.started(), started);
     session.close();
 }
 

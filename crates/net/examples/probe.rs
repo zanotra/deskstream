@@ -10,7 +10,7 @@
 //! `1280x720@120,hidpi` instead of an id, for a display the host makes for the session. Each
 //! `--make` asks the host to make a display of that shape as the session starts. Each `--open`
 //! streams another display at the same time, in streams 1, 2 and 3, written to `<out>.1` and so
-//! on, and reports each stream's host capture and encode times. `--open made` streams the next
+//! on, and reports each stream's host capture and encode times and longest gap between frames. `--open made` streams the next
 //! display made at the start that no stream shows yet.
 //! Omit the output path to time delivery without retaining or saving the video.
 //! The identity and known hosts live in `--dir`, so the probe never touches a real client's data.
@@ -571,6 +571,18 @@ impl Recording {
             elapsed.as_secs_f64(),
             interval_ms
         );
+        // A picture that stood still while the host restarted the stream or changed its rate.
+        let gaps = self
+            .sends
+            .windows(2)
+            .map(|pair| (pair[1].saturating_sub(pair[0]), pair[0]));
+        if let (Some((gap, from)), Some(first)) = (gaps.max(), self.sends.first()) {
+            println!(
+                "stream {slot}: longest gap between frames {:.1} ms, {:.2} s after its first",
+                gap as f64 / 1000.0,
+                from.saturating_sub(*first) as f64 / 1e6
+            );
+        }
         if let Some(first) = self.first_frame {
             let seconds = (self.last_frame - first).as_secs_f64();
             if seconds > 0.0 {
