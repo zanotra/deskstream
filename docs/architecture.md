@@ -331,6 +331,10 @@ The host serves one person, so it bounds what strangers on the network can make 
    own, for example when someone stops sharing on the Mac, the session ends with
    `CloseCode::CaptureStopped`. That is stream 0's capture; another stream's closes that stream
    alone. When the display a capture showed went away, see [displays](#displays).
+   - However a session ends on the client, an error before its window opens included, the client
+     closes its connection and keeps its network running up to 300 ms for the host to hear it
+     (`session::run`, `SessionEndpoint::close`). A host that misses the close captures on until the
+     8 second idle timeout.
    - With `idle_timeout_secs` set, the host ends a session that sent no key, button, scroll or
      pointer move for that long with `CloseCode::Idle`. Pings do not count: they come on their own,
      and neither does the release of every key a client sends when its window loses focus.
@@ -729,7 +733,10 @@ clients their own.
   read in between makes that app's copy fail. The Mac's files go on the clipboard as virtual
   files (`FileGroupDescriptorW` and `FileContents` as one `IStream` per file) through
   `OleSetClipboard`, from a second thread, since OLE serves a paste on the thread that offered
-  it and each read waits on the network. Files pasted this way carry no Mark of the Web, unlike
+  it and each read waits on the network. The offer lets the shell copy in the background
+  (`IDataObjectAsyncCapability`), or the window pasted into would take no input until the last
+  byte had crossed. A paste under way goes on when something newer is copied on the PC, since it
+  holds the offer; one still running when the session ends fails. Files pasted this way carry no Mark of the Web, unlike
   files the Mac receives, which it quarantines: Explorer writes no `Zone.Identifier` on files
   it pastes from virtual files, and it reads the shell's `ZoneIdentifier` format
   (`CFSTR_ZONEIDENTIFIER`) but writes no mark from it. One more virtual file per file, named

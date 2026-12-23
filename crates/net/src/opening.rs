@@ -20,6 +20,7 @@ use crate::error::{NetError, Result};
 use crate::identity::Identity;
 use crate::store::KnownHost;
 use crate::tokens::Tokens;
+use crate::transport::SessionEndpoint;
 use crate::{framing, names, transport};
 
 #[derive(Clone, Copy)]
@@ -79,7 +80,7 @@ pub(crate) struct Client<'a> {
 
 enum Destination<'a> {
     Pair(&'a str),
-    Session(&'a KnownHost, Option<&'a Tokens>),
+    Session(&'a SessionEndpoint, &'a KnownHost, Option<&'a Tokens>),
     Presence(&'a transport::PresenceEndpoint, SocketAddr, &'a KnownHost),
 }
 
@@ -87,7 +88,9 @@ impl Destination<'_> {
     async fn connect(&self, identity: &Identity) -> Result<quinn::Connection> {
         match self {
             Self::Pair(address) => transport::connect(identity, address, None).await,
-            Self::Session(host, tokens) => transport::connect_paired(identity, host, *tokens).await,
+            Self::Session(endpoint, host, tokens) => {
+                endpoint.connect(identity, host, *tokens).await
+            }
             Self::Presence(endpoint, remote, host) => {
                 endpoint.connect(identity, *remote, host).await
             }
@@ -97,11 +100,12 @@ impl Destination<'_> {
 
 impl<'a> Client<'a> {
     pub async fn connect(
+        endpoint: &'a SessionEndpoint,
         identity: &'a Identity,
         host: &'a KnownHost,
         tokens: Option<&'a Tokens>,
     ) -> Result<Self> {
-        Self::dial(identity, Destination::Session(host, tokens)).await
+        Self::dial(identity, Destination::Session(endpoint, host, tokens)).await
     }
 
     pub async fn watch(

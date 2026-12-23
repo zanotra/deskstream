@@ -1,18 +1,13 @@
-//! Opening a session with a host on loopback: what the device thread makes meanwhile, and what
-//! becomes of the session when that fails.
-
-// Helpers here unwrap too: a panic in a test is its failure report.
-#![allow(clippy::unwrap_used)]
+//! A host on loopback with a fake platform behind it, and a client paired with it.
 
 use std::net::SocketAddr;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use deskstream_client::View;
 use deskstream_client::data::Data;
-use deskstream_client::decoding::Decoding;
-use deskstream_client::session::{self, Gpu, Opened, Screen};
+use deskstream_client::session::{self, Gpu, Network, Opened, Screen};
 use deskstream_client::stats::Startup;
 use deskstream_net::host::{
     Host, HostPlatform, PlatformSession, PlatformStream, SessionRequest, View as Wanted,
@@ -29,48 +24,9 @@ use deskstream_proto::control::{
 use deskstream_proto::input::InputEvent;
 
 /// Shorter than the 8 s after which a host gives up on a client that went without a word.
-const WAIT: Duration = Duration::from_secs(5);
+const HEARD: Duration = Duration::from_secs(4);
 
-/// Something one thread waits for another to reach.
-struct Gate {
-    reached: Mutex<bool>,
-    changed: Condvar,
-}
-
-impl Gate {
-    const fn new() -> Self {
-        Self {
-            reached: Mutex::new(false),
-            changed: Condvar::new(),
-        }
-    }
-
-    fn reach(&self) {
-        *self.reached.lock().unwrap() = true;
-        self.changed.notify_all();
-    }
-
-    /// Whether it was reached in time.
-    fn wait(&self) -> bool {
-        let reached = self.reached.lock().unwrap();
-        *self
-            .changed
-            .wait_timeout_while(reached, WAIT, |reached| !*reached)
-            .unwrap()
-            .0
-    }
-}
-
-/// Decodes HEVC, on a GPU without a device.
-fn decodes(gpu: String, screen: (u32, u32)) -> Decoding {
-    Decoding {
-        gpu,
-        screen,
-        formats: vec![(VideoFormat::HevcMain, None)],
-    }
-}
-
-/// A host that starts a session once `start` lets it.
+/// Starts a session once `start` lets it.
 struct FakeHost {
     start: fn() -> Result<(), String>,
 }
@@ -162,7 +118,7 @@ impl PlatformStream for FakeStream {
 }
 
 /// A client paired with a host on loopback.
-struct Fixture {
+pub struct Fixture {
     runtime: tokio::runtime::Runtime,
     host: Host,
     known: KnownHost,
@@ -171,7 +127,7 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn new(start: fn() -> Result<(), String>) -> Self {
+    pub fn new(start: fn() -> Result<(), String>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let data = Data::open(Some(dir.path().join("client"))).unwrap();
         let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -206,12 +162,13 @@ impl Fixture {
         }
     }
 
-    fn open<G: Gpu>(&self) -> Result<Opened<G::Drawing>> {
+    /// Opens a session on `network`.
+    pub fn open<G: Gpu>(&self, network: &Network) -> Result<Opened<G::Drawing>> {
         let settings = self.data.settings().unwrap();
         session::open::<G>(
             &self.data,
             &self.known,
-            &self.runtime,
+            network,
             &View {
                 settings: settings.for_device(self.known.fingerprint),
                 close_after: None,
@@ -234,95 +191,26 @@ impl Fixture {
         )
     }
 
+    /// Waits for the host to be in session, which it says a moment after it accepts.
+    pub fn started(&self) {
+        self.in_session(true);
+    }
+
     /// Waits for the host to have no session.
-    fn ended(&self) {
+    pub fn ended(&self) {
+        self.in_session(false);
+    }
+
+    fn in_session(&self, wanted: bool) {
         let mut status = self.host.status();
+        let reached = status.wait_for(|status| status.session.is_some() == wanted);
         self.runtime.block_on(async {
-            tokio::time::timeout(WAIT, status.wait_for(|status| status.session.is_none()))
+            tokio::time::timeout(HEARD, reached)
                 .await
-                .expect("the host's session ends")
+                .unwrap_or_else(|_| {
+                    panic!("waited too long for the host to be in session: {wanted}")
+                })
                 .unwrap();
         });
     }
-}
-
-#[test]
-fn what_draws_is_made_after_the_hello_and_before_the_host_accepts() {
-    static ASKED: Gate = Gate::new();
-    static MADE: Gate = Gate::new();
-
-    struct Waiting;
-    impl Gpu for Waiting {
-        type Device = ();
-        type Drawing = &'static str;
-
-        fn identity() -> Result<String> {
-            Ok("gpu".into())
-        }
-
-        fn device() -> Result<()> {
-            Ok(())
-        }
-
-        fn measure((): &(), gpu: String, screen: (u32, u32)) -> Result<Decoding> {
-            Ok(decodes(gpu, screen))
-        }
-
-        fn drawing((): ()) -> Result<&'static str> {
-            anyhow::ensure!(ASKED.wait(), "a first session's hello waited for this");
-            MADE.reach();
-            Ok("made")
-        }
-    }
-
-    let fixture = Fixture::new(|| {
-        ASKED.reach();
-        if MADE.wait() {
-            Ok(())
-        } else {
-            Err("making what draws waited for the host to accept".into())
-        }
-    });
-    let opened = fixture.open::<Waiting>().unwrap();
-    assert_eq!(opened.drawing, "made");
-}
-
-/// Its device cannot draw, as when the shaders do not compile.
-struct Undrawable;
-
-impl Gpu for Undrawable {
-    type Device = ();
-    type Drawing = ();
-
-    fn identity() -> Result<String> {
-        Ok("gpu".into())
-    }
-
-    fn device() -> Result<()> {
-        Ok(())
-    }
-
-    fn measure((): &(), gpu: String, screen: (u32, u32)) -> Result<Decoding> {
-        Ok(decodes(gpu, screen))
-    }
-
-    fn drawing((): ()) -> Result<()> {
-        anyhow::bail!("the shaders did not compile")
-    }
-}
-
-#[test]
-fn shaders_that_do_not_compile_end_the_session_and_say_why() {
-    let fixture = Fixture::new(|| Ok(()));
-    let error = fixture.open::<Undrawable>().err().unwrap();
-    assert_eq!(format!("{error:#}"), "the shaders did not compile");
-    fixture.ended();
-}
-
-#[test]
-fn a_refusal_is_told_even_when_the_shaders_fail_too() {
-    let fixture = Fixture::new(|| Err("the screen is locked".into()));
-    let error = format!("{:#}", fixture.open::<Undrawable>().err().unwrap());
-    assert!(error.contains("the screen is locked"), "{error}");
-    assert!(!error.contains("shaders"), "{error}");
 }

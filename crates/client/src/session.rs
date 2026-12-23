@@ -6,12 +6,13 @@
 //! the pictures, so that is ready by the time the host accepts and its first frame arrives.
 
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use deskstream_net::Clipboard;
 use deskstream_net::client::{ClientSession, Incoming, SessionOptions};
 use deskstream_net::store::KnownHost;
+use deskstream_net::transport::SessionEndpoint;
 use deskstream_proto::audio::ClientAudio;
 use deskstream_proto::control::{Fit, StreamInfo, VideoFormat, VirtualMode};
 use deskstream_proto::share::Sharing;
@@ -200,6 +201,25 @@ impl Videos {
     }
 }
 
+/// What a session runs on: the network's threads, and what it connects through.
+pub struct Network {
+    pub runtime: tokio::runtime::Runtime,
+    pub endpoint: SessionEndpoint,
+}
+
+/// Runs `session`. However it ends, with an error after the host accepted among them, the host
+/// hears of it before this returns.
+pub fn run<T>(session: impl FnOnce(&Network) -> Result<T>) -> Result<T> {
+    let network = Network {
+        runtime: crate::runtime()?,
+        endpoint: SessionEndpoint::default(),
+    };
+    let ended = session(&network);
+    network.runtime.block_on(network.endpoint.close());
+    network.runtime.shutdown_timeout(Duration::from_secs(1));
+    ended
+}
+
 /// Connects to `host` and starts a session for `screen`, asking the host to make the displays in
 /// `make`. `audio` says what sound this client offers; it runs once the handshake is done, while
 /// the GPU's device is still being made. The session shares `clipboard` as Settings say, or
@@ -208,7 +228,7 @@ impl Videos {
 pub fn open<G: Gpu>(
     data: &Data,
     host: &KnownHost,
-    runtime: &tokio::runtime::Runtime,
+    network: &Network,
     view: &View,
     screen: Screen,
     make: Vec<VirtualMode>,
@@ -261,10 +281,11 @@ pub fn open<G: Gpu>(
         .context("could not start making the GPU device")?;
     eprintln!("Connecting to {} at {}...", host.name, host.address);
     let tokens = data.tokens();
-    let connected = runtime.block_on(async {
-        let connected = deskstream_net::client::connect(&identity, host, Some(&tokens))
-            .await
-            .with_context(|| format!("could not connect to {}", host.name))?;
+    let connected = network.runtime.block_on(async {
+        let connected =
+            deskstream_net::client::connect(&network.endpoint, &identity, host, Some(&tokens))
+                .await
+                .with_context(|| format!("could not connect to {}", host.name))?;
         startup.handshake_ms = startup.at(Instant::now());
         let offered = audio();
         let gpu = gpu_rx.await.context("making the GPU device crashed")?;
@@ -317,26 +338,15 @@ pub fn open<G: Gpu>(
     let joined = device.join();
     let (session, incoming, offered) = connected?;
     startup.accepted_ms = startup.at(accepted);
-    let prepared = joined
-        .map_err(|_| anyhow::anyhow!("making the GPU device crashed"))
-        .and_then(|(made, measured, drawing, ready)| {
-            // First, since without a device nothing was measured either.
-            let drawing = drawing?;
-            startup.device_ms = startup.at(made);
-            startup.prepared_ms = startup.at(ready);
-            let measured = measured.context("could not find out what the GPU decodes")?;
-            Ok((measured, drawing))
-        });
-    let (measured, drawing) = match prepared {
-        Ok(prepared) => prepared,
-        Err(error) => {
-            session.close();
-            return Err(error);
-        }
-    };
+    let (made, measured, drawing, ready) =
+        joined.map_err(|_| anyhow::anyhow!("making the GPU device crashed"))?;
+    // First, since without a device nothing was measured either.
+    let drawing = drawing?;
+    startup.device_ms = startup.at(made);
+    startup.prepared_ms = startup.at(ready);
+    let measured = measured.context("could not find out what the GPU decodes")?;
     let stream = *session.stream.borrow();
     if !measured.decodes(stream.format) {
-        session.close();
         anyhow::bail!(
             "{} no longer decodes {}, which it offered from what it measured last time; \
              connect again",

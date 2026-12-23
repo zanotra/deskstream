@@ -7,6 +7,7 @@ use std::cell::RefCell;
 use std::ffi::c_void;
 use std::io::{self, Read};
 use std::mem::ManuallyDrop;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 
 use deskstream_net::RemoteFiles;
@@ -14,12 +15,13 @@ use deskstream_proto::share::FileEntry;
 use tracing::{info, warn};
 use windows::Win32::Foundation::{
     DV_E_DVASPECT, DV_E_FORMATETC, DV_E_LINDEX, DV_E_TYMED, E_NOTIMPL, E_OUTOFMEMORY, E_POINTER,
-    HWND, LPARAM, LRESULT, OLE_E_ADVISENOTSUPPORTED, S_FALSE, S_OK, STG_E_ACCESSDENIED,
-    STG_E_FILENOTFOUND, STG_E_INVALIDFUNCTION, STG_E_INVALIDPOINTER, STG_E_READFAULT, WPARAM,
+    E_UNEXPECTED, HWND, LPARAM, LRESULT, OLE_E_ADVISENOTSUPPORTED, S_FALSE, S_OK,
+    STG_E_ACCESSDENIED, STG_E_FILENOTFOUND, STG_E_INVALIDFUNCTION, STG_E_INVALIDPOINTER,
+    STG_E_READFAULT, WPARAM,
 };
 use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
 use windows::Win32::System::Com::{
-    DATADIR_GET, DVASPECT_CONTENT, FORMATETC, IAdviseSink, IDataObject, IDataObject_Impl,
+    DATADIR_GET, DVASPECT_CONTENT, FORMATETC, IAdviseSink, IBindCtx, IDataObject, IDataObject_Impl,
     IEnumFORMATETC, IEnumSTATDATA, ISequentialStream_Impl, IStream, IStream_Impl, LOCKTYPE,
     STATFLAG, STATSTG, STGC, STGM_READ, STGMEDIUM, STGMEDIUM_0, STGTY_STREAM, STREAM_SEEK,
     STREAM_SEEK_CUR, STREAM_SEEK_END, STREAM_SEEK_SET, TYMED, TYMED_HGLOBAL, TYMED_ISTREAM,
@@ -28,7 +30,8 @@ use windows::Win32::System::Ole::{
     CF_UNICODETEXT, DROPEFFECT_COPY, OleInitialize, OleSetClipboard, OleUninitialize,
 };
 use windows::Win32::UI::Shell::{
-    FD_ATTRIBUTES, FD_FILESIZE, FD_PROGRESSUI, FD_UNICODE, FILEDESCRIPTORW, SHCreateStdEnumFmtEtc,
+    FD_ATTRIBUTES, FD_FILESIZE, FD_PROGRESSUI, FD_UNICODE, FILEDESCRIPTORW,
+    IDataObjectAsyncCapability, IDataObjectAsyncCapability_Impl, SHCreateStdEnumFmtEtc,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, DestroyWindow, PostQuitMessage, WM_CLOSE, WM_DESTROY,
@@ -152,6 +155,7 @@ fn put(formats: Formats, offer: Offer) -> Result<IDataObject, String> {
         contents,
         text: offer.text.as_deref().map(wide_text),
         files: offer.files,
+        pastes: AtomicU32::new(0),
     }
     .into();
     // SAFETY: on the thread OLE was started on, which keeps pumping messages for it.
@@ -211,7 +215,7 @@ fn descriptor(entries: &[FileEntry]) -> (Vec<u8>, Vec<Option<(u32, u64)>>) {
     (bytes, contents)
 }
 
-#[implement(IDataObject)]
+#[implement(IDataObject, IDataObjectAsyncCapability)]
 struct VirtualFiles {
     formats: Formats,
     descriptor: Vec<u8>,
@@ -219,6 +223,8 @@ struct VirtualFiles {
     /// UTF-16 with CRLF line ends and a NUL.
     text: Option<Vec<u8>>,
     files: Arc<dyn RemoteFiles>,
+    /// How many pastes are reading the files in the background.
+    pastes: AtomicU32,
 }
 
 impl VirtualFiles {
@@ -264,6 +270,37 @@ impl VirtualFiles {
             return Err(DV_E_LINDEX);
         }
         Ok(format)
+    }
+}
+
+/// Without this the shell copies on the thread that asked for the paste, and a folder's window
+/// takes no input until the last byte has crossed.
+impl IDataObjectAsyncCapability_Impl for VirtualFiles_Impl {
+    fn SetAsyncMode(&self, _: BOOL) -> windows_core::Result<()> {
+        Err(E_NOTIMPL.into())
+    }
+
+    fn GetAsyncMode(&self) -> windows_core::Result<BOOL> {
+        Ok(true.into())
+    }
+
+    fn StartOperation(&self, _: Ref<IBindCtx>) -> windows_core::Result<()> {
+        self.pastes.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn InOperation(&self) -> windows_core::Result<BOOL> {
+        Ok((self.pastes.load(Ordering::Relaxed) > 0).into())
+    }
+
+    fn EndOperation(&self, _: HRESULT, _: Ref<IBindCtx>, _: u32) -> windows_core::Result<()> {
+        // Another app calls this, so an end without a start must not wrap.
+        self.pastes
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |pastes| {
+                pastes.checked_sub(1)
+            })
+            .map(|_| ())
+            .map_err(|_| E_UNEXPECTED.into())
     }
 }
 
@@ -573,12 +610,16 @@ impl IStream_Impl for RemoteStream_Impl {
 mod tests {
     #![allow(clippy::unwrap_used)]
 
-    use std::time::Duration;
+    use std::path::Path;
+    use std::process::Child;
+    use std::sync::atomic::{AtomicBool, AtomicU64};
+    use std::time::{Duration, Instant};
 
     use deskstream_net::{Clipboard, ClipboardChanges};
     use deskstream_proto::share::ClipboardItem;
     use windows::Win32::System::DataExchange::IsClipboardFormatAvailable;
     use windows::Win32::System::Ole::{OleGetClipboard, ReleaseStgMedium};
+    use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, MSG, PM_REMOVE, PeekMessageW};
 
     use super::*;
     use crate::win::WindowsClipboard;
@@ -586,9 +627,22 @@ mod tests {
     /// Where [`paste_where_another_test_says`] pastes.
     const PASTE_INTO: &str = "DESKSTREAM_PASTE_INTO";
 
+    /// Made in the folder once the call that pastes has returned.
+    const RETURNED: &str = "paste-returned";
+
+    /// Runs [`paste_where_another_test_says`] in another process.
+    fn paste_into(folder: &Path) -> Child {
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "--test-threads=1"])
+            .arg("win::files::tests::paste_where_another_test_says")
+            .env(PASTE_INTO, folder)
+            .spawn()
+            .unwrap()
+    }
+
     /// Pastes the clipboard into the folder `PASTE_INTO` names through the folder's drop target,
-    /// as Explorer does, for a test that needs the paste in another process. Without it, does
-    /// nothing.
+    /// as Explorer does, for a test that needs the paste in another process, and waits for what
+    /// the shell copies in the background. Without it, does nothing.
     #[test]
     #[ignore = "run by another test"]
     fn paste_where_another_test_says() {
@@ -617,7 +671,21 @@ mod tests {
                 .Drop(&object, keys, POINTL::default(), &mut effect)
                 .unwrap();
             assert_eq!(effect, DROPEFFECT_COPY);
-            drop((target, item, object));
+            std::fs::write(Path::new(&folder).join(RETURNED), []).unwrap();
+            let background: IDataObjectAsyncCapability = object.cast().unwrap();
+            let returned = Instant::now();
+            while background.InOperation().unwrap().as_bool() {
+                assert!(
+                    returned.elapsed() < Duration::from_secs(30),
+                    "the shell never ended the paste"
+                );
+                let mut message = MSG::default();
+                while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&message);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            drop((background, target, item, object));
             OleUninitialize();
         }
     }
@@ -760,16 +828,10 @@ mod tests {
         assert_eq!(read_from_1000(), photo[1000..]);
 
         // Explorer's own paste, from another process as Ctrl+V in a folder does it.
-        let folder = std::env::temp_dir().join(format!("deskstream-paste-{}", std::process::id()));
-        std::fs::create_dir_all(&folder).unwrap();
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--ignored", "--exact", "--test-threads=1"])
-            .arg("win::files::tests::paste_where_another_test_says")
-            .env(PASTE_INTO, &folder)
-            .status()
-            .unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let status = paste_into(folder.path()).wait().unwrap();
         assert!(status.success());
-        let read = |path: &str| std::fs::read(folder.join(path)).unwrap();
+        let read = |path: &str| std::fs::read(folder.path().join(path)).unwrap();
         assert_eq!(read("Photos\\a.bin"), photo);
         assert_eq!(read("Photos\\odd_name_.txt"), b"hello");
         assert_eq!(read("empty.txt"), b"");
@@ -783,7 +845,7 @@ mod tests {
         let mut opened = opened.lock().unwrap().clone();
         opened.retain(|index| files.contains(index));
         assert_eq!(opened, files, "Explorer opened the files in another order");
-        std::fs::remove_dir_all(&folder).unwrap();
+        folder.close().unwrap();
 
         // Nothing could serve the files once the session ends.
         drop(local);
@@ -798,5 +860,100 @@ mod tests {
             !offered,
             "the files stayed on the clipboard after the session"
         );
+    }
+
+    /// One file whose bytes come only once `open` is set, then a little at a time.
+    struct Slow {
+        listed: Vec<FileEntry>,
+        bytes: Vec<u8>,
+        open: Arc<AtomicBool>,
+        served: Arc<AtomicU64>,
+    }
+
+    struct SlowReader {
+        bytes: io::Cursor<Vec<u8>>,
+        open: Arc<AtomicBool>,
+        served: Arc<AtomicU64>,
+    }
+
+    impl RemoteFiles for Slow {
+        fn entries(&self) -> &[FileEntry] {
+            &self.listed
+        }
+
+        fn open(&self, _: u32, offset: u64) -> Box<dyn Read + Send> {
+            Box::new(SlowReader {
+                bytes: io::Cursor::new(self.bytes[offset as usize..].to_vec()),
+                open: Arc::clone(&self.open),
+                served: Arc::clone(&self.served),
+            })
+        }
+    }
+
+    impl Read for SlowReader {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            while !self.open.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            std::thread::sleep(Duration::from_millis(5));
+            let most = buffer.len().min(64 << 10);
+            let read = self.bytes.read(&mut buffer[..most])?;
+            self.served.fetch_add(read as u64, Ordering::Relaxed);
+            Ok(read)
+        }
+    }
+
+    #[test]
+    #[ignore = "uses the clipboard of the window station it runs in"]
+    fn a_slow_paste_runs_in_the_background_and_outlives_a_newer_copy() {
+        let (changes, _rx) = ClipboardChanges::new();
+        let local = WindowsClipboard.open(changes).unwrap();
+        let bytes = patterned(8 << 20);
+        let (open, served) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicU64::new(0)),
+        );
+        let slow = Slow {
+            listed: vec![entry("slow.bin", bytes.len(), false)],
+            bytes: bytes.clone(),
+            open: Arc::clone(&open),
+            served: Arc::clone(&served),
+        };
+        local
+            .write(&ClipboardItem::default(), Some(Arc::new(slow)))
+            .unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let mut pasting = paste_into(folder.path());
+        let started = Instant::now();
+        while !folder.path().join(RETURNED).exists() && started.elapsed() < Duration::from_secs(10)
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let returned = folder.path().join(RETURNED).exists();
+        open.store(true, Ordering::Release);
+
+        let newer = Memory(
+            vec![entry("newer.txt", 5, false)],
+            vec![b"newer".to_vec()],
+            Arc::default(),
+        );
+        local
+            .write(&ClipboardItem::default(), Some(Arc::new(newer)))
+            .unwrap();
+        let served = served.load(Ordering::Relaxed);
+        assert!(pasting.wait().unwrap().success());
+        assert!(
+            returned,
+            "the paste held its thread until the file's bytes came"
+        );
+        assert!(
+            served < bytes.len() as u64,
+            "the newer copy waited for the whole paste"
+        );
+        assert_eq!(
+            std::fs::read(folder.path().join("slow.bin")).unwrap(),
+            bytes
+        );
+        folder.close().unwrap();
     }
 }

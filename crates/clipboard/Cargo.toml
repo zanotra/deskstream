@@ -15,7 +15,7 @@ png = "0.18"
 tracing.workspace = true
 
 [dev-dependencies]
-# For the files bench.
+# For the files bench, and tempfile for the Windows paste tests too.
 anyhow.workspace = true
 bytes.workspace = true
 quinn.workspace = true
