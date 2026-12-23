@@ -48,6 +48,7 @@ struct Metal;
 
 impl Gpu for Metal {
     type Device = Retained<ProtocolObject<dyn MTLDevice>>;
+    type Drawing = convert::Converter;
 
     fn identity() -> Result<String> {
         let device = MTLCreateSystemDefaultDevice().context("this Mac has no Metal device")?;
@@ -74,6 +75,10 @@ impl Gpu for Metal {
             screen,
             formats,
         })
+    }
+
+    fn drawing(device: Self::Device) -> Result<convert::Converter> {
+        convert::Converter::new(device)
     }
 }
 
@@ -140,7 +145,7 @@ pub fn connect(data: &Data, host: KnownHost, network: &Network, view: View) -> R
         mtm,
         &network.runtime,
         &opened.session,
-        opened.device,
+        opened.drawing,
         feed,
         view,
         screen,
@@ -174,8 +179,7 @@ pub fn decode_test(file: &Path, codec: Codec, reference: Option<&Path>) -> Resul
     println!("this Mac decodes {}", VideoFormat::names(&decodable));
     let device = MTLCreateSystemDefaultDevice().context("this Mac has no Metal device")?;
     let mut test = MacTest {
-        converter: convert::Converter::new(&device)?,
-        device,
+        converter: convert::Converter::new(device)?,
         decoder: decoder::Decoder::new(codec),
         target: None,
     };
@@ -183,7 +187,6 @@ pub fn decode_test(file: &Path, codec: Codec, reference: Option<&Path>) -> Resul
 }
 
 struct MacTest {
-    device: Retained<ProtocolObject<dyn MTLDevice>>,
     decoder: decoder::Decoder,
     converter: convert::Converter,
     target: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
@@ -205,7 +208,7 @@ impl TestDecoder for MacTest {
                 texture.clone()
             }
             _ => {
-                let texture = render_target(&self.device, size)?;
+                let texture = render_target(&self.converter.device, size)?;
                 self.target = Some(texture.clone());
                 texture
             }

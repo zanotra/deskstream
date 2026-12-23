@@ -279,10 +279,10 @@ The host serves one person, so it bounds what strangers on the network can make 
   capture and encode together (`sizing::MAX_PIXEL_RATE`, one 3840x2160 stream at 60 fps, from a
   bench). It shares that evenly: every stream runs at the same frame rate, the bound over the
   streams' pixels, or slower when it wants less. A stream opening, closing, switching display
-  or changing video mode shares it again, and the others restart at the new rate
-  (`StreamControl::refit`) and tell the client. A stream, a switch or a video mode that would slow
-  one below 30 fps (`sizing::MIN_SHARED_FPS`), or below what it wants when that is less, is
-  refused; a stream alone is never slowed or refused.
+  or changing video mode shares it again, and the others go on at the new rate
+  (`StreamControl::refit`), [in place](#video-formats) where they can, and tell the client. A
+  stream, a switch or a video mode that would slow one below 30 fps (`sizing::MIN_SHARED_FPS`), or
+  below what it wants when that is less, is refused; a stream alone is never slowed or refused.
 
 ## Session
 
@@ -900,6 +900,16 @@ also decode the Constrained Baseline stream produced by the Mac's x264 preset.
   itself: the next one refers to the frame before it. Asking for a keyframe each time, as for a
   frame that failed, made a picture of noise at a quarter of the bitrate take 121 Mbps instead of
   33. A busy 4K60 picture in 4:2:0 kept all its frames at a quarter.
+- When only a Mac stream's frame rate and bitrate change, the host changes them in the running
+  capture (`updateConfiguration`) and encoder, with no keyframe and no new stream. Opening a new
+  encoder took 15 to 25 ms, and restarting the capture too froze the picture for about 120 ms. The
+  encoder only gets the new bitrate: low-latency rate control goes by the frames' times, and kept
+  to it as well with the old `ExpectedFrameRate` as with the new. The level in its parameter sets
+  is fixed at the first frame, so it goes no higher in place than the rate it opened at: a
+  3840x2160 H.264 stream opened at 30 fps and raised to 60 still said level 5.1, and needs 5.2.
+  Above that rate, without low latency, in x264, or when the capture refuses, the stream restarts.
+  The keyframe retry for frames too large for the client outlasts a change in place, since only a
+  new stream brings a keyframe.
 - The Apple silicon host uses x264 for H.264 above 60 fps when the fitted pixel rate
   exceeds 3840×2160 at 60 fps. The automatic bitrate then tops out at 200 Mbps.
   The normal host override, client cap and restart divisor still apply. ScreenCaptureKit
@@ -1110,10 +1120,13 @@ be a refresh early or late, so the overlay and the summary mark the display and 
 stages with `*` and a note, and the JSON gives them `"estimated": true`. The first reported time
 replaces the estimates for the rest of the session and stops the display link.
 
-The report also says when each step of connecting finished, from the start: the handshake, Media
-Foundation's decoder list, the host accepting (after its capture starts), the GPU device, the
-renderer (swap chain and decoder), the first frame's last byte, the first picture presented and
-the first of the Mac's sound reaching the speaker.
+The report also says when each step of connecting finished, from the start: the handshake, the
+decoders listed, the host accepting (after its capture starts), the GPU device, that device prepared
+(what it decodes measured and, on a Mac, its shaders compiled), the renderer (the window with its
+swap chain or layers, and the decoder), the first frame's last byte, the first picture presented and
+the first of the host's sound reaching the speaker. The device thread makes and prepares the device
+while the client connects, and the window waits for the host to accept, so a refused session never
+shows one.
 The host logs QUIC's round trip, congestion window and losses when each session ends.
 
 Sound's latency runs from the capture time the tap gives a packet's first sample to when

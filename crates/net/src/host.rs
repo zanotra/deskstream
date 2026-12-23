@@ -150,7 +150,9 @@ pub trait PlatformStream: Send + Sync + 'static {
     /// Starts encoding again in `format`, one of the formats requested, sized to `fit`, at the
     /// bitrate it would choose divided by `bitrate_divisor`, and returns the new stream. Every
     /// frame from before reaches the sink before [`FrameSink::begin_stream`], which comes before
-    /// any frame from after. Called on a blocking thread. On an error the stream carries on as it
+    /// any frame from after. When only the frame rate and the bitrate that follows from it change,
+    /// the platform may change them in the encoder it runs instead, beginning no stream and
+    /// sending no keyframe. Called on a blocking thread. On an error the stream carries on as it
     /// was.
     fn restart(
         &self,

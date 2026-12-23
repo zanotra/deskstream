@@ -59,14 +59,20 @@ fragment float4 to_rgb(
 pub type Device = ProtocolObject<dyn MTLDevice>;
 
 pub struct Converter {
+    pub device: Retained<Device>,
     pub queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     pipeline: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     cache: CFRetained<CVMetalTextureCache>,
 }
 
+// SAFETY: Metal's device, queue and pipeline are for any thread. Core Video's texture cache belongs
+// to no thread, so any may use or release it, but only one at a time: this is not Sync, and has one
+// owner.
+unsafe impl Send for Converter {}
+
 impl Converter {
     /// Compiles the shaders for drawing into BGRA targets.
-    pub fn new(device: &Device) -> Result<Self> {
+    pub fn new(device: Retained<Device>) -> Result<Self> {
         let queue = device
             .newCommandQueue()
             .context("Metal made no command queue")?;
@@ -90,13 +96,14 @@ impl Converter {
         let mut cache: *mut CVMetalTextureCache = ptr::null_mut();
         // SAFETY: a live device and an out pointer for the cache.
         let status = unsafe {
-            CVMetalTextureCache::create(None, None, device, None, NonNull::from(&mut cache))
+            CVMetalTextureCache::create(None, None, &device, None, NonNull::from(&mut cache))
         };
         anyhow::ensure!(status == 0, "could not make a texture cache ({status})");
         // SAFETY: the create call returned a +1 reference.
         let cache =
             unsafe { CFRetained::from_raw(NonNull::new(cache).context("no texture cache")?) };
         Ok(Self {
+            device,
             queue,
             pipeline,
             cache,
