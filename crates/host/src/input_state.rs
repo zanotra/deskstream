@@ -463,27 +463,6 @@ mod tests {
     }
 
     #[test]
-    fn presses_on_two_streams_are_no_double_click() {
-        let mut state = InputState::default();
-        let now = Instant::now();
-        for slot in [0, 1] {
-            for down in [true, false] {
-                let click = InputEvent::Button {
-                    button: MouseButton::Left,
-                    down,
-                    x: 10,
-                    y: 10,
-                };
-                let actions = state.apply(slot, click, now);
-                assert!(matches!(
-                    actions.last(),
-                    Some(Action::Mouse { clicks: 1, .. })
-                ));
-            }
-        }
-    }
-
-    #[test]
     fn a_button_away_from_the_pointer_moves_it_first() {
         let mut state = InputState::default();
         let actions = state.apply(
@@ -522,7 +501,7 @@ mod tests {
     fn double_clicks_count_by_time_and_distance() {
         let mut state = InputState::default();
         let start = Instant::now();
-        let mut click = |at: Instant, x: u16| {
+        let mut click = |slot: Slot, at: Instant, x: u16| {
             let down = InputEvent::Button {
                 button: MouseButton::Left,
                 down: true,
@@ -535,8 +514,8 @@ mod tests {
                 x,
                 y: 100,
             };
-            let pressed = state.apply(0, down, at);
-            let released = state.apply(0, up, at);
+            let pressed = state.apply(slot, down, at);
+            let released = state.apply(slot, up, at);
             let count = |actions: &[Action]| match actions.last() {
                 Some(Action::Mouse { clicks, .. }) => *clicks,
                 _ => panic!("no mouse action"),
@@ -544,11 +523,16 @@ mod tests {
             assert_eq!(count(&pressed), count(&released));
             count(&pressed)
         };
-        assert_eq!(click(start, 100), 1);
-        assert_eq!(click(start + Duration::from_millis(200), 150), 2);
-        assert_eq!(click(start + Duration::from_millis(400), 150), 3);
-        assert_eq!(click(start + Duration::from_millis(1000), 150), 1);
-        assert_eq!(click(start + Duration::from_millis(1100), 5000), 1);
+        assert_eq!(click(0, start, 100), 1);
+        assert_eq!(click(0, start + Duration::from_millis(200), 150), 2);
+        assert_eq!(click(0, start + Duration::from_millis(400), 150), 3);
+        assert_eq!(click(0, start + Duration::from_millis(1000), 150), 1);
+        assert_eq!(click(0, start + Duration::from_millis(1100), 5000), 1);
+        assert_eq!(
+            click(1, start + Duration::from_millis(1200), 5000),
+            1,
+            "the same numbers on another display"
+        );
     }
 
     #[test]

@@ -323,20 +323,14 @@ fn a_drag_goes_on_in_the_window_under_the_pointer() {
 }
 
 #[test]
-fn dragging_the_menus_button_stays_in_its_window() {
-    let mut c = controller(None);
-    assert_eq!(c.handle(menu_button(true)).capture, Some(true));
-    let moved = c.handle(Event::Move(over_another(5)));
-    assert_eq!((moved.input, moved.through), (None, None));
-    let release = c.handle(button(MouseButton::Left, false, over_another(5)));
-    assert_eq!((release.input, release.through), (None, None));
-}
-
-#[test]
 fn menu_drag_saves_the_fractional_centre_only_on_release() {
     let mut c = controller(None);
     assert!(c.handle(menu_button(true)).cursor_dirty);
-    let end = at(200, 300);
+    // Another session window under the pointer takes no part in it.
+    let end = Position {
+        elsewhere: over_another(5).elsewhere,
+        ..at(200, 300)
+    };
     let drag = c.handle(Event::Move(end));
     assert!(drag.cursor_dirty);
     assert_eq!(drag.action, None);
