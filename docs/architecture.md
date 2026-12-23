@@ -331,6 +331,10 @@ The host serves one person, so it bounds what strangers on the network can make 
    own, for example when someone stops sharing on the Mac, the session ends with
    `CloseCode::CaptureStopped`. That is stream 0's capture; another stream's closes that stream
    alone. When the display a capture showed went away, see [displays](#displays).
+   - However a session ends on the client, an error before its window opens included, the client
+     closes its connection and keeps its network running up to 300 ms for the host to hear it
+     (`session::run`, `SessionEndpoint::close`). A host that misses the close captures on until the
+     8 second idle timeout.
    - With `idle_timeout_secs` set, the host ends a session that sent no key, button, scroll or
      pointer move for that long with `CloseCode::Idle`. Pings do not count: they come on their own,
      and neither does the release of every key a client sends when its window loses focus.
