@@ -113,6 +113,8 @@ struct Makes {
     /// Displays of sessions running and ended that are there now.
     there: Arc<Mutex<Vec<DisplayId>>>,
     now: Arc<AtomicUsize>,
+    /// How many were started on before any capture gave a picture.
+    before_picture: Arc<AtomicUsize>,
 }
 
 impl Makes {
@@ -146,6 +148,9 @@ struct Captures {
     still: bool,
     /// A capture gives no picture at all.
     blank: bool,
+    /// How long a capture takes to give its first picture, and how many pictures all gave.
+    first_after: Duration,
+    pictures: Arc<AtomicUsize>,
     /// Every pause and resume, in order.
     pauses: Arc<Mutex<Vec<(Slot, bool)>>>,
     /// Captures started so far, and running now.
@@ -449,6 +454,7 @@ impl FakeEncoder {
         let stopped = Arc::clone(&stop);
         let thread = std::thread::spawn(move || {
             let mut index = 0u64;
+            std::thread::sleep(captures.first_after);
             while !stopped.load(Ordering::Acquire) && !sink.is_closed() {
                 let keyframe = sink.take_keyframe_request();
                 captures
@@ -463,6 +469,7 @@ impl FakeEncoder {
                 if keyframe && let Some(bytes) = keyframe_bytes {
                     data.resize(bytes(format, divisor), 0);
                 }
+                captures.pictures.fetch_add(1, Ordering::AcqRel);
                 sink.push(EncodedFrame {
                     codec: format.codec(),
                     data: Bytes::from(data),
@@ -535,6 +542,9 @@ impl PlatformSession for FakeSession {
     fn make(&self, mode: VirtualMode) -> Result<DisplayId, String> {
         let makes = &self.makes;
         assert_eq!(makes.now.fetch_add(1, Ordering::AcqRel), 0, "one at a time");
+        if self.captures.pictures.load(Ordering::Acquire) == 0 {
+            makes.before_picture.fetch_add(1, Ordering::AcqRel);
+        }
         makes.begun.lock().unwrap().push(mode);
         let id = DisplayId(MADE.0 + self.asked.fetch_add(1, Ordering::AcqRel) as u32);
         let can = match &*makes.answers.lock().unwrap() {
@@ -5483,6 +5493,10 @@ async fn the_first_picture_comes_before_the_other_displays_are_made() {
     let (makes, answer) = Makes::answered();
     let fixture = start_host(FakePlatform {
         makes: makes.clone(),
+        captures: Captures {
+            first_after: Duration::from_millis(100),
+            ..Captures::default()
+        },
         ..FakePlatform::default()
     });
     let (client, known) = paired(&fixture).await;
@@ -5509,6 +5523,7 @@ async fn the_first_picture_comes_before_the_other_displays_are_made() {
         // Closed by the time the next one opens.
         drop(stream);
     }
+    assert_eq!(makes.before_picture.load(Ordering::Acquire), 1);
     next_frame(&mut frames).await;
     session.close();
     no_session(&fixture).await;
@@ -5588,11 +5603,14 @@ async fn a_session_taken_over_while_displays_are_made_leaves_none_to_the_next() 
         });
         makes.begins(before + 1).await;
         let second = tokio::spawn(async move { open_session(&client, &known, making(1)).await });
-        eventually("the second session's hello arrives", || {
-            fixture.platform.captures.running() == 0
-        })
-        .await;
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        let ended = match first.await.unwrap() {
+            Ok((session, _)) => session.closed().await,
+            Err(error) => error,
+        };
+        assert!(
+            matches!(ended, NetError::Closed(CloseCode::Replaced)),
+            "{ended}"
+        );
         assert_eq!(
             fixture.platform.requests.lock().unwrap().len(),
             1,
@@ -5607,16 +5625,6 @@ async fn a_session_taken_over_while_displays_are_made_leaves_none_to_the_next() 
         assert_eq!(makes.there(), [MADE], "only the second's");
         assert_eq!(makes.begun(), before + 2);
         assert!(!fixture.platform.overlapped.load(Ordering::Acquire));
-        match first.await.unwrap() {
-            Ok((session, _)) => assert!(matches!(
-                session.closed().await,
-                NetError::Closed(CloseCode::Replaced)
-            )),
-            Err(error) => assert!(
-                before == 0 && matches!(error, NetError::Closed(CloseCode::Replaced)),
-                "{error}"
-            ),
-        }
     }
 }
 

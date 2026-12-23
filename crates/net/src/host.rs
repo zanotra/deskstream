@@ -855,8 +855,10 @@ impl Inner {
         let made = if makes_displays {
             let hears_later = capabilities.iter().any(|can| can == CAPABILITY_MADE_LATER);
             let made = tokio::select! {
-                made = making.first(&platform, hello.show, hears_later) => Ok(made),
+                // First, so a session taken over starts on no more displays.
+                biased;
                 error = connection.closed() => Err(NetError::from_connection(error)),
+                made = making.first(&platform, hello.show, hears_later) => Ok(made),
             };
             match made {
                 Ok(made) => made,
@@ -1003,6 +1005,8 @@ impl Inner {
         let mut first_picture = std::pin::pin!(first_picture);
         let mut pictured = false;
         let (result, code) = loop {
+            // The next display is not started on once the session is over.
+            let makes = pictured && !making.is_done() && connection.close_reason().is_none();
             tokio::select! {
                 message = from_client.recv() => match message {
                     Some(Ok(message)) => control.act(message, &mut streams).await,
@@ -1016,7 +1020,7 @@ impl Inner {
                     }
                 }
                 _ = &mut first_picture, if !pictured => pictured = true,
-                made = making.next(&platform), if pictured && !making.is_done() => {
+                made = making.next(&platform), if makes => {
                     if let Some(id) = made {
                         streams.add_made(id);
                     }
@@ -1042,11 +1046,15 @@ impl Inner {
         // registration holds the last references, so the captures stop on its blocking thread.
         let _ = datagrams.await;
         let _ = control_out.await;
+        if making.is_making() {
+            // That can take seconds, and a stream may be waiting for it too, so what the client
+            // held is let go of first.
+            platform.input(0, InputEvent::ReleaseAll);
+        }
         registration.streams = streams.end().await;
         if making.is_making() {
-            // That can take seconds, which the captures and what the client held do not wait for.
-            // The platform session does, since it takes every display made for it along.
-            platform.input(0, InputEvent::ReleaseAll);
+            // The captures do not wait for it either. The platform session does, since it takes
+            // every display made for it along.
             let streams = std::mem::take(&mut registration.streams);
             if let Err(error) = tokio::task::spawn_blocking(move || drop(streams)).await {
                 warn!(client = %client.name, %error, "stopping the captures crashed");
