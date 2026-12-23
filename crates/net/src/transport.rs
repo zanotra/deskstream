@@ -1,9 +1,10 @@
 //! QUIC endpoints tuned for one interactive video session on a LAN or VPN.
 
-use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::sync::Arc;
 use std::time::Duration;
 
+use deskstream_proto::CloseCode;
 use deskstream_proto::share::{FILE_CREDIT, MAX_TRANSFERS, SMALL_FILES_BYTES};
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use socket2::{Domain, Protocol, Socket, Type};
@@ -18,6 +19,10 @@ use crate::tokens::{self, Tokens};
 /// The name every client connects to. Certificates are pinned by fingerprint, so it is never
 /// checked; it only has to be a valid DNS name for the TLS handshake.
 const SERVER_NAME: &str = "deskstream";
+
+/// How long the end of a session may wait for the host to hear it. The close leaves at once; the
+/// rest lets a lost one go again when the host's next packet comes. The window is gone by then.
+const FAREWELL: Duration = Duration::from_millis(300);
 
 /// Room in each endpoint socket for packets the network task has not read yet.
 const SOCKET_BUFFER: usize = 4 << 20;
@@ -116,11 +121,11 @@ fn client_transport() -> quinn::TransportConfig {
 
 /// A UDP socket on `addr`. An unspecified IPv6 address also accepts IPv4, so one host endpoint
 /// serves both.
-fn bind(addr: SocketAddr) -> std::io::Result<std::net::UdpSocket> {
+fn bind(addr: SocketAddr) -> std::io::Result<UdpSocket> {
     bind_with_buffer(addr, SOCKET_BUFFER)
 }
 
-fn bind_with_buffer(addr: SocketAddr, size: usize) -> std::io::Result<std::net::UdpSocket> {
+fn bind_with_buffer(addr: SocketAddr, size: usize) -> std::io::Result<UdpSocket> {
     let socket = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
     if addr.is_ipv6() {
         socket.set_only_v6(false)?;
@@ -216,6 +221,44 @@ pub fn host_endpoint(identity: &Identity, listen: SocketAddr) -> Result<quinn::E
     )?)
 }
 
+/// One socket per address family, bound on first use.
+#[derive(Default)]
+struct Sockets {
+    v4: tokio::sync::OnceCell<quinn::Endpoint>,
+    v6: tokio::sync::OnceCell<quinn::Endpoint>,
+}
+
+impl Sockets {
+    /// The endpoint that reaches `remote`, on a socket `bind` makes.
+    async fn toward(
+        &self,
+        remote: SocketAddr,
+        bind: impl FnOnce(SocketAddr) -> std::io::Result<UdpSocket>,
+    ) -> Result<&quinn::Endpoint> {
+        let (cell, local) = match remote {
+            SocketAddr::V4(_) => (&self.v4, SocketAddr::from(([0, 0, 0, 0], 0))),
+            SocketAddr::V6(_) => (&self.v6, SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))),
+        };
+        cell.get_or_try_init(|| async {
+            let runtime = quinn::default_runtime()
+                .ok_or(NetError::Protocol("no async runtime for the QUIC endpoint"))?;
+            Ok(quinn::Endpoint::new(
+                quinn::EndpointConfig::default(),
+                None,
+                bind(local)?,
+                runtime,
+            )?)
+        })
+        .await
+    }
+
+    fn bound(&self) -> impl Iterator<Item = &quinn::Endpoint> {
+        [&self.v4, &self.v6]
+            .into_iter()
+            .filter_map(|cell| cell.get())
+    }
+}
+
 /// Connects to `address` (`host`, `host:port`, an IP or `[v6]:port`). With `expected`, the
 /// handshake fails unless the host presents that certificate.
 pub async fn connect(
@@ -223,43 +266,63 @@ pub async fn connect(
     address: &str,
     expected: Option<Fingerprint>,
 ) -> Result<quinn::Connection> {
-    connect_with(identity, address, expected, Arc::new(quinn::NoneTokenStore)).await
+    let endpoint = SessionEndpoint::default();
+    let token = Arc::new(quinn::NoneTokenStore);
+    endpoint.dial(identity, address, expected, token).await
 }
 
-/// Connects to a paired host for a session, using the token it gave last.
-pub(crate) async fn connect_paired(
-    identity: &Identity,
-    host: &KnownHost,
-    tokens: Option<&Tokens>,
-) -> Result<quinn::Connection> {
-    let token: Arc<dyn quinn::TokenStore> = match tokens {
-        Some(tokens) => tokens.spend(host).await,
-        None => Arc::new(quinn::NoneTokenStore),
-    };
-    connect_with(identity, &host.address, Some(host.fingerprint), token).await
+/// What a client's sessions connect through. It outlives them, so that however one ends,
+/// [`SessionEndpoint::close`] can see to it that the host hears.
+#[derive(Default)]
+pub struct SessionEndpoint {
+    sockets: Sockets,
 }
 
-async fn connect_with(
-    identity: &Identity,
-    address: &str,
-    expected: Option<Fingerprint>,
-    token: Arc<dyn quinn::TokenStore>,
-) -> Result<quinn::Connection> {
-    let remote = resolve(address).await?;
-    let local = match remote {
-        SocketAddr::V4(_) => SocketAddr::from(([0, 0, 0, 0], 0)),
-        SocketAddr::V6(_) => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
-    };
-    let runtime = quinn::default_runtime()
-        .ok_or(NetError::Protocol("no async runtime for the QUIC endpoint"))?;
-    let endpoint = quinn::Endpoint::new(
-        quinn::EndpointConfig::default(),
-        None,
-        bind(local)?,
-        runtime,
-    )?;
-    let transport = client_transport();
-    dial(&endpoint, identity, remote, expected, transport, token).await
+impl SessionEndpoint {
+    /// Closes every connection and gives the hosts a moment to hear it. The runtime must not end
+    /// before: a connection only sends its close from a task there, and a host that misses it
+    /// keeps the session until its idle timeout.
+    pub async fn close(&self) {
+        for endpoint in self.sockets.bound() {
+            endpoint.close((CloseCode::Normal as u32).into(), b"");
+        }
+        let heard = async {
+            for endpoint in self.sockets.bound() {
+                endpoint.wait_idle().await;
+            }
+        };
+        if tokio::time::timeout(FAREWELL, heard).await.is_err() {
+            tracing::debug!("a host may not have heard its session end");
+        }
+    }
+
+    /// Connects to a paired host for a session, using the token it gave last.
+    pub(crate) async fn connect(
+        &self,
+        identity: &Identity,
+        host: &KnownHost,
+        tokens: Option<&Tokens>,
+    ) -> Result<quinn::Connection> {
+        let token: Arc<dyn quinn::TokenStore> = match tokens {
+            Some(tokens) => tokens.spend(host).await,
+            None => Arc::new(quinn::NoneTokenStore),
+        };
+        self.dial(identity, &host.address, Some(host.fingerprint), token)
+            .await
+    }
+
+    async fn dial(
+        &self,
+        identity: &Identity,
+        address: &str,
+        expected: Option<Fingerprint>,
+        token: Arc<dyn quinn::TokenStore>,
+    ) -> Result<quinn::Connection> {
+        let remote = resolve(address).await?;
+        let endpoint = self.sockets.toward(remote, bind).await?;
+        let transport = client_transport();
+        dial(endpoint, identity, remote, expected, transport, token).await
+    }
 }
 
 fn presence_transport() -> quinn::TransportConfig {
@@ -278,8 +341,7 @@ fn presence_transport() -> quinn::TransportConfig {
 #[derive(Default)]
 pub struct PresenceEndpoint {
     tokens: Option<Tokens>,
-    v4: tokio::sync::OnceCell<quinn::Endpoint>,
-    v6: tokio::sync::OnceCell<quinn::Endpoint>,
+    sockets: Sockets,
 }
 
 impl PresenceEndpoint {
@@ -298,22 +360,8 @@ impl PresenceEndpoint {
         remote: SocketAddr,
         host: &KnownHost,
     ) -> Result<quinn::Connection> {
-        let (cell, local) = match remote {
-            SocketAddr::V4(_) => (&self.v4, SocketAddr::from(([0, 0, 0, 0], 0))),
-            SocketAddr::V6(_) => (&self.v6, SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))),
-        };
-        let endpoint = cell
-            .get_or_try_init(|| async {
-                let runtime = quinn::default_runtime()
-                    .ok_or(NetError::Protocol("no async runtime for the QUIC endpoint"))?;
-                Ok::<_, NetError>(quinn::Endpoint::new(
-                    quinn::EndpointConfig::default(),
-                    None,
-                    bind_with_buffer(local, 64 << 10)?,
-                    runtime,
-                )?)
-            })
-            .await?;
+        let bind = |local| bind_with_buffer(local, 64 << 10);
+        let endpoint = self.sockets.toward(remote, bind).await?;
         let token: Arc<dyn quinn::TokenStore> = match &self.tokens {
             Some(tokens) => tokens.collect(host),
             None => Arc::new(quinn::NoneTokenStore),
@@ -440,7 +488,8 @@ mod tests {
                     retried = true;
                 }
             };
-            let connect = connect_paired(&client, &known, Some(&tokens));
+            let sessions = SessionEndpoint::default();
+            let connect = sessions.connect(&client, &known, Some(&tokens));
             let (connection, (_accepted, retried)) = tokio::join!(connect, accept);
             let _connection = connection.unwrap();
             // Kept on a blocking thread once it arrives, under another name while it is written.

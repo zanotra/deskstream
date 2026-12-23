@@ -35,6 +35,7 @@ use deskstream_net::client::{self, SessionOptions};
 use deskstream_net::identity::Identity;
 use deskstream_net::presence::PresenceWatch;
 use deskstream_net::store::KnownHosts;
+use deskstream_net::transport::SessionEndpoint;
 use deskstream_proto::audio::ClientAudio;
 use deskstream_proto::control::{
     DisplayId, Fit, MAX_STREAMS, SessionRequests, Slot, StreamInfo, Target, VideoFormat,
@@ -323,8 +324,9 @@ async fn record(
         max_bitrate: None,
         requests: SessionRequests::default(),
     };
+    let endpoint = SessionEndpoint::default();
     let started = Instant::now();
-    let (session, incoming) = client::connect(identity, host, None)
+    let (session, incoming) = client::connect(&endpoint, identity, host, None)
         .await
         .map_err(|error| error.to_string())?
         .start(options)
@@ -462,7 +464,7 @@ async fn record(
     if let Some(speaking) = speaking {
         speaking.abort();
     }
-    session.close();
+    endpoint.close().await;
     if let (Some((listener, played)), Some(path)) = (listening, &sound) {
         listener.abort();
         let played = played.lock().map_err(|_| "the listener panicked")?;

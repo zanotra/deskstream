@@ -4,7 +4,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use deskstream_proto::control::{Display, DisplayId};
+use deskstream_proto::control::{Display, DisplayId, Slot};
 use deskstream_proto::input::{InputEvent, MouseButton};
 
 use crate::geometry::{Rect, letterbox, normalize};
@@ -27,6 +27,17 @@ pub(crate) use native::{Ending, Window};
 pub struct Position {
     pub point: Point,
     pub pixel: (i32, i32),
+    /// Where the pointer is on another session window's picture. The window a button went down
+    /// in keeps getting the mouse, so a drag reaches the other displays only through this.
+    pub elsewhere: Option<Spot>,
+}
+
+/// A normalized position on the picture of stream `slot`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Spot {
+    pub slot: Slot,
+    pub x: u16,
+    pub y: u16,
 }
 
 pub enum Event {
@@ -104,6 +115,8 @@ pub enum Action {
 #[must_use]
 pub struct Effects {
     pub input: Option<InputEvent>,
+    /// The stream `input` goes through when it is not this window's.
+    pub through: Option<Slot>,
     pub capture: Option<bool>,
     pub cursor_dirty: bool,
     pub action: Option<Action>,
@@ -116,7 +129,8 @@ pub struct Controller {
     sound: Option<Sound>,
     held: Held,
     wheel: Wheel,
-    last_pointer: Option<(u16, u16)>,
+    /// The last move sent, with the stream it went through when not this window's.
+    last_pointer: Option<(Option<Slot>, u16, u16)>,
 }
 
 impl Controller {
@@ -136,8 +150,16 @@ impl Controller {
         letterbox(window.0, window.1, video.0, video.1)
     }
 
-    fn position(&self, at: Position) -> (u16, u16) {
-        normalize(self.video_rect(), at.pixel.0, at.pixel.1)
+    /// The stream a position goes through when it is not this window's, and the position there.
+    /// Only a drag from this window's picture goes on in another window.
+    fn position(&self, at: Position) -> (Option<Slot>, u16, u16) {
+        match at.elsewhere {
+            Some(Spot { slot, x, y }) if self.held.any_button() => (Some(slot), x, y),
+            _ => {
+                let (x, y) = normalize(self.video_rect(), at.pixel.0, at.pixel.1);
+                (None, x, y)
+            }
+        }
     }
 
     pub fn handle(&mut self, event: Event) -> Effects {
@@ -148,9 +170,11 @@ impl Controller {
             Event::Move(at) => {
                 let outcome = self.menu(&mut effects, |menu| menu.moved(at.point, Instant::now()));
                 if outcome == Outcome::Host {
-                    let (x, y) = self.position(at);
-                    if self.last_pointer.replace((x, y)) != Some((x, y)) {
+                    let position = self.position(at);
+                    if self.last_pointer.replace(position) != Some(position) {
+                        let (through, x, y) = position;
                         effects.input = Some(InputEvent::PointerMove { x, y });
+                        effects.through = through;
                     }
                 }
             }
@@ -241,8 +265,9 @@ impl Controller {
         };
         match outcome {
             Outcome::Host if down || release => {
-                let (x, y) = self.position(at);
+                let (through, x, y) = self.position(at);
                 effects.input = Some(InputEvent::Button { button, down, x, y });
+                effects.through = through;
                 self.held.button(button, down);
             }
             // A release whose press the menu took stays local.

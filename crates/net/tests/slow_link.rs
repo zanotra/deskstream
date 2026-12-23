@@ -17,6 +17,7 @@ use deskstream_net::host::{
 };
 use deskstream_net::identity::Identity;
 use deskstream_net::store::PairedClients;
+use deskstream_net::transport::SessionEndpoint;
 use deskstream_net::{
     AudioSink, Clipboard, CursorSink, EncodedFrame, FrameSink, Frames, MicrophonePacket,
     ReceivedFiles, pair, transport,
@@ -267,7 +268,8 @@ async fn busy_session() -> (ClientSession, Incoming, BusyScreen) {
         max_bitrate: None,
         requests: SessionRequests::default(),
     };
-    let connecting = client::connect(&me, &known, None).await.unwrap();
+    let endpoint = SessionEndpoint::default();
+    let connecting = client::connect(&endpoint, &me, &known, None).await.unwrap();
     let (session, incoming) = connecting.start(options).await.unwrap();
     (session, incoming, screen)
 }

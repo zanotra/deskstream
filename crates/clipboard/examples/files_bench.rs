@@ -31,6 +31,7 @@ use deskstream_net::host::{
 };
 use deskstream_net::identity::Identity;
 use deskstream_net::store::PairedClients;
+use deskstream_net::transport::SessionEndpoint;
 use deskstream_net::{
     AudioSink, Clipboard, ClipboardChanges, Copied, CursorSink, EncodedFrame, FilesOutcome,
     FrameSink, LocalClipboard, MicrophonePacket, ReceivedFiles, RemoteFiles, pair, transport,
@@ -111,10 +112,11 @@ async fn main() -> Result<()> {
             let paths = batch.write(dir)?;
             let identity = Identity::generate()?;
             let known = pair(&identity, address, "files bench", None, &pin).await?;
-            let (session, incoming) = client::connect(&identity, &known, None)
-                .await?
-                .start(options(Board::default()))
-                .await?;
+            let (session, incoming) =
+                client::connect(&SessionEndpoint::default(), &identity, &known, None)
+                    .await?
+                    .start(options(Board::default()))
+                    .await?;
             let sending = send_files(&session, paths);
             let result = measure(&session, incoming, sending, batch.bytes).await;
             temp.close()?;
@@ -190,7 +192,7 @@ async fn loopback(batch: Batch, round_trip: Duration, paste: bool) -> Result<()>
     if !round_trip.is_zero() {
         known.address = relay(address, round_trip / 2)?.to_string();
     }
-    let (session, incoming) = client::connect(&identity, &known, None)
+    let (session, incoming) = client::connect(&SessionEndpoint::default(), &identity, &known, None)
         .await?
         .start(options(pc.clone()))
         .await?;
