@@ -7,7 +7,7 @@ mod software;
 use std::ffi::{c_int, c_void};
 use std::ptr::{self, NonNull};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use bytes::Bytes;
 use deskstream_net::{EncodedFrame, FrameSink};
@@ -174,6 +174,8 @@ struct Output {
     frames: FrameSink,
     /// The bitrate for the stream's size and frame rate, in bits per second.
     bitrate: AtomicU32,
+    /// Whether a frame came out, which fixes the level the stream declares.
+    began: AtomicBool,
     /// What the encoder actually produces, read from its first keyframe.
     shape: std::sync::OnceLock<StreamShape>,
 }
@@ -261,10 +263,10 @@ pub struct VideoToolbox {
     pixel_format: u32,
     /// The bitrate it was last given, in bits per second.
     given: AtomicU32,
-    /// The highest frame rate it takes while it runs, None when it takes no other. The level in
-    /// its parameter sets is the one for the rate it encoded its first frame at, and stays when
-    /// the rate rises, so a higher rate would exceed the level the stream declares.
-    top_fps: Option<u32>,
+    /// The highest frame rate it takes while it runs, 0 when it takes no other. The level in its
+    /// parameter sets is the one for the rate it encoded its first frame at, and stays when the
+    /// rate rises, so a higher rate would exceed the level the stream declares.
+    top_fps: AtomicU32,
 }
 
 fn fourcc(code: u32) -> String {
@@ -329,6 +331,7 @@ impl VideoToolbox {
             codec,
             frames,
             bitrate: AtomicU32::new(config.bitrate),
+            began: AtomicBool::new(false),
             shape: std::sync::OnceLock::new(),
         });
         let mut session: *mut VTCompressionSession = ptr::null_mut();
@@ -360,7 +363,7 @@ impl VideoToolbox {
             pixel_format: capture_pixel_format(config.format),
             given: AtomicU32::new(config.bitrate),
             // Measured with low-latency rate control only.
-            top_fps: low_latency.then_some(config.fps),
+            top_fps: AtomicU32::new(if low_latency { config.fps } else { 0 }),
         };
 
         let no: &CFType = CFBoolean::new(false);
@@ -403,16 +406,17 @@ impl VideoToolbox {
     }
 
     fn change_rate(&self, fps: u32, bitrate: u32) -> Result<(), String> {
-        let Some(top) = self.top_fps else {
-            return Err("the encoder has no low-latency rate control".to_owned());
-        };
+        let top = self.top_fps.load(Ordering::Relaxed);
         if fps > top {
-            return Err(format!("the encoder opened for {top} fps at most"));
+            return Err(format!("the encoder takes {top} fps at most while it runs"));
         }
         // SAFETY: framework constant.
         let key = unsafe { kVTCompressionPropertyKey_ExpectedFrameRate };
         self.set(key, &CFNumber::new_i32(fps as i32), true)
             .map_err(|status| format!("the encoder refused {fps} fps (error {status})"))?;
+        if !self.output.began.load(Ordering::Acquire) {
+            self.top_fps.store(fps, Ordering::Relaxed);
+        }
         // The next frame gives it to the session, from the only thread that sets the bitrate.
         self.output.bitrate.store(bitrate, Ordering::Relaxed);
         info!(fps, bitrate, "the encoder's rate changed");
@@ -534,6 +538,7 @@ unsafe extern "C-unwind" fn output_callback(
         }
         return;
     };
+    output.began.store(true, Ordering::Release);
     match frame_from(output, sample) {
         Ok(frame) => output.frames.push(frame),
         Err(error) => {
@@ -1210,6 +1215,14 @@ mod tests {
                 );
             }
             encoder.change_rate(120, rate(120).1).unwrap_err();
+
+            // Lowered before its first frame, as while paused, it starts at the lower level.
+            let (sink, _received) = FrameSink::new(1);
+            let encoder = Encoder::new(&config, sink).unwrap();
+            encoder.change_rate(30, rate(30).1).unwrap();
+            encoder.encode(&pictures[0], unsafe { CMTime::new(0, 30) });
+            encoder.finish();
+            encoder.change_rate(60, rate(60).1).unwrap_err();
         }
     }
 

@@ -1849,6 +1849,7 @@ async fn a_rate_changed_in_place_keeps_the_keyframe_retry() {
     // Give the controller time to receive the last oversized frame and arm its timer.
     tokio::time::sleep(Duration::from_millis(50)).await;
     SIMPLER.store(true, Ordering::Release);
+    let started = fixture.platform.captures.started();
     let slower = Fit {
         max_fps: 30,
         ..limited_options().fit
@@ -1858,9 +1859,9 @@ async fn a_rate_changed_in_place_keeps_the_keyframe_retry() {
         .await
         .unwrap()
         .unwrap();
-    tokio::time::timeout(WAIT, keyframe_of(&mut frames, 600))
-        .await
-        .expect("the retry still asks for a keyframe");
+    // Only the retry asks for it.
+    keyframe_of(&mut frames, 600).await;
+    assert_eq!(fixture.platform.captures.started(), started);
     session.close();
 }
 
