@@ -114,7 +114,7 @@ struct Shared {
 /// A stream's share of the session's pixel rate.
 struct Claim {
     want: sizing::Want,
-    /// Restarts the stream when the share changes its frame rate.
+    /// Asks for the stream's new frame rate when the share changes it.
     control: StreamControl,
 }
 
@@ -150,7 +150,7 @@ impl Shared {
         Self::replace(&mut self.claims(), slot, was);
     }
 
-    /// Sets stream `slot`'s claim and restarts the other streams whose frame rate that changes.
+    /// Sets stream `slot`'s claim and refits the other streams whose frame rate that changes.
     fn replace(
         claims: &mut [Option<Claim>; MAX_STREAMS],
         slot: Slot,
@@ -342,6 +342,27 @@ impl MacStream {
         }
     }
 
+    /// Moves `running` to `fps` in the encoder and capture it has, which leaves no gap in the
+    /// picture. On an error it carries on as it was, unless the capture kept part of the change.
+    fn change_rate(&self, running: &mut Running, fps: u32) -> Result<(), String> {
+        let was = running.settings;
+        let settings = Settings { fps, ..was };
+        let bitrate =
+            |settings: &Settings| settings.bitrate(running.format, running.bitrate_divisor);
+        running.encoder.change_rate(fps, bitrate(&settings))?;
+        // A paused stream has no capture, and resumes at the rate in its settings.
+        if let Some(capture) = &mut running.capture
+            && let Err(error) = capture.change_rate(fps)
+        {
+            if let Err(error) = running.encoder.change_rate(was.fps, bitrate(&was)) {
+                warn!(slot = self.slot, %error, "the encoder did not go back to its old rate");
+            }
+            return Err(format!("the capture refused {fps} fps: {error}"));
+        }
+        running.settings = settings;
+        Ok(())
+    }
+
     /// Input and, for stream 0, the pointer's scale follow the display shown.
     fn follow(&self, display: &Display, settings: &Settings) {
         self.shared
@@ -394,6 +415,32 @@ impl PlatformStream for MacStream {
             )
         {
             return Ok(settings.info(format, bitrate_divisor));
+        }
+        // A new divisor needs a new encoder: it is there for a smaller keyframe. So does another
+        // fit, whose limit on a frame's bytes holds from the start of a stream.
+        let only_rate = (settings, format, bitrate_divisor, fit)
+            == (
+                Settings {
+                    fps: settings.fps,
+                    ..running.settings
+                },
+                running.format,
+                running.bitrate_divisor,
+                Fit {
+                    max_fps: fit.max_fps,
+                    ..running.view.fit
+                },
+            );
+        if only_rate {
+            match self.change_rate(&mut running, settings.fps) {
+                Ok(()) => {
+                    running.view = view;
+                    return Ok(settings.info(format, bitrate_divisor));
+                }
+                Err(reason) => {
+                    info!(slot = self.slot, fps = settings.fps, %reason, "restarting the stream for its new frame rate");
+                }
+            }
         }
         let replaced = self
             .maker(&view)

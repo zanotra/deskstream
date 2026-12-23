@@ -172,10 +172,18 @@ pub struct EncoderConfig {
 struct Output {
     codec: Codec,
     frames: FrameSink,
-    /// The bitrate the session was set up for, in bits per second.
-    bitrate: u32,
+    /// The bitrate for the stream's size and frame rate, in bits per second.
+    bitrate: AtomicU32,
     /// What the encoder actually produces, read from its first keyframe.
     shape: std::sync::OnceLock<StreamShape>,
+}
+
+impl Output {
+    /// The bitrate for the stream, and what the session may spend of it now.
+    fn bitrates(&self) -> (u32, u32) {
+        let configured = self.bitrate.load(Ordering::Relaxed);
+        (configured, self.frames.bitrate(configured))
+    }
 }
 
 /// The profile, chroma and depth an HEVC stream declares in its parameter sets.
@@ -229,6 +237,15 @@ impl Encoder {
         }
     }
 
+    /// Goes on at `fps` and `bitrate` without a keyframe or a gap in the stream. On an error it
+    /// goes on as it was, and only a new encoder can take them.
+    pub fn change_rate(&self, fps: u32, bitrate: u32) -> Result<(), String> {
+        match self {
+            Self::Hardware(encoder) => encoder.change_rate(fps, bitrate),
+            Self::Software(_) => Err("x264 keeps the frame rate it opened with".to_owned()),
+        }
+    }
+
     pub fn finish(&self) {
         // Software slices finish before encode returns.
         if let Self::Hardware(encoder) = self {
@@ -244,6 +261,10 @@ pub struct VideoToolbox {
     pixel_format: u32,
     /// The bitrate it was last given, in bits per second.
     given: AtomicU32,
+    /// The highest frame rate it takes while it runs, None when it takes no other. The level in
+    /// its parameter sets is the one for the rate it encoded its first frame at, and stays when
+    /// the rate rises, so a higher rate would exceed the level the stream declares.
+    top_fps: Option<u32>,
 }
 
 fn fourcc(code: u32) -> String {
@@ -307,7 +328,7 @@ impl VideoToolbox {
         let output = Arc::new(Output {
             codec,
             frames,
-            bitrate: config.bitrate,
+            bitrate: AtomicU32::new(config.bitrate),
             shape: std::sync::OnceLock::new(),
         });
         let mut session: *mut VTCompressionSession = ptr::null_mut();
@@ -338,6 +359,8 @@ impl VideoToolbox {
             output,
             pixel_format: capture_pixel_format(config.format),
             given: AtomicU32::new(config.bitrate),
+            // Measured with low-latency rate control only.
+            top_fps: low_latency.then_some(config.fps),
         };
 
         let no: &CFType = CFBoolean::new(false);
@@ -379,6 +402,23 @@ impl VideoToolbox {
         Ok(encoder)
     }
 
+    fn change_rate(&self, fps: u32, bitrate: u32) -> Result<(), String> {
+        let Some(top) = self.top_fps else {
+            return Err("the encoder has no low-latency rate control".to_owned());
+        };
+        if fps > top {
+            return Err(format!("the encoder opened for {top} fps at most"));
+        }
+        // SAFETY: framework constant.
+        let key = unsafe { kVTCompressionPropertyKey_ExpectedFrameRate };
+        self.set(key, &CFNumber::new_i32(fps as i32), true)
+            .map_err(|status| format!("the encoder refused {fps} fps (error {status})"))?;
+        // The next frame gives it to the session, from the only thread that sets the bitrate.
+        self.output.bitrate.store(bitrate, Ordering::Relaxed);
+        info!(fps, bitrate, "the encoder's rate changed");
+        Ok(())
+    }
+
     fn set_bitrate(&self, bitrate: u32) -> Result<(), i32> {
         let bitrate = CFNumber::new_i64(i64::from(bitrate));
         // SAFETY: framework constant.
@@ -413,7 +453,7 @@ impl VideoToolbox {
             self.output.frames.lost();
             return;
         }
-        let bitrate = self.output.frames.bitrate(self.output.bitrate);
+        let (_, bitrate) = self.output.bitrates();
         // Frames come from one queue, so nothing else changes it in between.
         if self.given.swap(bitrate, Ordering::Relaxed) != bitrate
             && let Err(status) = self.set_bitrate(bitrate)
@@ -486,8 +526,8 @@ unsafe extern "C-unwind" fn output_callback(
     let Some(sample) = (unsafe { sample.as_ref() }) else {
         // Held to less than its bitrate, it goes on without: a keyframe is what the link has the
         // least room for, and it would leave out more frames to make up for one.
-        let held = output.frames.bitrate(output.bitrate) < output.bitrate;
-        if held && keyframe_wanted.is_null() {
+        let (configured, bitrate) = output.bitrates();
+        if bitrate < configured && keyframe_wanted.is_null() {
             output.frames.skipped();
         } else {
             output.frames.lost();
@@ -1039,15 +1079,27 @@ mod tests {
         encoder: &Encoder,
         (sink, received): (&FrameSink, &mut deskstream_net::EncodedFrames),
         pictures: &[CFRetained<CVPixelBuffer>],
-        (from, frames): (i64, i64),
+        range: (i64, i64),
         bitrate: u32,
     ) -> Vec<EncodedFrame> {
         sink.limit_bitrate(bitrate);
+        encode_paced(encoder, received, pictures, range, 60)
+    }
+
+    /// Encodes `frames` pictures at `fps`, the first as the `from`th at that rate, and returns
+    /// what came out.
+    fn encode_paced(
+        encoder: &Encoder,
+        received: &mut deskstream_net::EncodedFrames,
+        pictures: &[CFRetained<CVPixelBuffer>],
+        (from, frames): (i64, i64),
+        fps: u32,
+    ) -> Vec<EncodedFrame> {
         let started = std::time::Instant::now();
         for index in 0..frames {
             let image = &pictures[(from + index) as usize % pictures.len()];
-            encoder.encode(image, unsafe { CMTime::new(from + index, 60) });
-            let due = started + std::time::Duration::from_secs(1) * (index as u32 + 1) / 60;
+            encoder.encode(image, unsafe { CMTime::new(from + index, fps as i32) });
+            let due = started + std::time::Duration::from_secs(1) * (index as u32 + 1) / fps;
             std::thread::sleep(due.saturating_duration_since(std::time::Instant::now()));
         }
         encoder.finish();
@@ -1105,6 +1157,59 @@ mod tests {
                 rates[1] < 0.7 * rates[0] && rates[2] > 1.4 * rates[1],
                 "{format:?}: {rates:?}"
             );
+        }
+    }
+
+    #[test]
+    fn a_new_frame_rate_takes_effect_without_a_keyframe() {
+        const SECONDS: u32 = 2;
+        let size = (1920, 1080);
+        for format in [VideoFormat::HevcMain, VideoFormat::H264] {
+            let rate = |fps| (fps, crate::sizing::bitrate(size, fps, format));
+            let config = EncoderConfig {
+                format,
+                width: size.0,
+                height: size.1,
+                fps: 60,
+                bitrate: rate(60).1,
+            };
+            let (sink, mut received) = FrameSink::new(60 * SECONDS as usize);
+            let encoder = Encoder::new(&config, sink).unwrap();
+            let pictures: Vec<_> = (0..8)
+                .map(|index| busy(format, (size.0 as usize, size.1 as usize), index, 64))
+                .collect();
+            for (step, (fps, bitrate)) in [60, 30, 60].map(rate).into_iter().enumerate() {
+                if step > 0 {
+                    encoder.change_rate(fps, bitrate).unwrap();
+                }
+                let count = fps * SECONDS;
+                let from = i64::from(count) * step as i64;
+                let frames = encode_paced(
+                    &encoder,
+                    &mut received,
+                    &pictures,
+                    (from, i64::from(count)),
+                    fps,
+                );
+                assert_eq!(frames.len(), count as usize, "{format:?} step {step}");
+                let keyframes = frames.iter().filter(|frame| frame.keyframe).count();
+                assert_eq!(keyframes, usize::from(step == 0), "{format:?} step {step}");
+                // The first half of each step still settles.
+                let settled = &frames[frames.len() / 2..];
+                let bytes: usize = settled.iter().map(|frame| frame.data.len()).sum();
+                let sent = bytes as f64 * 8.0 * f64::from(fps) / settled.len() as f64;
+                println!(
+                    "{format:?} at {fps} fps: {:.1} Mb/s of {:.1}",
+                    sent / 1e6,
+                    f64::from(bitrate) / 1e6
+                );
+                let part = sent / f64::from(bitrate);
+                assert!(
+                    (0.8..1.2).contains(&part),
+                    "{format:?} at {fps} fps: {part}"
+                );
+            }
+            encoder.change_rate(120, rate(120).1).unwrap_err();
         }
     }
 

@@ -28,6 +28,7 @@ use super::encoder::Encoder;
 
 const START_TIMEOUT: Duration = Duration::from_secs(5);
 const STOP_TIMEOUT: Duration = Duration::from_secs(2);
+const UPDATE_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub struct OutputIvars {
     display: CGDirectDisplayID,
@@ -131,10 +132,12 @@ fn frame_complete(sample: &CMSampleBuffer) -> bool {
 pub struct Capture {
     stream: Retained<SCStream>,
     output: Retained<CaptureOutput>,
+    format: Format,
     _queue: DispatchRetained<DispatchQueue>,
 }
 
-// SAFETY: SCStream may be stopped from any thread; the guard only stops and releases it.
+// SAFETY: SCStream may be updated and stopped from any thread; the guard only does that and
+// releases it.
 unsafe impl Send for Capture {}
 
 fn error_text(error: *mut NSError) -> Option<String> {
@@ -180,6 +183,7 @@ fn shareable_content() -> Result<Retained<SCShareableContent>, String> {
 }
 
 /// What the capture produces.
+#[derive(Clone, Copy)]
 pub struct Format {
     pub width: u32,
     pub height: u32,
@@ -190,6 +194,28 @@ pub struct Format {
     pub pixel_format: u32,
     /// Draw the pointer into the video, for when the client cannot draw it itself.
     pub shows_cursor: bool,
+}
+
+/// ScreenCaptureKit's settings for `format`, with the colours `encoder` signals.
+fn configuration(format: &Format, encoder: &Encoder) -> Retained<SCStreamConfiguration> {
+    // SAFETY: plain property access on an object this function owns.
+    unsafe {
+        let config = SCStreamConfiguration::new();
+        config.setWidth(format.width as usize);
+        config.setHeight(format.height as usize);
+        config.setPixelFormat(format.pixel_format);
+        if matches!(encoder, Encoder::Software(_)) {
+            config.setColorMatrix(objc2_core_graphics::kCGDisplayStreamYCbCrMatrix_ITU_R_709_2);
+        }
+        // Left in the display's own colour space: converting it to sRGB here cost about 1.9 ms a
+        // frame at 2560x1440.
+        let (value, timescale) = crate::sizing::capture_interval(format.fps, format.refresh_hz);
+        config.setMinimumFrameInterval(CMTime::new(value, timescale));
+        // Few buffers: a frame waiting in a queue is latency.
+        config.setQueueDepth(3);
+        config.setShowsCursor(format.shows_cursor);
+        config
+    }
 }
 
 /// Starts capturing `display` into `encoder`, telling `sink` if the capture stops on its own.
@@ -203,9 +229,9 @@ pub fn start(
         width,
         height,
         fps,
-        refresh_hz,
         pixel_format,
         shows_cursor,
+        ..
     } = format;
     let content =
         shareable_content().map_err(|error| format!("could not list the displays: {error}"))?;
@@ -222,21 +248,7 @@ pub fn start(
             &target,
             &NSArray::new(),
         );
-        let config = SCStreamConfiguration::new();
-        config.setWidth(width as usize);
-        config.setHeight(height as usize);
-        config.setPixelFormat(pixel_format);
-        if matches!(&*encoder, Encoder::Software(_)) {
-            config.setColorMatrix(objc2_core_graphics::kCGDisplayStreamYCbCrMatrix_ITU_R_709_2);
-        }
-        // Left in the display's own colour space: converting it to sRGB here cost about 1.9 ms a
-        // frame at 2560x1440.
-        let (value, timescale) = crate::sizing::capture_interval(fps, refresh_hz);
-        config.setMinimumFrameInterval(CMTime::new(value, timescale));
-        // Few buffers: a frame waiting in a queue is latency.
-        config.setQueueDepth(3);
-        config.setShowsCursor(shows_cursor);
-
+        let config = configuration(&format, &encoder);
         let output = CaptureOutput::new(display, encoder, sink);
         // `Capture` keeps `output` alive for as long as the stream can call it.
         let stream = SCStream::initWithFilter_configuration_delegate(
@@ -276,8 +288,28 @@ pub fn start(
         Ok(Capture {
             stream,
             output,
+            format,
             _queue: queue,
         })
+    }
+}
+
+impl Capture {
+    /// Goes on at `fps`. On an error it may be at either rate.
+    pub fn change_rate(&mut self, fps: u32) -> Result<(), String> {
+        let format = Format { fps, ..self.format };
+        let config = configuration(&format, &self.output.ivars().encoder);
+        // SAFETY: updating a started stream; the handler only reports the outcome.
+        wait_for(
+            |block| unsafe {
+                self.stream
+                    .updateConfiguration_completionHandler(&config, Some(block));
+            },
+            UPDATE_TIMEOUT,
+        )?;
+        self.format = format;
+        info!(fps, "the capture's rate changed");
+        Ok(())
     }
 }
 
