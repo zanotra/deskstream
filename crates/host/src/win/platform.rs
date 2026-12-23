@@ -320,9 +320,11 @@ impl PlatformSession for WinSession {
             return Err("this host streams one display at a time".to_owned());
         }
         let screen = display::find(view.target.map(listed).transpose()?)?;
+        let device = self.devices.on(&screen.adapter)?;
+        self.devices.moved_to(&device);
         let source = Arc::new(source(
             &screen,
-            self.devices.on(&screen.adapter)?,
+            device,
             view,
             self.bitrate,
             sink,
@@ -406,6 +408,7 @@ impl PlatformStream for WinStream {
         ));
         let next = encoder(&source, format, divisor)?;
         Self::replace(&mut running, Arc::clone(&source), format, divisor, next)?;
+        self.devices.moved_to(&source.device);
         // Under the lock, so input follows the capture in step.
         self.injector
             .set_monitor(screen.rect, display::virtual_screen());

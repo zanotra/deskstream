@@ -419,9 +419,11 @@ pub fn virtual_screen() -> Rect {
     }
 }
 
-/// The device the streams share. A stream starts far sooner on one in use than on a new one: the
-/// driver need not load, and NVENC has already set up on it. It is held weakly, because even an
-/// idle device can keep a laptop's GPU awake.
+/// The device of the host's one stream, for a switch or a session taking over to start on. That
+/// is far sooner than on a new one: the driver need not load, and NVENC has already set up on it.
+/// It is held weakly, because even an idle device can keep a laptop's GPU awake.
+///
+/// Streams running at once would each need their own: on a shared one they slow each other down.
 #[derive(Default)]
 pub struct Devices {
     last: Mutex<Weak<Device>>,
@@ -438,12 +440,16 @@ impl Devices {
         {
             return Ok(device);
         }
-        let device = Arc::new(Device::new(adapter)?);
-        *self.last.lock().unwrap_or_else(PoisonError::into_inner) = Arc::downgrade(&device);
-        Ok(device)
+        Device::new(adapter).map(Arc::new)
     }
 
-    /// The device made last, while a stream or a session taking over still holds it.
+    /// The stream is on `device` from here on. A switch says so only once it has succeeded, since
+    /// until then the stream may go back to the device it had.
+    pub fn moved_to(&self, device: &Arc<Device>) {
+        *self.last.lock().unwrap_or_else(PoisonError::into_inner) = Arc::downgrade(device);
+    }
+
+    /// The stream's device, while the stream or a session taking over still holds it.
     pub fn in_use(&self) -> Option<Arc<Device>> {
         self.last
             .lock()
@@ -524,15 +530,32 @@ mod tests {
 
     #[test]
     #[ignore = "needs a GPU with video support, which Windows' software one lacks"]
-    fn streams_share_a_device_only_while_one_holds_it() {
+    fn a_stream_starts_on_the_last_ones_device_only_while_it_is_held() {
         let devices = Devices::default();
         assert!(devices.in_use().is_none());
         let first = devices.on(&largest_adapter().unwrap()).unwrap();
+        devices.moved_to(&first);
         let second = devices.on(&largest_adapter().unwrap()).unwrap();
         assert!(Arc::ptr_eq(&first, &second));
         drop(first);
         assert!(Arc::ptr_eq(&second, &devices.in_use().unwrap()));
         drop(second);
         assert!(devices.in_use().is_none(), "nothing keeps an idle device");
+    }
+
+    #[test]
+    #[ignore = "needs a GPU with video support, which Windows' software one lacks"]
+    fn a_failed_switch_to_another_gpu_leaves_the_streams_device_in_use() {
+        let adapter = largest_adapter().unwrap();
+        let devices = Devices::default();
+        let running = Arc::new(Device {
+            gpu: LUID::default(),
+            ..Device::new(&adapter).unwrap()
+        });
+        devices.moved_to(&running);
+        let other = devices.on(&adapter).unwrap();
+        assert!(!Arc::ptr_eq(&running, &other));
+        drop(other);
+        assert!(Arc::ptr_eq(&running, &devices.in_use().unwrap()));
     }
 }

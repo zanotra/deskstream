@@ -1224,13 +1224,19 @@ points. The Windows host maps them to the display's rectangle on the virtual des
 - Sessions start only while a display is attached to the session the host runs in. Started over
   SSH (session 0) the host pairs and answers presence, lists no displays, then refuses sessions,
   saying Windows lists no primary display.
-- A session's stream needs a D3D11 device on the GPU of the display it shows, and a stream starts
-  far sooner on one already in use (`Devices`): a process's only device on a GPU loads the driver
-  again, and NVENC sets up anew on each device. So a switch to a display on the same GPU keeps the
-  device, and a session that takes over from another starts on that one's
-  (`HostPlatform::hand_over`). On an RTX 4090 in a PC busy with other work, from the start to an
-  encoder's first packet, a switch took 17 to 26 ms rather than 60 to 72, and a takeover 16 to 28 ms
-  rather than 166 to 280.
+- A session's stream needs a D3D11 device on the GPU of the display it shows, and starts far sooner
+  on one already in use (`Devices`): a process's only device on a GPU loads the driver again, and
+  NVENC sets up anew on each device. So a switch to a display on the same GPU keeps the device, and
+  a session that takes over from another starts on that one's (`HostPlatform::hand_over`). On an
+  RTX 4090 in a PC busy with other work, from the start to an encoder's first packet and
+  without a capture, the medians of two runs were 26 and 19 ms for a switch rather than 68 and 65, and 26 and 21 ms for a takeover
+  rather than 280 and 189.
+  - Streams running at once would each need a device of their own. On a shared one they slow
+    each other down: in a benchmark that scaled and encoded four 3840x2160 test
+    pictures at 60 fps to 2560x1440, the 95th percentile of the time a frame took rose from 5.2 to 8.7 ms in HEVC 4:2:0 and
+    from 7.6 to 13.1 ms in HEVC 4:4:4 10-bit. The host streams one display, so none share.
+  - Windows lets a process duplicate a display only once at a time, on whichever device. So a
+    capture always stops before the next one starts.
   - Nothing holds a device while no session is open or starting, since even an idle one can keep a
     laptop's GPU awake. So the first session, and any that starts after the last one ended, makes its
     own.
