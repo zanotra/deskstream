@@ -879,10 +879,11 @@ also decode the Constrained Baseline stream produced by the Mac's x264 preset.
   frame that failed, made a picture of noise at a quarter of the bitrate take 121 Mbps instead of
   33. A busy 4K60 picture in 4:2:0 kept all its frames at a quarter.
 - When only a Mac stream's frame rate and bitrate change, the host changes them in the running
-  capture (`updateConfiguration`) and encoder, with no keyframe and no new stream. The low-latency
-  encoder takes both between two frames in about 20 µs, where opening a new one took 15 to 25 ms
-  and restarting the capture too froze the picture for about 120 ms. The level in its parameter
-  sets is fixed at the first frame, so it goes no higher in place than the rate it opened at: a
+  capture (`updateConfiguration`) and encoder, with no keyframe and no new stream. Opening a new
+  encoder took 15 to 25 ms, and restarting the capture too froze the picture for about 120 ms. The
+  encoder only gets the new bitrate: low-latency rate control goes by the frames' times, and kept
+  to it as well with the old `ExpectedFrameRate` as with the new. The level in its parameter sets
+  is fixed at the first frame, so it goes no higher in place than the rate it opened at: a
   3840x2160 H.264 stream opened at 30 fps and raised to 60 still said level 5.1, and needs 5.2.
   Above that rate, without low latency, in x264, or when either refuses, the stream restarts. The
   keyframe retry for frames too large for the client outlasts a change in place, since only a new
