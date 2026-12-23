@@ -522,10 +522,6 @@ impl PlatformSession for Session {
 
     fn microphone(&self, _: MicrophonePacket) {}
 
-    fn made(&self) -> Vec<Option<DisplayId>> {
-        Vec::new()
-    }
-
     fn open(&self, _: Slot, _: &View, sink: FrameSink) -> Result<Box<dyn PlatformStream>, String> {
         let format = self.format;
         sink.begin_stream(SIZE.0, SIZE.1);

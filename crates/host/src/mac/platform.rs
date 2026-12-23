@@ -9,7 +9,7 @@ use deskstream_net::{
 };
 use deskstream_proto::audio::HostAudio;
 use deskstream_proto::control::{
-    DisplayId, Fit, MAX_STREAMS, Slot, StreamInfo, Target, VideoFormat,
+    DisplayId, Fit, MAX_STREAMS, Slot, StreamInfo, Target, VideoFormat, VirtualMode,
 };
 use deskstream_proto::input::InputEvent;
 use objc2_core_graphics::CGDisplayBounds;
@@ -497,8 +497,6 @@ struct MacSession {
     /// The formats both sides support, in the client's order.
     formats: Vec<VideoFormat>,
     audio: HostAudio,
-    /// The made displays for the request's `make`, in its order.
-    made_at_start: Vec<Option<DisplayId>>,
     /// The Mac's sound lives beside the video captures, so restarting one leaves it playing.
     _sound: Option<SoundTap>,
     microphone: Option<Microphone>,
@@ -520,8 +518,8 @@ impl PlatformSession for MacSession {
         }
     }
 
-    fn made(&self) -> Vec<Option<DisplayId>> {
-        self.made_at_start.clone()
+    fn make(&self, mode: VirtualMode) -> Result<DisplayId, String> {
+        self.shared.displays.give(mode)
     }
 
     fn yours(&self, id: DisplayId) -> bool {
@@ -637,9 +635,6 @@ impl HostPlatform for MacPlatform {
                     .to_owned(),
             );
         }
-        // Before any display is made, so one going unasked reaches the streams showing it.
-        let displays = self.made.begin(request.client.clone());
-        let made_at_start = displays.start(&request.make);
         // At stream 0's scale, which it sets as it opens.
         let monitor = CursorMonitor::start(1.0, cursor);
         if monitor.is_none() {
@@ -675,12 +670,11 @@ impl HostPlatform for MacPlatform {
                 shows_cursor: monitor.is_none(),
                 cursor: monitor,
                 injector: Injector::default(),
-                displays,
+                displays: self.made.begin(request.client.clone()),
                 claims: Mutex::new([const { None }; MAX_STREAMS]),
             }),
             formats: request.formats.clone(),
             audio,
-            made_at_start,
             _sound: sound,
             microphone,
             _awake: awake,

@@ -110,6 +110,21 @@ impl Link {
         }
     }
 
+    /// Waits until the client has all of the first frame.
+    pub async fn first_arrived(&self) {
+        loop {
+            let mut acknowledged = std::pin::pin!(self.acknowledged.notified());
+            acknowledged.as_mut().enable();
+            {
+                let pipe = &self.state().pipe;
+                if pipe.written() > 0 && pipe.has_delivered(1) {
+                    return;
+                }
+            }
+            acknowledged.await;
+        }
+    }
+
     /// Puts a frame about to be written to `stream` in its place behind the older ones, and counts
     /// it until the client has all of it. A task of its own waits for that, so a video stream that
     /// closes halfway through the write, or after it, leaves no frame counted for good. The task

@@ -78,9 +78,9 @@ pub struct ClientSession {
     pub remove_refused: watch::Receiver<Option<(DisplayId, String)>>,
     /// Whether the host can make a display for the session, [`Target::Virtual`].
     pub makes_displays: bool,
-    /// The displays made for [`SessionOptions::make`], in its order: None for each the host
-    /// could not make.
-    pub made: Vec<Option<DisplayId>>,
+    /// The displays made for [`SessionOptions::make`] so far, in its order: None for each the
+    /// host could not make. It grows to one for each asked for.
+    pub made: watch::Receiver<Vec<Option<DisplayId>>>,
     /// The host's pointer to draw over the video, or None to show none: either it is hidden,
     /// or the host draws it into the video itself and never sends one.
     pub cursor: watch::Receiver<Option<CursorImage>>,
@@ -425,6 +425,7 @@ impl Connected<'_> {
 
         let (stream_tx, stream_rx) = watch::channel(stream);
         let (displays_tx, displays_rx) = watch::channel(displays);
+        let (made_tx, made_rx) = watch::channel(made);
         let (cursor_tx, cursor_rx) = watch::channel(None);
         let (remove_refused_tx, remove_refused_rx) = watch::channel(None);
         let (input_tx, input_rx) = mpsc::unbounded_channel();
@@ -470,6 +471,8 @@ impl Connected<'_> {
             Control {
                 routes: Arc::clone(&routes),
                 displays: displays_tx,
+                made: made_tx,
+                asked: options.make.len(),
                 cursor: cursor_tx,
                 remove_refused: remove_refused_tx,
                 sharing: theirs_tx,
@@ -505,7 +508,7 @@ impl Connected<'_> {
                 moved: moved_rx,
                 remove_refused: remove_refused_rx,
                 makes_displays,
-                made,
+                made: made_rx,
                 cursor: cursor_rx,
                 clock,
                 video_bytes,
@@ -678,6 +681,9 @@ async fn send_one(
 struct Control {
     routes: Routes,
     displays: watch::Sender<Vec<Display>>,
+    made: watch::Sender<Vec<Option<DisplayId>>>,
+    /// How many displays the hello asked for.
+    asked: usize,
     cursor: watch::Sender<Option<CursorImage>>,
     remove_refused: watch::Sender<Option<(DisplayId, String)>>,
     sharing: watch::Sender<Sharing>,
@@ -688,6 +694,8 @@ async fn read_control(mut recv: quinn::RecvStream, control: Control) {
     let Control {
         routes,
         displays,
+        made,
+        asked,
         cursor,
         remove_refused,
         sharing,
@@ -714,6 +722,18 @@ async fn read_control(mut recv: quinn::RecvStream, control: Control) {
             }
             Ok(Some(HostMessage::Displays(listed))) => {
                 displays.send_replace(crate::names::clean_displays(listed));
+            }
+            Ok(Some(HostMessage::Made(next))) => {
+                let expected = made.send_if_modified(|made| {
+                    let expected = made.len() < asked;
+                    if expected {
+                        made.push(next);
+                    }
+                    expected
+                });
+                if !expected {
+                    warn!(asked, "the host says it made more displays than asked for");
+                }
             }
             Ok(Some(HostMessage::ShowRefused {
                 slot,

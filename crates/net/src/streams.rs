@@ -295,8 +295,8 @@ pub(crate) struct Streams {
     link: Arc<Link>,
     epoch: Instant,
     displays: watch::Receiver<Vec<Display>>,
-    /// The displays made for the session as it started, which the host may not list yet.
-    made: Arc<[DisplayId]>,
+    /// The displays made for the hello so far, which the host may not list yet.
+    made: watch::Sender<Vec<DisplayId>>,
     makes_displays: bool,
     messages: mpsc::Sender<HostMessage>,
     /// Where each stream says it stopped for good.
@@ -341,8 +341,8 @@ pub(crate) struct Session {
     pub connection: quinn::Connection,
     pub epoch: Instant,
     pub displays: watch::Receiver<Vec<Display>>,
-    /// The displays made for the session as it started.
-    pub made: Arc<[DisplayId]>,
+    /// The displays made for the hello so far.
+    pub made: Vec<DisplayId>,
     pub makes_displays: bool,
     pub messages: mpsc::Sender<HostMessage>,
     /// The client's limit on each stream's bitrate.
@@ -360,7 +360,7 @@ impl Streams {
             connection: session.connection,
             epoch: session.epoch,
             displays: session.displays,
-            made: session.made,
+            made: watch::Sender::new(session.made),
             makes_displays: session.makes_displays,
             messages: session.messages,
             stopped,
@@ -398,6 +398,17 @@ impl Streams {
         Ok(info)
     }
 
+    /// Another display was made for the hello, which streams can show from here on.
+    pub fn add_made(&self, id: DisplayId) {
+        self.made.send_modify(|made| made.push(id));
+    }
+
+    /// Returns once the client has the session's first picture.
+    pub fn first_picture(&self) -> impl Future<Output = ()> + use<> {
+        let link = Arc::clone(&self.link);
+        async move { link.first_arrived().await }
+    }
+
     /// The client asked for another stream. A refusal goes back as `Closed`.
     pub async fn ask_open(&mut self, slot: Slot, target: Option<Target>, fit: Fit) {
         let opening = self.openings.get_mut(usize::from(slot)).map(|opening| {
@@ -423,7 +434,7 @@ impl Streams {
                 check_target(
                     &target,
                     &self.displays.borrow(),
-                    &self.made,
+                    &self.made.borrow(),
                     self.makes_displays,
                 )
                 .err()
@@ -645,7 +656,7 @@ impl Streams {
             video: Video::new(self.encodable.clone(), &self.formats, fit),
             displays: Displays::new(
                 self.displays.clone(),
-                Arc::clone(&self.made),
+                self.made.subscribe(),
                 self.makes_displays,
             ),
             link: Arc::clone(&self.link),

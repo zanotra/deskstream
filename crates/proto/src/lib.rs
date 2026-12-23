@@ -29,11 +29,17 @@ pub const CAPABILITY_MUTUAL_PAIRING: &str = "mutual-pairing";
 /// session on a message it cannot decode, so clients never send it one.
 pub const CAPABILITY_PAUSE: &str = "pause";
 
+/// Capability of a client that takes [`control::HostMessage::Made`], so its session can start
+/// before every display it asked for is made. A host waits for them all for one without it, which
+/// would end the session on a message it cannot decode.
+pub const CAPABILITY_MADE_LATER: &str = "made-later";
+
 /// Capabilities supported by this build, exchanged in extensible handshakes.
 pub fn local_capabilities() -> Vec<String> {
     vec![
         CAPABILITY_MUTUAL_PAIRING.to_owned(),
         CAPABILITY_PAUSE.to_owned(),
+        CAPABILITY_MADE_LATER.to_owned(),
     ]
 }
 

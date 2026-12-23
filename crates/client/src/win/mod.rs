@@ -203,7 +203,6 @@ pub fn connect(
         },
         settings.overlay,
         Some(Arc::clone(&shown)),
-        crate::displays::made_notice(asked, session.makes_displays, &session.made),
     );
     let outcome = window::run(
         &runtime,
@@ -216,6 +215,7 @@ pub fn connect(
             work_area: monitor.work_area,
             made,
             videos,
+            asked,
             free_monitors: monitors[1..].to_vec(),
         },
         data,

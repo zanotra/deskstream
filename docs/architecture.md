@@ -303,13 +303,15 @@ The host serves one person, so it bounds what strangers on the network can make 
    session ends asking to connect again. The hello also names the display to show, or none for
    the main one; a display the host does not list refuses the session before any capture starts.
    It can list [displays to make](#displays) as the session starts (`make`).
-2. Host starts the session through `HostPlatform::start_session`, which makes the displays asked
-   for and starts the sound, then opens stream 0 through `PlatformSession::open`: capture and
-   encoding in the first format of the client's list it can encode, sized to fit the client's
-   monitor. It replies
+2. Host starts the session through `HostPlatform::start_session`, which starts the sound, makes
+   the display stream 0 opens on when that is one [asked for](#displays), then opens stream 0
+   through `PlatformSession::open`: capture and encoding in the first format of the client's list
+   it can encode, sized to fit the client's monitor. It replies
    `HostHello::Accepted` with its operating system, the format, size, frame rate and display it
-   chose, the audio it will send and take, its displays, and the ids of the displays it made. It wakes the Mac's display first and keeps it awake until the session ends, since a
-   display that is off gives the capture nothing and a quiet session would otherwise let it sleep.
+   chose, the audio it will send and take, its displays, and the ids of the displays it made so
+   far. The rest it makes while the session runs. It wakes the Mac's display first and keeps it
+   awake until the session ends, since a display that is off gives the capture nothing and a quiet
+   session would otherwise let it sleep.
    One session runs at a time: a new one closes the old with `CloseCode::Replaced` and starts only
    once the old capture has stopped and its input is released.
 3. Video: each encoded frame goes on its own unidirectional stream: a 33-byte `FrameHeader`, then
@@ -375,7 +377,9 @@ host captured and encoded on its own, in the session's formats.
   set number counting the first window, up to 4. They show the displays made at the start other
   than stream 0's, then the rest the host lists in its order, filling the PC's monitors
   other than the first window's in turn, left to right, then beside the first window once each
-  has one. A Windows host refuses each, and its window says why. No two windows show one
+  has one. The window of a made display opens as the host reports it, and those of the rest once
+  it has reported every one asked for, since how many it makes decides which fit
+  (`displays::AtConnect`). A Windows host refuses each, and its window says why. No two windows show one
   display: Ctrl+Alt+Shift+D steps past displays other windows show, and a number or a menu row
   naming one leaves the window as it is with a notice. The video choice applies to every window's stream. A stream the host closes, or one
   that cannot be shown, closes its window with a notice in the first. Only the first window's
@@ -793,21 +797,39 @@ from 1 in that order, which `deskstream displays`, `--display` and Ctrl+Alt+Shif
   exist together to differ. While keeping is off the list marks them `for_session`: a hello
   naming one is refused before it replaces the session, since that would remove the display. They live beside
   BetterDisplay's screens, which keep a Mac with its lid closed awake between sessions.
-- Displays made at the start: `ClientHello.make` lists shapes for the host to make before the
-  stream starts, at most 8. The Windows client asks for them as [Settings](#settings) say: one
+- Displays made at the start: `ClientHello.make` lists shapes for the host to make as the session
+  starts, at most 8. The Windows client asks for them as [Settings](#settings) say: one
   for each of the PC's monitors, sized as for Ctrl+Alt+Shift+0 and the monitor the window opens
-  on first, or a set number of one shape. The Mac host makes them one at a time, since each is
-  placed right of the displays already there, and `HostHello::Accepted.made` returns their ids
-  in the same order, None for one it could not make, whose reason goes to its log. Unless the
+  on first, or a set number of one shape. The host makes them one at a time and in that order
+  (`Making`, `PlatformSession::make`), since each is placed right of the displays already there.
+  Unless the
   hello names another display the session opens on the first one made, else the main display.
   A host that cannot make displays makes none and starts the session as if none were asked for;
   the client then says so over the picture once, as it does when fewer were made.
+- A made display takes about 0.7 s, so the session does not wait for them all. Before it opens
+  stream 0 the host makes only what that shows: the first that can be made, or for a hello naming
+  a shape in `make`, that one and those before it, which keeps the order. For a hello naming a
+  display that is there already, or a shape not in `make`, it makes none first. Stream 0 waits
+  until its display is placed, since whether a capture survives that is not known. The others
+  start once the client has the first picture (`Link::first_arrived`), or after a second without
+  one: making a display keeps macOS's window server busy, which could hold that picture up.
+- `HostHello::Accepted.made` returns the ids made by then, in the order of `make`, and a
+  `HostMessage::Made` follows for each of the rest, in the same order. Both have None for one the
+  host could not make or place, whose reason goes to its log; the session goes on with the next. A
+  stream can show each once it is reported, even before the host lists it. A client names
+  `made-later` (`CAPABILITY_MADE_LATER`) among the capabilities in its hello. An older one would
+  end the session over a message it cannot decode, so for one that does not name it the host makes
+  every display before it accepts the session, and `made` has them all, as an older host's does.
+- A session that ends or is taken over while a display is being made stops its captures and lets go
+  of the client's keys at once, waits for that display and makes no more. It then goes with the
+  others, before the next session starts.
 - Kept made displays: Keep made displays in Settings > Host on a Mac, or
   `deskstream host keep-displays on|off`, off at first. With it on, a session's made displays stay
   when it ends, still children of the host, so they go when it quits. The host saves each one's shape, serial number and name in `made-displays.json` in its
   data directory and makes them again when it next starts, once its control channel is bound so
   a second copy makes none; the same serial keeps macOS's settings for each. A session asking
-  for shapes at the start takes kept ones of each shape first and makes only the rest; kept ones
+  for shapes at the start takes kept ones of each shape first and makes only the rest, and so it
+  takes one a stream asked for meanwhile (`SessionDisplays::give`); kept ones
   it did not ask for stay listed and reachable. The menu lists each made display with Remove,
   then Remove All. One the session shows goes once no stream shows it: stream 0 moves to the
   main display, as the platform asks through `StreamControl::show_main`, which switches as a

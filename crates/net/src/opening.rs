@@ -426,7 +426,11 @@ fn read_session(codec: Codec, body: &[u8]) -> Result<Accepted> {
 
 pub(crate) enum Request {
     Presence,
-    Session(ClientHello),
+    Session {
+        hello: ClientHello,
+        /// What the client can do beyond the protocol version. Protocol 19 says nothing of it.
+        capabilities: Vec<String>,
+    },
     Pair(Pairing),
 }
 
@@ -483,7 +487,7 @@ pub(crate) async fn accept(
                 let refused = PairReply::Refused(PairRefusal::VersionMismatch);
                 tokio::time::timeout_at(deadline, reply.pair(refused)).await
             }
-            Request::Session(_) => {
+            Request::Session { .. } => {
                 let reason = format!(
                     "the host speaks protocol {MIN_PROTOCOL_VERSION}..={PROTOCOL_VERSION} and the client {min}..={max}"
                 );
@@ -508,7 +512,11 @@ fn decode_request(opening: ClientOpening) -> Result<(Request, Codec, u32, u32)> 
         }
         ClientOpening::Session(hello) => {
             let protocol = hello.protocol;
-            (Request::Session(hello), Codec::Postcard, protocol, protocol)
+            let request = Request::Session {
+                hello,
+                capabilities: Vec::new(),
+            };
+            (request, Codec::Postcard, protocol, protocol)
         }
         ClientOpening::Pair(start) => (
             Request::Pair(Pairing {
@@ -527,14 +535,14 @@ fn decode_request(opening: ClientOpening) -> Result<(Request, Codec, u32, u32)> 
                 req.min_protocol,
                 req.max_protocol,
             ),
-            ExtensibleOpening::Session(hello) => {
+            ExtensibleOpening::Session(mut hello) => {
                 let (min, max) = (hello.min_protocol, hello.max_protocol);
-                (
-                    Request::Session(hello.into_legacy(max)),
-                    Codec::Json,
-                    min,
-                    max,
-                )
+                let capabilities = std::mem::take(&mut hello.capabilities);
+                let request = Request::Session {
+                    hello: hello.into_legacy(max),
+                    capabilities,
+                };
+                (request, Codec::Json, min, max)
             }
             ExtensibleOpening::Pair(start) => (
                 Request::Pair(Pairing {

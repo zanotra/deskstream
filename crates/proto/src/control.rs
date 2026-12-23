@@ -540,8 +540,9 @@ pub enum HostHello {
         displays: Vec<Display>,
         /// Whether the client may ask for [`Target::Virtual`].
         makes_displays: bool,
-        /// The displays made for the hello's `make`, in its order: None for each the host could
-        /// not make.
+        /// The displays made for the hello's `make` so far, in its order: None for each the host
+        /// could not make. The rest follow as [`HostMessage::Made`], only to a client with
+        /// [`crate::CAPABILITY_MADE_LATER`].
         made: Vec<Option<DisplayId>>,
     },
     Refused {
@@ -653,6 +654,10 @@ pub enum HostMessage {
     Pong { client_us: u64, host_us: u64 },
     /// What the host lets the session share from now on.
     Sharing(Sharing),
+    /// The next display of the hello's `make`, after those the host accepted the session with and
+    /// those sent since, or None when it could not be made. `Displays` can list one before this
+    /// says it is ready. Only for a client with [`crate::CAPABILITY_MADE_LATER`].
+    Made(Option<DisplayId>),
 }
 
 /// Pointer images larger than this, in either direction, are refused.

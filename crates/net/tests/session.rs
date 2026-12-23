@@ -90,6 +90,7 @@ struct FakePlatform {
     /// Whether it can make displays, and every one it made.
     makes_displays: bool,
     made: Arc<Mutex<Vec<VirtualMode>>>,
+    makes: Makes,
     /// Where it keeps files a client sends.
     received: Option<ReceivedFiles>,
     /// Streams take this long to stop, as a capture waiting on the OS may.
@@ -101,11 +102,50 @@ struct FakePlatform {
     captures: Captures,
 }
 
+/// How displays are made for a hello, and what became of them. They are numbered from [`MADE`] up,
+/// in the order asked for, whether made or not.
+#[derive(Clone, Default)]
+struct Makes {
+    /// Whether each can be made, in turn, once the test says so; at once and always when None.
+    answers: Arc<Mutex<Option<std::sync::mpsc::Receiver<bool>>>>,
+    /// Every shape asked for, as its making starts.
+    begun: Arc<Mutex<Vec<VirtualMode>>>,
+    /// Displays of sessions running and ended that are there now.
+    there: Arc<Mutex<Vec<DisplayId>>>,
+    now: Arc<AtomicUsize>,
+}
+
+impl Makes {
+    /// Displays wait for the answer sent to what this returns.
+    fn answered() -> (Self, std::sync::mpsc::Sender<bool>) {
+        let (answer, answers) = std::sync::mpsc::channel();
+        let makes = Self {
+            answers: Arc::new(Mutex::new(Some(answers))),
+            ..Self::default()
+        };
+        (makes, answer)
+    }
+
+    fn begun(&self) -> usize {
+        self.begun.lock().unwrap().len()
+    }
+
+    async fn begins(&self, count: usize) {
+        eventually("the host starts on a display", || self.begun() == count).await;
+    }
+
+    fn there(&self) -> Vec<DisplayId> {
+        self.there.lock().unwrap().clone()
+    }
+}
+
 /// How streams capture, and what became of it.
 #[derive(Clone, Default)]
 struct Captures {
     /// The displays never change, so a capture gives the one picture it starts with.
     still: bool,
+    /// A capture gives no picture at all.
+    blank: bool,
     /// Every pause and resume, in order.
     pauses: Arc<Mutex<Vec<(Slot, bool)>>>,
     /// Captures started so far, and running now.
@@ -374,6 +414,7 @@ impl Default for FakePlatform {
             locks: AtomicUsize::default(),
             makes_displays: true,
             made: Arc::default(),
+            makes: Makes::default(),
             received: None,
             stopping: Duration::ZERO,
             opening: Duration::ZERO,
@@ -413,7 +454,7 @@ impl FakeEncoder {
                 captures
                     .asked
                     .fetch_add(usize::from(keyframe), Ordering::AcqRel);
-                if captures.still && index > 0 {
+                if captures.blank || captures.still && index > 0 {
                     std::thread::sleep(Duration::from_millis(5));
                     continue;
                 }
@@ -462,7 +503,10 @@ struct FakeSession {
     unshowable: Option<DisplayId>,
     removed: Arc<Mutex<Vec<DisplayId>>>,
     made: Arc<Mutex<Vec<VirtualMode>>>,
-    made_at_start: Vec<Option<DisplayId>>,
+    makes: Makes,
+    /// The displays made for this session, and how many shapes it was asked for.
+    given: Mutex<Vec<DisplayId>>,
+    asked: AtomicUsize,
     microphone: Arc<Mutex<Vec<MicrophonePacket>>>,
     running: Arc<AtomicUsize>,
     views: Arc<Mutex<Vec<(Slot, View)>>>,
@@ -488,12 +532,27 @@ impl PlatformSession for FakeSession {
         self.microphone.lock().unwrap().push(packet);
     }
 
-    fn made(&self) -> Vec<Option<DisplayId>> {
-        self.made_at_start.clone()
+    fn make(&self, mode: VirtualMode) -> Result<DisplayId, String> {
+        let makes = &self.makes;
+        assert_eq!(makes.now.fetch_add(1, Ordering::AcqRel), 0, "one at a time");
+        makes.begun.lock().unwrap().push(mode);
+        let id = DisplayId(MADE.0 + self.asked.fetch_add(1, Ordering::AcqRel) as u32);
+        let can = match &*makes.answers.lock().unwrap() {
+            Some(answers) => answers.recv_timeout(WAIT).unwrap(),
+            None => true,
+        };
+        if can {
+            self.made.lock().unwrap().push(mode);
+            self.given.lock().unwrap().push(id);
+            makes.there.lock().unwrap().push(id);
+        }
+        makes.now.fetch_sub(1, Ordering::AcqRel);
+        can.then_some(id)
+            .ok_or_else(|| "it could not be placed".to_owned())
     }
 
     fn yours(&self, id: DisplayId) -> bool {
-        self.made_at_start.contains(&Some(id))
+        self.given.lock().unwrap().contains(&id)
     }
 
     fn remove(&self, id: DisplayId) -> Result<(), String> {
@@ -565,6 +624,17 @@ impl Drop for FakeSession {
             self.shown.lock().unwrap().is_empty(),
             "every stream stops before the session"
         );
+        assert_eq!(
+            self.makes.now.load(Ordering::Acquire),
+            0,
+            "the host waits for the display being made"
+        );
+        let given = self.given.lock().unwrap();
+        self.makes
+            .there
+            .lock()
+            .unwrap()
+            .retain(|id| !given.contains(id));
         // A real capture takes a while to stop; this makes a session that starts too early
         // overlap with it.
         std::thread::sleep(Duration::from_millis(100));
@@ -745,11 +815,6 @@ impl HostPlatform for FakePlatform {
         if self.running.fetch_add(1, Ordering::AcqRel) != 0 {
             self.overlapped.store(true, Ordering::Release);
         }
-        // Made from MADE up, in the order asked for.
-        self.made.lock().unwrap().extend(&request.make);
-        let made_at_start: Vec<Option<DisplayId>> = (0..request.make.len() as u32)
-            .map(|at| Some(DisplayId(MADE.0 + at)))
-            .collect();
         Ok(Box::new(FakeSession {
             opening: self.opening,
             live: Arc::clone(&self.live),
@@ -769,7 +834,9 @@ impl HostPlatform for FakePlatform {
             unshowable: self.unshowable,
             removed: Arc::clone(&self.removed),
             made: Arc::clone(&self.made),
-            made_at_start,
+            makes: self.makes.clone(),
+            given: Mutex::default(),
+            asked: AtomicUsize::default(),
             microphone: Arc::clone(&self.microphone),
             running: Arc::clone(&self.running),
             views: Arc::clone(&self.views),
@@ -5381,9 +5448,293 @@ async fn a_session_makes_displays_as_it_starts_and_opens_on_the_first() {
     let (session, incoming) = open_session(&client, &known, asking).await.unwrap();
     next_frame(&mut { incoming.frames }).await;
     let second = DisplayId(MADE.0 + 1);
-    assert_eq!(session.made, [Some(MADE), Some(second)]);
+    assert_eq!(all_made(&session, 2).await, [Some(MADE), Some(second)]);
     assert_eq!(session.stream.borrow().display, MADE);
     assert_eq!(*fixture.platform.made.lock().unwrap(), [SIZED, small]);
+}
+
+/// The displays made for a hello, once the host has said what became of `count`.
+async fn all_made(session: &client::ClientSession, count: usize) -> Vec<Option<DisplayId>> {
+    let mut made = session.made.clone();
+    tokio::time::timeout(WAIT, made.wait_for(|made| made.len() >= count))
+        .await
+        .expect("the host answers each display asked for")
+        .unwrap()
+        .clone()
+}
+
+fn making(count: usize) -> SessionOptions {
+    SessionOptions {
+        make: vec![SIZED; count],
+        ..options()
+    }
+}
+
+/// The displays a hello asked for, by whether each was made.
+fn numbered(made: &[bool]) -> Vec<Option<DisplayId>> {
+    (MADE.0..)
+        .zip(made)
+        .map(|(id, made)| made.then_some(DisplayId(id)))
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_first_picture_comes_before_the_other_displays_are_made() {
+    let (makes, answer) = Makes::answered();
+    let fixture = start_host(FakePlatform {
+        makes: makes.clone(),
+        ..FakePlatform::default()
+    });
+    let (client, known) = paired(&fixture).await;
+    answer.send(true).unwrap();
+    let (session, incoming) = open_session(&client, &known, making(3)).await.unwrap();
+    let mut frames = incoming.frames;
+    assert_eq!(*session.made.borrow(), numbered(&[true]));
+    assert_eq!(session.stream.borrow().display, MADE);
+    next_frame(&mut frames).await;
+
+    // One at a time, in the order asked for, and each streams as soon as it is reported.
+    for count in 2..=3 {
+        makes.begins(count).await;
+        assert_eq!(session.made.borrow().len(), count - 1);
+        answer.send(true).unwrap();
+        let made = all_made(&session, count).await;
+        assert_eq!(made, numbered(&vec![true; count]));
+        let slot = count as Slot - 1;
+        let (stream, mut others) = session
+            .open(slot, made[count - 1].map(Target::Display), FIT)
+            .await
+            .unwrap();
+        next_frame(&mut others).await;
+        // Closed by the time the next one opens.
+        drop(stream);
+    }
+    next_frame(&mut frames).await;
+    session.close();
+    no_session(&fixture).await;
+    assert_eq!(makes.there(), []);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_display_that_cannot_be_made_is_reported_in_its_place() {
+    for (outcome, opens_on) in [
+        ([true, false, true], MADE),
+        ([false, true, true], DisplayId(MADE.0 + 1)),
+        ([false, false, false], MAIN),
+    ] {
+        let (makes, answer) = Makes::answered();
+        let fixture = start_host(FakePlatform {
+            makes: makes.clone(),
+            ..FakePlatform::default()
+        });
+        let (client, known) = paired(&fixture).await;
+        for can in outcome {
+            answer.send(can).unwrap();
+        }
+        let (session, incoming) = open_session(&client, &known, making(3)).await.unwrap();
+        let mut frames = incoming.frames;
+        assert_eq!(session.stream.borrow().display, opens_on);
+        next_frame(&mut frames).await;
+        assert_eq!(all_made(&session, 3).await, numbered(&outcome));
+        next_frame(&mut frames).await;
+        session.close();
+        no_session(&fixture).await;
+        assert_eq!(makes.there(), []);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_that_ends_while_displays_are_made_leaves_none() {
+    let (makes, answer) = Makes::answered();
+    let fixture = start_host(FakePlatform {
+        makes: makes.clone(),
+        ..FakePlatform::default()
+    });
+    let (client, known) = paired(&fixture).await;
+    answer.send(true).unwrap();
+    let (session, incoming) = open_session(&client, &known, making(3)).await.unwrap();
+    next_frame(&mut { incoming.frames }).await;
+    makes.begins(2).await;
+    session.close();
+    // The captures and what the client held do not wait for the display being made.
+    fixture.platform.captures.left(0).await;
+    wait_for(&fixture.platform, |inputs| {
+        inputs.contains(&InputEvent::ReleaseAll)
+    })
+    .await;
+    assert_eq!(makes.there(), [MADE]);
+    answer.send(true).unwrap();
+    no_session(&fixture).await;
+    assert_eq!(makes.there(), []);
+    assert_eq!(makes.begun(), 2, "the third is never made");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_taken_over_while_displays_are_made_leaves_none_to_the_next() {
+    // Taken over before its first picture, and after.
+    for before in [0, 1] {
+        let (makes, answer) = Makes::answered();
+        let fixture = start_host(FakePlatform {
+            makes: makes.clone(),
+            ..FakePlatform::default()
+        });
+        let (client, known) = paired(&fixture).await;
+        for _ in 0..before {
+            answer.send(true).unwrap();
+        }
+        let first = tokio::spawn({
+            let (client, known) = (client.clone(), known.clone());
+            async move { open_session(&client, &known, making(3)).await }
+        });
+        makes.begins(before + 1).await;
+        let second = tokio::spawn(async move { open_session(&client, &known, making(1)).await });
+        eventually("the second session's hello arrives", || {
+            fixture.platform.captures.running() == 0
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            fixture.platform.requests.lock().unwrap().len(),
+            1,
+            "the second waits until the first has let go"
+        );
+        // The display being made for the first, then the second's own.
+        answer.send(true).unwrap();
+        answer.send(true).unwrap();
+        let (session, incoming) = second.await.unwrap().unwrap();
+        next_frame(&mut { incoming.frames }).await;
+        assert_eq!(*session.made.borrow(), numbered(&[true]));
+        assert_eq!(makes.there(), [MADE], "only the second's");
+        assert_eq!(makes.begun(), before + 2);
+        assert!(!fixture.platform.overlapped.load(Ordering::Acquire));
+        match first.await.unwrap() {
+            Ok((session, _)) => assert!(matches!(
+                session.closed().await,
+                NetError::Closed(CloseCode::Replaced)
+            )),
+            Err(error) => assert!(
+                before == 0 && matches!(error, NetError::Closed(CloseCode::Replaced)),
+                "{error}"
+            ),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_waits_only_for_the_displays_it_opens_on() {
+    let small = VirtualMode {
+        width: 1920,
+        hidpi: false,
+        ..SIZED
+    };
+    for (show, waits_for) in [
+        (Target::Display(LEFT), 0),
+        // Those before it too, so it keeps its place.
+        (Target::Virtual(small), 2),
+    ] {
+        let (makes, answer) = Makes::answered();
+        let fixture = start_host(FakePlatform {
+            makes: makes.clone(),
+            ..FakePlatform::default()
+        });
+        let (client, known) = paired(&fixture).await;
+        for _ in 0..waits_for {
+            answer.send(true).unwrap();
+        }
+        let asking = SessionOptions {
+            show: Some(show),
+            make: vec![SIZED, small, SIZED],
+            ..options()
+        };
+        let (session, incoming) = open_session(&client, &known, asking).await.unwrap();
+        assert_eq!(*session.made.borrow(), numbered(&vec![true; waits_for]));
+        next_frame(&mut { incoming.frames }).await;
+        for _ in waits_for..3 {
+            answer.send(true).unwrap();
+        }
+        assert_eq!(all_made(&session, 3).await, numbered(&[true; 3]));
+        assert_eq!(*makes.begun.lock().unwrap(), [SIZED, small, SIZED]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_capture_that_gives_no_picture_does_not_hold_up_the_other_displays() {
+    let fixture = start_host(FakePlatform {
+        captures: Captures {
+            blank: true,
+            ..Captures::default()
+        },
+        ..FakePlatform::default()
+    });
+    let (client, known) = paired(&fixture).await;
+    let (session, _incoming) = open_session(&client, &known, making(2)).await.unwrap();
+    assert_eq!(*session.made.borrow(), numbered(&[true]));
+    assert_eq!(all_made(&session, 2).await, numbered(&[true; 2]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_that_takes_no_later_displays_is_accepted_with_all_of_them() {
+    use deskstream_proto::control::{
+        ClientHello, ClientMessage, ClientOpening, ExtensibleClientHello, ExtensibleHostHello,
+        ExtensibleOpening, HostHello, HostMessage, decode_body, decode_json_body, encode_frame,
+        encode_json_body,
+    };
+
+    let fixture = start_host(FakePlatform::default());
+    let (client, known) = paired(&fixture).await;
+    let hello = ExtensibleClientHello {
+        min_protocol: 19,
+        max_protocol: 20,
+        formats: vec![VideoFormat::H264],
+        fit: FIT,
+        audio: ClientAudio::default(),
+        sharing: Sharing::NONE,
+        show: None,
+        make: vec![SIZED; 3],
+        max_bitrate: None,
+        requests: SessionRequests::default(),
+        // As a client that can pause but predates displays made later.
+        capabilities: vec!["pause".to_owned()],
+    };
+    let legacy: ClientHello = hello.clone().into_legacy(19);
+    let current = encode_json_body(&ExtensibleOpening::Session(hello)).unwrap();
+    for opening in [
+        ClientOpening::Extensible(current),
+        ClientOpening::Session(legacy),
+    ] {
+        let extensible = matches!(opening, ClientOpening::Extensible(_));
+        let connection = transport::connect(&client, &known.address, Some(known.fingerprint))
+            .await
+            .unwrap();
+        let (mut send, mut recv) = connection.open_bi().await.unwrap();
+        send.write_all(&encode_frame(&opening).unwrap())
+            .await
+            .unwrap();
+        let body = read_frame(&mut recv).await;
+        let made = if extensible {
+            match decode_json_body(&body).unwrap() {
+                ExtensibleHostHello::Accepted { made, .. } => made,
+                refused => panic!("{refused:?}"),
+            }
+        } else {
+            match decode_body(&body).unwrap() {
+                HostHello::Accepted { made, .. } => made,
+                refused => panic!("{refused:?}"),
+            }
+        };
+        assert_eq!(made, numbered(&[true; 3]));
+        let ping = ClientMessage::Ping { client_us: 1 };
+        send.write_all(&encode_frame(&ping).unwrap()).await.unwrap();
+        loop {
+            match decode_body(&read_frame(&mut recv).await).unwrap() {
+                HostMessage::Pong { .. } => break,
+                HostMessage::Made(made) => panic!("sent {made:?}, which it cannot decode"),
+                _ => {}
+            }
+        }
+        connection.close(0u32.into(), b"");
+        no_session(&fixture).await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -5397,7 +5748,7 @@ async fn a_stream_opens_on_a_display_made_at_the_start_before_the_host_lists_it(
     let (session, incoming) = open_session(&client, &known, asking).await.unwrap();
     let mut frames = incoming.frames;
     next_frame(&mut frames).await;
-    let second = session.made[1].unwrap();
+    let second = all_made(&session, 2).await[1].unwrap();
     assert!(
         !session
             .displays
@@ -5434,10 +5785,13 @@ async fn a_host_that_cannot_make_displays_starts_the_session_without_them() {
     let (session, incoming) = open_session(&client, &known, asking).await.unwrap();
     next_frame(&mut { incoming.frames }).await;
     assert!(!session.makes_displays);
-    assert_eq!(session.made, [None, None]);
+    assert_eq!(*session.made.borrow(), [None, None]);
     assert_eq!(session.stream.borrow().display, MAIN);
-    let requests = fixture.platform.requests.lock().unwrap();
-    assert!(requests[0].make.is_empty(), "the platform is never asked");
+    assert_eq!(
+        fixture.platform.makes.begun(),
+        0,
+        "the platform is never asked"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

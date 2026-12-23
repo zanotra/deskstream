@@ -318,7 +318,6 @@ pub struct Feed<F = Frames> {
     pause: Box<dyn Fn(bool) + Send>,
     stream: watch::Receiver<StreamInfo>,
     startup: Startup,
-    notice: Option<String>,
     refused: watch::Receiver<Option<String>>,
     /// Only stream 0 moves when its display goes away. Other streams close.
     moved: Option<watch::Receiver<Option<String>>>,
@@ -332,7 +331,6 @@ impl Feed {
         audio: Audio,
         overlay: settings::Overlay,
         windows: Option<Arc<Windows>>,
-        notice: Option<String>,
     ) -> Self {
         let (input, pausing) = (client.input.clone(), client.input.clone());
         Self {
@@ -352,7 +350,6 @@ impl Feed {
             pause: Box::new(move |paused| pausing.pause(paused)),
             stream: client.stream.clone(),
             startup,
-            notice,
             refused: client.refused.clone(),
             moved: Some(client.moved.clone()),
         }
@@ -367,7 +364,6 @@ impl Feed {
             pause: Box::new(move |paused| pausing.pause(paused)),
             stream: stream.info.clone(),
             startup: Startup::new(Instant::now()),
-            notice: None,
             refused: stream.refused.clone(),
             moved: None,
         }
@@ -523,7 +519,6 @@ fn render<P: Pipeline, F: FrameStream>(
         request_keyframe,
         pause: ask_pause,
         stream,
-        notice: opening,
         refused,
         mut moved,
         ..
@@ -573,8 +568,7 @@ fn render<P: Pipeline, F: FrameStream>(
         ..*session.sharing.borrow()
     };
     // A notice and when it goes, on the session clock.
-    let mut notice: Option<(String, u64)> =
-        opening.map(|text| (text, clock.now_us() + NOTICE_TIME.as_micros() as u64));
+    let mut notice: Option<(String, u64)> = None;
     loop {
         if shared.sizes().quit {
             break;
@@ -1140,7 +1134,6 @@ mod tests {
             pause: Box::new(|_| {}),
             stream,
             startup: Startup::new(Instant::now()),
-            notice: None,
             refused,
             moved: None,
         };

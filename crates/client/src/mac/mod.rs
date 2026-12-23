@@ -140,7 +140,6 @@ pub fn connect(
         },
         settings.overlay,
         None,
-        None,
     );
     let outcome = window::run(
         mtm,
