@@ -507,7 +507,7 @@ pub fn save_pairing(
 #[cfg(any(windows, target_os = "macos"))]
 fn session(data: &Data, host: KnownHost, view: View) -> Result<Ended> {
     text::check_system_fonts()?;
-    platform::connect(data, host, runtime()?, view)
+    session::run(|network| platform::connect(data, host, network, view))
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]

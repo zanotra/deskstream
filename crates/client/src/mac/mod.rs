@@ -15,7 +15,7 @@ use std::ffi::c_void;
 use std::path::Path;
 use std::ptr::{self, NonNull};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use anyhow::{Context, Result};
 use deskstream_net::store::KnownHost;
@@ -37,7 +37,7 @@ use crate::data::Data;
 use crate::decode_test::TestDecoder;
 use crate::decoding::Decoding;
 use crate::render::{Audio, Feed};
-use crate::session::{self, Gpu};
+use crate::session::{self, Gpu, Network};
 use crate::settings::DeviceList;
 use crate::sound::Speaker;
 use crate::stats::Startup;
@@ -82,12 +82,7 @@ pub fn sound_devices() -> Result<(DeviceList, DeviceList)> {
     Ok((sound::outputs()?, Vec::new()))
 }
 
-pub fn connect(
-    data: &Data,
-    host: KnownHost,
-    runtime: tokio::runtime::Runtime,
-    view: View,
-) -> Result<Ended> {
+pub fn connect(data: &Data, host: KnownHost, network: &Network, view: View) -> Result<Ended> {
     let mtm = MainThreadMarker::new().context("a session runs on the main thread")?;
     let startup = Startup::new(Instant::now());
     let screen = window::pointer_screen(mtm)?;
@@ -95,7 +90,7 @@ pub fn connect(
     let opened = session::open::<Metal>(
         data,
         &host,
-        &runtime,
+        network,
         &view,
         screen.size,
         // Only the Windows client asks for made displays so far.
@@ -122,7 +117,7 @@ pub fn connect(
         .sound
         .then(|| {
             Speaker::start(
-                runtime.handle(),
+                network.runtime.handle(),
                 opened.incoming.sound,
                 Arc::clone(&opened.session.clock),
                 settings.sound.delay,
@@ -144,7 +139,7 @@ pub fn connect(
     );
     let outcome = window::run(
         mtm,
-        &runtime,
+        &network.runtime,
         &opened.session,
         opened.device,
         feed,
@@ -155,8 +150,6 @@ pub fn connect(
         data,
     );
     drop(speaker);
-    opened.session.close();
-    runtime.shutdown_timeout(Duration::from_secs(1));
     outcome
 }
 

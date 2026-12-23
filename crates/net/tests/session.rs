@@ -19,6 +19,7 @@ use deskstream_net::host::{
 use deskstream_net::identity::{Fingerprint, Identity};
 use deskstream_net::presence::{PresenceEndpoint, PresenceWatch};
 use deskstream_net::store::{KnownHost, PairedClients};
+use deskstream_net::transport::SessionEndpoint;
 use deskstream_net::{
     AudioSink, Clipboard, ClipboardChanges, Copied, EncodedAudio, EncodedFrame, FilesOutcome,
     FrameSink, Frames, LocalClipboard, MicrophonePacket, NetError, ReceivedFiles, RemoteFiles,
@@ -866,7 +867,7 @@ async fn open_session(
     known: &KnownHost,
     options: client::SessionOptions,
 ) -> deskstream_net::Result<(client::ClientSession, client::Incoming)> {
-    client::connect(client, known, None)
+    client::connect(&SessionEndpoint::default(), client, known, None)
         .await?
         .start(options)
         .await
@@ -2073,7 +2074,10 @@ async fn returning_session(
     dir: &TokenDir,
 ) {
     let tokens = dir.tokens();
-    let connected = client::connect(client, known, Some(&tokens)).await.unwrap();
+    let endpoint = SessionEndpoint::default();
+    let connected = client::connect(&endpoint, client, known, Some(&tokens))
+        .await
+        .unwrap();
     let (session, incoming) = connected.start(options()).await.unwrap();
     let mut frames = incoming.frames;
     assert!(next_frame(&mut frames).await.keyframe);
@@ -2218,7 +2222,10 @@ async fn a_client_gone_before_its_session_is_accepted_leaves_no_stream() {
         ..FakePlatform::default()
     });
     let (client, known) = paired(&fixture).await;
-    let connected = client::connect(&client, &known, None).await.unwrap();
+    let endpoint = SessionEndpoint::default();
+    let connected = client::connect(&endpoint, &client, &known, None)
+        .await
+        .unwrap();
     // Gone while stream 0 opens, so the host's answer cannot reach it.
     let _ = tokio::time::timeout(Duration::from_millis(200), connected.start(options())).await;
     tokio::time::sleep(Duration::from_secs(1)).await;

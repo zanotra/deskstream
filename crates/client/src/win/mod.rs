@@ -16,7 +16,7 @@ mod window;
 
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use anyhow::{Context, Result};
 use deskstream_net::store::KnownHost;
@@ -38,7 +38,7 @@ use crate::decode_test::TestDecoder;
 use crate::decoding::Decoding;
 use crate::geometry::letterbox;
 use crate::render::{Audio, Feed};
-use crate::session::{self, Gpu};
+use crate::session::{self, Gpu, Network};
 use crate::settings::DeviceList;
 use crate::sound::Speaker;
 use crate::stats::Startup;
@@ -90,12 +90,7 @@ pub fn sound_devices() -> Result<(DeviceList, DeviceList)> {
     Ok((sound::outputs()?, microphone::inputs()?))
 }
 
-pub fn connect(
-    data: &Data,
-    host: KnownHost,
-    runtime: tokio::runtime::Runtime,
-    view: View,
-) -> Result<Ended> {
+pub fn connect(data: &Data, host: KnownHost, network: &Network, view: View) -> Result<Ended> {
     let startup = Startup::new(Instant::now());
     window::enable_dpi_awareness();
     let monitor = monitor::under_pointer()?;
@@ -113,7 +108,7 @@ pub fn connect(
     let opened = session::open::<D3d>(
         data,
         &host,
-        &runtime,
+        network,
         &view,
         monitor.screen,
         make,
@@ -145,10 +140,9 @@ pub fn connect(
     let session = Arc::new(session);
     // The window thread is single-threaded COM, which clipboard and drag and drop will need.
     // SAFETY: plain initialization call; S_FALSE (already initialized) counts as success.
-    if let Err(error) = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.ok() {
-        session.close();
-        return Err(error).context("could not initialize COM");
-    }
+    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }
+        .ok()
+        .context("could not initialize COM")?;
     if offered.sound && !session.audio.sound {
         eprintln!("{} sends no sound.", session.host_name);
     }
@@ -163,7 +157,7 @@ pub fn connect(
         .sound
         .then(|| {
             Speaker::start(
-                runtime.handle(),
+                network.runtime.handle(),
                 incoming.sound,
                 Arc::clone(&session.clock),
                 settings.sound.delay,
@@ -206,7 +200,7 @@ pub fn connect(
         crate::displays::made_notice(asked, session.makes_displays, &session.made),
     );
     let outcome = window::run(
-        &runtime,
+        &network.runtime,
         window::Start {
             session: Arc::clone(&session),
             device,
@@ -222,8 +216,6 @@ pub fn connect(
     );
     drop(microphone);
     drop(speaker);
-    session.close();
-    runtime.shutdown_timeout(Duration::from_secs(1));
     outcome
 }
 
