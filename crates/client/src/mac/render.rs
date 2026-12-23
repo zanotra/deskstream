@@ -30,7 +30,7 @@ use objc2_quartz_core::{
 use tokio::sync::Notify;
 use tracing::{info, warn};
 
-use super::convert::{Converter, Device};
+use super::convert::Converter;
 use super::decoder::{Decoder, Picture};
 use crate::overlay;
 use crate::refresh::Refreshes;
@@ -175,10 +175,10 @@ impl MacPipeline {
     /// A handful covers any delay the display adds.
     const KEPT: usize = 8;
 
-    pub fn new(device: &Device, layers: Layers, codec: Codec) -> Result<Self> {
-        Ok(Self {
+    pub fn new(converter: Converter, layers: Layers, codec: Codec) -> Self {
+        Self {
             decoder: Decoder::new(codec),
-            converter: Converter::new(device)?,
+            converter,
             release: None,
             layers,
             drawable_size: (0, 0),
@@ -187,7 +187,7 @@ impl MacPipeline {
             reports: Arc::default(),
             last_drawable: None,
             presents: 0,
-        })
+        }
     }
 
     /// Shows the overlay's and the menu's drawings, bottom first, on the main thread.

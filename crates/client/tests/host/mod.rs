@@ -26,7 +26,10 @@ use deskstream_proto::input::InputEvent;
 /// Shorter than the 8 s after which a host gives up on a client that went without a word.
 const HEARD: Duration = Duration::from_secs(4);
 
-struct FakeHost;
+/// Starts a session once `start` lets it.
+struct FakeHost {
+    start: fn() -> Result<(), String>,
+}
 
 struct FakeSession;
 
@@ -50,6 +53,7 @@ impl HostPlatform for FakeHost {
         _: CursorSink,
         _: AudioSink,
     ) -> Result<Box<dyn PlatformSession>, String> {
+        (self.start)()?;
         Ok(Box::new(FakeSession))
     }
 
@@ -123,7 +127,7 @@ pub struct Fixture {
 }
 
 impl Fixture {
-    pub fn new() -> Self {
+    pub fn new(start: fn() -> Result<(), String>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let data = Data::open(Some(dir.path().join("client"))).unwrap();
         let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -133,7 +137,7 @@ impl Fixture {
                 Os::Windows,
                 Some(Machine::Tower),
                 PairedClients::load(dir.path().join("clients.json")).unwrap(),
-                Arc::new(FakeHost),
+                Arc::new(FakeHost { start }),
                 tokio::runtime::Handle::current(),
             );
             let listen = SocketAddr::from(([127, 0, 0, 1], 0));
@@ -159,7 +163,7 @@ impl Fixture {
     }
 
     /// Opens a session on `network`.
-    pub fn open<G: Gpu>(&self, network: &Network) -> Result<Opened<G::Device>> {
+    pub fn open<G: Gpu>(&self, network: &Network) -> Result<Opened<G::Drawing>> {
         let settings = self.data.settings().unwrap();
         session::open::<G>(
             &self.data,

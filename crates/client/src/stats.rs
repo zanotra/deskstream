@@ -216,9 +216,12 @@ pub struct Startup {
     pub codecs_ms: Option<f64>,
     /// The GPU device that decodes and draws.
     pub device_ms: Option<f64>,
+    /// The device ready for a session: what it decodes measured and, on a Mac, its shaders
+    /// compiled.
+    pub prepared_ms: Option<f64>,
     /// The host accepting the session, once its capture started.
     pub accepted_ms: Option<f64>,
-    /// The window's swap chain and the decoder, ready for the first frame.
+    /// The window's swap chain or layers and the decoder, ready for the first frame.
     pub renderer_ms: Option<f64>,
     /// The first frame's last byte arriving.
     pub first_frame_ms: Option<f64>,
@@ -235,6 +238,7 @@ impl Startup {
             handshake_ms: None,
             codecs_ms: None,
             device_ms: None,
+            prepared_ms: None,
             accepted_ms: None,
             renderer_ms: None,
             first_frame_ms: None,
@@ -799,6 +803,7 @@ impl fmt::Display for Summary {
             ("decoders listed", startup.codecs_ms),
             ("accepted", startup.accepted_ms),
             ("device", startup.device_ms),
+            ("device prepared", startup.prepared_ms),
             ("renderer", startup.renderer_ms),
             ("first frame", startup.first_frame_ms),
             ("first picture", startup.first_picture_ms),
