@@ -885,9 +885,9 @@ also decode the Constrained Baseline stream produced by the Mac's x264 preset.
   to it as well with the old `ExpectedFrameRate` as with the new. The level in its parameter sets
   is fixed at the first frame, so it goes no higher in place than the rate it opened at: a
   3840x2160 H.264 stream opened at 30 fps and raised to 60 still said level 5.1, and needs 5.2.
-  Above that rate, without low latency, in x264, or when either refuses, the stream restarts. The
-  keyframe retry for frames too large for the client outlasts a change in place, since only a new
-  stream brings a keyframe.
+  Above that rate, without low latency, in x264, or when the capture refuses, the stream restarts.
+  The keyframe retry for frames too large for the client outlasts a change in place, since only a
+  new stream brings a keyframe.
 - The Apple silicon host uses x264 for H.264 above 60 fps when the fitted pixel rate
   exceeds 3840×2160 at 60 fps. The automatic bitrate then tops out at 200 Mbps.
   The normal host override, client cap and restart divisor still apply. ScreenCaptureKit
