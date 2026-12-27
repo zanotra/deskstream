@@ -125,6 +125,11 @@ Pairing once from either side records both directions: if hosting is currently t
 other device, it appears as offline until hosting is switched on, and can then be connected to
 without pairing a second time. Three wrong PINs close the pairing window.
 
+A paired device that switches between Wi-Fi and Ethernet, or gets a new address from the router, is
+found again without pairing it once more, as long as **Allow connections to this device** is on in
+the app on both computers. Hosting through the Windows service does not count. To look for a device
+straight away, select it and choose **Check again**.
+
 ## Keyboard shortcuts
 
 On a Mac keyboard use Control+Option+Shift in place of Ctrl+Alt+Shift.

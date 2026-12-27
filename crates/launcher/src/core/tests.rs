@@ -9,6 +9,9 @@ use deskstream_proto::control::{DisplayId, StreamInfo, VideoFormat};
 use deskstream_proto::share::Sharing;
 use deskstream_update::Version;
 
+use deskstream_net::NetError;
+
+use crate::rows::{Action, Observation};
 use crate::ui::UpdateStage;
 use tempfile::TempDir;
 
@@ -22,6 +25,7 @@ struct Host {
     snapshots: Cell<usize>,
     pin: Cell<bool>,
     active: Cell<Option<Fingerprint>>,
+    addresses: HashMap<Fingerprint, IpAddr>,
 }
 
 impl HostControl for Host {
@@ -41,6 +45,7 @@ impl HostControl for Host {
                 .paired_clients()
                 .map(|clients| clients.list().to_vec()),
             active: self.active.get(),
+            addresses: self.addresses.clone(),
             state: HostViewState {
                 enabled: settings.host.enabled,
                 running: self.running,
@@ -93,11 +98,29 @@ struct Network {
     starts: Cell<u32>,
     stops: Rc<Cell<u32>>,
     pair_requests: Cell<u32>,
+    watches: RefCell<Vec<Watching>>,
+}
+
+/// A watch the launcher started, by its id: the address it began at, and where else it looks.
+struct Watching {
+    address: String,
+    elsewhere: Option<String>,
 }
 
 impl Connections for Network {
-    type Watch = ();
-    fn watch(&self, _: u64, _: KnownHost) {}
+    type Watch = usize;
+    fn watch(&self, id: u64, host: KnownHost) -> usize {
+        let mut watches = self.watches.borrow_mut();
+        assert_eq!(id, watches.len() as u64);
+        watches.push(Watching {
+            address: host.address,
+            elsewhere: None,
+        });
+        watches.len() - 1
+    }
+    fn look_elsewhere(&self, watch: &usize, address: Option<String>) {
+        self.watches.borrow_mut()[*watch].elsewhere = address;
+    }
     fn pair(&self, address: String, _: settings::Host, pin: Pin) {
         assert_eq!(address, "pc.local");
         assert_eq!(pin, "123456".parse().unwrap());
@@ -184,6 +207,7 @@ fn launch(dir: &TempDir, mac: bool) -> App {
         snapshots: Cell::default(),
         pin: Cell::default(),
         active: Cell::default(),
+        addresses: HashMap::new(),
     };
     let settings = data.settings();
     Launcher::new(
@@ -261,6 +285,111 @@ fn first_run_polls_only_while_visible_and_resumes_before_opening_a_pin() {
     assert!(app.data.settings().unwrap().general.setup_completed);
     app.cancel_pairing();
     assert!(app.snapshot().state.pairing_remaining_secs.is_none());
+}
+
+fn away() -> Observation {
+    Observation::Failed(NetError::Closed(deskstream_proto::CloseCode::Normal))
+}
+
+#[test]
+fn a_device_seen_elsewhere_is_looked_for_there_and_keeps_its_pairing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mac, other) = (peer("10.0.0.5:9000", 1), peer("10.0.0.7", 2));
+    let mut known = data(&dir).known_hosts().unwrap();
+    known.add(mac.clone()).unwrap();
+    known.add(other.clone()).unwrap();
+    let mut app = launch(&dir, false);
+    app.edit(|settings| settings.general.on_open = OnOpen::ConnectLast);
+    app.remembered
+        .used(&mac.address, std::time::SystemTime::now());
+    app.connect_on_open();
+
+    let ip = |last| IpAddr::from([10, 0, 0, last]);
+    app.host.addresses.insert(mac.fingerprint, ip(6));
+    app.host.addresses.insert(other.fingerprint, ip(7));
+    app.host_changed(None);
+    let elsewhere =
+        |app: &App, watch: usize| app.connections.watches.borrow()[watch].elsewhere.clone();
+    assert_eq!(elsewhere(&app, 0).as_deref(), Some("10.0.0.6:9000"));
+    assert_eq!(elsewhere(&app, 1), None, "it is where it should be");
+
+    app.observe(0, Observation::Moved("10.0.0.6:9000".into()));
+    assert_eq!(elsewhere(&app, 0), None);
+    let moved = KnownHost {
+        address: "10.0.0.6:9000".into(),
+        ..mac.clone()
+    };
+    assert_eq!(
+        data(&dir).known_hosts().unwrap().list(),
+        [moved, other.clone()]
+    );
+    assert_eq!(app.entries().next().unwrap().known.address, "10.0.0.6:9000");
+    assert!(app.remembered.last_used(&mac.address).is_none());
+    assert_eq!(app.remembered.last_address(), Some("10.0.0.6:9000"));
+    assert_eq!(app.connect_when_seen.as_deref(), Some("10.0.0.6:9000"));
+}
+
+#[test]
+fn a_device_paired_at_two_addresses_keeps_both() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut known = data(&dir).known_hosts().unwrap();
+    known.add(peer("10.0.0.5", 1)).unwrap();
+    known.add(peer("100.64.0.5", 1)).unwrap();
+    let mut app = launch(&dir, false);
+    let vpn = IpAddr::from([100, 64, 0, 5]);
+    app.host.addresses.insert(Fingerprint([1; 32]), vpn);
+    app.host_changed(None);
+    for watching in app.connections.watches.borrow().iter() {
+        assert_eq!(watching.elsewhere, None, "{}", watching.address);
+    }
+}
+
+#[test]
+fn only_one_of_two_entries_for_a_device_follows_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut known = data(&dir).known_hosts().unwrap();
+    known.add(peer("10.0.0.5", 1)).unwrap();
+    known.add(peer("100.64.0.5", 1)).unwrap();
+    let mut app = launch(&dir, false);
+    let new = IpAddr::from([10, 0, 0, 6]);
+    app.host.addresses.insert(Fingerprint([1; 32]), new);
+    app.host_changed(None);
+    // Both watches found it before either was told that the other had.
+    app.observe(0, Observation::Moved("10.0.0.6".into()));
+    app.observe(1, Observation::Moved("10.0.0.6".into()));
+    let addresses: Vec<_> = app.entries().map(|e| e.known.address.clone()).collect();
+    assert_eq!(addresses, ["10.0.0.6", "100.64.0.5"]);
+    let watches = app.connections.watches.borrow();
+    assert_eq!(watches.len(), 3, "the second starts over");
+    assert_eq!(watches[2].address, "100.64.0.5");
+    assert_eq!(watches[2].elsewhere, None);
+}
+
+#[test]
+fn checking_again_starts_over_and_ignores_the_old_watch() {
+    let dir = tempfile::tempdir().unwrap();
+    let mac = peer("10.0.0.5", 1);
+    data(&dir).known_hosts().unwrap().add(mac.clone()).unwrap();
+    let mut app = launch(&dir, false);
+    app.host
+        .addresses
+        .insert(mac.fingerprint, IpAddr::from([10, 0, 0, 6]));
+    app.observe(0, away());
+    let action = |app: &App| app.entries().next().unwrap().action();
+    assert_eq!(action(&app), Some(Action::CheckAgain));
+    app.refresh_host();
+    app.act(0);
+    assert_eq!(action(&app), Some(Action::Connect), "it is being checked");
+    {
+        let watches = app.connections.watches.borrow();
+        assert_eq!(watches.len(), 2);
+        assert_eq!(watches[1].address, mac.address);
+        assert_eq!(watches[1].elsewhere.as_deref(), Some("10.0.0.6"));
+    }
+    app.observe(0, away());
+    assert_eq!(action(&app), Some(Action::Connect));
+    app.observe(1, away());
+    assert_eq!(action(&app), Some(Action::CheckAgain));
 }
 
 #[test]

@@ -1,6 +1,8 @@
 //! Desktop state and transitions. The window supplies navigation events and applies one
 //! batch of changes per callback, including callbacks from the host and child processes.
 
+use std::collections::HashMap;
+use std::net::IpAddr;
 use std::time::Instant;
 
 use anyhow::Result;
@@ -39,6 +41,8 @@ pub struct HostSnapshot {
     pub state: HostViewState,
     pub clients: Result<Vec<PairedClient>>,
     pub active: Option<Fingerprint>,
+    /// Where each paired device last connected to this one from.
+    pub addresses: HashMap<Fingerprint, IpAddr>,
 }
 
 impl Default for HostSnapshot {
@@ -47,6 +51,7 @@ impl Default for HostSnapshot {
             state: HostViewState::default(),
             clients: Ok(Vec::new()),
             active: None,
+            addresses: HashMap::new(),
         }
     }
 }
@@ -63,6 +68,8 @@ pub trait Connections {
     /// Dropping the guard cancels the watch. Observations already in flight carry its id.
     type Watch;
     fn watch(&self, id: u64, host: KnownHost) -> Self::Watch;
+    /// Where else to look for the device while it does not answer at its own address.
+    fn look_elsewhere(&self, watch: &Self::Watch, address: Option<String>);
     fn pair(&self, address: String, host: settings::Host, pin: Pin);
     fn start(&self, address: &str) -> Result<Box<dyn FnOnce()>>;
 }
@@ -109,7 +116,7 @@ pub struct Updates {
 struct Watched<W> {
     id: u64,
     entry: HostEntry,
-    _guard: W,
+    guard: W,
 }
 
 struct Session {
@@ -542,6 +549,7 @@ impl<H: HostControl, C: Connections, O: System, U: Updater> Launcher<H, C, O, U>
                 self.tell(rows::capitalized(&format!("{error:#}")));
             }
         }
+        self.look_elsewhere();
     }
 
     pub fn retell(&mut self) {

@@ -177,6 +177,10 @@ from the host. The export binds the proof to this TLS session and so to both cer
   in `paired-clients.json` and records its source IP plus `host_port` in `known_hosts.json`.
   When the other device has hosting turned off, it appears offline until hosting is enabled, and
   becomes connectable automatically without a second PIN.
+- A host remembers the IP address each paired client last connected from, after the client has
+  proved its certificate, until it restarts or unpairs the client. That address is only a hint for
+  [presence](#a-device-that-moved): it replaces the one in `known_hosts.json` only once the paired
+  certificate has answered there, so another device at that address gains nothing.
 - Forgetting a device on the home screen (when no other address remains for that fingerprint) or
   unpairing it on the Host page removes both directions locally (`known_hosts.json` and
   `paired-clients.json`, plus any active session or per-device overrides).
@@ -207,6 +211,27 @@ The launcher checks each device in repeated attempts until one is answered:
   refusal or a name that does not resolve, comes at once, so the next attempt waits 5 seconds.
 - In the tray, or during a session, the pauses grow from 5 to 10, 20 and 60 seconds. Showing the
   window starts an attempt at once.
+- Check again, on the card of a device that is offline, starts over with a new attempt at once.
+- When this computer's own addresses change, as when it switches between Wi-Fi and Ethernet, the
+  launcher binds new sockets and checks every device again at once. It waits for the addresses to
+  stay put for half a second first, since an adapter loses and gains several in a row.
+
+### A device that moved
+
+A paired device is stored with one address, and that address changes when the device switches
+adapters or gets another from DHCP. Pairing is mutual, so the device that moved can usually still
+reach this one. The host here notes the address it connects from, and the watch tries it:
+
+- The stored address goes first. The noted one joins after 1 second without an answer.
+- Whichever answers with the paired certificate is used. When that is the noted address, the
+  launcher saves it in `known_hosts.json` with the port it already had.
+- A newly noted address starts a check at once.
+- A device stored by name keeps its name, which follows the device by itself. An IPv6 link-local
+  address is not used, since it means nothing without its interface.
+
+This needs hosting turned on here, in the app rather than the Windows service, which keeps its
+clients to itself. When both computers move at once, neither can find the other, and the new
+address has to be paired.
 
 The launcher keeps a connection open to each paired Mac, opened with `ClientOpening::Presence`,
 to show whether it answers and who is streaming from it.

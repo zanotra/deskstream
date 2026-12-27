@@ -2,6 +2,7 @@
 //! with, the client keeps the hosts it can reach and the fingerprint each one must present.
 
 use std::io::{self, Write};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -12,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use deskstream_proto::share::Sharing;
 
 use crate::identity::Fingerprint;
+use crate::{pairing, transport};
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -274,6 +276,22 @@ pub struct KnownHost {
     pub fingerprint: Fingerprint,
 }
 
+impl KnownHost {
+    /// The address that reaches this host at `ip`, on the port it is known by. None when it is
+    /// known by a name, which follows the host by itself, or by that very address. A link-local
+    /// address is no use without the interface it belongs to.
+    pub fn at(&self, ip: IpAddr) -> Option<String> {
+        let ip = ip.to_canonical();
+        let known = transport::literal(&self.address)?;
+        if known.ip().to_canonical() == ip
+            || matches!(ip, IpAddr::V6(v6) if v6.is_unicast_link_local())
+        {
+            return None;
+        }
+        pairing::peer_address(ip, known.port())
+    }
+}
+
 /// The hosts a client has paired with.
 #[derive(Debug)]
 pub struct KnownHosts {
@@ -337,6 +355,27 @@ impl KnownHosts {
         });
         hosts.push(host);
         replace(&self.path, &mut self.hosts, hosts)
+    }
+
+    /// Records that `host` is now reached at `address`. Returns whether it was recorded: not for a
+    /// host forgotten or paired again meanwhile, nor over another entry with that address.
+    pub fn relocate(&mut self, host: &KnownHost, address: &str) -> Result<bool, StoreError> {
+        let mut hosts = self.hosts.clone();
+        if hosts
+            .iter()
+            .any(|known| known.address.eq_ignore_ascii_case(address))
+        {
+            return Ok(false);
+        }
+        let Some(moved) = hosts.iter_mut().find(|known| {
+            known.fingerprint == host.fingerprint
+                && known.address.eq_ignore_ascii_case(&host.address)
+        }) else {
+            return Ok(false);
+        };
+        moved.address = address.to_owned();
+        replace(&self.path, &mut self.hosts, hosts)?;
+        Ok(true)
     }
 
     /// Forgets the host paired at `address`. Returns whether there was one.
@@ -477,6 +516,55 @@ mod tests {
         assert_eq!(hosts.list().len(), 1);
         assert_eq!(hosts.list()[0].fingerprint, fp_b);
         assert!(hosts.remove_by_fingerprint(fp_a).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_host_known_by_ip_is_found_at_another_on_the_same_port() {
+        let at = |address: &str, ip: &str| {
+            KnownHost {
+                name: "Mac".into(),
+                address: address.into(),
+                fingerprint: Fingerprint([1; 32]),
+            }
+            .at(ip.parse().unwrap())
+        };
+        assert_eq!(
+            at("10.0.0.5", "::ffff:10.0.0.6").as_deref(),
+            Some("10.0.0.6")
+        );
+        assert_eq!(
+            at("10.0.0.5:9000", "10.0.0.6").as_deref(),
+            Some("10.0.0.6:9000")
+        );
+        assert_eq!(
+            at("[fd00::1]:9000", "fd00::2").as_deref(),
+            Some("[fd00::2]:9000")
+        );
+        assert_eq!(at("10.0.0.5", "10.0.0.5"), None);
+        assert_eq!(at("mac.local", "10.0.0.6"), None);
+        assert_eq!(at("10.0.0.5", "fe80::1"), None);
+    }
+
+    #[test]
+    fn relocating_keeps_the_pairing_and_never_takes_an_address() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hosts.json");
+        let mut hosts = KnownHosts::load(path.clone()).unwrap();
+        let host = |address: &str, id| KnownHost {
+            name: "Mac".into(),
+            address: address.into(),
+            fingerprint: Fingerprint([id; 32]),
+        };
+        let mac = host("10.0.0.5", 1);
+        hosts.add(mac.clone()).unwrap();
+        hosts.add(host("10.0.0.7", 2)).unwrap();
+        assert!(!hosts.relocate(&mac, "10.0.0.7").unwrap());
+        assert!(!hosts.relocate(&host("10.0.0.5", 3), "10.0.0.6").unwrap());
+        assert!(hosts.relocate(&mac, "10.0.0.6").unwrap());
+        assert_eq!(
+            KnownHosts::load(path).unwrap().list(),
+            [host("10.0.0.6", 1), host("10.0.0.7", 2)]
+        );
     }
 
     #[test]

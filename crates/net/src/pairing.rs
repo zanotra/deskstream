@@ -249,7 +249,7 @@ pub struct PairedPeer {
 
 /// Formats a peer's observed IP and advertised host port into an address [`crate::transport::resolve`]
 /// accepts. Omits the default port and unwraps IPv4-mapped IPv6 addresses.
-fn peer_address(ip: IpAddr, port: u16) -> Option<String> {
+pub(crate) fn peer_address(ip: IpAddr, port: u16) -> Option<String> {
     if port == 0 {
         return None;
     }

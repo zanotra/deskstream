@@ -1,7 +1,7 @@
 //! QUIC endpoints tuned for one interactive video session on a LAN or VPN.
 
 use std::net::{IpAddr, Ipv6Addr, SocketAddr, UdpSocket};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use deskstream_proto::CloseCode;
@@ -224,38 +224,48 @@ pub fn host_endpoint(identity: &Identity, listen: SocketAddr) -> Result<quinn::E
 /// One socket per address family, bound on first use.
 #[derive(Default)]
 struct Sockets {
-    v4: tokio::sync::OnceCell<quinn::Endpoint>,
-    v6: tokio::sync::OnceCell<quinn::Endpoint>,
+    v4: Mutex<Option<quinn::Endpoint>>,
+    v6: Mutex<Option<quinn::Endpoint>>,
 }
 
 impl Sockets {
     /// The endpoint that reaches `remote`, on a socket `bind` makes.
-    async fn toward(
+    fn toward(
         &self,
         remote: SocketAddr,
         bind: impl FnOnce(SocketAddr) -> std::io::Result<UdpSocket>,
-    ) -> Result<&quinn::Endpoint> {
-        let (cell, local) = match remote {
+    ) -> Result<quinn::Endpoint> {
+        let (slot, local) = match remote {
             SocketAddr::V4(_) => (&self.v4, SocketAddr::from(([0, 0, 0, 0], 0))),
             SocketAddr::V6(_) => (&self.v6, SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))),
         };
-        cell.get_or_try_init(|| async {
-            let runtime = quinn::default_runtime()
-                .ok_or(NetError::Protocol("no async runtime for the QUIC endpoint"))?;
-            Ok(quinn::Endpoint::new(
-                quinn::EndpointConfig::default(),
-                None,
-                bind(local)?,
-                runtime,
-            )?)
-        })
-        .await
+        let mut slot = slot.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(endpoint) = &*slot {
+            return Ok(endpoint.clone());
+        }
+        let runtime = quinn::default_runtime()
+            .ok_or(NetError::Protocol("no async runtime for the QUIC endpoint"))?;
+        let endpoint = quinn::Endpoint::new(
+            quinn::EndpointConfig::default(),
+            None,
+            bind(local)?,
+            runtime,
+        )?;
+        Ok(slot.insert(endpoint).clone())
     }
 
-    fn bound(&self) -> impl Iterator<Item = &quinn::Endpoint> {
+    fn bound(&self) -> impl Iterator<Item = quinn::Endpoint> {
         [&self.v4, &self.v6]
             .into_iter()
-            .filter_map(|cell| cell.get())
+            .filter_map(|slot| slot.lock().unwrap_or_else(PoisonError::into_inner).clone())
+    }
+
+    /// Lets go of the sockets, so the next connection binds new ones. Connections on the old ones
+    /// keep them until they end.
+    fn release(&self) {
+        for slot in [&self.v4, &self.v6] {
+            slot.lock().unwrap_or_else(PoisonError::into_inner).take();
+        }
     }
 }
 
@@ -319,9 +329,9 @@ impl SessionEndpoint {
         token: Arc<dyn quinn::TokenStore>,
     ) -> Result<quinn::Connection> {
         let remote = resolve(address).await?;
-        let endpoint = self.sockets.toward(remote, bind).await?;
+        let endpoint = self.sockets.toward(remote, bind)?;
         let transport = client_transport();
-        dial(endpoint, identity, remote, expected, transport, token).await
+        dial(&endpoint, identity, remote, expected, transport, token).await
     }
 }
 
@@ -354,21 +364,45 @@ impl PresenceEndpoint {
         }
     }
 
+    /// Moves the watches opened from here on to new sockets, as after this computer's addresses
+    /// changed. Those already open stay on the old ones.
+    pub fn renew(&self) {
+        self.sockets.release();
+    }
+
     pub(crate) async fn connect(
         &self,
         identity: &Identity,
         remote: SocketAddr,
         host: &KnownHost,
     ) -> Result<quinn::Connection> {
+        match self.dial(identity, remote, host).await {
+            // quinn gives up on an endpoint for good once its socket fails, and every watch
+            // shares this one.
+            Err(NetError::Connect(quinn::ConnectError::EndpointStopping)) => {
+                warn!("the socket for checking devices failed; opening a new one");
+                self.renew();
+                self.dial(identity, remote, host).await
+            }
+            dialed => dialed,
+        }
+    }
+
+    async fn dial(
+        &self,
+        identity: &Identity,
+        remote: SocketAddr,
+        host: &KnownHost,
+    ) -> Result<quinn::Connection> {
         let bind = |local| bind_with_buffer(local, 64 << 10);
-        let endpoint = self.sockets.toward(remote, bind).await?;
+        let endpoint = self.sockets.toward(remote, bind)?;
         let token: Arc<dyn quinn::TokenStore> = match &self.tokens {
             Some(tokens) => tokens.collect(host),
             None => Arc::new(quinn::NoneTokenStore),
         };
         let expected = Some(host.fingerprint);
         let transport = presence_transport();
-        dial(endpoint, identity, remote, expected, transport, token).await
+        dial(&endpoint, identity, remote, expected, transport, token).await
     }
 }
 
@@ -389,14 +423,21 @@ async fn dial(
     connecting.await.map_err(NetError::from_connection)
 }
 
+/// The IP and port a user-typed address spells out, with the default port when it has none. None
+/// for a name.
+pub(crate) fn literal(address: &str) -> Option<SocketAddr> {
+    let address = address.trim();
+    address.parse().ok().or_else(|| {
+        let ip = address.trim_matches(['[', ']']).parse::<IpAddr>().ok()?;
+        Some(SocketAddr::new(ip, deskstream_proto::DEFAULT_PORT))
+    })
+}
+
 /// Resolves a user-typed address, adding the default port when it has none.
 pub async fn resolve(address: &str) -> Result<SocketAddr> {
     let address = address.trim();
-    if let Ok(addr) = address.parse::<SocketAddr>() {
+    if let Some(addr) = literal(address) {
         return Ok(addr);
-    }
-    if let Ok(ip) = address.trim_matches(['[', ']']).parse::<IpAddr>() {
-        return Ok(SocketAddr::new(ip, deskstream_proto::DEFAULT_PORT));
     }
     let with_port = match address.rsplit_once(':') {
         Some((_, port)) if port.parse::<u16>().is_ok() => address.to_owned(),
@@ -451,6 +492,38 @@ mod tests {
         let _two = two.unwrap();
         assert_eq!(first.remote_address(), second.remote_address());
         assert_ne!(first.stable_id(), second.stable_id());
+    }
+
+    #[tokio::test]
+    async fn presence_outlives_its_socket_and_renews_it_when_asked() {
+        let host = Identity::generate().unwrap();
+        let client = Identity::generate().unwrap();
+        let server = host_endpoint(&host, SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        let address = server.local_addr().unwrap();
+        let known = known(&host, &server);
+        let endpoint = PresenceEndpoint::default();
+        let port = || async {
+            let (opened, seen) = tokio::join!(endpoint.connect(&client, address, &known), async {
+                server.accept().await.unwrap().await.unwrap()
+            });
+            let port = seen.remote_address().port();
+            // Dropping either side would close the connection.
+            ((opened.unwrap(), seen), port)
+        };
+        let (_first, first) = port().await;
+        // An endpoint whose socket failed refuses connections just as a closed one does.
+        for bound in endpoint.sockets.bound() {
+            bound.close(0u32.into(), b"");
+        }
+        let (second, healed) = port().await;
+        assert_ne!(first, healed);
+        endpoint.renew();
+        let (_third, renewed) = port().await;
+        assert_ne!(healed, renewed);
+        assert!(
+            second.0.close_reason().is_none(),
+            "an open watch stays open"
+        );
     }
 
     /// The real time and some more.

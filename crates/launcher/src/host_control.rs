@@ -201,11 +201,9 @@ impl HostControl for HostController {
 
     fn snapshot(&self, settings: &Settings) -> HostSnapshot {
         let (status, clients, port) = if let Some(running) = &self.running {
-            (
-                running.host().status().borrow().clone(),
-                Ok(running.host().paired_clients()),
-                running.port(),
-            )
+            // On its own, so the status is let go before the clients are locked.
+            let status = running.host().status().borrow().clone();
+            (status, Ok(running.host().paired_clients()), running.port())
         } else {
             (
                 Default::default(),
@@ -215,6 +213,7 @@ impl HostControl for HostController {
         };
         HostSnapshot {
             clients,
+            addresses: status.addresses,
             active: status.session.as_ref().map(|client| client.fingerprint),
             state: HostViewState {
                 enabled: settings.host.enabled,
