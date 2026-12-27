@@ -240,6 +240,9 @@ pub struct HostStatus {
     pub pairing_pin: Option<Pin>,
     /// The client that paired most recently.
     pub last_paired: Option<PairedEvent>,
+    /// Where each paired client last connected from. The connection proved both its certificate
+    /// and its address.
+    pub addresses: HashMap<Fingerprint, IpAddr>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -405,6 +408,8 @@ impl Host {
         });
     }
 
+    /// Not to be called while holding a borrow of [`Self::status`], which changes under the
+    /// clients' lock.
     pub fn paired_clients(&self) -> Vec<PairedClient> {
         lock(&self.inner.clients).list().to_vec()
     }
@@ -434,7 +439,9 @@ impl Host {
             close(&active.connection, CloseCode::NotPaired);
         }
         if removed {
-            self.inner.status.send_modify(|_| {});
+            self.inner.status.send_modify(|status| {
+                status.addresses.remove(&fingerprint);
+            });
         }
         Ok(removed)
     }
@@ -666,6 +673,7 @@ impl Inner {
             lock(&self.clients).find(fingerprint).is_some()
         })
         .await?;
+        self.note_address(fingerprint, connection.remote_address().ip());
         match request {
             Request::Pair(start) => {
                 self.finish_pairing(&connection, deadline, reply, recv, start)
@@ -680,6 +688,18 @@ impl Inner {
             }
             Request::Presence => self.presence(connection, fingerprint, reply).await,
         }
+    }
+
+    /// Notes where a paired client connected from.
+    fn note_address(&self, fingerprint: Fingerprint, ip: IpAddr) {
+        // Held throughout, so a client unpaired meanwhile leaves no address behind.
+        let clients = lock(&self.clients);
+        if clients.find(fingerprint).is_none() {
+            return;
+        }
+        let ip = ip.to_canonical();
+        self.status
+            .send_if_modified(|status| status.addresses.insert(fingerprint, ip) != Some(ip));
     }
 
     async fn finish_pairing(

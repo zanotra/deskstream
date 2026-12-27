@@ -111,6 +111,17 @@ impl Remembered {
             .stream = Some(format);
     }
 
+    /// Keeps what is remembered of the device at `from` under the address it moved to.
+    pub fn moved(&mut self, from: &str, to: &str) {
+        let (from, to) = (from.to_ascii_lowercase(), to.to_ascii_lowercase());
+        if let Some(used) = self.last_used.remove(&from) {
+            self.last_used.insert(to.clone(), used);
+        }
+        if let Some(notes) = self.hosts.remove(&from) {
+            self.hosts.insert(to, notes);
+        }
+    }
+
     pub fn forget(&mut self, address: &str) {
         let address = address.to_ascii_lowercase();
         self.last_used.remove(&address);

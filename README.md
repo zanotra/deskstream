@@ -54,7 +54,7 @@ Neither download is signed by Apple or Microsoft, so each warns the first time i
 2. **On your other computer**, choose **Pair a device** and enter that address and PIN within two minutes.
 3. Select the paired computer and click **Connect**. Use **Ctrl+Alt+Shift+Q** to disconnect, or **Control+Option+Shift+Q** on a Mac.
 
-Both computers need a direct network route. If the host stays offline, check that its firewall allows UDP port 7420 on your trusted network.
+Both computers need a direct network route. If the host stays offline, select it and choose **Check again**, and check that its firewall allows UDP port 7420 on your trusted network.
 
 | Hosting on | What you need |
 | --- | --- |

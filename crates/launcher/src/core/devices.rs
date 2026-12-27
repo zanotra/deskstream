@@ -35,11 +35,7 @@ impl<H: HostControl, C: Connections, O: System, U: Updater> Launcher<H, C, O, U>
             entry.session_here = true;
         }
         let guard = self.connections.watch(id, entry.known.clone());
-        self.hosts.push(Watched {
-            id,
-            entry,
-            _guard: guard,
-        });
+        self.hosts.push(Watched { id, entry, guard });
         self.updates.cards = true;
     }
 
@@ -54,6 +50,10 @@ impl<H: HostControl, C: Connections, O: System, U: Updater> Launcher<H, C, O, U>
                 entry.observe(observation, SystemTime::now());
                 self.updates.readings = true;
             }
+            return;
+        }
+        if let Observation::Moved(address) = observation {
+            self.moved(index, address);
             return;
         }
         let presence = matches!(observation, Observation::Presence(_));
@@ -75,6 +75,78 @@ impl<H: HostControl, C: Connections, O: System, U: Updater> Launcher<H, C, O, U>
         if waited_for {
             self.connect(index);
         }
+    }
+
+    /// Keeps the address a device answered at once its own no longer reached it. When it cannot be
+    /// kept, the watch goes back to the device's own, which is where Connect goes. It is not sent
+    /// elsewhere again until the host has more news, or it would come straight back here.
+    fn moved(&mut self, index: usize, address: String) {
+        let entry = &mut self.hosts[index].entry;
+        let from = entry.known.address.clone();
+        let kept = self
+            .data
+            .known_hosts()
+            .and_then(|mut known| Ok(known.relocate(&entry.known, &address)?));
+        // Not kept without an error when another entry took the address first, or the CLI forgot
+        // the device.
+        if !matches!(kept, Ok(true)) {
+            let (name, fingerprint) = (entry.name().to_owned(), entry.known.fingerprint);
+            if let Err(error) = kept {
+                self.failed(error.context(format!("could not save the new address of {name}")));
+            }
+            self.snapshot.addresses.remove(&fingerprint);
+            self.check_again(index);
+            return;
+        }
+        tracing::info!("{} moved from {from} to {address}", entry.name());
+        entry.observe(Observation::Moved(address.clone()), SystemTime::now());
+        self.remembered.moved(&from, &address);
+        if let Some(waited_for) = &mut self.connect_when_seen
+            && waited_for.eq_ignore_ascii_case(&from)
+        {
+            *waited_for = address;
+        }
+        self.updates.cards = true;
+        self.updates.settings = true;
+        self.save();
+        self.look_elsewhere();
+    }
+
+    /// Tells each watch where its device last connected from. Not at an address another entry has,
+    /// which may be this same device paired twice: both would end up as one.
+    pub(super) fn look_elsewhere(&self) {
+        for watched in &self.hosts {
+            let known = &watched.entry.known;
+            let address = self
+                .snapshot
+                .addresses
+                .get(&known.fingerprint)
+                .and_then(|ip| known.at(*ip))
+                .filter(|address| {
+                    !self
+                        .entries()
+                        .any(|other| other.known.address.eq_ignore_ascii_case(address))
+                });
+            self.connections.look_elsewhere(&watched.guard, address);
+        }
+    }
+
+    /// Looks for a device afresh. The new watch has its own time to answer, and news of the old
+    /// one still on its way no longer counts.
+    fn check_again(&mut self, index: usize) {
+        let id = self.next_id;
+        self.next_id += 1;
+        let watched = &mut self.hosts[index];
+        let old = std::mem::replace(&mut watched.id, id);
+        if let Some(session) = &mut self.session
+            && session.id == old
+        {
+            session.id = id;
+        }
+        watched.guard = self.connections.watch(id, watched.entry.known.clone());
+        watched.entry.check_again();
+        self.updates.cards = true;
+        self.look_elsewhere();
     }
 
     fn save(&mut self) {
@@ -161,6 +233,7 @@ impl<H: HostControl, C: Connections, O: System, U: Updater> Launcher<H, C, O, U>
                 self.updates.pair_address = Some(watch.entry.known.address.clone());
                 self.page = Page::Pair;
             }
+            Some(Action::CheckAgain) => self.check_again(index),
             None => {}
         }
     }

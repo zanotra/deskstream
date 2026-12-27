@@ -17,7 +17,7 @@ use deskstream_launcher::rows::Action;
 use deskstream_launcher::ui::{
     CursorKind, InputEvent, LauncherView, Page, TrayHost, UiAction, ViewState,
 };
-use deskstream_launcher::watch::{WatchMode, watch};
+use deskstream_launcher::watch::{Signals, WatchMode, watch};
 use deskstream_launcher::{DEFAULT_HEIGHT, DEFAULT_WIDTH};
 use deskstream_net::Pin;
 use deskstream_net::identity::{Fingerprint, Identity};
@@ -26,6 +26,7 @@ use deskstream_net::store::KnownHost;
 use tokio::sync::watch;
 
 use crate::host_control::HostController;
+use crate::network;
 use crate::platform::{self, PlatformControl, PlatformEvent, PlatformProxy, TimerKind, TrayState};
 use crate::session;
 use crate::system::{self, Instance};
@@ -165,16 +166,22 @@ struct Network {
     post: Post,
     endpoint: Arc<PresenceEndpoint>,
     mode: watch::Receiver<WatchMode>,
+    /// Tells when this computer's addresses change. Held here so the watches go on without the
+    /// news if following the addresses fails.
+    changed: Arc<watch::Sender<()>>,
     runtime: tokio::runtime::Handle,
     identity: Arc<Identity>,
     data_dir: Option<PathBuf>,
 }
 
-struct Watch(tokio::task::JoinHandle<()>);
+struct Watch {
+    task: tokio::task::JoinHandle<()>,
+    elsewhere: watch::Sender<Option<String>>,
+}
 
 impl Drop for Watch {
     fn drop(&mut self) {
-        self.0.abort();
+        self.task.abort();
     }
 }
 
@@ -183,15 +190,30 @@ impl Connections for Network {
 
     fn watch(&self, id: u64, host: KnownHost) -> Watch {
         let post = self.post.clone();
-        Watch(self.runtime.spawn(watch(
+        let (elsewhere, seen_at) = watch::channel(None);
+        let signals = Signals {
+            mode: self.mode.clone(),
+            network: self.changed.subscribe(),
+            elsewhere: seen_at,
+        };
+        let task = self.runtime.spawn(watch(
             Arc::clone(&self.endpoint),
             Arc::clone(&self.identity),
             host,
-            self.mode.clone(),
+            signals,
             move |observation| {
                 post.send(move |core| core.observe(id, observation));
             },
-        )))
+        ));
+        Watch { task, elsewhere }
+    }
+
+    fn look_elsewhere(&self, watch: &Watch, address: Option<String>) {
+        watch.elsewhere.send_if_modified(|current| {
+            let changed = *current != address;
+            *current = address;
+            changed
+        });
     }
 
     fn pair(&self, address: String, host: Host, pin: Pin) {
@@ -248,10 +270,24 @@ impl App {
         let identity = Arc::new(data.identity()?);
         let runtime = engine::launcher_runtime()?;
         let (mode, rx) = watch::channel(WatchMode::Hidden);
+        let endpoint = Arc::new(PresenceEndpoint::collecting(data.tokens()));
+        let changed = Arc::new(watch::Sender::new(()));
+        runtime.spawn({
+            let (endpoint, changed) = (Arc::clone(&endpoint), Arc::clone(&changed));
+            let post = post.clone();
+            network::follow(move || {
+                // Before the watches look again, so they do on the new sockets.
+                endpoint.renew();
+                changed.send_replace(());
+                // The Host page shows one of them.
+                post.send(|core| core.refresh_host());
+            })
+        });
         let network = Network {
             post: post.clone(),
-            endpoint: Arc::new(PresenceEndpoint::collecting(data.tokens())),
+            endpoint,
             mode: rx,
+            changed,
             runtime: runtime.handle().clone(),
             identity,
             data_dir: data_dir.clone(),

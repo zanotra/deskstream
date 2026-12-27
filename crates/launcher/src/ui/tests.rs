@@ -171,6 +171,31 @@ fn title_bar_excludes_actions_from_drag_and_back_returns_home() {
     assert_eq!(v.state().page, Page::Hosts);
 }
 #[test]
+fn a_mac_leaves_the_window_buttons_to_the_system() {
+    let mut v = ready(ViewState {
+        hosts: vec![host()],
+        host_badge: "Hosting".into(),
+        is_macos: true,
+        ..Default::default()
+    });
+    assert!(
+        !v.hits
+            .iter()
+            .any(|h| h.id == A::CloseWindow.into() || h.id == A::Minimize.into())
+    );
+    v.set_state(ViewState {
+        page: Page::Settings,
+        is_macos: true,
+        ..Default::default()
+    });
+    render(&mut v);
+    // Close, minimise and zoom end 72 points in.
+    assert!(bounds(&v, FocusId::Back).x >= 76.);
+    assert_eq!(v.input(PointerDown { x: 74., y: 20. }), [A::DragWindow]);
+    click(&mut v, FocusId::Back);
+    assert_eq!(v.state().page, Page::Hosts);
+}
+#[test]
 fn toggle_dropdown_and_segment_dispatch_distinct_choices() {
     let mut v = ready(ViewState {
         page: Page::Section,

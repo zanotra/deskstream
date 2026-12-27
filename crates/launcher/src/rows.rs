@@ -29,6 +29,8 @@ const SLOW: Duration = Duration::from_millis(50);
 pub enum Observation {
     Presence(Presence),
     RoundTrip(Duration),
+    /// The device answered at another address than its own, which is its own from now on.
+    Moved(String),
     /// The device has had time to answer, and the check goes on. Only news to a card whose first
     /// check is still open.
     Unanswered,
@@ -64,6 +66,8 @@ pub enum Action {
     Connect,
     /// The device forgot this PC: pair with it again.
     PairAgain,
+    /// Look for a device that does not answer at once, rather than at the next attempt.
+    CheckAgain,
     /// End the session this launcher started, as the session's own Disconnect shortcut does.
     Disconnect,
 }
@@ -143,6 +147,7 @@ impl HostEntry {
                     self.last_seen = Some(now);
                 }
             }
+            Observation::Moved(address) => self.known.address = address,
             Observation::Unanswered => {
                 if self.reach == Reach::Checking {
                     self.reach = Reach::Unanswered;
@@ -167,6 +172,11 @@ impl HostEntry {
                 };
             }
         }
+    }
+
+    /// The device is being looked for afresh, so what was known of its answering no longer counts.
+    pub fn check_again(&mut self) {
+        self.reach = Reach::Checking;
     }
 
     /// Whether the device answers right now.
@@ -195,7 +205,9 @@ impl HostEntry {
             _ if self.streaming_here() => None,
             Reach::Checking | Reach::Unanswered | Reach::Answering { .. } => Some(Action::Connect),
             Reach::NotPaired => Some(Action::PairAgain),
-            _ => None,
+            Reach::Away { .. } | Reach::Outdated { .. } | Reach::Failed(_) => {
+                Some(Action::CheckAgain)
+            }
         }
     }
 
@@ -217,9 +229,10 @@ impl HostEntry {
         let (action, action_glyph) = match self.action() {
             Some(Action::PairAgain) => ("Pair again", Glyph::Link),
             Some(Action::Disconnect) => ("Disconnect", Glyph::Power),
-            // Nothing to offer while streaming here; elsewhere a disabled Connect says why.
-            None if self.streaming_here() => ("", Glyph::None),
-            _ => ("Connect", Glyph::Play),
+            Some(Action::CheckAgain) => ("Check again", Glyph::Refresh),
+            Some(Action::Connect) => ("Connect", Glyph::Play),
+            // Streaming here already, from a terminal.
+            None => ("", Glyph::None),
         };
         let mut row = HostRow {
             name: self.name().into(),
@@ -239,8 +252,8 @@ impl HostEntry {
             format: self.last_stream.map(describe).unwrap_or_default(),
             action: action.into(),
             action_glyph,
-            // Ending a session is not what the card is for, so it asks less attention.
-            action_primary: self.action() != Some(Action::Disconnect),
+            // Only what leads to a session is what the card is for; the rest asks less attention.
+            action_primary: matches!(self.action(), Some(Action::Connect | Action::PairAgain)),
             can_act: self.action().is_some(),
             overrides: self.overrides.as_str().into(),
             ..HostRow::default()
@@ -527,8 +540,10 @@ mod tests {
         assert_eq!(host.tray_title(), "Connect to Studio");
         // A device that turns out not to answer cannot be connected to until it does.
         host.observe(Observation::Failed(timed_out()), at(5));
-        assert_eq!(host.action(), None);
-        assert!(!host.row(at(5)).can_act);
+        assert_eq!(host.action(), Some(Action::CheckAgain));
+        assert_eq!(host.tray_title(), "Studio (offline)");
+        host.check_again();
+        assert_eq!(host.row(at(5)).status, "CHECKING");
     }
 
     #[test]
@@ -616,7 +631,8 @@ mod tests {
         let row = host.row(at(10 + 180));
         assert_eq!(row.status, "OFFLINE");
         assert_eq!(row.detail, "Last seen 3 min ago");
-        assert!(!row.can_act);
+        assert_eq!(row.action, "Check again");
+        assert!(row.can_act && !row.action_primary);
         assert!(!host.is_online());
     }
 

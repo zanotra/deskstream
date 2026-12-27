@@ -46,6 +46,12 @@ impl NetError {
         matches!(self, Self::Connection(quinn::ConnectionError::TimedOut))
     }
 
+    /// Whether the device itself answered, if only to refuse, so looking for it at another address
+    /// is no use.
+    pub fn is_from_device(&self) -> bool {
+        matches!(self, Self::Closed(_) | Self::VersionMismatch { .. })
+    }
+
     /// Turns a connection loss caused by the peer's close code into [`NetError::Closed`]. A peer
     /// on another ALPN refuses the TLS handshake, which reads as another protocol version.
     pub(crate) fn from_connection(error: quinn::ConnectionError) -> Self {

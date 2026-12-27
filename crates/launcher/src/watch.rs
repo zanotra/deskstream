@@ -5,9 +5,11 @@ use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 
+use deskstream_net::NetError;
 use deskstream_net::identity::Identity;
 use deskstream_net::presence::{PresenceEndpoint, PresenceWatch};
 use deskstream_net::store::KnownHost;
+use deskstream_proto::control::Presence;
 use tokio::sync::watch;
 use tokio::time::{Instant, MissedTickBehavior, interval_at};
 
@@ -49,13 +51,98 @@ const HIDDEN_RETRIES: [Duration; 4] = [
     Duration::from_secs(60),
 ];
 
-/// Waits before the next attempt: `visible` long while the window shows, longer each time while it
-/// does not. False once the launcher is gone.
-async fn retry(
-    mode: &mut watch::Receiver<WatchMode>,
-    failures: &mut usize,
-    visible: Duration,
+/// How long a device has to answer at its own address before it is tried where it was last seen
+/// too. Far longer than a round trip, so an address that works is kept.
+const HEAD_START: Duration = Duration::from_secs(1);
+
+/// What a watch follows while it runs.
+pub struct Signals {
+    pub mode: watch::Receiver<WatchMode>,
+    /// Changes when this computer's addresses do.
+    pub network: watch::Receiver<()>,
+    /// Where else the device was last seen.
+    pub elsewhere: watch::Receiver<Option<String>>,
+}
+
+/// Waits until the device may be reached another way than it was: this computer's network changed,
+/// or the device was seen at another address. False once the launcher is gone.
+async fn rerouted(
+    network: &mut watch::Receiver<()>,
+    elsewhere: &mut watch::Receiver<Option<String>>,
 ) -> bool {
+    loop {
+        tokio::select! {
+            change = network.changed() => return change.is_ok(),
+            change = elsewhere.changed() => {
+                if change.is_err() { return false; }
+                if elsewhere.borrow_and_update().is_some() { return true; }
+            }
+        }
+    }
+}
+
+/// A watch that opened, and the address it opened at when that is not the device's own.
+struct Opened {
+    watch: PresenceWatch,
+    presence: Presence,
+    moved_to: Option<String>,
+}
+
+/// Opens a watch at the device's own address or, once that has had its chance, where it was last
+/// seen. Only a device that presents the pinned certificate opens either.
+async fn open(
+    endpoint: &PresenceEndpoint,
+    identity: &Identity,
+    host: &KnownHost,
+    elsewhere: Option<String>,
+) -> Result<Opened, NetError> {
+    let mut here = pin!(async {
+        let (watch, presence) = PresenceWatch::open_on(endpoint, identity, host).await?;
+        Ok(Opened {
+            watch,
+            presence,
+            moved_to: None,
+        })
+    });
+    let Some(address) = elsewhere.filter(|address| *address != host.address) else {
+        return here.await;
+    };
+    let mut there = pin!(async {
+        tokio::time::sleep(HEAD_START).await;
+        let host = KnownHost {
+            address: address.clone(),
+            ..host.clone()
+        };
+        let (watch, presence) = PresenceWatch::open_on(endpoint, identity, &host).await?;
+        Ok::<_, NetError>(Opened {
+            watch,
+            presence,
+            moved_to: Some(address),
+        })
+    });
+    // When neither opens, what became of the device's own address is the news.
+    tokio::select! {
+        biased;
+        opened = &mut here => match opened {
+            Err(error) if !error.is_from_device() => there.await.map_err(|_| error),
+            opened => opened,
+        },
+        opened = &mut there => match opened {
+            Ok(opened) => Ok(opened),
+            Err(_) => here.await,
+        },
+    }
+}
+
+/// Waits before the next attempt: `visible` long while the window shows, longer each time while it
+/// does not, and no longer once the device may be reached another way. False once the launcher is
+/// gone.
+async fn retry(signals: &mut Signals, failures: &mut usize, visible: Duration) -> bool {
+    let Signals {
+        mode,
+        network,
+        elsewhere,
+    } = signals;
     let mut delay = visible;
     loop {
         if !mode.borrow_and_update().is_visible() {
@@ -66,6 +153,7 @@ async fn retry(
         }
         tokio::select! {
             () = tokio::time::sleep(delay) => return true,
+            alive = rerouted(network, elsewhere) => return alive,
             change = mode.changed() => {
                 if change.is_err() { return false; }
                 if mode.borrow().is_visible() {
@@ -105,8 +193,8 @@ async fn sample_while_visible(mode: &mut watch::Receiver<WatchMode>, sample: imp
 pub async fn watch(
     endpoint: Arc<PresenceEndpoint>,
     identity: Arc<Identity>,
-    host: KnownHost,
-    mut mode: watch::Receiver<WatchMode>,
+    mut host: KnownHost,
+    mut signals: Signals,
     report: impl Fn(Observation),
 ) {
     let mut failures = 0;
@@ -117,23 +205,42 @@ pub async fn watch(
         std::future::pending::<Infallible>().await
     });
     loop {
+        let Signals {
+            mode,
+            network,
+            elsewhere,
+        } = &mut signals;
+        network.mark_unchanged();
+        let seen_at = elsewhere.borrow_and_update().clone();
         // A silent address can still be in the handshake when the user reopens the window.
         let hidden = !mode.borrow_and_update().is_visible();
         let opened = tokio::select! {
-            opened = PresenceWatch::open_on(&endpoint, &identity, &host) => opened,
+            opened = open(&endpoint, &identity, &host, seen_at) => opened,
             visible = mode.wait_for(WatchMode::is_visible), if hidden => {
                 if visible.is_err() { return; }
                 failures = 0;
                 continue;
             }
+            alive = rerouted(network, elsewhere) => {
+                if !alive { return; }
+                continue;
+            }
             never = &mut unanswered => match never {},
         };
         let pause = match opened {
-            Ok((mut watch, presence)) => {
+            Ok(Opened {
+                mut watch,
+                presence,
+                moved_to,
+            }) => {
                 failures = 0;
+                if let Some(address) = moved_to {
+                    host.address.clone_from(&address);
+                    report(Observation::Moved(address));
+                }
                 report(Observation::Presence(presence));
                 let round_trip = watch.round_trip();
-                let sampling = sample_while_visible(&mut mode, || {
+                let sampling = sample_while_visible(mode, || {
                     report(Observation::RoundTrip(round_trip.get()));
                 });
                 // Keep a single read alive across ticks and visibility changes. Cancelling a
@@ -149,6 +256,12 @@ pub async fn watch(
                 tokio::select! {
                     error = lost => report(Observation::Failed(error)),
                     () = sampling => return,
+                    // Said nothing of yet: the next attempt tells whether it still answers, long
+                    // before this connection would notice.
+                    alive = rerouted(network, elsewhere) => {
+                        if !alive { return; }
+                        continue;
+                    }
                 }
                 VISIBLE_RETRY
             }
@@ -162,7 +275,7 @@ pub async fn watch(
                 pause
             }
         };
-        if !retry(&mut mode, &mut failures, pause).await {
+        if !retry(&mut signals, &mut failures, pause).await {
             return;
         }
     }
@@ -185,8 +298,33 @@ mod tests {
     struct Sleeper {
         identity: Identity,
         silent: UdpSocket,
-        mode: watch::Sender<WatchMode>,
+        steer: Steer,
         reports: mpsc::UnboundedReceiver<(Duration, Observation)>,
+    }
+
+    /// The other ends of a watch's signals. The watch ends once these are gone.
+    struct Steer {
+        mode: watch::Sender<WatchMode>,
+        network: watch::Sender<()>,
+        elsewhere: watch::Sender<Option<String>>,
+    }
+
+    fn steered(mode: WatchMode) -> (Steer, Signals) {
+        let (mode, seen) = watch::channel(mode);
+        let (network, changed) = watch::channel(());
+        let (elsewhere, seen_at) = watch::channel(None);
+        (
+            Steer {
+                mode,
+                network,
+                elsewhere,
+            },
+            Signals {
+                mode: seen,
+                network: changed,
+                elsewhere: seen_at,
+            },
+        )
     }
 
     impl Sleeper {
@@ -198,7 +336,7 @@ mod tests {
                 address: silent.local_addr().unwrap().to_string(),
                 fingerprint: identity.fingerprint(),
             };
-            let (mode, seen) = watch::channel(WatchMode::visible_from_now());
+            let (steer, signals) = steered(WatchMode::visible_from_now());
             let (report, reports) = mpsc::unbounded_channel();
             let started = Instant::now();
             let client = Arc::new(Identity::generate().unwrap());
@@ -206,7 +344,7 @@ mod tests {
                 Arc::default(),
                 client,
                 host,
-                seen,
+                signals,
                 move |observation| {
                     // Round trips come once a second and say nothing about the pace of attempts.
                     if !matches!(observation, Observation::RoundTrip(_)) {
@@ -217,7 +355,7 @@ mod tests {
             Self {
                 identity,
                 silent,
-                mode,
+                steer,
                 reports,
             }
         }
@@ -243,18 +381,21 @@ mod tests {
             let address = self.silent.local_addr().unwrap();
             drop(self.silent);
             tokio::time::resume();
-            tokio::spawn(answer(self.identity, address, self.mode));
+            tokio::spawn(async move {
+                let _steer = self.steer;
+                answer(&self.identity, address).await;
+            });
             self.reports
         }
     }
 
-    async fn answer(
-        identity: Identity,
-        address: SocketAddr,
-        // The watch ends once the mode's sender is gone.
-        _mode: watch::Sender<WatchMode>,
-    ) {
-        let endpoint = host_endpoint(&identity, address).unwrap();
+    async fn answer(identity: &Identity, address: SocketAddr) {
+        let endpoint = host_endpoint(identity, address).unwrap();
+        greet(&endpoint).await.0.closed().await;
+    }
+
+    /// Answers one watch, which lasts as long as what this returns.
+    async fn greet(endpoint: &quinn::Endpoint) -> (quinn::Connection, quinn::SendStream) {
         let connection = endpoint.accept().await.unwrap().await.unwrap();
         let (mut send, _recv) = connection.accept_bi().await.unwrap();
         let presence = ExtensiblePresence {
@@ -272,7 +413,7 @@ mod tests {
         send.write_all(&encode_json_frame(&presence).unwrap())
             .await
             .unwrap();
-        connection.closed().await;
+        (connection, send)
     }
 
     #[tokio::test(start_paused = true)]
@@ -283,7 +424,7 @@ mod tests {
         for at in [4, 9, 14] {
             assert_eq!(device.failure().await, at);
         }
-        device.mode.send(WatchMode::Hidden).unwrap();
+        device.steer.mode.send(WatchMode::Hidden).unwrap();
         for at in [23, 37, 61, 125, 189] {
             assert_eq!(device.failure().await, at);
         }
@@ -313,6 +454,101 @@ mod tests {
             matches!(observation, Observation::Presence(_)),
             "{observation:?} after {at:?}"
         );
+    }
+
+    /// The next report, which on paused time would come before packets on their way.
+    async fn soon(reports: &mut mpsc::UnboundedReceiver<(Duration, Observation)>) -> Observation {
+        tokio::time::timeout(Duration::from_secs(10), reports.recv())
+            .await
+            .expect("a report in time")
+            .unwrap()
+            .1
+    }
+
+    async fn answered(reports: &mut mpsc::UnboundedReceiver<(Duration, Observation)>) {
+        let observation = soon(reports).await;
+        assert!(
+            matches!(observation, Observation::Presence(_)),
+            "{observation:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_device_that_moved_is_followed_to_where_it_was_seen() {
+        let mut device = Sleeper::watched();
+        // Once at its new address, the watch stays there when the network changes again.
+        let endpoint =
+            host_endpoint(&device.identity, SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        let address = endpoint.local_addr().unwrap().to_string();
+        device.steer.elsewhere.send(Some(address.clone())).unwrap();
+        let _first = greet(&endpoint).await;
+        assert!(matches!(soon(&mut device.reports).await, Observation::Moved(to) if to == address));
+        answered(&mut device.reports).await;
+        device.steer.network.send(()).unwrap();
+        let _second = greet(&endpoint).await;
+        answered(&mut device.reports).await;
+    }
+
+    #[tokio::test]
+    async fn another_device_at_the_new_address_is_not_followed() {
+        let mut device = Sleeper::watched();
+        let stranger = Identity::generate().unwrap();
+        let endpoint = host_endpoint(&stranger, SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        let address = endpoint.local_addr().unwrap().to_string();
+        device.steer.elsewhere.send(Some(address)).unwrap();
+        let refused = endpoint.accept().await.unwrap().await;
+        assert!(refused.is_err(), "the pinned certificate is not its own");
+        assert!(matches!(
+            soon(&mut device.reports).await,
+            Observation::Unanswered
+        ));
+        assert!(matches!(
+            soon(&mut device.reports).await,
+            Observation::Failed(error) if error.is_unanswered()
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_device_answering_at_its_own_address_is_not_looked_for_elsewhere() {
+        let Sleeper {
+            identity,
+            silent,
+            steer,
+            mut reports,
+        } = Sleeper::watched();
+        let address = silent.local_addr().unwrap();
+        drop(silent);
+        let home = host_endpoint(&identity, address).unwrap();
+        let away = host_endpoint(&identity, SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        let first = greet(&home).await;
+        answered(&mut reports).await;
+        steer
+            .elsewhere
+            .send(Some(away.local_addr().unwrap().to_string()))
+            .unwrap();
+        // It looks again, at home.
+        let _second = greet(&home).await;
+        answered(&mut reports).await;
+        first.0.closed().await;
+        assert!(
+            tokio::time::timeout(HEAD_START * 2, away.accept())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_changed_network_interrupts_even_the_longest_retry() {
+        let (steer, mut signals) = steered(WatchMode::Hidden);
+        let mut failures = 3;
+        let change = async {
+            tokio::task::yield_now().await;
+            steer.network.send(()).unwrap();
+        };
+        let started = Instant::now();
+        let (retry, ()) = tokio::join!(retry(&mut signals, &mut failures, REFUSED_RETRY), change);
+        assert!(retry);
+        assert_eq!(started.elapsed(), Duration::ZERO);
     }
 
     #[tokio::test]
@@ -376,14 +612,14 @@ mod tests {
 
     #[tokio::test]
     async fn becoming_visible_interrupts_even_the_longest_retry() {
-        let (sender, mut mode) = watch::channel(WatchMode::Hidden);
+        let (steer, mut signals) = steered(WatchMode::Hidden);
         let mut failures = 3;
         let reopen = async {
             tokio::task::yield_now().await;
-            sender.send(WatchMode::visible_from_now()).unwrap();
+            steer.mode.send(WatchMode::visible_from_now()).unwrap();
         };
         let (retry, ()) = tokio::time::timeout(SAMPLE, async {
-            tokio::join!(retry(&mut mode, &mut failures, REFUSED_RETRY), reopen)
+            tokio::join!(retry(&mut signals, &mut failures, REFUSED_RETRY), reopen)
         })
         .await
         .unwrap();

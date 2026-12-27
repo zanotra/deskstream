@@ -2833,6 +2833,29 @@ async fn presence_is_only_for_paired_clients() {
     assert!(not_paired(&error), "{error}");
 }
 
+/// A device that moved is looked for where it connects from, so only a paired one may say where.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_host_notes_where_paired_clients_connect_from() {
+    let fixture = start_host(FakePlatform::default());
+    let (client, known) = paired(&fixture).await;
+    let addresses = || fixture.host.status().borrow().addresses.clone();
+    assert!(addresses().is_empty(), "pairing says it by itself");
+
+    let stranger = Identity::generate().unwrap();
+    assert!(PresenceWatch::open(&stranger, &known).await.is_err());
+    assert!(addresses().is_empty());
+
+    let (_watch, _) = PresenceWatch::open(&client, &known).await.unwrap();
+    let seen: std::net::SocketAddr = known.address.parse().unwrap();
+    assert_eq!(
+        addresses(),
+        std::collections::HashMap::from([(client.fingerprint(), seen.ip())])
+    );
+
+    assert!(fixture.host.unpair(client.fingerprint()).unwrap());
+    assert!(addresses().is_empty());
+}
+
 // Paused time jumps to the next timer whenever nothing else can happen, which against a silent
 // socket is always, so the real handshake runs its full wait at once.
 #[tokio::test(start_paused = true)]
