@@ -22,11 +22,11 @@ use objc2::{
 use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
     NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
-    NSApplicationTerminateReply, NSBackingStoreType, NSColor, NSCursor, NSEvent,
-    NSEventModifierFlags, NSEventType, NSImage, NSMenu, NSMenuItem, NSPasteboard,
-    NSPasteboardTypeString, NSResponder, NSStatusBar, NSStatusItem, NSTrackingArea,
-    NSTrackingAreaOptions, NSVariableStatusItemLength, NSView, NSWindow, NSWindowDelegate,
-    NSWindowOcclusionState, NSWindowStyleMask,
+    NSApplicationTerminateReply, NSBackingStoreType, NSCursor, NSEvent, NSEventModifierFlags,
+    NSEventType, NSImage, NSMenu, NSMenuItem, NSPasteboard, NSPasteboardTypeString, NSResponder,
+    NSStatusBar, NSStatusItem, NSToolbar, NSTrackingArea, NSTrackingAreaOptions,
+    NSVariableStatusItemLength, NSView, NSWindow, NSWindowCollectionBehavior, NSWindowDelegate,
+    NSWindowOcclusionState, NSWindowStyleMask, NSWindowTitleVisibility, NSWindowToolbarStyle,
 };
 use objc2_core_foundation::{CFData, CFRetained, CFType};
 use objc2_core_graphics::{
@@ -348,24 +348,8 @@ fn bitmap(pixels: &[u8], width: u32, height: u32) -> Option<CFRetained<CGImage>>
     }
 }
 
-define_class!(
-    // SAFETY: NSWindow permits subclasses overriding key and main eligibility.
-    #[unsafe(super(NSWindow, NSResponder, NSObject))]
-    #[thread_kind = MainThreadOnly]
-    #[name = "DeskstreamLauncherWindow"]
-    struct LauncherWindow;
-
-    impl LauncherWindow {
-        #[unsafe(method(canBecomeKeyWindow))]
-        fn can_become_key(&self) -> bool { true }
-
-        #[unsafe(method(canBecomeMainWindow))]
-        fn can_become_main(&self) -> bool { true }
-    }
-);
-
 struct Window {
-    native: Retained<LauncherWindow>,
+    native: Retained<NSWindow>,
     view: Retained<LauncherView>,
     tracking: Retained<NSTrackingArea>,
     layer: Retained<CALayer>,
@@ -375,21 +359,34 @@ struct Window {
 impl Window {
     fn new(mtm: MainThreadMarker, size: (f32, f32), min_size: (f32, f32), light: bool) -> Self {
         let frame = NSRect::new(NSPoint::ZERO, NSSize::new(size.0.into(), size.1.into()));
-        let style = NSWindowStyleMask::Borderless
+        // The view fills the window and paints the title bar, under the system's own buttons.
+        let style = NSWindowStyleMask::Titled
+            | NSWindowStyleMask::Closable
+            | NSWindowStyleMask::Miniaturizable
             | NSWindowStyleMask::Resizable
-            | NSWindowStyleMask::Miniaturizable;
+            | NSWindowStyleMask::FullSizeContentView;
         // SAFETY: NSWindow's designated initializer. Rust owns the window through close.
-        let native: Retained<LauncherWindow> = unsafe {
-            msg_send![LauncherWindow::alloc(mtm), initWithContentRect: frame,
-                styleMask: style, backing: NSBackingStoreType::Buffered, defer: false]
+        let native = unsafe {
+            NSWindow::initWithContentRect_styleMask_backing_defer(
+                NSWindow::alloc(mtm),
+                frame,
+                style,
+                NSBackingStoreType::Buffered,
+                false,
+            )
         };
         // SAFETY: closing must not release our retained reference.
         unsafe { native.setReleasedWhenClosed(false) };
         native.setTitle(ns_string!("DeskStream"));
         native.setMinSize(NSSize::new(min_size.0.into(), min_size.1.into()));
-        native.setHasShadow(true);
-        native.setOpaque(false);
-        native.setBackgroundColor(Some(&NSColor::clearColor()));
+        native.setTitlebarAppearsTransparent(true);
+        native.setTitleVisibility(NSWindowTitleVisibility::Hidden);
+        // An empty toolbar makes the title bar as tall as the one painted, which centres the
+        // system's buttons in it.
+        native.setToolbar(Some(&NSToolbar::new(mtm)));
+        native.setToolbarStyle(NSWindowToolbarStyle::UnifiedCompact);
+        // One column of cards gains nothing from a whole screen, so the green button zooms.
+        native.setCollectionBehavior(NSWindowCollectionBehavior::FullScreenNone);
         native.setAcceptsMouseMovedEvents(true);
         native.center();
 
@@ -397,8 +394,6 @@ impl Window {
         // SAFETY: NSView's designated initializer.
         let view: Retained<LauncherView> = unsafe { msg_send![super(this), initWithFrame: frame] };
         let layer = CALayer::new();
-        layer.setMasksToBounds(true);
-        layer.setCornerRadius(10.);
         // Supply the layer first so AppKit leaves our image in place across exposes.
         view.setLayer(Some(&layer));
         view.setWantsLayer(true);

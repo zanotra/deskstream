@@ -19,7 +19,7 @@ cargo fetch --locked
 . tools/toolchain.env
 printf '\nx264 (macOS)\nCopyright (C) 2003-2025 x264 project\nGNU GPL version 2 or later\nSource: %s\n' "$X264_URL"
 
-for file in crates/audio/LICENSE-opus crates/launcher/ui/{Lucide-LICENSE,Syne-OFL}.txt; do
+for file in crates/audio/LICENSE-opus crates/launcher/ui/Lucide-LICENSE.txt; do
     printf '\n%s\n\n' "$file"
     cat "$file"
 done

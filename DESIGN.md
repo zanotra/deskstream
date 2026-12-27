@@ -243,8 +243,7 @@ The light theme inverts the ramp rather than adding hues: a paper ground (`bg` #
 ## Typography
 
 Windows uses Segoe UI Variable for labels and prose, with Segoe UI as a fallback. Consolas
-renders addresses and uses its Bold weight for readings. macOS uses San Francisco and SF Mono. The wordmark
-keeps its own outline.
+renders addresses and uses its Bold weight for readings. macOS uses San Francisco and SF Mono.
 
 The sizes below are logical pixels. Windows uses 6% larger interface text and 10% larger
 monospaced text to keep captions and readings legible at the same row height. The launcher
@@ -265,8 +264,6 @@ and session overlay both measure and draw with these adjustments.
 | Address | Monospace 400 | 12px | Host address and last stream format |
 | Field Mono | Monospace 400 | 14px | Numeric setting values |
 
-The wordmark uses the Syne 700 outline in `crates/launcher/src/ui/icons.rs`. It fades with the title when the window is inactive.
-
 ### Named Rules
 **The Mono Means Measured Rule.** Use monospace for readings, host addresses, stream formats and numeric settings. Names, statuses and sentences use the system UI font.
 
@@ -276,7 +273,7 @@ The wordmark uses the Syne 700 outline in `crates/launcher/src/ui/icons.rs`. It 
 
 A single column in a resizable native window: preferred 540 by 760, wide enough that a selected card's buttons sit beside its footnote and stream line and only as tall as the tallest everyday page (the macOS host page with two paired devices), so a page scrolls only when a long list, an open menu or confirmation, or many overridden settings make it longer, minimum 360 by 440. Widened, the pages keep to a centred column at most 640px wide, so cards never stretch across the screen. The window title, for the taskbar and Alt+Tab, is "DeskStream".
 
-- **Title bar** (40px, on `bg`, in place of Windows' own): the page's way back and title at left, the page's actions as 32px icon buttons at right, then minimise and close, each 46px wide and the bar's full height. The list page leads its title with the 20px app mark at 12px from the edge; other pages lead with the back chevron at 4px. Pages start 6px below the bar.
+- **Title bar** (40px, on `bg`, in place of the system's own): the page's way back and title at left, the page's actions as 32px icon buttons at right, then on Windows minimise and close, each 46px wide and the bar's full height. On a Mac the system draws its own close, minimise and zoom buttons at left, so everything at left starts 76px further in and nothing follows the actions. The list page shows only the 20px app mark, 12px from the edge; other pages lead with the back chevron at 4px. Pages start 6px below the bar.
 - **Host list**: a scrolling column with 12px side and bottom gutters and 8px between cards. When the list is taller than the window, a 3px thumb in `border-strong` appears 6px from the right edge; there is no track and no native scrollbar.
 - **Footer** (56px, list page only): the version ("v0.1.0") at 16px from the left, under a full-width hairline rule while any device is paired. Each card shows its own status, so the footer does not count them.
 - **Pages** (Pair a device, a settings section, a device's settings): 16px padding with no extra at the top, content aligned to the top, an optional note in Chalk Dust for timing or a shortcut. Pair stacks with 16px gaps. Settings rows leave 12px on each side of the divider. Selects take up to 200px on the right. Number fields use a 76px box followed by the unit. Choices span the row below their label. A page longer than the window scrolls with the same thumb as the list.
@@ -330,7 +327,7 @@ Restrained and solid; a label, led by a 16px icon in the label's color when the 
 - **Secondary:** transparent with a 1px `border-strong` outline and Chalk White label. Used for Cancel and Open settings file.
 - **Destructive:** the secondary shape with a coral outline (`error-border`) and coral label. Used only for confirming Forget.
 - **Hover:** primary brightens to Chalk White; secondary and destructive fill with Muted Graphite, fading over 100ms. The cursor becomes a pointer.
-- **Disabled:** Muted Graphite fill, Chalk Dust label, default cursor, not focusable. A disabled Connect stays visible so the card still says what it would do.
+- **Disabled:** Muted Graphite fill, Chalk Dust label, default cursor, not focusable. A disabled button stays visible so the page still says what it would do.
 - **Focus:** a 2px Focus Gray ring 3px outside the button at 12px radius, shown only when focus arrived by Tab. Enter or Space activates.
 
 ### Icon Buttons
@@ -341,7 +338,7 @@ Restrained and solid; a label, led by a 16px icon in the label's color when the 
 ### Status Chips
 - **Style:** 20px tall, 4px radius, 1px border, Status type, a 12px glyph 4px before the word in the chip's text color. 8px padding each side, 6px on the left when a glyph leads. Each tone uses its matched surface, border and text.
 - **States:** neutral for CHECKING and CONNECTING (a turning loader) and OFFLINE (wifi-off); ok for ONLINE (wifi); warn for IN USE and STREAMING (cast) and UPDATE (an up arrow); error for NOT PAIRED (a broken link) and PROBLEM (a warning triangle). `rows.rs` picks the glyph in the same match arm as the word and tone.
-- **Silence:** CHECKING lasts at most two seconds. After that the chip is OFFLINE over the detail "Not answering yet", with Connect still enabled because the first check goes on. When the check fails, the detail becomes "Not answering", or "Last seen 3 min ago" for a device that answered earlier, and Connect is disabled.
+- **Silence:** CHECKING lasts at most two seconds. After that the chip is OFFLINE over the detail "Not answering yet", with Connect still enabled because the first check goes on. When the check fails, the detail becomes "Not answering", or "Last seen 3 min ago" for a device that answered earlier, and Connect gives way to Check again, a secondary button with a refresh glyph that starts the check over.
 - **Placement:** right side of a card, vertically centered, only when there is no reading.
 
 ### Host Card (signature component)
@@ -380,8 +377,8 @@ Use a label and one control. Reserve captions for tradeoffs, limits or shortcuts
 - **Section line:** on the index, the section's title (Label) over its values (Caption) with a forward chevron, filling with Muted Graphite on hover.
 
 ### Navigation
-- **Title bar:** the app mark and the wordmark on the list page; the back chevron and the page title on every other page. The list page's bar carries Pair a device (plus, once at least one device exists; with none, the empty state's primary button is the only way in) and Settings (gear). It behaves as Windows' own: the stretch between the title and the actions moves the window, a right-click or Alt+Space opens the system menu, and the edges resize. There is no maximise button and the window cannot be maximised, so a double-click on the bar does nothing. Minimise and close are drawn in thin 1px strokes in a 10px square; under the pointer minimise takes `muted`, pressed `border-strong`, and close turns Windows' red #c42b1c with a white cross. While the window is inactive the title and caption glyphs fade to `placeholder`. Every button has a screen reader name (Back, Pair a device, Settings, Minimise, Close) and takes keyboard focus with the focus ring.
-- **Footer:** the version, "v" and the number ("v0.1.0"), without the name the title bar already shows.
+- **Title bar:** the app mark alone on the list page, without the name; the back chevron and the page title on every other page. The list page's bar carries Pair a device (plus, once at least one device exists; with none, the empty state's primary button is the only way in) and Settings (gear). On Windows it behaves as the system's own: the stretch between the title and the actions moves the window, a right-click or Alt+Space opens the system menu, and the edges resize. There is no maximise button and the window cannot be maximised, so a double-click on the bar does nothing. Minimise and close are drawn in thin 1px strokes in a 10px square; under the pointer minimise takes `muted`, pressed `border-strong`, and close turns Windows' red #c42b1c with a white cross. While the window is inactive the title and caption glyphs fade to `placeholder`. On a Mac the window keeps the system's own title bar behind the painted one: its buttons, their hover and inactive looks, and its rounded corners are the system's, the green button zooms rather than going full screen, and the stretch between the title and the actions moves the window. Every button drawn here has a screen reader name (Back, Pair a device, Settings, Minimise, Close) and takes keyboard focus with the focus ring.
+- **Footer:** the version, "v" and the number ("v0.1.0").
 
 ### Tray Icon and Menu
 A native Windows system tray icon with the app icon and the tooltip "DeskStream". A left click opens the window. The menu is the operating system's own: Open DeskStream, a separator, one entry per device by its name or nickname ("Connect to Mac Studio" when it answers or its first check is still open, "Mac Studio (connected)" when streaming here, "Mac Studio (offline)" greyed out otherwise), a separator, Quit. The menu is not themed; it follows Windows.
@@ -406,7 +403,7 @@ The session's controls over the picture, always dark like the overlay and drawn 
 - **Do** keep one primary (Chalk Key) button per view, and keep a disabled primary visible when it explains what the card would do.
 - **Do** show keyboard focus as a 2px Focus Gray ring (or border swap on cards and fields) and only after Tab, except in text fields, which show focus on any focus.
 - **Do** give every interactive element an accessible role and label, and Enter or Space activation.
-- **Do** write statuses as one or two upper-case words and every other label in sentence case; write the name as "DeskStream" in text; only the wordmark is lower case.
+- **Do** write statuses as one or two upper-case words and every other label in sentence case; write the name as "DeskStream" in text.
 - **Do** make every refusal say what to do next: "Pair it again", "Update DeskStream on the device", "Check the six digits the device shows and try again".
 - **Do** end full-sentence notices and failure reasons with a period, capitalizing a lower-case reason from the network layer when it stands alone.
 - **Do** say time as plain phrases ("just now", "3 min ago", "2 h ago", "yesterday", "4 days ago") and readings to a tenth of a millisecond below 100 ms.

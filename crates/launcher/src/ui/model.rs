@@ -63,6 +63,7 @@ pub enum Glyph {
     Check,
     Sliders,
     Undo,
+    Refresh,
     Power,
     External,
     Copy,

@@ -7,7 +7,7 @@ DeskStream’s own code uses [GPL version 3 or later](../LICENSE). Third-party c
 The v0.2.1 downloads predate the addition of the GPL and combined notices to release assets.
 New releases include `THIRD-PARTY-NOTICES.txt` alongside the app downloads. Each CI run keeps the
 same file for its builds in the `deskstream-notices` artifact. It covers Rust dependencies for both
-platforms, x264, libopus, Lucide and Syne. To regenerate it from [Cargo.lock](../Cargo.lock) on
+platforms, x264, libopus and Lucide. To regenerate it from [Cargo.lock](../Cargo.lock) on
 x86-64 Linux with Cargo, curl and jq installed, run the following command from the repository root.
 
 ```sh
@@ -39,8 +39,7 @@ and drop them next to `deskstream.exe`, as long as they keep the same major vers
 ## Fonts and icons
 
 The launcher and session overlay use system fonts. Windows uses Segoe UI Variable (Segoe UI
-on older versions) and Consolas. macOS uses San Francisco and SF Mono. The DeskStream wordmark
-is an outline drawn from Syne, with its [license](../crates/launcher/ui/Syne-OFL.txt) in the repository.
+on older versions) and Consolas. macOS uses San Francisco and SF Mono.
 
 The launcher’s icons are drawn from [Lucide](https://lucide.dev): Copyright (c) 2026 Lucide Icons and
 Contributors, under the ISC License, with the icons Lucide derived from Feather Copyright (c)

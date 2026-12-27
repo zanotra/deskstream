@@ -2,6 +2,11 @@ use super::*;
 use crate::chrome::Bar;
 use UiAction as A;
 
+/// Room at the title bar's left for the buttons macOS draws in it.
+const MAC_BUTTONS: f32 = 76.;
+/// Room at its right for the minimise and close buttons drawn here everywhere else.
+const DRAWN_BUTTONS: f32 = 92.;
+
 impl Frame<'_> {
     pub fn page(&mut self) -> f32 {
         let s = self.s;
@@ -149,7 +154,9 @@ impl Frame<'_> {
             Page::Setup => (s.setup_step == SetupStep::Permissions).then_some("Permissions"),
         };
         let ink = if s.window_active { p.fg } else { p.placeholder };
-        let mut right = self.w - 106.;
+        let left = if s.is_macos { MAC_BUTTONS } else { 0. };
+        let buttons = if s.is_macos { 0. } else { DRAWN_BUTTONS };
+        let mut right = self.w - buttons - 14.;
         if s.page == Page::Hosts {
             right -= 32.;
             self.tool(right, 4., Glyph::Settings, A::OpenSettings);
@@ -159,7 +166,7 @@ impl Frame<'_> {
             }
             if !s.host_badge.is_empty() {
                 let w = (self.text.width(Face::SemiBold, 12., &s.host_badge) + 29.)
-                    .min((right - 74.).max(32.));
+                    .min((right - left - 46.).max(32.));
                 right -= w + 2.;
                 let r = Rect::new(right, 7., w, 26.);
                 let (c, border, bg) = self.tones(s.host_badge_tone);
@@ -177,22 +184,39 @@ impl Frame<'_> {
             }
         }
         if let Some(title) = title {
-            self.tool(4., 4., Glyph::Back, FocusId::Back);
-            self.line((44., 20.), right - 48., title, Face::SemiBold, 13., ink);
-        } else {
-            self.rect(Rect::new(12., 10., 20., 20.), 5., p.chip_surface);
-            self.path(icons::MARK, (12., 10.), 20. / 64., 8., p.fg, 0.);
-            self.rect(Rect::new(19.5, 17.5, 5., 5.), 1.25, p.ok);
-            let size = ((right - 48.) / 6.456).clamp(0., 18.);
-            self.path(
-                icons::WORDMARK,
-                (40., 20. - size * (0.709 / 2. + 0.0985)),
-                size / 1000.,
-                0.,
+            self.tool(left + 4., 4., Glyph::Back, FocusId::Back);
+            self.line(
+                (left + 44., 20.),
+                right - left - 48.,
+                title,
+                Face::SemiBold,
+                13.,
                 ink,
-                0.,
             );
+        } else {
+            self.rect(Rect::new(left + 12., 10., 20., 20.), 5., p.chip_surface);
+            self.path(icons::MARK, (left + 12., 10.), 20. / 64., 8., p.fg, 0.);
+            self.rect(Rect::new(left + 19.5, 17.5, 5., 5.), 1.25, p.ok);
         }
+        if !s.is_macos {
+            self.window_buttons(ink);
+        }
+        let bar = Bar {
+            height: 40.,
+            drag_from: if title.is_some() { left + 44. } else { 0. },
+            drag_to: right,
+        };
+        self.hit(
+            Rect::new(bar.drag_from, 0., right - bar.drag_from, 40.),
+            FocusId::Drag,
+        );
+        if title.is_some() && left > 0. {
+            self.hit(Rect::new(0., 0., left, 40.), FocusId::Drag);
+        }
+        bar
+    }
+    fn window_buttons(&mut self, ink: Color) {
+        let p = self.p;
         for close in [false, true] {
             let x = self.w - if close { 46. } else { 92. };
             let r = Rect::new(x, 0., 46., 40.);
@@ -213,16 +237,6 @@ impl Frame<'_> {
                 0.,
             );
         }
-        let bar = Bar {
-            height: 40.,
-            drag_from: if title.is_some() { 44. } else { 0. },
-            drag_to: right,
-        };
-        self.hit(
-            Rect::new(bar.drag_from, 0., right - bar.drag_from, 40.),
-            FocusId::Drag,
-        );
-        bar
     }
 
     fn hosts(&mut self, y: f32) -> f32 {

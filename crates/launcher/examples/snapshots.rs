@@ -212,7 +212,7 @@ fn main() -> Result<()> {
 }
 
 /// The title bar as Windows would show it: inactive, and with the pointer over close, in both
-/// themes.
+/// themes. Then as a Mac would, with room at left for the buttons the system draws.
 fn title_bar(ui: &mut ViewState, camera: &Camera, hosts: Vec<HostRow>) -> Result<()> {
     ui.page = Page::Hosts;
     ui.hosts = hosts;
@@ -232,6 +232,9 @@ fn title_bar(ui: &mut ViewState, camera: &Camera, hosts: Vec<HostRow>) -> Result
                 y: 20.,
             }],
         )?;
+        let is_macos = std::mem::replace(&mut ui.is_macos, true);
+        camera.save(ui, &format!("{theme}-bar-mac"))?;
+        ui.is_macos = is_macos;
     }
     ui.light_theme = false;
     camera.capture(ui, "dark-wide", 1000., &[])
