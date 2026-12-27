@@ -803,6 +803,7 @@ dependencies = [
  "deskstream-update",
  "directories",
  "dispatch2",
+ "if-addrs",
  "if-watch",
  "objc2",
  "objc2-app-kit",

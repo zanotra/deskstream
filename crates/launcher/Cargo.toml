@@ -27,13 +27,11 @@ tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
-[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
-if-watch = { version = "3.2.2", features = ["tokio"] }
-
 [target.'cfg(target_os = "macos")'.dependencies]
 directories.workspace = true
 block2 = "0.6.2"
 dispatch2 = "0.3.1"
+if-watch = { version = "3.2.2", features = ["tokio"] }
 objc2-core-foundation = "0.3.2"
 objc2-core-graphics = "0.3.2"
 objc2-quartz-core = "0.3.2"
@@ -42,10 +40,14 @@ objc2-app-kit = "0.3.2"
 objc2-foundation = "0.3.2"
 
 [target.'cfg(windows)'.dependencies]
+if-addrs = "0.15.0"
 windows = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Dwm",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
     "Win32_Security",
     "Win32_System_Console",
     "Win32_System_DataExchange",
