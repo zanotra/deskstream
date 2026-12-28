@@ -2,6 +2,7 @@
 //! Duplication hands over textures only on that GPU, and NVENC reads them there.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak, mpsc};
 
 use deskstream_net::host::Host;
@@ -470,6 +471,17 @@ pub struct Device {
     pub device: ID3D11Device,
     pub context: ID3D11DeviceContext,
     gpu: LUID,
+    /// How many [`Reserved`] there are.
+    reserved: AtomicUsize,
+}
+
+/// Keeps captures off a device until it is dropped.
+pub struct Reserved<'a>(&'a Device);
+
+impl Drop for Reserved<'_> {
+    fn drop(&mut self) {
+        self.0.reserved.fetch_sub(1, Ordering::Release);
+    }
 }
 
 // SAFETY: a D3D11 device is free-threaded, and its immediate context is multithread protected
@@ -512,7 +524,21 @@ impl Device {
             device,
             context,
             gpu,
+            reserved: AtomicUsize::new(0),
         })
+    }
+
+    /// Has the captures on the device leave it alone, to open an encoder on it. A capture waiting
+    /// for a still display to change holds the device's lock all the while, so each of the many
+    /// calls that open an encoder could wait as long as it does.
+    pub fn reserve(&self) -> Reserved<'_> {
+        self.reserved.fetch_add(1, Ordering::Release);
+        Reserved(self)
+    }
+
+    /// Whether a capture has to leave the device alone for now.
+    pub fn reserved(&self) -> bool {
+        self.reserved.load(Ordering::Acquire) > 0
     }
 
     /// Whether Windows took the GPU away from it, after which every call on it fails.

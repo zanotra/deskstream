@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Instant;
 use windows::Win32::Graphics::Dxgi::{IDXGIAdapter1, IDXGIDevice};
 use windows_core::Interface;
 
@@ -235,16 +236,25 @@ impl WinStream {
 
 fn encoder(source: &Source, format: VideoFormat, bitrate_divisor: u32) -> Result<Encoder, String> {
     let settings = &source.settings;
-    Encoder::new(
-        &source.device.device,
-        &Config {
-            format,
-            width: settings.width,
-            height: settings.height,
-            fps: settings.fps,
-            bitrate: settings.bitrate(format, bitrate_divisor),
-        },
-    )
+    let config = Config {
+        format,
+        width: settings.width,
+        height: settings.height,
+        fps: settings.fps,
+        bitrate: settings.bitrate(format, bitrate_divisor),
+    };
+    let began = Instant::now();
+    let encoder = Encoder::new(&source.device.device, &config)?;
+    info!(
+        format = format.name(),
+        width = config.width,
+        height = config.height,
+        fps = config.fps,
+        bitrate = config.bitrate,
+        took = ?began.elapsed(),
+        "encoder ready"
+    );
+    Ok(encoder)
 }
 
 /// Everything a capture of `screen` on `device`, its GPU's, needs, sized for the client.
@@ -376,6 +386,7 @@ impl PlatformStream for WinStream {
     ) -> Result<StreamInfo, String> {
         let mut running = self.running();
         let source = Arc::new(refit(&running.source, fit, self.bitrate));
+        let _reserved = source.device.reserve();
         let next = encoder(&source, format, bitrate_divisor)?;
         Self::replace(
             &mut running,
@@ -401,6 +412,7 @@ impl PlatformStream for WinStream {
             old.cursor.clone(),
             Arc::clone(&old.desktop_epoch),
         ));
+        let _reserved = source.device.reserve();
         let next = encoder(&source, format, divisor)?;
         Self::replace(&mut running, Arc::clone(&source), format, divisor, next)?;
         self.devices.moved_to(&source.device);

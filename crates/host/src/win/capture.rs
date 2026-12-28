@@ -37,6 +37,9 @@ use crate::stream::Settings;
 /// between attempts.
 const RETRY: Duration = Duration::from_millis(250);
 
+/// How often a capture that left its device to someone else looks whether it may go on.
+const YIELD: Duration = Duration::from_millis(1);
+
 /// What every capture of one session shares.
 #[derive(Clone)]
 pub struct Source {
@@ -78,6 +81,7 @@ impl Capture {
     /// Fails when Windows will not duplicate the display, as in a session with no desktop, even
     /// for one that starts `paused`.
     pub fn start(source: Arc<Source>, encoder: Encoder, paused: bool) -> Result<Self, String> {
+        let began = Instant::now();
         let asked = Arc::new(Asked {
             stop: AtomicBool::new(false),
             paused: AtomicBool::new(paused),
@@ -91,6 +95,7 @@ impl Capture {
                 sync_capture_desktop(&mut desktop, &source.desktop_epoch);
                 let duplication = match duplicate(&source) {
                     Ok(duplication) => {
+                        info!(took = ?began.elapsed(), "capture started");
                         let _ = ready_tx.send(Ok(()));
                         duplication
                     }
@@ -134,6 +139,7 @@ impl Capture {
 impl Drop for Capture {
     /// Stops the capture and waits until the encoder's last frames have reached the sink.
     fn drop(&mut self) {
+        let asked = Instant::now();
         self.asked.stop.store(true, Ordering::Release);
         self.wake();
         if let Some(thread) = self.thread.take()
@@ -141,6 +147,7 @@ impl Drop for Capture {
         {
             warn!("the capture thread panicked");
         }
+        info!(took = ?asked.elapsed(), "capture stopped");
     }
 }
 
@@ -251,6 +258,11 @@ fn run(
             }
             continue;
         };
+        // Not even a wait of zero, which would take the device's lock as well.
+        if source.device.reserved() {
+            std::thread::sleep(YIELD);
+            continue;
+        }
         // Poll keyframe requests before waiting so a still desktop answers immediately instead of
         // blocking in AcquireNextFrame first.
         keyframe |= source.sink.take_keyframe_request();
