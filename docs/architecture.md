@@ -736,7 +736,8 @@ clients their own.
   side that copied: a `TransferOpening::Clipboard` with the item's length and a sequence number,
   then the item in postcard. A large item never holds up input on the control stream, and
   transfer streams have a lower priority than video and control, so their bytes go out only when
-  nothing else is waiting. A newer copy resets the stream of one still in flight, and the
+  nothing else is waiting. That needs QUIC's `send_fairness`: without it, a file that always has
+  more queued holds all video back on a link it fills. A newer copy resets the stream of one still in flight, and the
   receiver applies only the newest it has seen. It reads, decodes and writes one copy at a
   time, so a peer opening transfers faster than they finish holds one copy's memory, not one per
   stream. A receiver that does not share, cannot open its clipboard, gets an older copy than it
