@@ -96,9 +96,10 @@ fn host_transport() -> quinn::TransportConfig {
     // first keyframe, even at the minimum MTU. Send individual video packets.
     #[cfg(windows)]
     config.enable_segmentation_offload(false);
-    // Finish a stream before going on to the next, instead of interleaving those of the same
-    // priority. Control still preempts video, and transfers yield to both.
-    config.send_fairness(false);
+    // Without fairness QUIC finishes what a stream has queued before it looks at priorities again,
+    // and a large file always has more queued: on a link it fills, no video would go until the
+    // file is sent. Frames still go one after another, as each has a priority of its own.
+    config.send_fairness(true);
     let mut congestion = quinn::congestion::CubicConfig::default();
     congestion.initial_window(INITIAL_WINDOW);
     config.congestion_controller_factory(Arc::new(congestion));
@@ -465,6 +466,9 @@ mod tests {
     use std::time::SystemTime;
 
     use deskstream_proto::CloseCode;
+    use tokio::net::UdpSocket;
+    use tokio::sync::{mpsc, watch};
+    use tokio::time::Instant;
 
     use super::*;
 
@@ -640,7 +644,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn host_drains_same_priority_frames_in_write_order_and_preempts_for_control() {
+    async fn host_drains_frames_in_write_order_and_preempts_for_control() {
         let host_id = Identity::generate().unwrap();
         let client_id = Identity::generate().unwrap();
         let endpoint = host_endpoint(&host_id, SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
@@ -648,12 +652,12 @@ mod tests {
 
         let server = tokio::spawn(async move {
             let conn = endpoint.accept().await.unwrap().await.unwrap();
-            // Queue a large frame stream first, then a small frame stream at the same default
-            // video priority, then a control-priority stream. With send_fairness(false), the
-            // large earlier frame must complete before the small later frame, while the higher-
-            // priority control stream preempts both.
+            // The large earlier frame must complete before the small later one, while the control
+            // stream, queued last, goes before that one too.
             let mut first = conn.open_uni().await.unwrap();
+            first.set_priority(video_priority(0)).unwrap();
             let mut second = conn.open_uni().await.unwrap();
+            second.set_priority(video_priority(1)).unwrap();
             let mut control = conn.open_uni().await.unwrap();
             control.set_priority(CONTROL_PRIORITY).unwrap();
 
@@ -709,5 +713,94 @@ mod tests {
             control_pos < second_pos,
             "higher-priority control stream must preempt later video frame (order: {order:?})"
         );
+    }
+
+    /// Passes packets on to `host`, and the host's back at 200 Mb/s, dropping them once 5 ms of
+    /// them wait, as a switch does. Returns where the client connects.
+    async fn limited(host: SocketAddr) -> SocketAddr {
+        let near = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let far = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        far.connect(host).await.unwrap();
+        let address = near.local_addr().unwrap();
+        let (client, mut known) = watch::channel(None);
+        let (carry, mut carried) = mpsc::unbounded_channel::<(Instant, Vec<u8>)>();
+        let (from_client, to_host) = (Arc::clone(&near), Arc::clone(&far));
+        // Each ends with the test's runtime. A socket error here only loses a packet, as links do.
+        tokio::spawn(async move {
+            let mut packet = [0; 65_536];
+            loop {
+                if let Ok((len, from)) = from_client.recv_from(&mut packet).await {
+                    client.send_replace(Some(from));
+                    let _ = to_host.send(&packet[..len]).await;
+                }
+            }
+        });
+        tokio::spawn(async move {
+            let mut packet = [0; 65_536];
+            let mut free = Instant::now();
+            loop {
+                if let Ok(len) = far.recv(&mut packet).await {
+                    let now = Instant::now();
+                    free = free.max(now);
+                    if free - now < Duration::from_millis(5) {
+                        free += Duration::from_secs_f64(len as f64 * 8.0 / 200e6);
+                        let _ = carry.send((free, packet[..len].to_vec()));
+                    }
+                }
+            }
+        });
+        tokio::spawn(async move {
+            while let Some((due, packet)) = carried.recv().await {
+                tokio::time::sleep_until(due).await;
+                let client = known.wait_for(Option::is_some).await.unwrap().unwrap();
+                let _ = near.send_to(&packet, client).await;
+            }
+        });
+        address
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn video_goes_ahead_of_a_file_that_fills_the_link() {
+        const FRAMES: u64 = 40;
+        let host_id = Identity::generate().unwrap();
+        let client_id = Identity::generate().unwrap();
+        let endpoint = host_endpoint(&host_id, SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        let addr = limited(endpoint.local_addr().unwrap()).await.to_string();
+        let server = tokio::spawn(async move {
+            let conn = endpoint.accept().await.unwrap().await.unwrap();
+            let mut file = conn.open_uni().await.unwrap();
+            file.set_priority(TRANSFER_PRIORITY).unwrap();
+            // Always has more queued, until the connection closes.
+            tokio::spawn(async move { while file.write_all(&[0; 256 << 10]).await.is_ok() {} });
+            // Long enough for the file to fill the link.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            for number in 0..FRAMES {
+                let mut frame = conn.open_uni().await.unwrap();
+                frame.set_priority(video_priority(number)).unwrap();
+                frame.write_all(&[1; 30_000]).await.unwrap();
+                frame.finish().unwrap();
+                tokio::time::sleep(Duration::from_millis(16)).await;
+            }
+            conn.closed().await;
+        });
+        let conn = connect(&client_id, &addr, Some(host_id.fingerprint()))
+            .await
+            .unwrap();
+        let mut file = conn.accept_uni().await.unwrap();
+        tokio::spawn(
+            async move { while let Ok(Some(_)) = file.read_chunk(1 << 20, true).await {} },
+        );
+        let all = async {
+            for _ in 0..FRAMES {
+                let mut frame = conn.accept_uni().await.unwrap();
+                assert_eq!(frame.read_to_end(1 << 20).await.unwrap().len(), 30_000);
+            }
+        };
+        // They take about a second. Behind the file, none ever comes.
+        tokio::time::timeout(Duration::from_secs(8), all)
+            .await
+            .expect("video arrives while a file is sent");
+        conn.close(quinn::VarInt::from_u32(CloseCode::Normal as u32), b"");
+        server.await.unwrap();
     }
 }
