@@ -1299,6 +1299,11 @@ points. The Windows host maps them to the display's rectangle on the virtual des
     each other down: in a benchmark that scaled and encoded four 3840x2160 test
     pictures at 60 fps to 2560x1440, the 95th percentile of the time a frame took rose from 5.2 to 8.7 ms in HEVC 4:2:0 and
     from 7.6 to 13.1 ms in HEVC 4:4:4 10-bit. The host streams one display, so none share.
+  - A capture waiting for a still display to change keeps the device's lock for up to 50 ms at a
+    time, and opening an encoder makes many calls that need it. So the capture leaves the device
+    alone while its stream's next encoder opens (`Device::reserve`). Without that, a switch away
+    from a still display took a median of 573 ms from the ask to the new display's first keyframe
+    on that PC, and with it 73 ms.
   - Windows lets a process duplicate a display only once at a time, on whichever device. So a
     capture always stops before the next one starts.
   - Nothing holds a device while no session is open or starting, since even an idle one can keep a
