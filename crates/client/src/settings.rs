@@ -65,6 +65,9 @@ pub struct General {
     pub close: Close,
     pub theme: Theme,
     pub on_open: OnOpen,
+    /// Open the window when the OS starts DeskStream at sign-in, instead of waiting in the tray or
+    /// menu bar.
+    pub show_window_at_sign_in: bool,
     /// Set once the first-run setup flow finishes or is skipped on an upgraded install.
     pub setup_completed: bool,
     /// Persisted before macOS restarts DeskStream to apply Screen Recording permission.
@@ -79,6 +82,7 @@ impl Default for General {
             close: Close::default(),
             theme: Theme::default(),
             on_open: OnOpen::default(),
+            show_window_at_sign_in: false,
             setup_completed: false,
             resume_mac_permissions: false,
             check_for_updates: true,

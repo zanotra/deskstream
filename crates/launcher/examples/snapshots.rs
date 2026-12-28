@@ -23,7 +23,7 @@ use deskstream_proto::PROTOCOL_VERSION;
 use deskstream_proto::control::{Machine, Os, Presence, Streaming, VideoFormat};
 use deskstream_update::Version;
 /// Where General's Check now button is, found by looking at its snapshot.
-const CHECK_NOW_Y: f32 = 434.;
+const CHECK_NOW_Y: f32 = 491.;
 struct Camera {
     dir: PathBuf,
     width: f32,
@@ -384,6 +384,13 @@ fn settings_pages(
             let slug = section.title().to_lowercase().replace(' ', "-");
             camera.save(ui, &format!("{theme}-{slug}"))?;
         }
+        // Without starting at sign-in, showing the window then is kept but disabled.
+        let mut manual = settings.clone();
+        manual.general.show_window_at_sign_in = true;
+        ui.section_title = Section::General.title().into();
+        ui.section_purpose = Section::General.purpose().into();
+        ui.section_rows = pages::rows(Section::General, &manual, &System::default());
+        camera.save(ui, &format!("{theme}-general-manual-start"))?;
         host_pages(ui, camera, &settings, &system, theme)?;
         ui.section_title = Section::Video.title().into();
         ui.section_purpose = Section::Video.purpose().into();

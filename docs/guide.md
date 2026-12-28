@@ -215,7 +215,8 @@ This guide follows the main branch. Release builds may have different labels or 
 
 The gear in the launcher's title bar opens Settings, in sections:
 
-- General: start at sign-in, what closing the window does, light or dark or following the OS,
+- General: start at sign-in, and whether that shows the window or waits in the tray or menu bar
+  (the default), what closing the window does, light or dark or following the OS,
   whether starting the app connects to the device used last once it answers (starting it
   again while it waits in the tray counts; starting at sign-in and opening it from the tray do
   not), and whether to [check for updates](#updates) daily, with Check now beside the version.

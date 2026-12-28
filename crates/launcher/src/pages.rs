@@ -291,6 +291,15 @@ pub fn rows(section: Section, settings: &Settings, system: &System) -> Vec<Setti
                 "",
                 system.start_at_sign_in,
             ),
+            SettingRow {
+                disabled: !system.start_at_sign_in,
+                ..toggle(
+                    "show-window-at-sign-in",
+                    "Show window at sign-in",
+                    "",
+                    settings.general.show_window_at_sign_in,
+                )
+            },
             choose("close", "On close", "", CLOSE, settings.general.close),
             choose("theme", "Theme", "", THEMES, settings.general.theme),
             choose(
@@ -698,6 +707,9 @@ fn apply_every(
 ) -> Result<Outcome, String> {
     match (id, change) {
         ("start-at-sign-in", Change::Toggled(on)) => return Ok(Outcome::StartAtSignIn(on)),
+        ("show-window-at-sign-in", Change::Toggled(on)) => {
+            settings.general.show_window_at_sign_in = on;
+        }
         ("close", Change::Chosen(index)) => settings.general.close = chosen(index, CLOSE)?,
         ("theme", Change::Chosen(index)) => settings.general.theme = chosen(index, THEMES)?,
         ("on-open", Change::Chosen(index)) => settings.general.on_open = chosen(index, ON_OPEN)?,
@@ -1502,6 +1514,20 @@ mod tests {
         );
         // Every device's settings never changed.
         assert_eq!(settings, Settings::default());
+    }
+
+    #[test]
+    fn showing_the_window_at_sign_in_is_disabled_unless_starting_then() {
+        let settings = Settings::default();
+        let disabled = |system: &System| {
+            row(
+                &rows(Section::General, &settings, system),
+                "show-window-at-sign-in",
+            )
+            .disabled
+        };
+        assert!(!disabled(&system()));
+        assert!(disabled(&System::default()));
     }
 
     #[test]

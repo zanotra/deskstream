@@ -46,7 +46,7 @@ const UPDATE_HANDOVER: Duration = Duration::from_secs(30);
 
 /// Options for the desktop app window and tray.
 pub struct Options {
-    /// Wait in the tray or menu bar instead of opening the window, as at sign-in.
+    /// Started at sign-in: wait in the tray or menu bar unless the settings show the window then.
     pub background: bool,
     /// Where to keep this computer's client identity, paired devices and settings, instead of the
     /// per-user default.
@@ -99,10 +99,7 @@ pub fn run(mut options: Options) -> Result<()> {
             core.connect_on_reopen();
         })
     })?;
-    if app.core.show_on_start(options.background) {
-        app.core.open();
-        app.core.connect_on_open();
-    }
+    app.core.started(options.background);
     platform::run(theme == Theme::Light, move |event, shell| {
         app.event(event, shell)
     })

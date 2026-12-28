@@ -11,7 +11,7 @@ impl Frame<'_> {
             "Allow connections to this device",
             "Paired devices can see and control this screen and hear audio.",
             s.host_enabled,
-            A::HostToggled(!s.host_enabled),
+            Some(A::HostToggled(!s.host_enabled)),
         );
         if s.host_enabled {
             y = self.status(y + 16., false);

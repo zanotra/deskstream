@@ -219,6 +219,29 @@ fn toggle_dropdown_and_segment_dispatch_distinct_choices() {
     assert_eq!(click(&mut v, mode.clone()), [mode]);
 }
 #[test]
+fn a_disabled_toggle_takes_no_input() {
+    let toggle = A::SettingToggled("wait".into(), true);
+    let view = |disabled| {
+        ready(ViewState {
+            page: Page::Section,
+            section_rows: vec![SettingRow {
+                disabled,
+                ..setting(Control::Toggle, "wait")
+            }],
+            ..Default::default()
+        })
+    };
+    let r = bounds(&view(false), toggle.clone());
+    let (x, y) = (r.x + r.w / 2., r.cy());
+    let press = |mut v: LauncherView| {
+        let mut actions = v.input(PointerDown { x, y });
+        actions.extend(v.input(PointerUp { x, y }));
+        actions
+    };
+    assert_eq!(press(view(false)), [toggle]);
+    assert!(press(view(true)).is_empty());
+}
+#[test]
 fn wide_choice_falls_back_to_select_and_escape_closes_before_leaving() {
     let mut row = setting(Control::Choice, "mode");
     row.options

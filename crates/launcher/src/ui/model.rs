@@ -135,6 +135,8 @@ pub struct SettingRow {
     pub unit: String,
     pub placeholder: String,
     pub overridden: bool,
+    /// A toggle that does nothing while another setting is off: dimmed, and takes no input.
+    pub disabled: bool,
 }
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct SectionLink {

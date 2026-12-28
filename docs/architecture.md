@@ -1039,7 +1039,10 @@ pages and the command line (`deskstream sound`, `deskstream microphone`, `deskst
   and microphone, `launcher.json`'s stats setting and clipboard sharing from `known_hosts.json`
   (shared only if every paired device had it on), then deletes `audio.json`. Opening the paired
   devices makes the settings file first, since writing them drops their old per-device field.
-- Starting at sign-in stays in Windows' Run key, which is what Windows reads.
+- Starting at sign-in stays in Windows' Run key or the Mac's LaunchAgent, which is what each OS
+  reads. The entry always passes `--background`, and the launcher then shows its window only if
+  `show_window_at_sign_in` (off unless turned on) says so. It never connects at sign-in, because a
+  session takes the keyboard.
 - Whether to check for updates (`check_for_updates`, on unless turned off) is a general value the
   launcher reads; sessions ignore it.
 

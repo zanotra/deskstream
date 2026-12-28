@@ -25,7 +25,7 @@ use clap::{Parser, Subcommand};
 #[derive(Debug, Parser)]
 #[command(name = "deskstream", version)]
 struct Cli {
-    /// Wait in the tray or menu bar instead of opening the window, as at sign-in.
+    /// Start as at sign-in: wait in the tray or menu bar unless Settings shows the window then.
     #[arg(long)]
     background: bool,
     /// Where to keep this computer's client identity, paired devices and settings, instead of
