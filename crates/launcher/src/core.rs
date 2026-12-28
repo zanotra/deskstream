@@ -314,8 +314,21 @@ impl<H: HostControl, C: Connections, O: System, U: Updater> Launcher<H, C, O, U>
     pub fn busy(&self) -> bool {
         self.session.is_some()
     }
-    pub fn show_on_start(&self, background: bool) -> bool {
-        !background || (self.page == Page::Setup && self.step == SetupStep::Permissions)
+    /// Opens the window and connects as the settings ask when the app starts, `background` when the
+    /// OS started it at sign-in. A session takes the keyboard, so sign-in never starts one.
+    pub fn started(&mut self, background: bool) {
+        if self.show_on_start(background) {
+            self.open();
+        }
+        if !background {
+            self.connect_on_open();
+        }
+    }
+
+    fn show_on_start(&self, background: bool) -> bool {
+        !background
+            || self.settings.general.show_window_at_sign_in
+            || (self.page == Page::Setup && self.step == SetupStep::Permissions)
     }
 
     pub fn poll_permissions(&self) -> bool {

@@ -91,7 +91,15 @@ impl Frame<'_> {
         }
         self.rows(y, rows, device)
     }
-    fn label(&mut self, y: f32, w: f32, label: &str, description: &str, min_height: f32) -> f32 {
+    fn label(
+        &mut self,
+        y: f32,
+        w: f32,
+        label: &str,
+        description: &str,
+        min_height: f32,
+        ink: Color,
+    ) -> f32 {
         let lines = self.text.wrap(Face::Medium, 14., label, w);
         let mut top = if description.is_empty() && lines.len() == 1 {
             y + ((min_height - 17.) / 2.).max(0.)
@@ -99,7 +107,7 @@ impl Frame<'_> {
             y
         };
         for line in lines {
-            self.line((self.x, top + 8.), w, line, Face::Medium, 14., self.p.fg);
+            self.line((self.x, top + 8.), w, line, Face::Medium, 14., ink);
             top += 17.;
         }
         if !description.is_empty() {
@@ -118,23 +126,27 @@ impl Frame<'_> {
         }
         top.max(y + min_height)
     }
+    /// Draws a toggle that sends `action`, or a disabled one without it.
     pub fn toggle(
         &mut self,
         y: f32,
         label: &str,
         description: &str,
         checked: bool,
-        action: A,
+        action: Option<A>,
     ) -> f32 {
-        let end = self.label(y, self.room - 52., label, description, 32.);
+        let p = self.p;
+        let disabled = action.is_none();
+        let ink = if disabled { p.muted_fg } else { p.fg };
+        let end = self.label(y, self.room - 52., label, description, 32., ink);
         let cy = (end + y) / 2.;
         let x = self.x + self.room - 36.;
-        let p = self.p;
-        let hover = self.hit(Rect::new(self.x, y, self.room, end - y), action);
+        let row = Rect::new(self.x, y, self.room, end - y);
+        let hover = action.is_some_and(|action| self.hit(row, action));
         self.rect(
             Rect::new(x, cy - 10., 36., 20.),
             10.,
-            if checked {
+            if checked && !disabled {
                 p.primary
             } else if hover {
                 p.border_strong
@@ -145,7 +157,11 @@ impl Frame<'_> {
         self.rect(
             Rect::new(x + if checked { 19. } else { 3. }, cy - 7., 14., 14.),
             7.,
-            if checked { p.primary_fg } else { p.muted_fg },
+            if checked && !disabled {
+                p.primary_fg
+            } else {
+                p.muted_fg
+            },
         );
         end
     }
@@ -158,7 +174,14 @@ impl Frame<'_> {
             if row.control == Control::Update {
                 let w = self.button_width("Check now", Glyph::None);
                 let start = y;
-                y = self.label(y, self.room - w - 12., &row.label, &row.explanation, 32.);
+                y = self.label(
+                    y,
+                    self.room - w - 12.,
+                    &row.label,
+                    &row.explanation,
+                    32.,
+                    self.p.fg,
+                );
                 self.button(
                     self.x + self.room,
                     (start + y) / 2. - 16.,
@@ -175,7 +198,7 @@ impl Frame<'_> {
                     &row.label,
                     &row.explanation,
                     row.checked,
-                    A::SettingToggled(row.id.clone(), !row.checked),
+                    (!row.disabled).then(|| A::SettingToggled(row.id.clone(), !row.checked)),
                 );
                 continue;
             }
@@ -195,7 +218,14 @@ impl Frame<'_> {
                 _ => &row.explanation,
             };
             let start = y;
-            y = self.label(y, label_width, &row.label, description, min_height);
+            y = self.label(
+                y,
+                label_width,
+                &row.label,
+                description,
+                min_height,
+                self.p.fg,
+            );
             let top = (start + y) / 2. - 16.;
             if row.overridden {
                 self.tool(

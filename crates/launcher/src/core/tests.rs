@@ -892,6 +892,29 @@ fn removal_refreshes_host_once_with_or_without_device_overrides() {
 }
 
 #[test]
+fn sign_in_shows_the_window_only_when_asked_and_never_connects() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = launch(&dir, false);
+    app.paired("first", Ok(peer("first", 1)));
+    app.remembered.used("first", std::time::SystemTime::now());
+    app.edit(|settings| settings.general.on_open = OnOpen::ConnectLast);
+    app.take_updates();
+
+    app.started(true);
+    assert!(!app.take_updates().show_window);
+    assert!(app.connect_when_seen.is_none());
+
+    app.change("show-window-at-sign-in", Change::Toggled(true));
+    app.started(true);
+    assert!(app.take_updates().show_window);
+    assert!(app.connect_when_seen.is_none());
+
+    app.started(false);
+    assert!(app.take_updates().show_window);
+    assert_eq!(app.connect_when_seen.as_deref(), Some("first"));
+}
+
+#[test]
 fn damaged_history_does_not_force_setup_to_open_in_the_background() {
     let dir = tempfile::tempdir().unwrap();
     data(&dir).settings().unwrap();
