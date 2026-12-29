@@ -11,8 +11,11 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
-use windows::Win32::Storage::FileSystem::{MOVEFILE_DELAY_UNTIL_REBOOT, MoveFileExW};
+use windows::Win32::Foundation::{CloseHandle, GENERIC_WRITE, WAIT_OBJECT_0};
+use windows::Win32::Storage::FileSystem::{
+    DELETE, FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_OPEN_REPARSE_POINT, MOVEFILE_DELAY_UNTIL_REBOOT,
+    MoveFileExW,
+};
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
 use windows::core::{HSTRING, PCWSTR};
 
@@ -27,6 +30,8 @@ pub struct Staged {
 pub struct Swapped {
     exe: PathBuf,
     old: PathBuf,
+    /// Held while the swap may still be undone.
+    _lock: Option<File>,
 }
 
 fn beside(exe: &Path, suffix: &str) -> PathBuf {
@@ -71,23 +76,39 @@ impl Drop for Staged {
 
 /// Whether this process may put a new copy beside the running one, or needs an administrator to.
 pub fn folder_takes_files() -> Result<bool> {
-    let new = beside(&current()?, ".new");
-    match create(&new) {
+    let exe = current()?;
+    match lock(&exe) {
         Ok(_) => Ok(true),
         Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => Ok(false),
-        Err(error) => Err(error).with_context(|| format!("could not create {}", new.display())),
+        Err(error) => Err(error).with_context(|| cannot_lock(&exe)),
     }
 }
 
-/// Creates `path` for this process alone, in place of whatever has that name: a link there is
-/// removed, not written through, and another installer writing there fails this one.
+/// Keeps every other installer from `exe` until dropped, which removes the file it leaves.
+fn lock(exe: &Path) -> std::io::Result<File> {
+    File::options()
+        // Creating needs `write`, though the mode below is what opens it.
+        .write(true)
+        .access_mode(GENERIC_WRITE.0 | DELETE.0)
+        .create(true)
+        .share_mode(0)
+        // The file itself goes when closed, never what a link in its place leads to.
+        .custom_flags((FILE_FLAG_DELETE_ON_CLOSE | FILE_FLAG_OPEN_REPARSE_POINT).0)
+        .open(beside(exe, ".lock"))
+}
+
+fn cannot_lock(exe: &Path) -> String {
+    format!(
+        "could not start replacing {}, or another update is",
+        exe.display()
+    )
+}
+
+/// Creates `path` in place of whatever has that name: a link there is removed, not written
+/// through.
 fn create(path: &Path) -> std::io::Result<File> {
     remove(path)?;
-    File::options()
-        .write(true)
-        .create_new(true)
-        .share_mode(0)
-        .open(path)
+    File::options().write(true).create_new(true).open(path)
 }
 
 /// Checks the download staged in `dir` again, moves the running copy aside and puts the new one
@@ -96,6 +117,7 @@ pub fn install(dir: &Path) -> Result<Swapped> {
     let exe = current()?;
     let new = beside(&exe, ".new");
     let version = Version::parse(env!("CARGO_PKG_VERSION")).context("this build's version")?;
+    let lock = lock(&exe).with_context(|| cannot_lock(&exe))?;
     let copy = read_staged(dir, &release_key(), PLATFORM, &version)?;
     // Closed before the swap, which renames it.
     let swapped = create(&new)
@@ -104,7 +126,7 @@ pub fn install(dir: &Path) -> Result<Swapped> {
             file.sync_all()
         })
         .with_context(|| format!("could not write {}", new.display()))
-        .and_then(|()| swap(exe, &new));
+        .and_then(|()| swap(exe, &new, lock));
     if swapped.is_err()
         && let Err(error) = remove(&new)
     {
@@ -113,7 +135,7 @@ pub fn install(dir: &Path) -> Result<Swapped> {
     swapped
 }
 
-fn swap(exe: PathBuf, new: &Path) -> Result<Swapped> {
+fn swap(exe: PathBuf, new: &Path, lock: File) -> Result<Swapped> {
     let old = beside(&exe, ".old");
     remove(&old).with_context(|| format!("could not remove {}", old.display()))?;
     rename(&exe, &old)?;
@@ -123,7 +145,11 @@ fn swap(exe: PathBuf, new: &Path) -> Result<Swapped> {
         }
         return Err(error);
     }
-    Ok(Swapped { exe, old })
+    Ok(Swapped {
+        exe,
+        old,
+        _lock: Some(lock),
+    })
 }
 
 impl Swapped {
@@ -133,6 +159,7 @@ impl Swapped {
         Ok(Self {
             old: beside(&exe, ".old"),
             exe,
+            _lock: None,
         })
     }
 
