@@ -460,7 +460,6 @@ fn available() -> UpdateView {
         title: "DeskStream 9.0.0 is available".into(),
         detail: "You have 0.3.0. DeskStream restarts to finish.".into(),
         action: "Update".into(),
-        can_act: true,
         ..Default::default()
     }
 }
@@ -510,7 +509,7 @@ fn the_update_icon_opens_its_popup_above_it_and_a_press_outside_closes_it() {
 }
 
 #[test]
-fn check_now_opens_the_popup_beside_it_and_a_blocked_update_cannot_be_pressed() {
+fn check_now_opens_the_popup_beside_it() {
     let mut v = ready(ViewState {
         page: Page::Section,
         section_rows: vec![setting(Control::Update, "version")],
@@ -531,15 +530,11 @@ fn check_now_opens_the_popup_beside_it_and_a_blocked_update_cannot_be_pressed() 
     assert!(v.hits.iter().all(|h| h.id != A::Update.into()));
 
     let mut s = v.state().clone();
-    s.update = UpdateView {
-        can_act: false,
-        detail: "Updating restarts DeskStream. End the session first.".into(),
-        ..available()
-    };
+    s.update = available();
     v.set_state(s);
     render(&mut v);
     assert!(v.input.popup.is_some(), "the popup follows the answer");
-    assert!(v.hits.iter().all(|h| h.id != A::Update.into()));
+    assert_eq!(click(&mut v, A::Update), [A::Update]);
 }
 
 #[test]
@@ -560,18 +555,24 @@ fn every_update_stage_draws_in_both_themes() {
                 update: UpdateView {
                     stage,
                     progress: Some(0.4),
+                    // The longest label.
+                    action: "End and update".into(),
                     ..available()
                 },
                 ..Default::default()
             });
             click(&mut v, FocusId::UpdateIcon);
-            let frame = v.render(360, 440, 2., Instant::now()).expect("frame");
+            let frame = v.render(720, 880, 2., Instant::now()).expect("frame");
             assert!(frame.pixels().iter().all(|c| c.alpha() == 255));
             let popup = bounds(&v, FocusId::Popup);
             assert!(
                 popup.x >= 8. && popup.x + popup.w <= 352.,
                 "{stage:?} {popup:?}"
             );
+            if stage != UpdateStage::Installing {
+                let notes = bounds(&v, A::OpenReleaseNotes);
+                assert!(notes.x >= popup.x + 8., "{stage:?} {popup:?} {notes:?}");
+            }
             assert!(
                 popup.y >= 0. && popup.y + popup.h <= 440.,
                 "{stage:?} {popup:?}"

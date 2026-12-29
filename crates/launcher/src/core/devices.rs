@@ -223,18 +223,21 @@ impl<H: HostControl, C: Connections, O: System, U: Updater> Launcher<H, C, O, U>
         }
         match action {
             Some(Action::Connect) => self.connect(index),
-            Some(Action::Disconnect) => {
-                if let Some(disconnect) = self.session.as_mut().and_then(|s| s.disconnect.take()) {
-                    disconnect();
-                    self.updates.cards = true;
-                }
-            }
+            Some(Action::Disconnect) => self.disconnect_session(),
             Some(Action::PairAgain) => {
                 self.updates.pair_address = Some(watch.entry.known.address.clone());
                 self.page = Page::Pair;
             }
             Some(Action::CheckAgain) => self.check_again(index),
             None => {}
+        }
+    }
+
+    /// Asks the session started here to end, which `ended` answers.
+    pub(super) fn disconnect_session(&mut self) {
+        if let Some(disconnect) = self.session.as_mut().and_then(|s| s.disconnect.take()) {
+            disconnect();
+            self.updates.cards = true;
         }
     }
 
@@ -303,6 +306,7 @@ impl<H: HostControl, C: Connections, O: System, U: Updater> Launcher<H, C, O, U>
             }
             Err(error) => self.session_failure(rows::capitalized(&format!("{error:#}"))),
         }
+        self.sessions_changed();
     }
 
     pub fn pair(&mut self, address: &str, pin: &str) {

@@ -94,7 +94,6 @@ pub struct UpdateView {
     pub progress: Option<f32>,
     /// The button's label, or empty for none.
     pub action: String,
-    pub can_act: bool,
 }
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct PairedClientRow {

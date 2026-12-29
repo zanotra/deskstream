@@ -84,8 +84,13 @@ signature from GitHub and sends nothing else.
 
 An update installs only when the release key signed its checksums, and on a Mac only when the new
 app is signed by the same certificate as the one running, which also keeps its Screen Recording
-and Accessibility permissions. Updating restarts DeskStream, so it waits for sessions in either
-direction to end.
+and Accessibility permissions.
+
+Updating restarts DeskStream, which ends a session in either direction. While one runs, the button
+says **End and update**. The session goes on during the download and ends once the new
+version is in place, so an update that fails leaves it running. You can update a device you are
+controlling this way too: connect to it again once it has restarted. A session that starts after
+you press **Update** holds the restart back until you press the button again.
 
 DeskStream updates itself where it is, so it needs to be able to write to its folder: a copy in
 `/Applications` or a user folder on a Mac, or anywhere your account can write to on Windows. A Mac
@@ -408,7 +413,8 @@ deskstream.exe host service install       # registers DeskstreamHost (starts aut
 deskstream.exe host service start         # starts the service right away
 deskstream.exe host service status        # shows service state and PID (no elevation needed)
 deskstream.exe host service stop          # stops the service
-deskstream.exe host service restart       # stops it if it runs, then starts it (not during a session)
+deskstream.exe host service restart       # stops it if it runs, then starts it (refuses during a session)
+deskstream.exe host service restart --end-session   # restarts even then, ending the session
 deskstream.exe host service uninstall     # stops and removes the service
 ```
 

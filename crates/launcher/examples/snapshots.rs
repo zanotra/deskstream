@@ -254,7 +254,11 @@ fn updates(ui: &mut ViewState, camera: &Camera, hosts: Vec<HostRow>) -> Result<(
         ("checking", Update::Checking, false),
         ("latest", Update::Latest, false),
         ("available", Update::Available(next.clone()), false),
-        ("available-blocked", Update::Available(next.clone()), true),
+        (
+            "available-in-session",
+            Update::Available(next.clone()),
+            true,
+        ),
         (
             "downloading",
             Update::Downloading {
@@ -264,7 +268,7 @@ fn updates(ui: &mut ViewState, camera: &Camera, hosts: Vec<HostRow>) -> Result<(
             },
             false,
         ),
-        ("ready-blocked", Update::Ready(next.clone()), true),
+        ("ready-in-session", Update::Ready(next.clone()), true),
         ("installing", Update::Installing(next.clone()), false),
         ("installed", Update::Installed(next.clone()), false),
         (
@@ -300,8 +304,8 @@ fn updates(ui: &mut ViewState, camera: &Camera, hosts: Vec<HostRow>) -> Result<(
         ui.selected = -1;
         ui.update = update_view(&Update::Available(next.clone()), false);
         camera.save(ui, &format!("{theme}-update-badge"))?;
-        for (slug, update, blocked) in &states {
-            ui.update = update_view(update, *blocked);
+        for (slug, update, in_session) in &states {
+            ui.update = update_view(update, *in_session);
             // A check's answer has no icon: Check now opens it.
             if ui.update.badge {
                 ui.page = Page::Hosts;
@@ -312,8 +316,8 @@ fn updates(ui: &mut ViewState, camera: &Camera, hosts: Vec<HostRow>) -> Result<(
         ui.section_title = Section::General.title().into();
         ui.section_purpose = Section::General.purpose().into();
         ui.section_rows = pages::rows(Section::General, &Settings::default(), &System::default());
-        for (slug, update, blocked) in &states {
-            ui.update = update_view(update, *blocked);
+        for (slug, update, in_session) in &states {
+            ui.update = update_view(update, *in_session);
             if !ui.update.badge || *slug == "available" {
                 camera.capture(
                     ui,

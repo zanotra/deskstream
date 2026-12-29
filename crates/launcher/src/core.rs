@@ -24,7 +24,7 @@ mod devices;
 mod tests;
 mod updates;
 
-pub use updates::{Update, view as update_view};
+pub use updates::{Install, Update, view as update_view};
 
 pub trait HostControl {
     fn sync(&mut self, settings: &Settings);
@@ -82,7 +82,8 @@ pub trait Updater {
     /// and answered through `Launcher::downloaded`.
     fn download(&self, version: &deskstream_update::Version);
     /// Puts the downloaded copy in this one's place, answered through `Launcher::installed`.
-    fn install(&self);
+    /// Without `ends_sessions` it leaves a session of the Windows service alone.
+    fn install(&self, ends_sessions: bool);
     /// Starts the installed copy, for this one to quit.
     fn relaunch(&self) -> Result<()>;
 }
@@ -155,6 +156,10 @@ pub struct Launcher<H, C: Connections, O, U> {
     first_run: bool,
     visible: bool,
     update: Update,
+    /// The update was asked for while a session ran, so it ends sessions to restart.
+    update_ends_sessions: bool,
+    /// The last install found the Windows service hosting a session.
+    service_session: bool,
     /// A check is on its way, whether from the window or the schedule.
     checking: bool,
     updates: Updates,
@@ -216,6 +221,8 @@ impl<H: HostControl, C: Connections, O: System, U: Updater> Launcher<H, C, O, U>
             first_run: false,
             visible: false,
             update: Update::Unknown,
+            update_ends_sessions: false,
+            service_session: false,
             checking: false,
             updates: Updates::default(),
         };
@@ -563,6 +570,7 @@ impl<H: HostControl, C: Connections, O: System, U: Updater> Launcher<H, C, O, U>
             }
         }
         self.look_elsewhere();
+        self.sessions_changed();
     }
 
     pub fn retell(&mut self) {

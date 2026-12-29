@@ -1130,12 +1130,19 @@ states and their order have unit tests with a fake updater.
   --strict` says it meets the running bundle's designated requirement, which keeps Screen
   Recording and Accessibility granted. An ad-hoc signed copy names only its own hash there, so it
   cannot update itself. On Windows it is the portable `.exe`, written to `<exe>.new`.
-- Installing waits until no session runs in either direction: the popup's button is off while one
-  does. On a Mac the bundle is moved into the update folder and the new one renamed into its
+- Restarting ends sessions in both directions, so the popup's button says so while one runs, and
+  pressing it then allows it. They end only after the new copy is in place, the outgoing one
+  through its child process and the hosted one with an ordinary close, and the restart follows once
+  both are gone. A client that connects again meanwhile is disconnected again. A session that
+  starts after the press was not agreed to, so it holds the update until the next press.
+- On a Mac the bundle is moved into the update folder and the new one renamed into its
   place, two renames on one volume. On Windows the running `.exe` is renamed to `<exe>.old`,
   which Windows allows, and `<exe>.new` takes its name. When the `DeskstreamHost` service runs that
   file, the launcher runs `deskstream host service restart` elevated; declining the prompt puts the
-  old file back and the popup shows the failure.
+  old file back and the popup shows the failure. The launcher learns of the service's own session
+  only when it installs: without leave to end it nothing is replaced and the popup asks, and with
+  leave the command gets `--end-session`. The new copy runs that command, so later versions must
+  keep accepting it.
 - The new copy starts with `--updated-from <pid>` and the same data directory, and waits up to
   30 seconds for the old one to quit before taking the single-instance lock. Every start removes
   what an update left behind: the Mac's update folder, or `<exe>.old` and `<exe>.new`.
