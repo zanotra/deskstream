@@ -238,7 +238,7 @@ jobs:
     # The signing environment holds the certificate, and GitHub lets only v* tags use it, each time
     # after the maintainer approves. A branch run signs ad hoc.
     environment: ${{ github.ref_type == 'tag' && 'signing' || '' }}
-    runs-on: macos-15
+    runs-on: blacksmith-6vcpu-macos-15
     timeout-minutes: 45
     env:
       CARGO_TERM_COLOR: always
