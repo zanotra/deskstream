@@ -997,11 +997,13 @@ also decode the Constrained Baseline stream produced by the Mac's x264 preset.
 
   | Changes a second | Minimum of 1/60 s: median, p95, rate | Picking frames: median, p95, rate |
   | --- | --- | --- |
-  | 60 | 19 ms, 26 to 27 ms, 56 to 58 fps | 12 to 13 ms, 14 to 20 ms, 60 fps |
+  | 60 | 14 to 19 ms, 16 to 27 ms, 56 to 58 fps | 12 to 13 ms, 14 to 21 ms, 60 fps |
   | 78 | 18 ms, 26 to 27 ms, 48 to 49 fps | 12 to 13 ms, 20 ms, 54 fps |
-  | 120 | 14 to 19 ms, 17 to 27 ms, 58 fps | 12 ms, 13 to 20 ms, 60 fps |
+  | 120 | 14 to 19 ms, 17 to 27 ms, 57 to 58 fps | 12 ms, 13 to 21 ms, 60 fps |
 
-  The times are from the display's stamp to the encoder's output.
+  The times are from the display's stamp to the encoder's output. The median and the rate were
+  better in every run, the 95th percentile not in every one: with the minimum it ranged from 16 to
+  27 ms at 60 changes a second.
 
 ### Frames too large for the decoder
 
