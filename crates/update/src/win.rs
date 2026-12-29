@@ -74,16 +74,6 @@ impl Drop for Staged {
     }
 }
 
-/// Whether this process may put a new copy beside the running one, or needs an administrator to.
-pub fn folder_takes_files() -> Result<bool> {
-    let exe = current()?;
-    match lock(&exe) {
-        Ok(_) => Ok(true),
-        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => Ok(false),
-        Err(error) => Err(error).with_context(|| cannot_lock(&exe)),
-    }
-}
-
 /// Keeps every other installer from `exe` until dropped, which removes the file it leaves.
 fn lock(exe: &Path) -> std::io::Result<File> {
     File::options()
@@ -95,13 +85,6 @@ fn lock(exe: &Path) -> std::io::Result<File> {
         // The file itself goes when closed, never what a link in its place leads to.
         .custom_flags((FILE_FLAG_DELETE_ON_CLOSE | FILE_FLAG_OPEN_REPARSE_POINT).0)
         .open(beside(exe, ".lock"))
-}
-
-fn cannot_lock(exe: &Path) -> String {
-    format!(
-        "could not start replacing {}, or another update is",
-        exe.display()
-    )
 }
 
 /// Creates `path` in place of whatever has that name: a link there is removed, not written
@@ -117,7 +100,12 @@ pub fn install(dir: &Path) -> Result<Swapped> {
     let exe = current()?;
     let new = beside(&exe, ".new");
     let version = Version::parse(env!("CARGO_PKG_VERSION")).context("this build's version")?;
-    let lock = lock(&exe).with_context(|| cannot_lock(&exe))?;
+    let lock = lock(&exe).with_context(|| {
+        format!(
+            "could not start replacing {}, or another update is",
+            exe.display()
+        )
+    })?;
     let copy = read_staged(dir, &release_key(), PLATFORM, &version)?;
     // Closed before the swap, which renames it.
     let swapped = create(&new)

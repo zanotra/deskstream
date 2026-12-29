@@ -25,7 +25,7 @@ pub use mac::{Staged, Swapped, cleanup, stage, wait_for_exit};
 #[cfg(windows)]
 mod win;
 #[cfg(windows)]
-pub use win::{Staged, Swapped, cleanup, folder_takes_files, install, stage, wait_for_exit};
+pub use win::{Staged, Swapped, cleanup, install, stage, wait_for_exit};
 
 const RELEASES: &str = "https://github.com/zanotra/deskstream/releases";
 const SUMS: &str = "SHA256SUMS.txt";

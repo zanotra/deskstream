@@ -25,8 +25,8 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
 use windows::Win32::UI::Shell::{
-    SE_ERR_NOASSOC, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
-    ShellExecuteW,
+    IsUserAnAdmin, SE_ERR_NOASSOC, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
+    ShellExecuteExW, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MessageBoxW, SPI_GETCLIENTAREAANIMATION, SW_HIDE,
@@ -245,6 +245,12 @@ pub fn open_url(url: &str) -> Result<()> {
         anyhow::bail!("could not open {url} (Windows error {code})");
     }
     Ok(())
+}
+
+/// Whether this process has an administrator's rights.
+pub fn is_administrator() -> bool {
+    // SAFETY: plain call.
+    unsafe { IsUserAnAdmin() }.as_bool()
 }
 
 /// Runs `exe` with `parameters` as an administrator once the UAC prompt is accepted, and returns

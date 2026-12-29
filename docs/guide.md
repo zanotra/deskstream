@@ -95,10 +95,11 @@ you press **Update** holds the restart back until you press the button again.
 DeskStream updates itself where it is. On Windows it asks for an administrator when your account
 cannot add files to its folder, such as `C:\` or `C:\Program Files`, or when the `DeskstreamHost`
 Windows Service runs the copy being updated and has to restart on the new version. Declining keeps
-the old version. That prompt cannot be seen or answered from another device unless the service
-hosts the session, so keep a copy you update from afar in a folder of your own. On a Mac your
-account must be able to write to the app's folder, and a copy opened straight from the disk image or
-from Downloads asks to be moved to Applications first.
+the old version, and the popup says that the update needs an administrator. That prompt cannot be
+seen or answered from another device unless the service hosts the session, so keep a copy you update
+from afar in a folder of your own. On a Mac your account must be able to write to the app's folder,
+or the popup says that needs an administrator. A copy opened straight from the disk image or from
+Downloads asks to be moved to Applications first.
 
 ## Pair and connect
 

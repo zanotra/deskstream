@@ -1140,21 +1140,23 @@ states and their order have unit tests with a fake updater.
 - Installing on a Mac moves the bundle into the update folder and renames the new one into its
   place, two renames on one volume. On Windows the download is copied to `<exe>.new`, the running
   `.exe` is renamed to `<exe>.old`, which Windows allows, and `<exe>.new` takes its name.
-- On Windows, when the account cannot create `<exe>.new` or the `DeskstreamHost` service runs that
+- On Windows, when the account is denied any of that or the `DeskstreamHost` service runs that
   file, the launcher runs its own `.exe` as an administrator, `deskstream install-update <folder>`,
   behind one prompt. Any program of the user can write to that folder, so the administrator's copy
   trusts nothing in it: it verifies the signature with the key built into it, takes only a newer
-  version, and checks the digest in memory before it writes those bytes to a new `<exe>.new`. It also restarts the service, and puts the old file and its service back if the new one
-  does not start. Declining the prompt changes nothing, and the popup shows the failure.
+  version, and checks the digest in memory before it writes those bytes to a new `<exe>.new`. It
+  also restarts the service, and puts the old file and its service back if the new one does not
+  start. When the prompt is declined, Windows grants no administrator's rights, or a copy with them
+  is denied too, nothing changes and the popup says which.
 - The launcher learns of the service's own session only when it installs: without leave to end it
   nothing is replaced and the popup asks, and with leave the command gets `--end-session`.
 - The new copy starts with `--updated-from <pid>` and the same data directory, and waits up to
   30 seconds for the old one to quit before taking the single-instance lock. Every start removes
   what an update left behind: the Mac's update folder, or the download, `<exe>.old` and
   `<exe>.new`. An `<exe>.old` that only an administrator can remove goes when Windows restarts.
-- A Mac copy that cannot write beside itself says so and points at the release page. That includes
-  one opened from the disk image or translocated by Gatekeeper, which is asked to move to
-  Applications first.
+- A Mac copy whose account may not change its folder says that needs an administrator and points at
+  the release page. One opened from the disk image or translocated by Gatekeeper is asked to move
+  to Applications first.
 - The signing key is the trust root: anyone with it can make every installed copy fetch their
   build, though a Mac still refuses one signed by another certificate. Losing it means installed
   copies can no longer update, so a new key ships only with a release signed by the old one.

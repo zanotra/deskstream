@@ -14,6 +14,10 @@ use deskstream_update::Swapped;
 const SESSION: u8 = 3;
 /// And with this when the service did not start on the new copy, nor again on the old one.
 const SERVICE_DOWN: u8 = 4;
+/// And with this when Windows denies it the files too.
+const DENIED: u8 = 5;
+/// And with this when Windows ran it without an administrator's rights.
+const NOT_ADMINISTRATOR: u8 = 6;
 
 /// Puts the download staged in `dir` in this copy's place, or changes nothing and returns None
 /// while the service hosts a session that `ends_session` does not allow ending.
@@ -22,20 +26,37 @@ pub(super) fn install(dir: &Path, ends_session: bool) -> Result<Option<Swapped>>
     if service && !ends_session && service::session()?.is_some() {
         return Ok(None);
     }
-    if !service && deskstream_update::folder_takes_files()? {
-        return deskstream_update::install(dir).map(Some);
+    if !service {
+        match deskstream_update::install(dir) {
+            Err(error) if denied(&error) => {
+                tracing::info!("asking for an administrator: {error:#}");
+            }
+            installed => return installed.map(Some),
+        }
     }
     let exe = std::env::current_exe().context("could not find DeskStream's executable")?;
     let mut parameters = format!("install-update \"{}\"", dir.display());
     if ends_session {
         parameters.push_str(" --end-session");
     }
-    match crate::system::run_elevated(&exe, &parameters)? {
+    let code = crate::system::run_elevated(&exe, &parameters)
+        .with_context(|| format!("updating {} needs an administrator", exe.display()))?;
+    match code {
         Some(0) => Swapped::by_administrator().map(Some),
         Some(code) if code == u32::from(SESSION) => Ok(None),
         Some(code) if code == u32::from(SERVICE_DOWN) => bail!(
             "the DeskstreamHost service did not restart and may be stopped. Run `deskstream host \
              service start` as administrator to start it or see why"
+        ),
+        Some(code) if code == u32::from(DENIED) => bail!(
+            "Windows denied access to {} even as an administrator. Its folder's permissions or an \
+             antivirus may block it",
+            exe.display()
+        ),
+        Some(code) if code == u32::from(NOT_ADMINISTRATOR) => bail!(
+            "updating {} needs an administrator, and Windows did not grant those rights. Run \
+             DeskStream as administrator and update again",
+            exe.display()
         ),
         Some(code) => bail!(
             "the administrator's copy could not replace {} (exit code {code}). Download the new \
@@ -43,7 +64,8 @@ pub(super) fn install(dir: &Path, ends_session: bool) -> Result<Option<Swapped>>
             exe.display()
         ),
         None => bail!(
-            "updating {} needs an administrator. Try again and approve the prompt",
+            "updating {} needs an administrator, and Windows' prompt was not approved. Try again \
+             and choose Yes",
             exe.display()
         ),
     }
@@ -51,8 +73,18 @@ pub(super) fn install(dir: &Path, ends_session: bool) -> Result<Option<Swapped>>
 
 /// `deskstream install-update`: the administrator's part of `install`.
 pub(crate) fn install_as_administrator(dir: &Path, end_session: bool) -> Result<ExitCode> {
+    // Windows can start it with ordinary rights and no prompt, as where UAC is off.
+    if !crate::system::is_administrator() {
+        return Ok(ExitCode::from(NOT_ADMINISTRATOR));
+    }
     let service = service_runs_this_copy()?;
-    let swapped = deskstream_update::install(dir)?;
+    let swapped = match deskstream_update::install(dir) {
+        Err(error) if denied(&error) => {
+            tracing::error!("{error:#}");
+            return Ok(ExitCode::from(DENIED));
+        }
+        installed => installed?,
+    };
     if service {
         // Asked again just before the service stops: a session may have started since.
         if !end_session {
@@ -81,6 +113,14 @@ pub(crate) fn install_as_administrator(dir: &Path, end_session: bool) -> Result<
         tracing::warn!("{error:#}");
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// Whether Windows denied access to a file, which an administrator may have.
+fn denied(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
+        .any(|error| error.kind() == std::io::ErrorKind::PermissionDenied)
 }
 
 /// Whether the `DeskstreamHost` service runs this copy, and so must restart to run a new one.

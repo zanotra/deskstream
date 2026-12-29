@@ -275,8 +275,9 @@ fn updates(ui: &mut ViewState, camera: &Camera, hosts: Vec<HostRow>) -> Result<(
             "failed",
             Update::Failed {
                 version: Some(next.clone()),
-                error: "Cannot write to C:\\Program Files\\deskstream. Download the new version \
-                        from the release page: Access is denied. (os error 5)."
+                error: "Updating C:\\Program Files\\deskstream\\deskstream.exe needs an \
+                        administrator, and Windows' prompt was not approved. Try again and choose \
+                        Yes."
                     .into(),
             },
             false,
