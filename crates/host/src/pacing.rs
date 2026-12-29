@@ -74,8 +74,9 @@ impl Slots {
     /// About half a second of a 120 Hz display.
     const LEADS_KEPT: usize = 60;
     /// More pictures in a row than this that waited mean that the slots fall between them, as for
-    /// a 60 fps video that began on the other refresh.
-    const WAITED: u32 = 8;
+    /// a 60 fps video that began on the other refresh. Each move brings a frame forward, so fewer
+    /// would let pictures that come a little too fast go well above the stream's rate.
+    const WAITED: u32 = 30;
 
     /// None for a stream that takes every refresh. A display that reports no rate counts as 60 Hz.
     pub fn new(fps: u32, display_hz: f64) -> Option<Self> {
@@ -128,7 +129,10 @@ impl Slots {
         self.waited = if waited { self.waited + 1 } else { 0 };
         self.last = Some(match next {
             // Moving the slots onto the pictures lets the next one go at once.
-            _ if self.whole && self.waited > Self::WAITED => stamp,
+            _ if self.whole && self.waited > Self::WAITED => {
+                self.waited = 0;
+                stamp
+            }
             Some(next) if waited => next,
             // No refresh falls right on the slot. Counting from the one taken would lose frames.
             Some(next) if !self.whole && stamp <= next + self.refresh / 2.0 => next,
@@ -261,7 +265,7 @@ mod tests {
     }
 
     #[test]
-    fn pictures_never_go_faster_than_the_stream() {
+    fn pictures_go_no_faster_than_the_stream() {
         for (fps, hz) in [
             (60, 120.0),
             (60, 144.0),
@@ -270,13 +274,13 @@ mod tests {
             (30, 60.0),
             (60, 119.88),
         ] {
-            for rate in [78.0, hz] {
+            for rate in [f64::from(fps) * 1.05, f64::from(fps) * 1.5, hz] {
                 let sent = through_slots(
                     &mut Slots::new(fps, hz).unwrap(),
                     &changes(f64::min(rate, hz), hz, 10.0),
                 );
                 let got = per_second(&sent);
-                assert!(got <= f64::from(fps) + 0.5, "{fps} of {hz}: {got}");
+                assert!(got <= f64::from(fps) * 1.03, "{fps} of {hz}: {got}");
                 // At the display's rate every slot has a picture.
                 assert!(
                     rate < hz || got > f64::from(fps) - 0.5,
@@ -298,7 +302,11 @@ mod tests {
         let sent = through_slots(&mut slots, &stamps);
         assert_eq!(sent.len(), stamps.len());
         assert!(sent[0].2 > sent[0].1);
-        assert!(sent[10..].iter().all(|(_, came, went)| went == came));
+        assert!(
+            sent[Slots::WAITED as usize + 1..]
+                .iter()
+                .all(|(_, came, went)| went == came)
+        );
     }
 
     #[test]

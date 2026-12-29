@@ -447,7 +447,10 @@ pub fn start(
 impl Capture {
     /// Goes on at `fps`.
     pub fn change_rate(&self, fps: u32) {
-        self.feeding.feed.next().slots = Slots::new(fps, self.refresh_hz);
+        let feed = &self.feeding.feed;
+        feed.next().slots = Slots::new(fps, self.refresh_hz);
+        // A waiting picture may have less time to wait now.
+        feed.changed.notify_one();
         info!(fps, "the capture's rate changed");
     }
 }
