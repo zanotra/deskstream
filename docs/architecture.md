@@ -522,12 +522,13 @@ client pauses it.
   picture, or all that follow would queue and show late. A display with a variable rate may refresh
   as soon as a picture comes, so nothing is held for it. The wait has a stage of its own in the
   timings, and does not count as work when the client judges whether it is falling behind.
-  Two 5 s runs of each, with median times, on a MacBook Pro's display at 60 Hz, old and new in turn:
+  Four 5 s runs of each on a MacBook Pro's display at 60 Hz, old and new in turn. Waiting did well
+  only when pictures happened to come at a good time:
 
-  | Stream | Waiting for the last picture: shown, arrival to screen | A refresh each: shown, arrival to screen |
+  | Stream | Waiting for the last picture: shown, median arrival to screen | A refresh each: shown, median arrival to screen |
   | --- | --- | --- |
-  | 60 fps | 177 and 222 of 301, 40 and 28 ms | 299 and 301, 24 and 33 ms |
-  | 64 fps | 169 and 181 of 321, 39 and 37 ms | 294 and 295, 31 ms |
+  | 60 fps | 177 to 293 of 301, 22 to 42 ms | 298 to 301, 22 to 33 ms |
+  | 64 fps | 169 to 239 of 321, 27 to 39 ms | 293 to 295, 31 to 32 ms |
 
 - The encoder runs in real-time mode, no B-frames, and makes a keyframe only on request, or on
   NVENC when its bitrate goes down.
