@@ -1124,32 +1124,37 @@ states and their order have unit tests with a fake updater.
   against `crates/update/release-key.pub`, built into the app, and the sums must name exactly one
   asset for this platform, whose name gives the version. A version newer than this one by semver
   is offered; prereleases are never the latest release, so they are never offered.
-- The download streams to a file beside the running copy while it is hashed, and is used only if
-  its SHA-256 is the signed one. On a Mac it is `deskstream-<version>-macos-arm64.zip`, unpacked
-  with `ditto` into `.deskstream.app-update/` and accepted only if `codesign --verify --deep
-  --strict` says it meets the running bundle's designated requirement, which keeps Screen
+- The download is hashed as it streams to a file and is used only if its SHA-256 is the signed
+  one. On a Mac it is `deskstream-<version>-macos-arm64.zip`, saved beside the running copy,
+  unpacked with `ditto` into `.deskstream.app-update/` and accepted only if `codesign --verify
+  --deep --strict` says it meets the running bundle's designated requirement, which keeps Screen
   Recording and Accessibility granted. An ad-hoc signed copy names only its own hash there, so it
-  cannot update itself. On Windows it is the portable `.exe`, written to `<exe>.new`.
+  cannot update itself. On Windows it is the portable `.exe`, saved with the sums and their
+  signature in `deskstream-update` in the user's temporary folder.
 - Restarting ends sessions in both directions, so the popup's button says so while one runs, and
   pressing it then allows it. They end only after the new copy is in place, the outgoing one
   through its child process and the hosted one with an ordinary close, and the restart follows once
   both are gone. The press covers the sessions of that moment. A hosted client that connects
   again meanwhile is still covered, by its fingerprint, and is disconnected again; any other new
   session holds the update until the next press.
-- On a Mac the bundle is moved into the update folder and the new one renamed into its
-  place, two renames on one volume. On Windows the running `.exe` is renamed to `<exe>.old`,
-  which Windows allows, and `<exe>.new` takes its name. When the `DeskstreamHost` service runs that
-  file, the launcher runs `deskstream host service restart` elevated; declining the prompt puts the
-  old file back and the popup shows the failure. The launcher learns of the service's own session
-  only when it installs: without leave to end it nothing is replaced and the popup asks, and with
-  leave the command gets `--end-session`. The new copy runs that command, so later versions must
-  keep accepting it. If the service then fails to start, the old file is back but the service
-  stays stopped, and the popup says it may be.
+- Installing on a Mac moves the bundle into the update folder and renames the new one into its
+  place, two renames on one volume. On Windows the download is copied to `<exe>.new`, the running
+  `.exe` is renamed to `<exe>.old`, which Windows allows, and `<exe>.new` takes its name.
+- On Windows, when the account cannot create `<exe>.new` or the `DeskstreamHost` service runs that
+  file, the launcher runs its own `.exe` as an administrator, `deskstream install-update <folder>`,
+  behind one prompt. Any program of the user can write to that folder, so the administrator's copy
+  trusts nothing in it: it verifies the signature with the key built into it, takes only a newer
+  version, and hashes the bytes as it writes `<exe>.new` in the folder only administrators can
+  change. It also restarts the service, and puts the old file and its service back if the new one
+  does not start. Declining the prompt changes nothing, and the popup shows the failure.
+- The launcher learns of the service's own session only when it installs: without leave to end it
+  nothing is replaced and the popup asks, and with leave the command gets `--end-session`.
 - The new copy starts with `--updated-from <pid>` and the same data directory, and waits up to
   30 seconds for the old one to quit before taking the single-instance lock. Every start removes
-  what an update left behind: the Mac's update folder, or `<exe>.old` and `<exe>.new`.
-- A copy that cannot write beside itself says so and points at the release page. On a Mac that
-  includes one opened from the disk image or translocated by Gatekeeper, which is asked to move to
+  what an update left behind: the Mac's update folder, or the download, `<exe>.old` and
+  `<exe>.new`. An `<exe>.old` that only an administrator can remove goes when Windows restarts.
+- A Mac copy that cannot write beside itself says so and points at the release page. That includes
+  one opened from the disk image or translocated by Gatekeeper, which is asked to move to
   Applications first.
 - The signing key is the trust root: anyone with it can make every installed copy fetch their
   build, though a Mac still refuses one signed by another certificate. Losing it means installed

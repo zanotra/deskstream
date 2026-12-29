@@ -25,7 +25,7 @@ pub use mac::{Staged, Swapped, cleanup, stage, wait_for_exit};
 #[cfg(windows)]
 mod win;
 #[cfg(windows)]
-pub use win::{Staged, Swapped, cleanup, stage, wait_for_exit};
+pub use win::{Staged, Swapped, cleanup, folder_takes_files, install, stage, wait_for_exit};
 
 const RELEASES: &str = "https://github.com/zanotra/deskstream/releases";
 const SUMS: &str = "SHA256SUMS.txt";
@@ -45,6 +45,11 @@ pub struct Release {
     /// This computer's download, named as published.
     asset: String,
     sha256: [u8; 32],
+    /// What proves the two above, for a copy with other rights to check again.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    sums: String,
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    signature: String,
 }
 
 /// The page with a release's notes.
@@ -64,9 +69,9 @@ impl Release {
         key: &minisign_verify::PublicKey,
         platform: &str,
     ) -> Result<Self> {
-        let signature = minisign_verify::Signature::decode(signature)
+        let signed = minisign_verify::Signature::decode(signature)
             .map_err(|error| anyhow!("the release's signature is unreadable: {error}"))?;
-        key.verify(sums.as_bytes(), &signature, false)
+        key.verify(sums.as_bytes(), &signed, false)
             .map_err(|error| anyhow!("the release's signature does not match its key: {error}"))?;
         let mut found = None;
         for line in sums.lines().filter(|line| !line.trim().is_empty()) {
@@ -92,6 +97,8 @@ impl Release {
                 asset: name.to_owned(),
                 sha256: parse_digest(digest)
                     .with_context(|| format!("{name} in {SUMS} has no valid digest"))?,
+                sums: sums.to_owned(),
+                signature: signature.to_owned(),
             });
         }
         found.context("the latest release has no download for this computer")
@@ -172,17 +179,80 @@ fn download(
         .with_context(|| format!("could not download {url}"))?;
     let total = response.body().content_length();
     let mut body = response.body_mut().with_config().limit(u64::MAX).reader();
+    write_verified(&mut body, path, &release.sha256, total, progress)
+        .with_context(|| format!("could not download {url}"))
+}
+
+/// Writes `from` to a new file at `path`, and fails unless its digest is `sha256`.
+fn write_verified(
+    from: &mut dyn Read,
+    path: &Path,
+    sha256: &[u8; 32],
+    total: Option<u64>,
+    progress: &mut dyn FnMut(u64, Option<u64>),
+) -> Result<()> {
     let file =
         File::create(path).with_context(|| format!("could not create {}", path.display()))?;
     let mut out = BufWriter::new(file);
-    copy_verified(&mut body, &mut out, &release.sha256, total, progress)
-        .with_context(|| format!("could not download {url}"))?;
+    copy_verified(from, &mut out, sha256, total, progress)?;
     let file = out
         .into_inner()
         .map_err(|error| error.into_error())
         .with_context(|| format!("could not write {}", path.display()))?;
     file.sync_all()
         .with_context(|| format!("could not write {}", path.display()))
+}
+
+/// Writes the proof of `release` into `dir`, beside its download.
+#[cfg(any(windows, test))]
+fn write_proof(release: &Release, dir: &Path) -> Result<()> {
+    for (name, text) in [
+        (SUMS.to_owned(), &release.sums),
+        (format!("{SUMS}.minisig"), &release.signature),
+    ] {
+        let path = dir.join(name);
+        std::fs::write(&path, text)
+            .with_context(|| format!("could not write {}", path.display()))?;
+    }
+    Ok(())
+}
+
+/// Copies the download in `dir` to `path` if `key` signed it and it is newer than `current`.
+/// Nothing in `dir` is trusted: an administrator's copy runs this on a folder that any program of
+/// the user can write to, so what lands at `path` is what was checked, whatever happens in `dir`
+/// meanwhile, and an old release cannot be brought back this way.
+#[cfg(any(windows, test))]
+fn copy_staged(
+    dir: &Path,
+    path: &Path,
+    key: &minisign_verify::PublicKey,
+    platform: &str,
+    current: &Version,
+) -> Result<()> {
+    let read = |name: &str| {
+        let path = dir.join(name);
+        let mut text = String::new();
+        File::open(&path)
+            .and_then(|file| file.take(TEXT_LIMIT).read_to_string(&mut text))
+            .with_context(|| format!("could not read {}", path.display()))?;
+        anyhow::Ok(text)
+    };
+    let release = Release::from_signed(
+        &read(SUMS)?,
+        &read(&format!("{SUMS}.minisig"))?,
+        key,
+        platform,
+    )?;
+    ensure!(
+        release.version > *current,
+        "version {} is not newer than {current}",
+        release.version
+    );
+    let from = dir.join(&release.asset);
+    let mut file =
+        File::open(&from).with_context(|| format!("could not open {}", from.display()))?;
+    write_verified(&mut file, path, &release.sha256, None, &mut |_, _| {})
+        .with_context(|| format!("could not copy {}", from.display()))
 }
 
 fn copy_verified(

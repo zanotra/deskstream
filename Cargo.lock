@@ -873,6 +873,7 @@ dependencies = [
  "rustls",
  "semver",
  "sha2 0.11.3",
+ "tempfile",
  "tracing",
  "ureq",
  "windows 0.101.0",

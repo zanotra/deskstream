@@ -45,6 +45,16 @@ enum Command {
     Client(deskstream_client::cli::Command),
     /// Share this computer's screen with paired clients, or control the running host.
     Host(deskstream_host::cli::Cli),
+    /// Put a downloaded update in this copy's place as an administrator. The launcher runs this
+    /// itself where its account may not.
+    #[cfg(windows)]
+    #[command(hide = true)]
+    InstallUpdate {
+        dir: PathBuf,
+        /// End a session the Windows service hosts.
+        #[arg(long)]
+        end_session: bool,
+    },
 }
 
 fn main() -> ExitCode {
@@ -81,6 +91,15 @@ fn main() -> ExitCode {
                     ExitCode::FAILURE
                 }
             }
+        }
+        #[cfg(windows)]
+        Some(Command::InstallUpdate { dir, end_session }) => {
+            let _ = system::attach_parent_console();
+            init_client_logging();
+            app::updater::win::install_as_administrator(&dir, end_session).unwrap_or_else(|error| {
+                eprintln!("deskstream: {error:#}");
+                ExitCode::FAILURE
+            })
         }
         None => run_app(cli.background, cli.data_dir, cli.updated_from),
     }
