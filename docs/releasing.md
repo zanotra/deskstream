@@ -92,6 +92,10 @@ admins create, move or delete `v*` tags. Keep no copies of these secrets under
 **Settings > Secrets and variables > Actions**, where every workflow run in the repository could
 read them.
 
+The macOS build runs on a [Blacksmith](https://docs.blacksmith.sh/blacksmith-runners/overview) runner,
+so approving it hands the certificate and any Apple secrets to that machine. `Publish release`, which
+holds the update signing key, runs on GitHub's.
+
 ## Update signing key
 
 Installed copies update only to a release whose `SHA256SUMS.txt` verifies against
