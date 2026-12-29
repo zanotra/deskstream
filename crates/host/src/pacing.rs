@@ -64,6 +64,8 @@ pub struct Slots {
     whole: bool,
     /// The slot last used.
     last: Option<f64>,
+    /// Pictures in a row that waited for their slot.
+    waited: u32,
     /// How long before their stamps recent pictures came, negative after them.
     leads: VecDeque<f64>,
 }
@@ -71,6 +73,9 @@ pub struct Slots {
 impl Slots {
     /// About half a second of a 120 Hz display.
     const LEADS_KEPT: usize = 60;
+    /// More pictures in a row than this that waited mean that the slots fall between them, as for
+    /// a 60 fps video that began on the other refresh.
+    const WAITED: u32 = 8;
 
     /// None for a stream that takes every refresh. A display that reports no rate counts as 60 Hz.
     pub fn new(fps: u32, display_hz: f64) -> Option<Self> {
@@ -87,6 +92,7 @@ impl Slots {
             refresh,
             whole,
             last: None,
+            waited: 0,
             leads: VecDeque::with_capacity(Self::LEADS_KEPT),
         })
     }
@@ -117,9 +123,13 @@ impl Slots {
 
     /// Notes that the picture stamped `stamp` went.
     pub fn sent(&mut self, stamp: f64) {
-        self.last = Some(match self.last.map(|last| last + self.frame) {
-            // It waited for the slot.
-            Some(next) if stamp < next - self.refresh / 2.0 => next,
+        let next = self.last.map(|last| last + self.frame);
+        let waited = next.is_some_and(|next| stamp < next - self.refresh / 2.0);
+        self.waited = if waited { self.waited + 1 } else { 0 };
+        self.last = Some(match next {
+            // Moving the slots onto the pictures lets the next one go at once.
+            _ if self.whole && self.waited > Self::WAITED => stamp,
+            Some(next) if waited => next,
             // No refresh falls right on the slot. Counting from the one taken would lose frames.
             Some(next) if !self.whole && stamp <= next + self.refresh / 2.0 => next,
             _ => stamp,
@@ -274,6 +284,21 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn slots_move_onto_pictures_that_come_between_them() {
+        let refresh = 1.0 / 120.0;
+        let mut slots = Slots::new(60, 120.0).unwrap();
+        slots.sent(100.0);
+        // Every second refresh, but the other ones.
+        let stamps: Vec<f64> = (0..120)
+            .map(|n| 100.0 + f64::from(2 * n + 1) * refresh)
+            .collect();
+        let sent = through_slots(&mut slots, &stamps);
+        assert_eq!(sent.len(), stamps.len());
+        assert!(sent[0].2 > sent[0].1);
+        assert!(sent[10..].iter().all(|(_, came, went)| went == came));
     }
 
     #[test]

@@ -970,7 +970,8 @@ also decode the Constrained Baseline stream produced by the Mac's x264 preset.
   a faster display handed frames over later. A stream at the display's rate encodes each frame on
   the capture's queue. A slower one picks its frames itself (`pacing::Slots`): one that is due goes
   at once, one that comes early waits for the next slot, and a newer one takes its place, so the
-  last picture before the screen goes still is sent too. It encodes on a thread of its own, or
+  last picture before the screen goes still is sent too. When picture after picture has to wait,
+  as for a 60 fps video that changes on the other refreshes, the slots move onto them. It encodes on a thread of its own, or
   frames would come late behind the encoder. Medians of three runs on an M5 Pro, 3328x2160 at
   60 fps in HEVC 4:2:0 from a 120 Hz display, by how often the picture changed:
 
