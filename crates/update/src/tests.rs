@@ -162,6 +162,40 @@ fn a_download_is_kept_only_when_its_digest_is_the_signed_one() {
     assert!(error.contains("signed checksum"), "{error}");
 }
 
+#[test]
+fn a_staged_download_is_checked_again_before_it_is_installed() {
+    let signer = Signer::new();
+    let staged = tempfile::tempdir().expect("a folder");
+    let data = b"the new copy";
+    let hex: String = Sha256::digest(data)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let sums = format!("{hex}  deskstream-0.4.0-windows-x86_64.exe\n");
+    let release = Release::from_signed(&sums, &signer.sign(&sums), &signer.key(), WINDOWS)
+        .expect("a release");
+    write_proof(&release, staged.path()).expect("written");
+    let download = staged.path().join(&release.asset);
+    std::fs::write(&download, data).expect("written");
+    let read = |key: &Signer, current| {
+        read_staged(staged.path(), &key.key(), WINDOWS, &current)
+            .map_err(|error| format!("{error:#}"))
+    };
+    assert_eq!(
+        read(&signer, Version::new(0, 3, 0)).expect("the copy"),
+        data
+    );
+
+    // Neither the same release again, nor an old one, nor one somebody else signed or changed.
+    let error = read(&signer, Version::new(0, 4, 0)).expect_err("not newer");
+    assert!(error.contains("not newer"), "{error}");
+    let error = read(&Signer::new(), Version::new(0, 3, 0)).expect_err("another key");
+    assert!(error.contains("does not match its key"), "{error}");
+    std::fs::write(&download, b"another copy").expect("written");
+    let error = read(&signer, Version::new(0, 3, 0)).expect_err("changed");
+    assert!(error.contains("signed checksum"), "{error}");
+}
+
 /// What the release workflow publishes: sums signed by the minisign tool, here with a throwaway
 /// key whose secret half is gone.
 #[test]

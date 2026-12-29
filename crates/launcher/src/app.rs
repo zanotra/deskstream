@@ -31,7 +31,7 @@ use crate::platform::{self, PlatformControl, PlatformEvent, PlatformProxy, Timer
 use crate::session;
 use crate::system::{self, Instance};
 
-mod updater;
+pub(crate) mod updater;
 
 use updater::Releases;
 

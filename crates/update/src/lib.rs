@@ -25,7 +25,7 @@ pub use mac::{Staged, Swapped, cleanup, stage, wait_for_exit};
 #[cfg(windows)]
 mod win;
 #[cfg(windows)]
-pub use win::{Staged, Swapped, cleanup, stage, wait_for_exit};
+pub use win::{Staged, Swapped, cleanup, folder_takes_files, install, stage, wait_for_exit};
 
 const RELEASES: &str = "https://github.com/zanotra/deskstream/releases";
 const SUMS: &str = "SHA256SUMS.txt";
@@ -37,6 +37,9 @@ const PLATFORM: &str = "-macos-arm64.zip";
 const PLATFORM: &str = "-windows-x86_64.exe";
 /// Larger than any sums file or signature; a bigger answer is not one.
 const TEXT_LIMIT: u64 = 64 * 1024;
+/// Far larger than any download, which is held in memory while it is verified.
+#[cfg(any(windows, test))]
+const DOWNLOAD_LIMIT: u64 = 256 * 1024 * 1024;
 
 /// A release newer than this copy, as its signed sums describe it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -45,6 +48,11 @@ pub struct Release {
     /// This computer's download, named as published.
     asset: String,
     sha256: [u8; 32],
+    /// What proves the two above, for a copy with other rights to check again.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    sums: String,
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    signature: String,
 }
 
 /// The page with a release's notes.
@@ -64,9 +72,9 @@ impl Release {
         key: &minisign_verify::PublicKey,
         platform: &str,
     ) -> Result<Self> {
-        let signature = minisign_verify::Signature::decode(signature)
+        let signed = minisign_verify::Signature::decode(signature)
             .map_err(|error| anyhow!("the release's signature is unreadable: {error}"))?;
-        key.verify(sums.as_bytes(), &signature, false)
+        key.verify(sums.as_bytes(), &signed, false)
             .map_err(|error| anyhow!("the release's signature does not match its key: {error}"))?;
         let mut found = None;
         for line in sums.lines().filter(|line| !line.trim().is_empty()) {
@@ -92,6 +100,8 @@ impl Release {
                 asset: name.to_owned(),
                 sha256: parse_digest(digest)
                     .with_context(|| format!("{name} in {SUMS} has no valid digest"))?,
+                sums: sums.to_owned(),
+                signature: signature.to_owned(),
             });
         }
         found.context("the latest release has no download for this computer")
@@ -183,6 +193,80 @@ fn download(
         .with_context(|| format!("could not write {}", path.display()))?;
     file.sync_all()
         .with_context(|| format!("could not write {}", path.display()))
+}
+
+/// Writes the proof of `release` into `dir`, beside its download.
+#[cfg(any(windows, test))]
+fn write_proof(release: &Release, dir: &Path) -> Result<()> {
+    for (name, text) in [
+        (SUMS.to_owned(), &release.sums),
+        (format!("{SUMS}.minisig"), &release.signature),
+    ] {
+        let path = dir.join(name);
+        std::fs::write(&path, text)
+            .with_context(|| format!("could not write {}", path.display()))?;
+    }
+    Ok(())
+}
+
+/// Reads the download in `dir` if `key` signed it and it is newer than `current`.
+///
+/// An administrator's copy runs this on a folder that any program of the user can write to. So
+/// nothing in it is trusted, an old release cannot be brought back this way, and what is read
+/// stays in memory until it is verified: it could be a file the user may not read.
+#[cfg(any(windows, test))]
+fn read_staged(
+    dir: &Path,
+    key: &minisign_verify::PublicKey,
+    platform: &str,
+    current: &Version,
+) -> Result<Vec<u8>> {
+    let text = |name: &str| {
+        let bytes = read_untrusted(&dir.join(name), TEXT_LIMIT)?;
+        String::from_utf8(bytes).with_context(|| format!("{name} is not text"))
+    };
+    let release = Release::from_signed(
+        &text(SUMS)?,
+        &text(&format!("{SUMS}.minisig"))?,
+        key,
+        platform,
+    )?;
+    ensure!(
+        release.version > *current,
+        "version {} is not newer than {current}",
+        release.version
+    );
+    let download = read_untrusted(&dir.join(&release.asset), DOWNLOAD_LIMIT)?;
+    ensure!(
+        Sha256::digest(&download).as_slice() == release.sha256,
+        "{} does not match the release's signed checksum",
+        release.asset
+    );
+    Ok(download)
+}
+
+#[cfg(any(windows, test))]
+fn read_untrusted(path: &Path, limit: u64) -> Result<Vec<u8>> {
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Should the path lead to another program's pipe, that program may not act as this one.
+        options
+            .security_qos_flags(::windows::Win32::Storage::FileSystem::SECURITY_IDENTIFICATION.0);
+    }
+    let mut bytes = Vec::new();
+    options
+        .open(path)
+        .and_then(|file| {
+            if !file.metadata()?.is_file() {
+                return Err(std::io::Error::other("it is not a file"));
+            }
+            file.take(limit).read_to_end(&mut bytes)
+        })
+        .with_context(|| format!("could not read {}", path.display()))?;
+    Ok(bytes)
 }
 
 fn copy_verified(

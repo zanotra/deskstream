@@ -4,26 +4,34 @@
 
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
+use std::io::Write;
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{CloseHandle, GENERIC_WRITE, WAIT_OBJECT_0};
+use windows::Win32::Storage::FileSystem::{
+    DELETE, FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_OPEN_REPARSE_POINT, MOVEFILE_DELAY_UNTIL_REBOOT,
+    MoveFileExW,
+};
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
+use windows::core::{HSTRING, PCWSTR};
 
-use crate::{Release, download};
+use crate::{PLATFORM, Release, Version, download, read_staged, release_key, write_proof};
 
-/// A verified download beside the running copy, removed unless it is swapped in.
+/// A verified download in a folder of its own, with what proves it. Removed when dropped.
 pub struct Staged {
-    exe: PathBuf,
-    new: PathBuf,
+    dir: PathBuf,
 }
 
 /// The new copy in the running copy's place, with the old one beside it.
 pub struct Swapped {
     exe: PathBuf,
     old: PathBuf,
+    /// Held while the swap may still be undone.
+    _lock: Option<File>,
 }
 
 fn beside(exe: &Path, suffix: &str) -> PathBuf {
@@ -32,58 +40,141 @@ fn beside(exe: &Path, suffix: &str) -> PathBuf {
     name.into()
 }
 
+/// The path this copy was started from, also once another copy has its place.
 fn current() -> Result<PathBuf> {
     std::env::current_exe().context("could not find DeskStream's executable")
 }
 
-/// Downloads the release beside the running copy and checks it against the signed checksum.
+fn staging() -> PathBuf {
+    std::env::temp_dir().join("deskstream-update")
+}
+
+/// Downloads the release to the user's temporary folder and checks it against the signed checksum.
 pub fn stage(release: &Release, progress: &mut dyn FnMut(u64, Option<u64>)) -> Result<Staged> {
-    let exe = current()?;
-    let new = beside(&exe, ".new");
-    // Creating the file first finds out whether this folder takes a new copy at all.
-    File::create(&new).with_context(|| {
-        let folder = exe.parent().unwrap_or(&exe);
-        format!(
-            "cannot write to {}. Download the new version from the release page",
-            folder.display()
-        )
-    })?;
-    let staged = Staged { exe, new };
-    download(release, &staged.new, progress)?;
+    let dir = staging();
+    remove_folder(&dir).with_context(|| format!("could not remove {}", dir.display()))?;
+    std::fs::create_dir(&dir).with_context(|| format!("could not create {}", dir.display()))?;
+    let staged = Staged { dir };
+    download(release, &staged.dir.join(&release.asset), progress)?;
+    write_proof(release, &staged.dir)?;
     Ok(staged)
 }
 
 impl Staged {
-    /// Moves the running copy aside and puts the new one in its place.
-    pub fn swap(self) -> Result<Swapped> {
-        let old = beside(&self.exe, ".old");
-        remove(&old).with_context(|| format!("could not remove {}", old.display()))?;
-        rename(&self.exe, &old)?;
-        if let Err(error) = rename(&self.new, &self.exe) {
-            if let Err(back) = rename(&old, &self.exe) {
-                tracing::error!("{back:#}");
-            }
-            return Err(error);
-        }
-        Ok(Swapped {
-            exe: self.exe.clone(),
-            old,
-        })
+    pub fn dir(&self) -> &Path {
+        &self.dir
     }
 }
 
 impl Drop for Staged {
     fn drop(&mut self) {
-        if let Err(error) = remove(&self.new) {
-            tracing::warn!("could not remove {}: {error}", self.new.display());
+        if let Err(error) = remove_folder(&self.dir) {
+            tracing::warn!("could not remove {}: {error}", self.dir.display());
         }
     }
 }
 
+/// Whether this process may put a new copy beside the running one, or needs an administrator to.
+pub fn folder_takes_files() -> Result<bool> {
+    let exe = current()?;
+    match lock(&exe) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => Ok(false),
+        Err(error) => Err(error).with_context(|| cannot_lock(&exe)),
+    }
+}
+
+/// Keeps every other installer from `exe` until dropped, which removes the file it leaves.
+fn lock(exe: &Path) -> std::io::Result<File> {
+    File::options()
+        // Creating needs `write`, though the mode below is what opens it.
+        .write(true)
+        .access_mode(GENERIC_WRITE.0 | DELETE.0)
+        .create(true)
+        .share_mode(0)
+        // The file itself goes when closed, never what a link in its place leads to.
+        .custom_flags((FILE_FLAG_DELETE_ON_CLOSE | FILE_FLAG_OPEN_REPARSE_POINT).0)
+        .open(beside(exe, ".lock"))
+}
+
+fn cannot_lock(exe: &Path) -> String {
+    format!(
+        "could not start replacing {}, or another update is",
+        exe.display()
+    )
+}
+
+/// Creates `path` in place of whatever has that name: a link there is removed, not written
+/// through.
+fn create(path: &Path) -> std::io::Result<File> {
+    remove(path)?;
+    File::options().write(true).create_new(true).open(path)
+}
+
+/// Checks the download staged in `dir` again, moves the running copy aside and puts the new one
+/// in its place.
+pub fn install(dir: &Path) -> Result<Swapped> {
+    let exe = current()?;
+    let new = beside(&exe, ".new");
+    let version = Version::parse(env!("CARGO_PKG_VERSION")).context("this build's version")?;
+    let lock = lock(&exe).with_context(|| cannot_lock(&exe))?;
+    let copy = read_staged(dir, &release_key(), PLATFORM, &version)?;
+    // Closed before the swap, which renames it.
+    let swapped = create(&new)
+        .and_then(|mut file| {
+            file.write_all(&copy)?;
+            file.sync_all()
+        })
+        .with_context(|| format!("could not write {}", new.display()))
+        .and_then(|()| swap(exe, &new, lock));
+    if swapped.is_err()
+        && let Err(error) = remove(&new)
+    {
+        tracing::warn!("could not remove {}: {error}", new.display());
+    }
+    swapped
+}
+
+fn swap(exe: PathBuf, new: &Path, lock: File) -> Result<Swapped> {
+    let old = beside(&exe, ".old");
+    remove(&old).with_context(|| format!("could not remove {}", old.display()))?;
+    rename(&exe, &old)?;
+    if let Err(error) = rename(new, &exe) {
+        if let Err(back) = rename(&old, &exe) {
+            tracing::error!("{back:#}");
+        }
+        return Err(error);
+    }
+    Ok(Swapped {
+        exe,
+        old,
+        _lock: Some(lock),
+    })
+}
+
 impl Swapped {
-    /// Where the new copy now is.
-    pub fn exe(&self) -> &Path {
-        &self.exe
+    /// The swap an administrator's copy made of this same program.
+    pub fn by_administrator() -> Result<Self> {
+        let exe = current()?;
+        Ok(Self {
+            old: beside(&exe, ".old"),
+            exe,
+            _lock: None,
+        })
+    }
+
+    /// Has Windows delete the old copy when it next starts: a copy without an administrator's
+    /// rights cannot, and this one still runs from it.
+    pub fn delete_old_at_restart(&self) -> Result<()> {
+        // SAFETY: the path outlives the call; no new name means delete.
+        unsafe {
+            MoveFileExW(
+                &HSTRING::from(self.old.as_os_str()),
+                PCWSTR::null(),
+                MOVEFILE_DELAY_UNTIL_REBOOT,
+            )
+        }
+        .with_context(|| format!("could not have {} deleted", self.old.display()))
     }
 
     /// Puts the old copy back.
@@ -104,13 +195,18 @@ impl Swapped {
     }
 }
 
-/// Removes what an earlier update left beside this copy.
+/// Removes what an earlier update left behind.
 pub fn cleanup() {
+    let staging = staging();
+    if let Err(error) = remove_folder(&staging) {
+        tracing::warn!("could not remove {}: {error}", staging.display());
+    }
     let Ok(exe) = current() else { return };
     for suffix in [".old", ".new"] {
         let path = beside(&exe, suffix);
         if let Err(error) = remove(&path) {
-            // The service may still run an old copy until it restarts.
+            // The service may still run an old copy until it restarts, and one an administrator
+            // replaced goes when Windows next starts.
             tracing::info!("could not remove {}: {error}", path.display());
         }
     }
@@ -118,6 +214,13 @@ pub fn cleanup() {
 
 fn remove(path: &Path) -> std::io::Result<()> {
     match std::fs::remove_file(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    }
+}
+
+fn remove_folder(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_dir_all(path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         other => other,
     }

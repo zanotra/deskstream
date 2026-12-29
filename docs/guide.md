@@ -92,11 +92,13 @@ version is in place, so an update that fails before that leaves it running. You 
 controlling this way too: connect to it again once it has restarted. A session that starts after
 you press **Update** holds the restart back until you press the button again.
 
-DeskStream updates itself where it is, so it needs to be able to write to its folder: a copy in
-`/Applications` or a user folder on a Mac, or anywhere your account can write to on Windows. A Mac
-copy opened straight from the disk image or from Downloads asks to be moved to Applications first.
-When the `DeskstreamHost` Windows Service runs the copy being updated, Windows asks for an
-administrator to restart the service on the new version; declining keeps the old version.
+DeskStream updates itself where it is. On Windows it asks for an administrator when your account
+cannot add files to its folder, such as `C:\` or `C:\Program Files`, or when the `DeskstreamHost`
+Windows Service runs the copy being updated and has to restart on the new version. Declining keeps
+the old version. That prompt cannot be seen or answered from another device unless the service
+hosts the session, so keep a copy you update from afar in a folder of your own. On a Mac your
+account must be able to write to the app's folder, and a copy opened straight from the disk image or
+from Downloads asks to be moved to Applications first.
 
 ## Pair and connect
 
@@ -413,8 +415,7 @@ deskstream.exe host service install       # registers DeskstreamHost (starts aut
 deskstream.exe host service start         # starts the service right away
 deskstream.exe host service status        # shows service state and PID (no elevation needed)
 deskstream.exe host service stop          # stops the service
-deskstream.exe host service restart       # stops it if it runs, then starts it (refuses during a session)
-deskstream.exe host service restart --end-session   # restarts even then, ending the session
+deskstream.exe host service restart       # stops it if it runs, then starts it (not during a session)
 deskstream.exe host service uninstall     # stops and removes the service
 ```
 

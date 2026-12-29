@@ -11,6 +11,9 @@ use deskstream_update::{Release, Staged, Swapped, Version};
 
 use super::{Core, Post};
 
+#[cfg(windows)]
+pub(crate) mod win;
+
 #[derive(Default)]
 struct State {
     /// The newer release the last check found.
@@ -112,25 +115,16 @@ impl Updater for Releases {
                     .take()
                     .context("nothing is downloaded")?;
                 #[cfg(windows)]
-                let service = service_runs_this_copy()?;
-                #[cfg(windows)]
-                if service
-                    && !ends_service_session
-                    && deskstream_host::win::service::session()?.is_some()
-                {
+                let Some(swapped) = win::install(staged.dir(), ends_service_session)? else {
                     this.state().staged = Some(staged);
                     return Ok(Install::ServiceSession);
-                }
-                let swapped = staged.swap()?;
-                #[cfg(windows)]
-                let swapped = if service {
-                    restart_service(swapped, ends_service_session)?
-                } else {
-                    swapped
                 };
-                // Only Windows has a service to ask.
-                #[cfg(not(windows))]
-                let _ = ends_service_session;
+                #[cfg(target_os = "macos")]
+                let swapped = {
+                    // Only Windows has a service to ask.
+                    let _ = ends_service_session;
+                    staged.swap()?
+                };
                 this.state().swapped = Some(swapped);
                 Ok(Install::Done)
             },
@@ -150,54 +144,4 @@ impl Updater for Releases {
         }
         swapped.relaunch(&args)
     }
-}
-
-/// Whether the `DeskstreamHost` service runs this copy, and so must restart to run a new one.
-#[cfg(windows)]
-fn service_runs_this_copy() -> Result<bool> {
-    use deskstream_host::win::service;
-    use deskstream_host::windows_service::program;
-
-    let info = match service::query_status() {
-        Ok(info) => info,
-        Err(error) => {
-            tracing::warn!("could not ask whether the service runs this copy: {error:#}");
-            return Ok(false);
-        }
-    };
-    let this = std::env::current_exe().context("could not find DeskStream's executable")?;
-    let same = |path: &std::path::Path| std::fs::canonicalize(path).ok();
-    Ok(info.state.is_active()
-        && info
-            .binary_path
-            .as_deref()
-            .and_then(program)
-            .is_some_and(|program| same(&program).is_some() && same(&program) == same(&this)))
-}
-
-/// Restarts the `DeskstreamHost` service on the new copy, which needs an administrator. Anything
-/// short of a restart puts the old copy back.
-#[cfg(windows)]
-fn restart_service(swapped: Swapped, ends_service_session: bool) -> Result<Swapped> {
-    // Run by the new copy, so later versions must keep accepting these arguments.
-    let command = if ends_service_session {
-        "host service restart --end-session"
-    } else {
-        // Refuses if a session started since the launcher asked.
-        "host service restart"
-    };
-    let failure = match crate::system::run_elevated(swapped.exe(), command) {
-        Ok(Some(0)) => return Ok(swapped),
-        Ok(Some(code)) => anyhow::anyhow!(
-            "the DeskstreamHost service did not restart (exit code {code}) and may be stopped. Run \
-             `deskstream host service start` as administrator to start it or see why"
-        ),
-        Ok(None) => anyhow::anyhow!(
-            "updating needs an administrator to restart the DeskstreamHost service. Try again and \
-             approve the prompt"
-        ),
-        Err(error) => error,
-    };
-    swapped.undo().with_context(|| format!("{failure:#}"))?;
-    Err(failure)
 }
