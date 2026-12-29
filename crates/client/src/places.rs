@@ -22,7 +22,8 @@ pub struct Place {
     /// The monitor, by a name that stays its own from one session to the next.
     pub monitor: String,
     pub fill: Fill,
-    /// The window when it fills nothing, from the corner of the monitor's work area.
+    /// The window when it fills nothing, from the corner of the monitor's work area, or on a Mac
+    /// of the whole display.
     pub window: Rect,
 }
 
@@ -37,7 +38,7 @@ pub enum Fill {
 }
 
 impl Place {
-    /// The window's rectangle on its monitor, whose work area is `area` now. It may have shrunk
+    /// The window's rectangle on its monitor, which gives it `area` now. That may have shrunk
     /// since, so the window is moved, and made smaller if it must be, until all of it is there.
     pub fn on(&self, area: Rect) -> Rect {
         let axis = |start: i32, length: i32, from: i32, room: i32| {

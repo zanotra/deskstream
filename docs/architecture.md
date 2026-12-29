@@ -435,7 +435,7 @@ host captured and encoded on its own, in the session's formats.
 - The client saves each time a window comes to rest, not only as it closes, since a computer that
   shuts down ends the session without closing its windows. A window on another monitor because its
   own went away, or was missing when it opened, does not count as left there until the person
-  moves it.
+  drags it.
 - Windows names a monitor by its device interface (`EnumDisplayDevicesW`), which stays the same on
   the same connector; the number in `\\.\DISPLAY1` can move to another. On a Mac it is the
   display's UUID (`CGDisplayCreateUUIDFromDisplayID`), since a `CGDirectDisplayID` need not outlive

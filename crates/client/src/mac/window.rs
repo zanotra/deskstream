@@ -360,11 +360,6 @@ define_class!(
 
         #[unsafe(method(windowDidChangeScreen:))]
         fn window_did_change_screen(&self, _notification: &NSNotification) {
-            let connected = NSScreen::screens(self.mtm());
-            self.with_state(|state| {
-                // Else macOS moved it, since its display went away.
-                state.moved |= connected.iter().any(|screen| name(&screen) == state.left_on);
-            });
             self.settle_soon();
         }
 
@@ -600,7 +595,8 @@ impl SessionView {
 
     /// The window came to rest, perhaps on another display or on one whose mode changed: asks for
     /// a stream that fits it there, and keeps its place for the next session with the host. On
-    /// another display because its own went away, it still counts as left where it was.
+    /// another display for any other reason than a drag, such as its own going away, it still
+    /// counts as left where it was.
     fn settled(&self) {
         let Some(window) = self.window() else {
             return;
@@ -608,7 +604,7 @@ impl SessionView {
         let Some(screen) = window.screen() else {
             return;
         };
-        let (frame, area) = (points(window.frame()), points(screen.visibleFrame()));
+        let (frame, area) = (points(window.frame()), points(screen.frame()));
         let (monitor, mode) = (name(&screen), mode(&screen));
         self.with_state(|state| {
             state.controls.follow(mode);
@@ -739,12 +735,13 @@ pub fn run(
         | NSWindowStyleMask::Closable
         | NSWindowStyleMask::Miniaturizable
         | NSWindowStyleMask::Resizable;
-    let (area, opens_on) = (points(screen.screen.visibleFrame()), name(&screen.screen));
+    let opens_on = name(&screen.screen);
     let left = places.get(0).filter(|place| place.monitor == opens_on);
     let fullscreen = left.is_none_or(|place| place.fill == Fill::FullScreen);
     let placed = match left {
         Some(place) => {
-            let frame = place.on(area);
+            // Of the whole display, since the Dock takes room only on the one it is on just then.
+            let frame = place.on(points(screen.screen.frame()));
             points(NSWindow::contentRectForFrameRect_styleMask(
                 NSRect::new(
                     NSPoint::new(frame.left.into(), frame.top.into()),
@@ -754,7 +751,7 @@ pub fn run(
                 mtm,
             ))
         }
-        None => area.centered(1280, 720),
+        None => points(screen.screen.visibleFrame()).centered(1280, 720),
     };
     // The remembered one even while that is not connected, so opening elsewhere meanwhile does
     // not replace it.
