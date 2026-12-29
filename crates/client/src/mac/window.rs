@@ -370,9 +370,13 @@ define_class!(
 
         #[unsafe(method(windowDidMove:))]
         fn window_did_move(&self, _notification: &NSNotification) {
-            let dragged = NSEvent::pressedMouseButtons() != 0;
-            self.with_state(|state| state.moved |= dragged);
             self.settle_soon();
+        }
+
+        // Only as the person starts to drag the window.
+        #[unsafe(method(windowWillMove:))]
+        fn window_will_move(&self, _notification: &NSNotification) {
+            self.with_state(|state| state.moved = true);
         }
 
         // Minimized, hidden with its app, on another Space or covered by other windows.

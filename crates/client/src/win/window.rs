@@ -39,9 +39,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     TranslateMessage, UnhookWindowsHookEx, WA_INACTIVE, WH_KEYBOARD_LL, WINDOWPOS, WM_ACTIVATE,
     WM_APP, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES, WM_ENTERSIZEMOVE,
     WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
-    WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
-    WM_SIZE, WM_WINDOWPOSCHANGED, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WS_EX_ACCEPTFILES,
-    WS_OVERLAPPEDWINDOW, WindowFromPoint, XBUTTON1,
+    WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVING, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_SETCURSOR, WM_SIZE, WM_WINDOWPOSCHANGED, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW,
+    WS_EX_ACCEPTFILES, WS_OVERLAPPEDWINDOW, WindowFromPoint, XBUTTON1,
 };
 use windows_core::{HSTRING, PCWSTR, w};
 
@@ -856,12 +856,17 @@ unsafe extern "system" fn window_proc(
             LRESULT(0)
         }
         WM_ENTERSIZEMOVE => {
-            with_state(hwnd, |state| state.placement.dragged = true);
+            with_state(hwnd, |state| state.placement.held = true);
             LRESULT(0)
         }
+        WM_MOVING => {
+            with_state(hwnd, |state| state.placement.dragged = true);
+            // SAFETY: default handling, which leaves the window where the pointer takes it.
+            unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+        }
         WM_EXITSIZEMOVE => {
-            with_state(hwnd, |state| state.placement.dragged = false);
-            settled(hwnd, true);
+            with_state(hwnd, |state| state.placement.held = false);
+            settled(hwnd);
             LRESULT(0)
         }
         WM_WINDOWPOSCHANGED => {
@@ -878,7 +883,7 @@ unsafe extern "system" fn window_proc(
             LRESULT(0)
         }
         WM_SETTLED => {
-            settled(hwnd, false);
+            settled(hwnd);
             LRESULT(0)
         }
         WM_SIZE => {

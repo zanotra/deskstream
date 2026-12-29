@@ -7,10 +7,9 @@ use tracing::warn;
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::UI::WindowsAndMessaging::{
     GWL_STYLE, GetWindowLongW, GetWindowPlacement, GetWindowRect, HWND_TOP, IsIconic,
-    SHOW_WINDOW_CMD, SW_HIDE, SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, SW_SHOWNORMAL,
-    SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongW,
-    SetWindowPlacement, SetWindowPos, WINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED, WS_OVERLAPPEDWINDOW,
-    WS_POPUP,
+    SHOW_WINDOW_CMD, SW_HIDE, SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWNORMAL, SWP_FRAMECHANGED,
+    SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongW, SetWindowPlacement,
+    SetWindowPos, WINDOWPLACEMENT, WS_OVERLAPPEDWINDOW, WS_POPUP,
 };
 
 use super::{create, with_app, with_state};
@@ -47,6 +46,8 @@ pub(super) struct Placement {
     /// What a full screen window fills, once it came to rest.
     filled: Option<Rect>,
     /// The person is dragging the window or its edge.
+    pub held: bool,
+    /// The person dragged the window itself since it last came to rest.
     pub dragged: bool,
     /// The monitor the person left the window on, by name. On another, Windows put it there.
     left_on: String,
@@ -107,6 +108,7 @@ impl Opening {
             placement: Placement {
                 windowed,
                 filled: None,
+                held: false,
                 dragged: false,
                 left_on,
             },
@@ -116,11 +118,11 @@ impl Opening {
 }
 
 /// Window `hwnd` came to rest, perhaps on another monitor or on one whose mode changed: asks for
-/// a stream that fits it there, and keeps its place for the next session with the host. `dragged`
-/// says that the person just put it there. On another monitor for any other reason, such as its
-/// own going away, it still counts as left where it was.
-pub(super) fn settled(hwnd: HWND, dragged: bool) {
-    if with_state(hwnd, |state| state.placement.dragged) != Some(false) {
+/// a stream that fits it there, and keeps its place for the next session with the host. On another
+/// monitor for any other reason than a drag, such as its own going away, it still counts as left
+/// where it was.
+pub(super) fn settled(hwnd: HWND) {
+    if with_state(hwnd, |state| state.placement.held) != Some(false) {
         return;
     }
     let monitor = match monitor::of_window(hwnd) {
@@ -132,7 +134,7 @@ pub(super) fn settled(hwnd: HWND, dragged: bool) {
     let settled = with_state(hwnd, |state| {
         state.controls.follow(monitor.screen);
         let placement = &mut state.placement;
-        if dragged {
+        if std::mem::take(&mut placement.dragged) {
             placement.left_on.clone_from(&monitor.name);
         }
         let refill = if placement.windowed.is_none() {
@@ -155,7 +157,8 @@ pub(super) fn settled(hwnd: HWND, dragged: bool) {
     if refill {
         fill(hwnd, monitor.bounds);
     }
-    if left_here {
+    // Minimized, it says only where it was before it was snapped.
+    if left_here && !minimized {
         match place(hwnd, monitor, windowed) {
             Ok(place) => {
                 with_app(|app| app.places.leave(slot, place));
@@ -175,17 +178,14 @@ fn place(hwnd: HWND, monitor: Monitor, windowed: Option<WINDOWPLACEMENT>) -> Res
     // SAFETY: a window handle and an out pointer.
     unsafe { GetWindowPlacement(hwnd, &mut placement) }.context("could not read its placement")?;
     let shown = SHOW_WINDOW_CMD(placement.showCmd as i32);
-    let minimized = shown == SW_SHOWMINIMIZED;
     let fill = if windowed.is_some() {
         Fill::FullScreen
-    } else if shown == SW_SHOWMAXIMIZED
-        || minimized && placement.flags.contains(WPF_RESTORETOMAXIMIZED)
-    {
+    } else if shown == SW_SHOWMAXIMIZED {
         Fill::Maximized
     } else {
         Fill::Window
     };
-    let window = if fill == Fill::Window && !minimized {
+    let window = if fill == Fill::Window {
         // Not the placement's, which for a snapped window is where it was before.
         let rect = window_rect(hwnd)?;
         Rect {
