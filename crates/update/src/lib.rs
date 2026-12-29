@@ -37,6 +37,9 @@ const PLATFORM: &str = "-macos-arm64.zip";
 const PLATFORM: &str = "-windows-x86_64.exe";
 /// Larger than any sums file or signature; a bigger answer is not one.
 const TEXT_LIMIT: u64 = 64 * 1024;
+/// Far larger than any download, which is held in memory while it is verified.
+#[cfg(any(windows, test))]
+const DOWNLOAD_LIMIT: u64 = 256 * 1024 * 1024;
 
 /// A release newer than this copy, as its signed sums describe it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -179,22 +182,11 @@ fn download(
         .with_context(|| format!("could not download {url}"))?;
     let total = response.body().content_length();
     let mut body = response.body_mut().with_config().limit(u64::MAX).reader();
-    write_verified(&mut body, path, &release.sha256, total, progress)
-        .with_context(|| format!("could not download {url}"))
-}
-
-/// Writes `from` to a new file at `path`, and fails unless its digest is `sha256`.
-fn write_verified(
-    from: &mut dyn Read,
-    path: &Path,
-    sha256: &[u8; 32],
-    total: Option<u64>,
-    progress: &mut dyn FnMut(u64, Option<u64>),
-) -> Result<()> {
     let file =
         File::create(path).with_context(|| format!("could not create {}", path.display()))?;
     let mut out = BufWriter::new(file);
-    copy_verified(from, &mut out, sha256, total, progress)?;
+    copy_verified(&mut body, &mut out, &release.sha256, total, progress)
+        .with_context(|| format!("could not download {url}"))?;
     let file = out
         .into_inner()
         .map_err(|error| error.into_error())
@@ -217,29 +209,25 @@ fn write_proof(release: &Release, dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Copies the download in `dir` to `path` if `key` signed it and it is newer than `current`.
-/// Nothing in `dir` is trusted: an administrator's copy runs this on a folder that any program of
-/// the user can write to, so what lands at `path` is what was checked, whatever happens in `dir`
-/// meanwhile, and an old release cannot be brought back this way.
+/// Reads the download in `dir` if `key` signed it and it is newer than `current`.
+///
+/// An administrator's copy runs this on a folder that any program of the user can write to. So
+/// nothing in it is trusted, an old release cannot be brought back this way, and what is read
+/// stays in memory until it is verified: it could be a file the user may not read.
 #[cfg(any(windows, test))]
-fn copy_staged(
+fn read_staged(
     dir: &Path,
-    path: &Path,
     key: &minisign_verify::PublicKey,
     platform: &str,
     current: &Version,
-) -> Result<()> {
-    let read = |name: &str| {
-        let path = dir.join(name);
-        let mut text = String::new();
-        File::open(&path)
-            .and_then(|file| file.take(TEXT_LIMIT).read_to_string(&mut text))
-            .with_context(|| format!("could not read {}", path.display()))?;
-        anyhow::Ok(text)
+) -> Result<Vec<u8>> {
+    let text = |name: &str| {
+        let bytes = read_untrusted(&dir.join(name), TEXT_LIMIT)?;
+        String::from_utf8(bytes).with_context(|| format!("{name} is not text"))
     };
     let release = Release::from_signed(
-        &read(SUMS)?,
-        &read(&format!("{SUMS}.minisig"))?,
+        &text(SUMS)?,
+        &text(&format!("{SUMS}.minisig"))?,
         key,
         platform,
     )?;
@@ -248,11 +236,37 @@ fn copy_staged(
         "version {} is not newer than {current}",
         release.version
     );
-    let from = dir.join(&release.asset);
-    let mut file =
-        File::open(&from).with_context(|| format!("could not open {}", from.display()))?;
-    write_verified(&mut file, path, &release.sha256, None, &mut |_, _| {})
-        .with_context(|| format!("could not copy {}", from.display()))
+    let download = read_untrusted(&dir.join(&release.asset), DOWNLOAD_LIMIT)?;
+    ensure!(
+        Sha256::digest(&download).as_slice() == release.sha256,
+        "{} does not match the release's signed checksum",
+        release.asset
+    );
+    Ok(download)
+}
+
+#[cfg(any(windows, test))]
+fn read_untrusted(path: &Path, limit: u64) -> Result<Vec<u8>> {
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Should the path lead to another program's pipe, that program may not act as this one.
+        options
+            .security_qos_flags(::windows::Win32::Storage::FileSystem::SECURITY_IDENTIFICATION.0);
+    }
+    let mut bytes = Vec::new();
+    options
+        .open(path)
+        .and_then(|file| {
+            if !file.metadata()?.is_file() {
+                return Err(std::io::Error::other("it is not a file"));
+            }
+            file.take(limit).read_to_end(&mut bytes)
+        })
+        .with_context(|| format!("could not read {}", path.display()))?;
+    Ok(bytes)
 }
 
 fn copy_verified(

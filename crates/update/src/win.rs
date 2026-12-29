@@ -4,6 +4,8 @@
 
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
+use std::io::Write;
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -14,7 +16,7 @@ use windows::Win32::Storage::FileSystem::{MOVEFILE_DELAY_UNTIL_REBOOT, MoveFileE
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
 use windows::core::{HSTRING, PCWSTR};
 
-use crate::{PLATFORM, Release, Version, copy_staged, download, release_key, write_proof};
+use crate::{PLATFORM, Release, Version, download, read_staged, release_key, write_proof};
 
 /// A verified download in a folder of its own, with what proves it. Removed when dropped.
 pub struct Staged {
@@ -70,11 +72,22 @@ impl Drop for Staged {
 /// Whether this process may put a new copy beside the running one, or needs an administrator to.
 pub fn folder_takes_files() -> Result<bool> {
     let new = beside(&current()?, ".new");
-    match File::create(&new) {
+    match create(&new) {
         Ok(_) => Ok(true),
         Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => Ok(false),
         Err(error) => Err(error).with_context(|| format!("could not create {}", new.display())),
     }
+}
+
+/// Creates `path` for this process alone, in place of whatever has that name: a link there is
+/// removed, not written through, and another installer writing there fails this one.
+fn create(path: &Path) -> std::io::Result<File> {
+    remove(path)?;
+    File::options()
+        .write(true)
+        .create_new(true)
+        .share_mode(0)
+        .open(path)
 }
 
 /// Checks the download staged in `dir` again, moves the running copy aside and puts the new one
@@ -83,8 +96,15 @@ pub fn install(dir: &Path) -> Result<Swapped> {
     let exe = current()?;
     let new = beside(&exe, ".new");
     let version = Version::parse(env!("CARGO_PKG_VERSION")).context("this build's version")?;
-    let swapped =
-        copy_staged(dir, &new, &release_key(), PLATFORM, &version).and_then(|()| swap(exe, &new));
+    let copy = read_staged(dir, &release_key(), PLATFORM, &version)?;
+    // Closed before the swap, which renames it.
+    let swapped = create(&new)
+        .and_then(|mut file| {
+            file.write_all(&copy)?;
+            file.sync_all()
+        })
+        .with_context(|| format!("could not write {}", new.display()))
+        .and_then(|()| swap(exe, &new));
     if swapped.is_err()
         && let Err(error) = remove(&new)
     {

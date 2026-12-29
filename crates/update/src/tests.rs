@@ -177,22 +177,22 @@ fn a_staged_download_is_checked_again_before_it_is_installed() {
     write_proof(&release, staged.path()).expect("written");
     let download = staged.path().join(&release.asset);
     std::fs::write(&download, data).expect("written");
-    let to = tempfile::tempdir().expect("a folder");
-    let to = to.path().join("deskstream.exe.new");
-    let copy = |key: &Signer, current| {
-        copy_staged(staged.path(), &to, &key.key(), WINDOWS, &current)
+    let read = |key: &Signer, current| {
+        read_staged(staged.path(), &key.key(), WINDOWS, &current)
             .map_err(|error| format!("{error:#}"))
     };
-    copy(&signer, Version::new(0, 3, 0)).expect("copied");
-    assert_eq!(std::fs::read(&to).expect("the copy"), data);
+    assert_eq!(
+        read(&signer, Version::new(0, 3, 0)).expect("the copy"),
+        data
+    );
 
     // Neither the same release again, nor an old one, nor one somebody else signed or changed.
-    let error = copy(&signer, Version::new(0, 4, 0)).expect_err("not newer");
+    let error = read(&signer, Version::new(0, 4, 0)).expect_err("not newer");
     assert!(error.contains("not newer"), "{error}");
-    let error = copy(&Signer::new(), Version::new(0, 3, 0)).expect_err("another key");
+    let error = read(&Signer::new(), Version::new(0, 3, 0)).expect_err("another key");
     assert!(error.contains("does not match its key"), "{error}");
     std::fs::write(&download, b"another copy").expect("written");
-    let error = copy(&signer, Version::new(0, 3, 0)).expect_err("changed");
+    let error = read(&signer, Version::new(0, 3, 0)).expect_err("changed");
     assert!(error.contains("signed checksum"), "{error}");
 }
 

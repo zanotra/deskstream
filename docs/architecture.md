@@ -1144,8 +1144,7 @@ states and their order have unit tests with a fake updater.
   file, the launcher runs its own `.exe` as an administrator, `deskstream install-update <folder>`,
   behind one prompt. Any program of the user can write to that folder, so the administrator's copy
   trusts nothing in it: it verifies the signature with the key built into it, takes only a newer
-  version, and hashes the bytes as it writes `<exe>.new` in the folder only administrators can
-  change. It also restarts the service, and puts the old file and its service back if the new one
+  version, and checks the digest in memory before it writes those bytes to a new `<exe>.new`. It also restarts the service, and puts the old file and its service back if the new one
   does not start. Declining the prompt changes nothing, and the popup shows the failure.
 - The launcher learns of the service's own session only when it installs: without leave to end it
   nothing is replaced and the popup asks, and with leave the command gets `--end-session`.
