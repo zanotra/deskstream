@@ -1,6 +1,7 @@
 //! When a capture may send its next picture: about as often as the session's frame rate, without
 //! holding back pictures that come at about that rate.
 
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 /// How long an idle Desktop Duplication wait lasts when no frame is pending and no keyframe was
@@ -49,6 +50,86 @@ impl Pacer {
     /// Records a picture sent at `now`.
     pub fn sent(&mut self, now: Instant) {
         self.last = Some(now);
+    }
+}
+
+/// Which pictures a stream slower than its display takes, for a capture that stamps each with the
+/// refresh it belongs to. A slot comes once a frame, and a picture goes in the first one it can.
+/// Times are in seconds on the stamps' clock.
+pub struct Slots {
+    /// The stream's time between frames, and the display's between refreshes.
+    frame: f64,
+    refresh: f64,
+    /// Whether a frame lasts a whole number of refreshes, so that slots can follow them.
+    whole: bool,
+    /// The slot last used.
+    last: Option<f64>,
+    /// How long before their stamps recent pictures came, negative after them.
+    leads: VecDeque<f64>,
+}
+
+impl Slots {
+    /// About half a second of a 120 Hz display.
+    const LEADS_KEPT: usize = 60;
+
+    /// None for a stream that takes every refresh. A display that reports no rate counts as 60 Hz.
+    pub fn new(fps: u32, display_hz: f64) -> Option<Self> {
+        let display_fps = crate::sizing::display_rate(display_hz);
+        if fps >= display_fps {
+            return None;
+        }
+        // 119.88 Hz is a whole number of refreshes from 60 fps too.
+        let ratio = f64::from(display_fps) / f64::from(fps.max(1));
+        let whole = ratio.fract() == 0.0;
+        let refresh = 1.0 / if display_hz >= 1.0 { display_hz } else { 60.0 };
+        Some(Self {
+            frame: ratio * refresh,
+            refresh,
+            whole,
+            last: None,
+            leads: VecDeque::with_capacity(Self::LEADS_KEPT),
+        })
+    }
+
+    /// Notes that the picture stamped `stamp` came at `now`.
+    pub fn came(&mut self, stamp: f64, now: f64) {
+        if self.leads.len() == Self::LEADS_KEPT {
+            self.leads.pop_front();
+        }
+        self.leads.push_back(stamp - now);
+    }
+
+    /// How long the picture stamped `stamp` must wait at `now`; zero when it may go now.
+    pub fn wait(&self, stamp: f64, now: f64) -> Duration {
+        let Some(last) = self.last else {
+            return Duration::ZERO;
+        };
+        let next = last + self.frame;
+        // The refresh nearest the slot is the one for it.
+        if stamp >= next - self.refresh / 2.0 {
+            return Duration::ZERO;
+        }
+        // When a picture of the slot's own refresh would have come, even a little late: it is
+        // newer and should go instead. On a 120 Hz Mac one in twenty came 2 ms after the median.
+        let due = next - self.lead() + self.refresh / 4.0;
+        Duration::try_from_secs_f64(due - now).unwrap_or(Duration::ZERO)
+    }
+
+    /// Notes that the picture stamped `stamp` went.
+    pub fn sent(&mut self, stamp: f64) {
+        self.last = Some(match self.last.map(|last| last + self.frame) {
+            // It waited for the slot.
+            Some(next) if stamp < next - self.refresh / 2.0 => next,
+            // No refresh falls right on the slot. Counting from the one taken would lose frames.
+            Some(next) if !self.whole && stamp <= next + self.refresh / 2.0 => next,
+            _ => stamp,
+        });
+    }
+
+    fn lead(&self) -> f64 {
+        let mut leads: Vec<f64> = self.leads.iter().copied().collect();
+        leads.sort_by(f64::total_cmp);
+        leads.get(leads.len() / 2).map_or(0.0, |lead| lead.max(0.0))
     }
 }
 
@@ -106,6 +187,113 @@ mod tests {
         }
         let seconds = (sent[sent.len() - 1].1 - sent[0].1).as_secs_f64();
         assert!((sent.len() - 1) as f64 / seconds >= 60.0);
+    }
+
+    const LEAD: f64 = 0.007;
+
+    /// Runs pictures stamped `stamps` through `slots` as the capture does, each coming about
+    /// [`LEAD`] before its stamp, up to 1.5 ms off. Gives each one sent: its stamp, when it came
+    /// and when it went.
+    fn through_slots(slots: &mut Slots, stamps: &[f64]) -> Vec<(f64, f64, f64)> {
+        let arrival = |index: usize| {
+            let late = [0.0, 0.0015, -0.0015, 0.0005, -0.0005][index % 5];
+            stamps.get(index).map(|stamp| stamp - LEAD + late)
+        };
+        let mut sent = Vec::new();
+        for (index, &stamp) in stamps.iter().enumerate() {
+            let came = arrival(index).unwrap();
+            slots.came(stamp, came);
+            let go = came + slots.wait(stamp, came).as_secs_f64();
+            if arrival(index + 1).is_some_and(|next| next < go) {
+                continue;
+            }
+            slots.sent(stamp);
+            sent.push((stamp, came, go));
+        }
+        sent
+    }
+
+    /// The refreshes of a `hz` display on which a picture that changes `rate` times a second does.
+    fn changes(rate: f64, hz: f64, seconds: f64) -> Vec<f64> {
+        let mut stamps: Vec<f64> = (0..(rate * seconds) as u32)
+            .map(|n| 100.0 + (f64::from(n) * hz / rate).ceil() / hz)
+            .collect();
+        stamps.dedup();
+        stamps
+    }
+
+    fn per_second(sent: &[(f64, f64, f64)]) -> f64 {
+        (sent.len() - 1) as f64 / (sent[sent.len() - 1].0 - sent[0].0)
+    }
+
+    #[test]
+    fn a_stream_takes_every_refresh_of_a_display_no_faster_than_it() {
+        assert!(Slots::new(60, 60.0).is_none());
+        assert!(Slots::new(120, 119.88).is_none());
+        assert!(Slots::new(60, 0.0).is_none(), "an unknown rate is 60 Hz");
+        assert!(Slots::new(60, 120.0).is_some());
+        assert!(Slots::new(30, 0.0).is_some());
+    }
+
+    #[test]
+    fn half_the_display_rate_takes_every_second_refresh_at_once() {
+        for rate in [60.0, 120.0] {
+            let sent = through_slots(
+                &mut Slots::new(60, 120.0).unwrap(),
+                &changes(rate, 120.0, 4.0),
+            );
+            assert!((per_second(&sent) - 60.0).abs() < 0.5, "{rate}");
+            // The last one of all may wait: no newer one comes.
+            for &(_, came, went) in &sent[..sent.len() - 1] {
+                assert_eq!(went, came, "{rate}");
+            }
+        }
+    }
+
+    #[test]
+    fn pictures_never_go_faster_than_the_stream() {
+        for (fps, hz) in [
+            (60, 120.0),
+            (60, 144.0),
+            (100, 120.0),
+            (30, 120.0),
+            (30, 60.0),
+            (60, 119.88),
+        ] {
+            for rate in [78.0, hz] {
+                let sent = through_slots(
+                    &mut Slots::new(fps, hz).unwrap(),
+                    &changes(f64::min(rate, hz), hz, 10.0),
+                );
+                let got = per_second(&sent);
+                assert!(got <= f64::from(fps) + 0.5, "{fps} of {hz}: {got}");
+                // At the display's rate every slot has a picture.
+                assert!(
+                    rate < hz || got > f64::from(fps) - 0.5,
+                    "{fps} of {hz}: {got}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_last_picture_before_the_screen_goes_still_is_sent() {
+        let mut slots = Slots::new(60, 120.0).unwrap();
+        let refresh = 1.0 / 120.0;
+        let sent = through_slots(&mut slots, &[100.0, 100.0 + refresh]);
+        assert_eq!(sent.len(), 2);
+        // In the next slot, when a picture of that refresh would have come.
+        let slot = 100.0 + 2.0 * refresh - LEAD;
+        assert!(sent[1].2 >= slot && sent[1].2 < slot + refresh / 2.0);
+    }
+
+    #[test]
+    fn a_picture_after_a_still_screen_goes_at_once() {
+        let mut slots = Slots::new(60, 120.0).unwrap();
+        slots.sent(100.0);
+        assert!(slots.wait(160.0, 159.993).is_zero());
+        slots.sent(160.0);
+        assert!(!slots.wait(160.0 + 1.0 / 120.0, 160.001).is_zero());
     }
 
     #[test]

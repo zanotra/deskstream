@@ -270,8 +270,8 @@ fn fourcc(code: u32) -> String {
     String::from_utf8_lossy(&code.to_be_bytes()).into_owned()
 }
 
-// SAFETY: a compression session may be used from any thread; frames are submitted from the
-// capture's serial queue only, and the session is torn down after capture stops.
+// SAFETY: a compression session may be used from any thread; the capture
+// submits one frame at a time, and the session is torn down after capture stops.
 unsafe impl Send for VideoToolbox {}
 unsafe impl Sync for VideoToolbox {}
 
@@ -451,7 +451,7 @@ impl VideoToolbox {
             return;
         }
         let (_, bitrate) = self.output.bitrates();
-        // Frames come from one queue, so nothing else changes it in between.
+        // Frames come one at a time, so nothing else changes it in between.
         if self.given.swap(bitrate, Ordering::Relaxed) != bitrate
             && let Err(status) = self.set_bitrate(bitrate)
         {

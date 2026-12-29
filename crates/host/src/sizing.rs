@@ -44,25 +44,12 @@ pub fn frame_rate(display_hz: f64, client_max: u32) -> u32 {
     display_rate(display_hz).min(client_max.max(1)).min(MAX_FPS)
 }
 
-fn display_rate(display_hz: f64) -> u32 {
+/// How often a display refreshes a second, 60 when it does not say.
+pub(crate) fn display_rate(display_hz: f64) -> u32 {
     if display_hz >= 1.0 {
         display_hz.round() as u32
     } else {
         60
-    }
-}
-
-/// The shortest time between captured frames, as a fraction of a second `(value, timescale)`, for
-/// a stream of `fps` from a display refreshing at `display_hz`. A minimum of exactly one frame
-/// makes ScreenCaptureKit drop the frames that arrive a hair early: a 60 fps stream of a 60 Hz
-/// display got 57.3 frames a second, and none lost with no minimum. So a stream at the display's
-/// rate has none. A slower one keeps exactly its frame: less lets frames come faster than the
-/// stream's rate, which at 4K is faster than the encoder, and they wait in the capture queue.
-pub fn capture_interval(fps: u32, display_hz: f64) -> (i64, i32) {
-    if fps >= display_rate(display_hz) {
-        (0, 1)
-    } else {
-        (1, i32::try_from(fps.max(1)).unwrap_or(i32::MAX))
     }
 }
 
@@ -284,23 +271,6 @@ mod tests {
             refitted(&[qhd, None], &[qhd, qhd]),
             [] as [usize; 0],
             "a pair that fits slows none"
-        );
-    }
-
-    #[test]
-    fn capture_waits_only_below_the_display_rate() {
-        assert_eq!(capture_interval(60, 60.0), (0, 1));
-        assert_eq!(capture_interval(120, 119.88), (0, 1));
-        assert_eq!(
-            capture_interval(60, 0.0),
-            (0, 1),
-            "an unknown rate counts as 60 Hz"
-        );
-        assert_eq!(capture_interval(60, 120.0), (1, 60));
-        assert_eq!(
-            capture_interval(120, 144.0),
-            (1, 120),
-            "above the stream's top rate"
         );
     }
 

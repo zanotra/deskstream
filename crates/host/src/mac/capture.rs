@@ -1,9 +1,11 @@
 //! Display capture with ScreenCaptureKit, feeding each complete frame straight to the encoder on
-//! the capture's own queue. The Mac's sound comes from a process tap instead (`sound`).
+//! the capture's own queue, or through a thread that picks among them for a stream slower than the
+//! display. The Mac's sound comes from a process tap instead (`sound`).
 
 use std::ptr;
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use block2::RcBlock;
@@ -13,9 +15,10 @@ use dispatch2::{DispatchQoS, DispatchQueue, DispatchQueueAttr, DispatchRetained}
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::{AnyThread, DefinedClass, define_class, msg_send};
-use objc2_core_foundation::{CFNumber, CFString};
+use objc2_core_foundation::{CFNumber, CFRetained, CFString};
 use objc2_core_graphics::CGDirectDisplayID;
-use objc2_core_media::{CMSampleBuffer, CMTime};
+use objc2_core_media::{CMClock, CMSampleBuffer, CMTime};
+use objc2_core_video::CVImageBuffer;
 use objc2_foundation::{NSArray, NSError, NSObject, NSObjectProtocol, NSString};
 use objc2_screen_capture_kit::{
     SCContentFilter, SCFrameStatus, SCShareableContent, SCStream, SCStreamConfiguration,
@@ -25,25 +28,174 @@ use tracing::{info, warn};
 
 use super::cf::{SendBox, sample_attachment};
 use super::encoder::Encoder;
+use crate::pacing::Slots;
 
 const START_TIMEOUT: Duration = Duration::from_secs(5);
 const STOP_TIMEOUT: Duration = Duration::from_secs(2);
-const UPDATE_TIMEOUT: Duration = Duration::from_secs(2);
 
-pub struct OutputIvars {
-    display: CGDirectDisplayID,
+/// Takes captured pictures to the encoder, one at a time and in order.
+struct Feed {
     encoder: Arc<Encoder>,
-    sink: FrameSink,
     /// Set as the capture is dropped. A stream that failed to stop keeps calling, and what it
     /// sends belongs to a stream that is gone: a frame for the encoder replaced, or a stop that
     /// would end the session. Held while either is handed over, so none is midway once it is set.
+    /// Always locked before `next`.
     closed: Mutex<bool>,
+    next: Mutex<Next>,
+    /// Signalled when `next` changes.
+    changed: Condvar,
 }
 
-impl OutputIvars {
+/// The picture to encode next in a stream slower than its display.
+struct Next {
+    /// None when the stream takes every refresh; its pictures never wait here.
+    slots: Option<Slots>,
+    /// A newer picture takes the place of one still waiting.
+    picture: Option<SendBox<(CFRetained<CVImageBuffer>, CMTime)>>,
+    /// Ends the thread.
+    ended: bool,
+}
+
+/// Now, on the clock of the pictures' stamps, in seconds.
+fn now() -> f64 {
+    // SAFETY: reads the host clock.
+    unsafe { CMClock::host_time_clock().time().seconds() }
+}
+
+fn seconds(time: CMTime) -> f64 {
+    // SAFETY: plain arithmetic on a value.
+    unsafe { time.seconds() }
+}
+
+impl Feed {
     fn closed(&self) -> MutexGuard<'_, bool> {
         self.closed.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    fn next(&self) -> MutexGuard<'_, Next> {
+        self.next.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Takes a picture from the capture's queue, which must not be held up when the stream is
+    /// slower than the display: the next picture may be the one to send.
+    fn captured(&self, image: CFRetained<CVImageBuffer>, stamp: CMTime) {
+        let mut next = self.next();
+        if let Some(slots) = &mut next.slots {
+            slots.came(seconds(stamp), now());
+            next.picture = Some(SendBox((image, stamp)));
+            self.changed.notify_one();
+            return;
+        }
+        drop(next);
+        let closed = self.closed();
+        if *closed {
+            return;
+        }
+        // One left from before the stream took every refresh is older than this.
+        self.next().picture = None;
+        self.encoder.encode(&image, stamp);
+    }
+
+    /// Encodes each waiting picture when its turn comes, until the capture ends.
+    fn encode_in_turn(&self) {
+        super::raise_thread_qos();
+        while self.wait_for_turn() {
+            let closed = self.closed();
+            // Taken only now: a newer one may have come while the last was being encoded.
+            let picture = {
+                let mut next = self.next();
+                let picture = next.picture.take();
+                if let (Some(slots), Some(SendBox((_, stamp)))) = (&mut next.slots, &picture) {
+                    slots.sent(seconds(*stamp));
+                }
+                picture
+            };
+            if let Some(SendBox((image, stamp))) = picture
+                && !*closed
+            {
+                self.encoder.encode(&image, stamp);
+            }
+        }
+    }
+
+    /// Waits until a picture may go; false once the capture ends.
+    fn wait_for_turn(&self) -> bool {
+        let mut next = self.next();
+        loop {
+            if next.ended {
+                return false;
+            }
+            let wait = next.picture.as_ref().map(|SendBox((_, stamp))| {
+                next.slots
+                    .as_ref()
+                    .map_or(Duration::ZERO, |slots| slots.wait(seconds(*stamp), now()))
+            });
+            next = match wait {
+                Some(Duration::ZERO) => return true,
+                Some(wait) => {
+                    self.changed
+                        .wait_timeout(next, wait)
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .0
+                }
+                None => self
+                    .changed
+                    .wait(next)
+                    .unwrap_or_else(PoisonError::into_inner),
+            };
+        }
+    }
+}
+
+/// A [`Feed`] and its thread. Once dropped, no picture reaches the encoder.
+struct Feeding {
+    feed: Arc<Feed>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Feeding {
+    fn start(encoder: Arc<Encoder>, slots: Option<Slots>) -> Result<Self, String> {
+        let feed = Arc::new(Feed {
+            encoder,
+            closed: Mutex::new(false),
+            next: Mutex::new(Next {
+                slots,
+                picture: None,
+                ended: false,
+            }),
+            changed: Condvar::new(),
+        });
+        let thread = std::thread::Builder::new()
+            .name("deskstream-encode".into())
+            .spawn({
+                let feed = Arc::clone(&feed);
+                move || feed.encode_in_turn()
+            })
+            .map_err(|error| format!("could not start the encoding thread: {error}"))?;
+        Ok(Self {
+            feed,
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Drop for Feeding {
+    fn drop(&mut self) {
+        *self.feed.closed() = true;
+        self.feed.next().ended = true;
+        self.feed.changed.notify_one();
+        if let Some(thread) = self.thread.take()
+            && thread.join().is_err()
+        {
+            warn!("the encoding thread panicked");
+        }
+    }
+}
+
+pub struct OutputIvars {
+    display: CGDirectDisplayID,
+    feed: Arc<Feed>,
+    sink: FrameSink,
 }
 
 define_class!(
@@ -66,17 +218,13 @@ define_class!(
             if kind != SCStreamOutputType::Screen || !frame_complete(sample) {
                 return;
             }
-            let closed = self.ivars().closed();
-            if *closed {
-                return;
-            }
             // SAFETY: a complete screen sample carries its pixel buffer.
             let Some(image) = (unsafe { sample.image_buffer() }) else {
                 return;
             };
             // SAFETY: the sample is valid for this callback.
             let presentation = unsafe { sample.presentation_time_stamp() };
-            self.ivars().encoder.encode(&image, presentation);
+            self.ivars().feed.captured(image, presentation);
         }
     }
 
@@ -85,7 +233,7 @@ define_class!(
         #[unsafe(method(stream:didStopWithError:))]
         fn stream_did_stop(&self, _stream: &SCStream, error: &NSError) {
             let ivars = self.ivars();
-            let closed = ivars.closed();
+            let closed = ivars.feed.closed();
             if *closed {
                 return;
             }
@@ -106,12 +254,11 @@ pub fn report_stopped(display: CGDirectDisplayID, sink: &FrameSink) {
 }
 
 impl CaptureOutput {
-    fn new(display: CGDirectDisplayID, encoder: Arc<Encoder>, sink: FrameSink) -> Retained<Self> {
+    fn new(display: CGDirectDisplayID, feed: Arc<Feed>, sink: FrameSink) -> Retained<Self> {
         let this = Self::alloc().set_ivars(OutputIvars {
             display,
-            encoder,
+            feed,
             sink,
-            closed: Mutex::new(false),
         });
         // SAFETY: plain NSObject initialisation.
         unsafe { msg_send![super(this), init] }
@@ -131,13 +278,14 @@ fn frame_complete(sample: &CMSampleBuffer) -> bool {
 
 pub struct Capture {
     stream: Retained<SCStream>,
-    output: Retained<CaptureOutput>,
-    format: Format,
+    feeding: Feeding,
+    /// How often the display refreshes, 0 when it does not say.
+    refresh_hz: f64,
+    _output: Retained<CaptureOutput>,
     _queue: DispatchRetained<DispatchQueue>,
 }
 
-// SAFETY: SCStream may be updated and stopped from any thread; the guard only does that and
-// releases it.
+// SAFETY: SCStream may be stopped from any thread; the guard only does that and releases it.
 unsafe impl Send for Capture {}
 
 fn error_text(error: *mut NSError) -> Option<String> {
@@ -183,7 +331,6 @@ fn shareable_content() -> Result<Retained<SCShareableContent>, String> {
 }
 
 /// What the capture produces.
-#[derive(Clone, Copy)]
 pub struct Format {
     pub width: u32,
     pub height: u32,
@@ -209,8 +356,9 @@ fn configuration(format: &Format, encoder: &Encoder) -> Retained<SCStreamConfigu
         }
         // Left in the display's own colour space: converting it to sRGB here cost about 1.9 ms a
         // frame at 2560x1440.
-        let (value, timescale) = crate::sizing::capture_interval(format.fps, format.refresh_hz);
-        config.setMinimumFrameInterval(CMTime::new(value, timescale));
+        // Every refresh, whatever the stream's rate: a minimum of one frame drops those that come a
+        // hair early and hands over the rest later. The default is 1/60 s.
+        config.setMinimumFrameInterval(CMTime::new(0, 1));
         // Few buffers: a frame waiting in a queue is latency.
         config.setQueueDepth(3);
         config.setShowsCursor(format.shows_cursor);
@@ -229,10 +377,11 @@ pub fn start(
         width,
         height,
         fps,
+        refresh_hz,
         pixel_format,
         shows_cursor,
-        ..
     } = format;
+    let feeding = Feeding::start(Arc::clone(&encoder), Slots::new(fps, refresh_hz))?;
     let content =
         shareable_content().map_err(|error| format!("could not list the displays: {error}"))?;
     // SAFETY: plain property access on the returned content.
@@ -249,7 +398,7 @@ pub fn start(
             &NSArray::new(),
         );
         let config = configuration(&format, &encoder);
-        let output = CaptureOutput::new(display, encoder, sink);
+        let output = CaptureOutput::new(display, Arc::clone(&feeding.feed), sink);
         // `Capture` keeps `output` alive for as long as the stream can call it.
         let stream = SCStream::initWithFilter_configuration_delegate(
             SCStream::alloc(),
@@ -287,29 +436,19 @@ pub fn start(
         );
         Ok(Capture {
             stream,
-            output,
-            format,
+            feeding,
+            refresh_hz,
+            _output: output,
             _queue: queue,
         })
     }
 }
 
 impl Capture {
-    /// Goes on at `fps`. On an error it may be at either rate.
-    pub fn change_rate(&mut self, fps: u32) -> Result<(), String> {
-        let format = Format { fps, ..self.format };
-        let config = configuration(&format, &self.output.ivars().encoder);
-        // SAFETY: updating a started stream; the handler only reports the outcome.
-        wait_for(
-            |block| unsafe {
-                self.stream
-                    .updateConfiguration_completionHandler(&config, Some(block));
-            },
-            UPDATE_TIMEOUT,
-        )?;
-        self.format = format;
+    /// Goes on at `fps`.
+    pub fn change_rate(&self, fps: u32) {
+        self.feeding.feed.next().slots = Slots::new(fps, self.refresh_hz);
         info!(fps, "the capture's rate changed");
-        Ok(())
     }
 }
 
@@ -317,7 +456,7 @@ impl Drop for Capture {
     /// Once this returns no frame reaches the encoder, whether or not the stream stopped.
     fn drop(&mut self) {
         // Released before stopping, which may wait on a callback that wants it.
-        *self.output.ivars().closed() = true;
+        *self.feeding.feed.closed() = true;
         // SAFETY: stopping a started stream; the handler only reports the outcome.
         let stopped = wait_for(
             |block| unsafe { self.stream.stopCaptureWithCompletionHandler(Some(block)) },

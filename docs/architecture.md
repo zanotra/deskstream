@@ -940,13 +940,13 @@ also decode the Constrained Baseline stream produced by the Mac's x264 preset.
   frame that failed, made a picture of noise at a quarter of the bitrate take 121 Mbps instead of
   33. A busy 4K60 picture in 4:2:0 kept all its frames at a quarter.
 - When only a Mac stream's frame rate and bitrate change, the host changes them in the running
-  capture (`updateConfiguration`) and encoder, with no keyframe and no new stream. Opening a new
+  capture and encoder, with no keyframe and no new stream. Opening a new
   encoder took 15 to 25 ms, and restarting the capture too froze the picture for about 120 ms. The
   encoder only gets the new bitrate: low-latency rate control goes by the frames' times, and kept
   to it as well with the old `ExpectedFrameRate` as with the new. The level in its parameter sets
   is fixed at the first frame, so it goes no higher in place than the rate it opened at: a
   3840x2160 H.264 stream opened at 30 fps and raised to 60 still said level 5.1, and needs 5.2.
-  Above that rate, without low latency, in x264, or when the capture refuses, the stream restarts.
+  Above that rate, without low latency, or in x264, the stream restarts.
   The keyframe retry for frames too large for the client outlasts a change in place, since only a
   new stream brings a keyframe.
 - The Apple silicon host uses x264 for H.264 above 60 fps when the fitted pixel rate
@@ -964,12 +964,23 @@ also decode the Constrained Baseline stream produced by the Mac's x264 preset.
   2304x1296 8.2 ms). So the client asks for multiples of 16 when it scales the monitor's size
   for a mode, and a stream smaller than its display keeps the side that meets the client's size
   and rounds the other down to 16, unless it meets the client's size too; one at the display's
-  size stays 1:1. Capture costs next to nothing, scaling included. ScreenCaptureKit gets no minimum
-  frame interval when the stream runs at the display's rate, since a minimum of exactly one frame
-  dropped about one frame in twenty. Below the display's rate the minimum is exactly one frame:
-  at 4K60 on a 120 Hz display nine tenths of a frame let 61 fps through to a 15.8 ms encoder, and
-  frames waited in the capture queue, 27 ms from the display stamp to sending at the median against
-  15 ms.
+  size stays 1:1. Capture costs next to nothing, scaling included.
+- ScreenCaptureKit gets no minimum frame interval, so it hands over every refresh that changed. A
+  minimum of exactly one frame dropped about one frame in twenty at the display's own rate, and on
+  a faster display handed frames over later. A stream at the display's rate encodes each frame on
+  the capture's queue. A slower one picks its frames itself (`pacing::Slots`): one that is due goes
+  at once, one that comes early waits for the next slot, and a newer one takes its place, so the
+  last picture before the screen goes still is sent too. It encodes on a thread of its own, or
+  frames would come late behind the encoder. Medians of three runs on an M5 Pro, 3328x2160 at
+  60 fps in HEVC 4:2:0 from a 120 Hz display, by how often the picture changed:
+
+  | Changes a second | Minimum of 1/60 s: median / p95, rate | Picking frames: median / p95, rate |
+  | --- | --- | --- |
+  | 60 | 19.4 / 26.6 ms, 56.7 fps | 11.4 / 16.7 ms, 59.8 fps |
+  | 78 | 18.9 / 26.6 ms, 48.3 fps | 10.7 / 17.1 ms, 50.0 fps |
+  | 120 | 18.8 / 26.7 ms, 58.0 fps | 10.6 / 16.5 ms, 60.0 fps |
+
+  The times are from the display's stamp to the encoder's output.
 
 ### Frames too large for the decoder
 
