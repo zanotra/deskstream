@@ -13,15 +13,12 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 use deskstream_net::client::{ClientSession, ClientStream};
-use deskstream_proto::control::{CursorImage, Slot, StreamInfo, Target, VirtualMode};
+use deskstream_proto::control::{CursorImage, Slot, StreamInfo, Target};
 use deskstream_proto::input::MouseButton;
 use tokio::sync::watch;
 use tracing::debug;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{
-    ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromWindow,
-    ScreenToClient,
-};
+use windows::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
 use windows::Win32::Media::{TIMERR_NOERROR, timeBeginPeriod, timeEndPeriod};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
@@ -33,34 +30,37 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::{DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, CreateWindowExW, DefWindowProcW, DispatchMessageW, GWL_STYLE, GetClientRect,
-    GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongW, GetWindowPlacement, HC_ACTION,
-    HCURSOR, HTCLIENT, HWND_TOP, IDC_ARROW, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_UP, LoadCursorW,
-    LoadIconW, MSG, PostMessageW, PostQuitMessage, RegisterClassExW, SIZE_MINIMIZED,
-    SPI_GETCLIENTAREAANIMATION, SW_HIDE, SW_SHOW, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-    SetCursor, SetForegroundWindow, SetWindowLongW, SetWindowPlacement, SetWindowPos,
-    SetWindowsHookExW, ShowWindow, SystemParametersInfoW, TranslateMessage, UnhookWindowsHookEx,
-    WA_INACTIVE, WH_KEYBOARD_LL, WINDOWPLACEMENT, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_DESTROY,
-    WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
-    WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    WM_SETCURSOR, WM_SIZE, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WS_EX_ACCEPTFILES,
-    WS_OVERLAPPEDWINDOW, WS_POPUP, WindowFromPoint, XBUTTON1,
+    CallNextHookEx, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, GetCursorPos,
+    GetForegroundWindow, GetMessageW, HC_ACTION, HCURSOR, HTCLIENT, IDC_ARROW, KBDLLHOOKSTRUCT,
+    LLKHF_EXTENDED, LLKHF_UP, LoadCursorW, LoadIconW, MSG, PostMessageW, PostQuitMessage,
+    RegisterClassExW, SC_MAXIMIZE, SC_RESTORE, SIZE_MINIMIZED, SPI_GETCLIENTAREAANIMATION,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    SetCursor, SetForegroundWindow, SetWindowPos, SetWindowsHookExW, ShowWindow,
+    SystemParametersInfoW, TranslateMessage, UnhookWindowsHookEx, WA_INACTIVE, WH_KEYBOARD_LL,
+    WINDOWPLACEMENT, WINDOWPOS, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE,
+    WM_DPICHANGED, WM_DROPFILES, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_SYSCOMMAND, WM_WINDOWPOSCHANGED,
+    WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WS_EX_ACCEPTFILES, WS_OVERLAPPEDWINDOW,
+    WindowFromPoint, XBUTTON1,
 };
 use windows_core::{HSTRING, PCWSTR, w};
 
 mod others;
+mod placing;
 
-use others::{Event, Place, close_window, handle_events, open_at_connect, open_window, tell_main};
+use others::{Event, close_window, handle_events, open_at_connect, open_window, tell_main};
+use placing::{Opening, Placed, left_on, settled, toggle_fullscreen};
 
 use super::cursor::OwnedCursor;
 use super::d3d::Device;
 use super::monitor::Monitor;
 use super::render::{WinPipeline, WindowHandle};
 use crate::data::Data;
-use crate::displays::AtConnect;
+use crate::displays::{AtConnect, sized_to};
 use crate::geometry::{Rect, normalize};
 use crate::menu::Menu;
+use crate::places::Places;
 use crate::pointer;
 use crate::render::{self, Feed, Shared};
 use crate::session::Videos;
@@ -74,11 +74,12 @@ use crate::{Ended, View};
 const WM_POINTER_CHANGED: u32 = WM_APP + 2;
 /// Posted to the session's window when [`Event`]s wait for it.
 const WM_EVENTS: u32 = WM_APP + 3;
+/// Posted to a window that moved or changed size other than by a drag, or whose monitor may have
+/// changed, for [`settled`] once the call that did it is over.
+const WM_SETTLED: u32 = WM_APP + 4;
 /// The pointer left the window. The windows crate has it only with the large common controls
 /// feature.
 const WM_MOUSELEAVE: u32 = 0x02a3;
-/// How far a new window sits from the one that asked for it, in pixels.
-const CASCADE: i32 = 32;
 
 /// Posts `message` to `window`, from any thread.
 fn post(window: WindowHandle, message: u32) {
@@ -138,6 +139,12 @@ struct State {
     hwnd: HWND,
     controls: Rc<Window>,
     windowed: Option<WINDOWPLACEMENT>,
+    /// What a full screen window fills, once it came to rest.
+    filled: Option<Rect>,
+    /// The person is dragging the window or its edge.
+    dragged: bool,
+    /// The monitor the person left the window on, by name. On another, Windows put it there.
+    left_on: String,
     host_pointer: watch::Receiver<Option<CursorImage>>,
     /// The host's pointer at `pointer_scale` window pixels per video pixel.
     shown_pointer: HostPointer,
@@ -187,7 +194,6 @@ struct Common {
     main: HWND,
     events: Arc<Mutex<Vec<Event>>>,
     settings: SessionSettings,
-    made: Option<VirtualMode>,
     data: Data,
 }
 
@@ -198,7 +204,9 @@ struct App {
     /// What each video mode asks for on the session's screen.
     videos: Videos,
     /// The windows to open at connect, as the host makes displays for them.
-    at_connect: AtConnect<Monitor>,
+    at_connect: AtConnect,
+    /// Where the host's windows were left.
+    places: Places,
     /// The window that asked to remove a display last, which hears if the host would not.
     removing: Option<HWND>,
     /// The session window a drag is over, or was last while it is over anything else.
@@ -228,15 +236,13 @@ pub struct Start {
     pub device: Device,
     pub feed: Feed,
     pub view: View,
-    pub work_area: Rect,
+    /// The monitor the window opens on.
+    pub monitor: Monitor,
+    pub places: Places,
     pub shown: Arc<Windows>,
-    pub made: Option<VirtualMode>,
     pub videos: Videos,
     /// How many displays the session asked the host to make.
     pub asked: usize,
-    /// The monitors other than the one the session's window opens on, which the windows opened
-    /// at connect fill.
-    pub free_monitors: Vec<Monitor>,
 }
 
 /// Keeps Windows at 1 ms timer resolution while a session runs so QUIC timers and render
@@ -275,18 +281,20 @@ pub fn run(runtime: &tokio::runtime::Runtime, start: Start, data: &Data) -> Resu
         device,
         feed,
         view,
-        work_area,
+        monitor,
+        places,
         shown,
-        made,
         videos,
         asked,
-        free_monitors,
     } = start;
     let shared = Arc::new(new_shared(&view.settings, &feed, videos.clone()));
-    let hwnd = create(&title(&session.host_name), work_area.centered(1280, 720))?;
-    // Enter borderless fullscreen before creating the swap chain so DXGI allocates at the full
-    // monitor size on a WS_POPUP window without an initial ResizeBuffers.
-    let windowed = enter_fullscreen(hwnd);
+    let opening = Opening::left(&places, 0, std::slice::from_ref(&monitor))
+        .unwrap_or(Opening::Filling(monitor));
+    let Placed {
+        hwnd,
+        windowed,
+        show,
+    } = opening.create(&title(&session.host_name))?;
     shared.set_fullscreen(windowed.is_some());
     let mut client = RECT::default();
     // SAFETY: valid window and out pointer.
@@ -311,13 +319,15 @@ pub fn run(runtime: &tokio::runtime::Runtime, start: Start, data: &Data) -> Resu
                 main: hwnd,
                 events: Arc::clone(&events),
                 settings: view.settings.clone(),
-                made,
                 data: data.clone(),
             }),
             windows: vec![State {
                 hwnd,
                 controls: Rc::clone(&controls),
                 windowed,
+                filled: None,
+                dragged: false,
+                left_on: left_on(places.get(0), hwnd),
                 host_pointer: session.cursor.clone(),
                 shown_pointer: HostPointer::Hidden,
                 pointer_scale: 0.0,
@@ -327,7 +337,8 @@ pub fn run(runtime: &tokio::runtime::Runtime, start: Start, data: &Data) -> Resu
             }],
             shown,
             videos,
-            at_connect: AtConnect::new(view.settings.connect_windows, asked, free_monitors),
+            at_connect: AtConnect::new(view.settings.connect_windows, asked),
+            places,
             removing: None,
             dragged_over: None,
             closed: Vec::new(),
@@ -391,7 +402,7 @@ pub fn run(runtime: &tokio::runtime::Runtime, start: Start, data: &Data) -> Resu
 
     ending.run(runtime, &session, &shared, end, || {
         // SAFETY: plain calls on our own window.
-        let _ = unsafe { ShowWindow(hwnd, SW_SHOW) };
+        let _ = unsafe { ShowWindow(hwnd, show) };
         let _ = unsafe { SetForegroundWindow(hwnd) };
         open_at_connect();
         // SAFETY: standard message loop on the thread that owns the windows.
@@ -499,86 +510,6 @@ fn dropped(drop: HDROP) -> Vec<std::path::PathBuf> {
     }
 }
 
-/// Switches `hwnd` into borderless fullscreen on its monitor and returns its saved windowed
-/// placement so exiting fullscreen restores it.
-fn enter_fullscreen(hwnd: HWND) -> Option<WINDOWPLACEMENT> {
-    // SAFETY: Win32 calls on our own window with valid structures.
-    unsafe {
-        let mut placement = WINDOWPLACEMENT {
-            length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
-            ..Default::default()
-        };
-        let mut monitor = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        if GetWindowPlacement(hwnd, &mut placement).is_err()
-            || !GetMonitorInfoW(
-                MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY),
-                &mut monitor,
-            )
-            .as_bool()
-        {
-            return None;
-        }
-        // A window entering fullscreen before its first ShowWindow reports SW_HIDE; restoring
-        // that later would hide the window instead of returning to windowed mode.
-        if placement.showCmd == SW_HIDE.0 as u32 {
-            placement.showCmd = SW_SHOWNORMAL.0 as u32;
-        }
-        let style = GetWindowLongW(hwnd, GWL_STYLE);
-        let borderless = (style & !(WS_OVERLAPPEDWINDOW.0 as i32)) | (WS_POPUP.0 as i32);
-        SetWindowLongW(hwnd, GWL_STYLE, borderless);
-        let area = monitor.rcMonitor;
-        let _ = SetWindowPos(
-            hwnd,
-            Some(HWND_TOP),
-            area.left,
-            area.top,
-            area.right - area.left,
-            area.bottom - area.top,
-            SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
-        );
-        Some(placement)
-    }
-}
-
-/// Switches between a normal window and borderless fullscreen on its monitor.
-fn toggle_fullscreen(hwnd: HWND) {
-    let saved = with_state(hwnd, |state| state.windowed.take()).flatten();
-    match saved {
-        Some(placement) => {
-            // SAFETY: Win32 calls on our own window with valid structures.
-            unsafe {
-                let style = GetWindowLongW(hwnd, GWL_STYLE);
-                let overlapped = (style & !(WS_POPUP.0 as i32)) | (WS_OVERLAPPEDWINDOW.0 as i32);
-                SetWindowLongW(hwnd, GWL_STYLE, overlapped);
-                let _ = SetWindowPlacement(hwnd, &placement);
-                let _ = SetWindowPos(
-                    hwnd,
-                    None,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
-                );
-            }
-        }
-        None => {
-            if let Some(placement) = enter_fullscreen(hwnd) {
-                with_state(hwnd, |state| state.windowed = Some(placement));
-            }
-        }
-    }
-    with_state(hwnd, |state| {
-        state
-            .controls
-            .shared
-            .set_fullscreen(state.windowed.is_some());
-    });
-}
-
 fn dispatch(hwnd: HWND, event: impl FnOnce(&Window) -> WindowEvent) -> bool {
     let Some(controls) = with_state(hwnd, |state| Rc::clone(&state.controls)) else {
         return false;
@@ -614,13 +545,16 @@ fn dispatch(hwnd: HWND, event: impl FnOnce(&Window) -> WindowEvent) -> bool {
         Some(Command::Show(show)) => {
             with_app(|app| app.show(hwnd, show));
         }
-        Some(Command::MakeDisplay) => match with_app(|app| app.common.made).flatten() {
-            Some(mode) => controls.input.show(Target::Virtual(mode)),
-            None => debug!("the host cannot make a display for the session"),
-        },
-        Some(Command::OpenWindow(display)) => {
-            open_window(hwnd, display, Place::Beside(handle(hwnd)))
+        Some(Command::MakeDisplay) => {
+            if with_app(|app| app.common.session.makes_displays) == Some(true) {
+                let screen = controls.shared.screen();
+                let mode = sized_to((screen.width, screen.height), screen.refresh);
+                controls.input.show(Target::Virtual(mode));
+            } else {
+                debug!("the host cannot make a display for the session");
+            }
         }
+        Some(Command::OpenWindow(display)) => open_window(hwnd, display),
         Some(Command::RemoveDisplay(display)) => {
             with_app(|app| {
                 app.removing = Some(hwnd);
@@ -930,6 +864,41 @@ unsafe extern "system" fn window_proc(
         }
         WM_EVENTS => {
             handle_events();
+            LRESULT(0)
+        }
+        WM_ENTERSIZEMOVE => {
+            with_state(hwnd, |state| state.dragged = true);
+            LRESULT(0)
+        }
+        WM_EXITSIZEMOVE => {
+            with_state(hwnd, |state| state.dragged = false);
+            settled(hwnd, true);
+            LRESULT(0)
+        }
+        WM_SYSCOMMAND => {
+            // SAFETY: default handling, which maximizes or restores the window before it returns.
+            let handled = unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
+            // Windows keeps the low four bits for itself.
+            if matches!(wparam.0 as u32 & 0xfff0, SC_MAXIMIZE | SC_RESTORE) {
+                settled(hwnd, true);
+            }
+            handled
+        }
+        WM_WINDOWPOSCHANGED => {
+            // SAFETY: lparam points at the change for the duration of the message.
+            let flags = unsafe { (*(lparam.0 as *const WINDOWPOS)).flags };
+            if !flags.contains(SWP_NOMOVE | SWP_NOSIZE) {
+                post(handle(hwnd), WM_SETTLED);
+            }
+            // SAFETY: default handling, which sends WM_SIZE.
+            unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+        }
+        WM_DISPLAYCHANGE => {
+            post(handle(hwnd), WM_SETTLED);
+            LRESULT(0)
+        }
+        WM_SETTLED => {
+            settled(hwnd, false);
             LRESULT(0)
         }
         WM_SIZE => {

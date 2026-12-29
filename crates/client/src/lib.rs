@@ -19,6 +19,7 @@ pub mod main_thread;
 pub mod menu;
 pub mod overlay;
 pub mod periods;
+pub mod places;
 pub mod pointer;
 // Used by the Mac's display; tested everywhere.
 #[cfg(any(target_os = "macos", test))]
@@ -77,6 +78,19 @@ pub struct View {
     pub max_frame_bytes: Option<u32>,
     /// What to show of the host, or None for its main display.
     pub show: Option<displays::Wanted>,
+    /// Open the windows where they were left, and remember where they are this time.
+    pub remember_windows: bool,
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+impl View {
+    fn places(&self, data: &Data, host: deskstream_net::identity::Fingerprint) -> places::Places {
+        if self.remember_windows {
+            places::Places::of(data, host)
+        } else {
+            places::Places::default()
+        }
+    }
 }
 
 pub struct Ended {
@@ -224,6 +238,7 @@ pub fn run(cli: Cli) -> Result<()> {
                         end_with_stdin,
                         max_frame_bytes: None,
                         show,
+                        remember_windows: true,
                     },
                 )
             });
@@ -275,6 +290,8 @@ pub fn run(cli: Cli) -> Result<()> {
                     end_with_stdin: false,
                     max_frame_bytes,
                     show,
+                    // Runs compare only when each window is the same.
+                    remember_windows: false,
                 },
             )?;
             report_bench(ended, seconds, requested_fps, display_sync, json.as_deref())

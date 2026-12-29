@@ -475,6 +475,9 @@ impl<H: HostControl, C: Connections, O: System, U: Updater> Launcher<H, C, O, U>
             self.edit(|settings| {
                 settings.devices.remove(&fp);
             });
+            if let Err(error) = self.data.forget_places(fp) {
+                self.failed(error);
+            }
         }
         self.hosts.retain(|watch| {
             let peer = &watch.entry.known;

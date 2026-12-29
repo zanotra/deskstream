@@ -30,62 +30,75 @@ use objc2_app_kit::{
 };
 use objc2_core_graphics::CGColor;
 use objc2_foundation::{
-    NSNotification, NSObjectProtocol, NSPoint, NSRect, NSRunLoop, NSRunLoopCommonModes, NSSize,
-    NSString,
+    NSNotification, NSNumber, NSObjectProtocol, NSPoint, NSRect, NSRunLoop, NSRunLoopCommonModes,
+    NSSize, NSString, ns_string,
 };
 use objc2_metal::MTLPixelFormat;
 use objc2_quartz_core::{CADisplayLink, CAMetalLayer};
 use tokio::sync::watch;
-use tracing::debug;
+use tracing::{debug, info, warn};
 
 use super::convert::Converter;
 use super::cursor::{around, cursor, invisible_cursor};
 use super::render::{Layers, MacPipeline, OVERLAY_LAYERS, Refreshed, overlay_layer};
 use super::tap::Tap;
 use crate::data::Data;
-use crate::geometry::{Rect, nearest};
+use crate::geometry::Rect;
 use crate::keymap::{FlagChange, from_mac_flags};
 use crate::menu::{self, Menu};
+use crate::places::{Fill, Place, Places};
 use crate::render::{self, Feed};
 use crate::session::{Screen, Videos};
 use crate::sound::Sound;
 use crate::window::{Command, Delta, Ending, Event, Position, Window};
 use crate::{Ended, View};
 
-/// The display the window opens on: the one under the pointer, where the user is.
+/// The display the window opens on.
 pub struct SessionScreen {
     screen: Retained<NSScreen>,
     pub size: Screen,
     refresh_hz: Option<f64>,
 }
 
-pub fn pointer_screen(mtm: MainThreadMarker) -> Result<SessionScreen> {
+/// The display the session's window was left on, by `places`, else the main one.
+pub fn session_screen(mtm: MainThreadMarker, places: &Places) -> Result<SessionScreen> {
+    // The one with the menu bar comes first.
     let screens = NSScreen::screens(mtm).to_vec();
-    let displays: Vec<Rect> = screens
-        .iter()
-        .map(|screen| points(screen.frame()))
-        .collect();
-    let pointer = NSEvent::mouseLocation();
-    let screen = nearest(
-        &displays,
-        pointer.x.floor() as i32,
-        pointer.y.floor() as i32,
-    )
-    .map(|index| screens[index].clone())
-    .or_else(|| NSScreen::mainScreen(mtm))
-    .context("macOS reports no display")?;
-    let scale = screen.backingScaleFactor();
-    let size = screen.frame().size;
+    let names: Vec<String> = screens.iter().map(|screen| name(screen)).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let screen = places
+        .order(1, &names)
+        .first()
+        .map(|&first| screens[first].clone())
+        .context("macOS reports no display")?;
     let fps = screen.maximumFramesPerSecond();
     Ok(SessionScreen {
-        size: Screen {
-            width: (size.width * scale).round() as u32,
-            height: (size.height * scale).round() as u32,
-            refresh: u32::try_from(fps).unwrap_or(60),
-        },
+        size: mode(&screen),
         refresh_hz: (fps > 0).then_some(fps as f64),
         screen,
     })
+}
+
+/// `screen`'s size in pixels and its refresh rate.
+fn mode(screen: &NSScreen) -> Screen {
+    let scale = screen.backingScaleFactor();
+    let size = screen.frame().size;
+    Screen {
+        width: (size.width * scale).round() as u32,
+        height: (size.height * scale).round() as u32,
+        refresh: u32::try_from(screen.maximumFramesPerSecond()).unwrap_or(60),
+    }
+}
+
+/// `screen`'s `CGDirectDisplayID`, which macOS keeps for the same monitor across restarts, or
+/// nothing when AppKit does not say.
+fn name(screen: &NSScreen) -> String {
+    screen
+        .deviceDescription()
+        .objectForKey(ns_string!("NSScreenNumber"))
+        .and_then(|number| number.downcast::<NSNumber>().ok())
+        .map(|number| number.unsignedIntValue().to_string())
+        .unwrap_or_default()
 }
 
 /// A rectangle in AppKit's screen points, whose origin is the bottom left: `top` holds its bottom
@@ -108,6 +121,11 @@ struct State {
     /// The host's displays and the stream, for switching between them.
     displays: watch::Receiver<Vec<Display>>,
     stream: watch::Receiver<StreamInfo>,
+    places: Places,
+    /// The display the person left the window on, by [`name`]. On another, macOS put it there.
+    left_on: String,
+    /// The window's frame for when it leaves full screen, from when it starts to enter it.
+    windowed: Option<Rect>,
 }
 
 pub struct ViewIvars {
@@ -252,6 +270,7 @@ define_class!(
     unsafe impl NSWindowDelegate for SessionView {
         #[unsafe(method(windowWillClose:))]
         fn window_will_close(&self, _notification: &NSNotification) {
+            self.remember();
             self.dispatch(Event::LostFocus);
             let app = NSApplication::sharedApplication(self.mtm());
             app.stop(None);
@@ -277,14 +296,36 @@ define_class!(
             self.dispatch(Event::LostFocus);
         }
 
+        #[unsafe(method(windowWillEnterFullScreen:))]
+        fn window_will_enter_full_screen(&self, _notification: &NSNotification) {
+            let frame = self.window().map(|window| points(window.frame()));
+            self.with_state(|state| state.windowed = frame);
+        }
+
+        #[unsafe(method(windowDidFailToEnterFullScreen:))]
+        fn window_did_fail_to_enter_full_screen(&self, _window: &NSWindow) {
+            self.with_state(|state| state.windowed = None);
+        }
+
         #[unsafe(method(windowDidEnterFullScreen:))]
         fn window_did_enter_full_screen(&self, _notification: &NSNotification) {
             self.with_state(|state| state.controls.shared.set_fullscreen(true));
+            self.remember();
         }
 
         #[unsafe(method(windowDidExitFullScreen:))]
         fn window_did_exit_full_screen(&self, _notification: &NSNotification) {
-            self.with_state(|state| state.controls.shared.set_fullscreen(false));
+            self.with_state(|state| {
+                state.windowed = None;
+                state.controls.shared.set_fullscreen(false);
+            });
+            self.remember();
+        }
+
+        #[unsafe(method(windowDidChangeScreen:))]
+        fn window_did_change_screen(&self, _notification: &NSNotification) {
+            self.follow_screen();
+            self.moved_screen();
         }
 
         // Minimized, hidden with its app, on another Space or covered by other windows.
@@ -482,6 +523,82 @@ impl SessionView {
         let scale = self.scale() as f32;
         self.with_state(|state| state.controls.shared.set_window(size, scale));
         self.update_pointer();
+        // A display that changes its mode resizes the full screen window on it.
+        self.follow_screen();
+    }
+
+    /// Asks for a stream that fits the display the window is on, if that or its mode changed.
+    fn follow_screen(&self) {
+        let Some(screen) = self.window().and_then(|window| window.screen()) else {
+            return;
+        };
+        let mode = mode(&screen);
+        self.with_state(|state| match state.controls.shared.follow(mode) {
+            Ok(Some(choice)) => {
+                let fit = choice.fit;
+                info!(
+                    width = fit.max_width,
+                    height = fit.max_height,
+                    fps = fit.max_fps,
+                    "asking for a stream that fits the window's display"
+                );
+                state.controls.input.video(choice.formats, fit);
+            }
+            Ok(None) => {}
+            Err(error) => warn!("the window keeps its stream: {error:#}"),
+        });
+    }
+
+    /// Counts the window as left on the display it is on now, unless macOS moved it there because
+    /// the one it was left on went away.
+    fn moved_screen(&self) {
+        let Some(screen) = self.window().and_then(|window| window.screen()) else {
+            return;
+        };
+        let now = name(&screen);
+        let connected: Vec<String> = NSScreen::screens(self.mtm())
+            .iter()
+            .map(|screen| name(&screen))
+            .collect();
+        let dragged = NSEvent::pressedMouseButtons() != 0;
+        self.with_state(|state| {
+            if dragged || connected.contains(&state.left_on) {
+                state.left_on = now;
+            }
+        });
+        self.remember();
+    }
+
+    /// Keeps where the window is for the next session with the host, unless macOS moved it off
+    /// the display it was left on.
+    fn remember(&self) {
+        let Some(window) = self.window() else {
+            return;
+        };
+        let Some(screen) = window.screen() else {
+            return;
+        };
+        let (frame, area) = (points(window.frame()), points(screen.visibleFrame()));
+        let monitor = name(&screen);
+        self.with_state(|state| {
+            let normal = state.windowed.unwrap_or(frame);
+            let place = Place {
+                fill: if state.windowed.is_some() {
+                    Fill::FullScreen
+                } else {
+                    Fill::Window
+                },
+                window: Rect {
+                    left: normal.left - area.left,
+                    top: normal.top - area.top,
+                    ..normal
+                },
+                monitor,
+            };
+            if place.monitor == state.left_on {
+                state.places.leave([(0, place)]);
+            }
+        });
     }
 
     /// Remakes the host's pointer when its shape or the video's scale changed, so it stays the
@@ -563,6 +680,7 @@ pub fn run(
     feed: Feed,
     view: View,
     screen: SessionScreen,
+    places: Places,
     sound: Option<Sound>,
     videos: Videos,
     data: &Data,
@@ -580,7 +698,32 @@ pub fn run(
         shared.toggle_stats();
     }
 
-    let placed = points(screen.screen.visibleFrame()).centered(1280, 720);
+    let style = NSWindowStyleMask::Titled
+        | NSWindowStyleMask::Closable
+        | NSWindowStyleMask::Miniaturizable
+        | NSWindowStyleMask::Resizable;
+    let (area, opens_on) = (points(screen.screen.visibleFrame()), name(&screen.screen));
+    let left = places.get(0).filter(|place| place.monitor == opens_on);
+    let fullscreen = left.is_none_or(|place| place.fill == Fill::FullScreen);
+    let placed = match left {
+        Some(place) => {
+            let frame = place.on(area);
+            points(NSWindow::contentRectForFrameRect_styleMask(
+                NSRect::new(
+                    NSPoint::new(frame.left.into(), frame.top.into()),
+                    NSSize::new(frame.width.into(), frame.height.into()),
+                ),
+                style,
+                mtm,
+            ))
+        }
+        None => area.centered(1280, 720),
+    };
+    // The remembered one even while that is not connected, so opening elsewhere meanwhile does
+    // not replace it.
+    let left_on = places
+        .get(0)
+        .map_or(opens_on, |place| place.monitor.clone());
     // Relative to the display's origin, as the initializer takes it with a display. Given only
     // global coordinates, AppKit moves a new window onto the main display, and full screen then
     // takes that one.
@@ -597,10 +740,7 @@ pub fn run(
         NSWindow::initWithContentRect_styleMask_backing_defer_screen(
             NSWindow::alloc(mtm),
             frame,
-            NSWindowStyleMask::Titled
-                | NSWindowStyleMask::Closable
-                | NSWindowStyleMask::Miniaturizable
-                | NSWindowStyleMask::Resizable,
+            style,
             NSBackingStoreType::Buffered,
             false,
             Some(&screen.screen),
@@ -652,6 +792,9 @@ pub fn run(
         pointer_scale: 0.0,
         displays: session.displays.clone(),
         stream: session.stream.clone(),
+        places,
+        left_on,
+        windowed: None,
     });
     // Says when the pointer leaves the view, which the menu's button fades on.
     // SAFETY: the view owns the area and outlives it; no user info is given.
@@ -770,7 +913,9 @@ pub fn run(
         #[allow(deprecated)]
         app.activateIgnoringOtherApps(true);
         window.makeFirstResponder(Some(&view_object));
-        window.toggleFullScreen(None);
+        if fullscreen {
+            window.toggleFullScreen(None);
+        }
         view_object.resized();
         app.run();
     });

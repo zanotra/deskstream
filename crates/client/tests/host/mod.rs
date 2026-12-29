@@ -171,6 +171,7 @@ impl Fixture {
                 end_with_stdin: false,
                 max_frame_bytes: None,
                 show: None,
+                remember_windows: false,
             },
             Screen {
                 width: 1920,

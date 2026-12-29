@@ -3,13 +3,14 @@
 
 use std::path::PathBuf;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use deskstream_net::Tokens;
-use deskstream_net::identity::Identity;
+use deskstream_net::identity::{Fingerprint, Identity};
 use deskstream_net::store::{self, KnownHosts, PairedClients};
 
 use crate::decoding::Decoding;
 use crate::periods::Periods;
+use crate::places::Left;
 use crate::settings::{self, Settings};
 
 #[derive(Clone)]
@@ -104,6 +105,32 @@ impl Data {
         Ok(store::save(&self.dir.join(DECODING_FILE), decoding)?)
     }
 
+    /// Where the windows of sessions with `host` were left.
+    pub fn places(&self, host: Fingerprint) -> Result<Left> {
+        Ok(store::load(&self.places_path(host))?)
+    }
+
+    pub fn set_places(&self, host: Fingerprint, places: &Left) -> Result<()> {
+        Ok(store::save(&self.places_path(host), places)?)
+    }
+
+    pub fn forget_places(&self, host: Fingerprint) -> Result<()> {
+        let path = self.places_path(host);
+        match std::fs::remove_file(&path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                Err(error).with_context(|| format!("could not remove {}", path.display()))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Each host has a file of its own, since sessions with several run as separate processes.
+    fn places_path(&self, host: Fingerprint) -> PathBuf {
+        // Windows takes no colons in a file name.
+        let name = host.to_string().replace(':', "");
+        self.dir.join(PLACES_DIR).join(format!("{name}.json"))
+    }
+
     /// Which sound devices kept their rate at their shortest period, as last probed.
     pub fn periods(&self) -> Result<Periods> {
         Ok(store::load(&self.dir.join(PERIODS_FILE))?)
@@ -115,6 +142,7 @@ impl Data {
 }
 
 const TOKENS_DIR: &str = "tokens";
+const PLACES_DIR: &str = "windows";
 const DECODING_FILE: &str = "decoding.json";
 const PERIODS_FILE: &str = "periods.json";
 
@@ -132,9 +160,9 @@ pub fn client_name() -> String {
 
 #[cfg(test)]
 mod tests {
-    use deskstream_net::identity::Fingerprint;
-
     use super::*;
+    use crate::geometry::Rect;
+    use crate::places::{Fill, Place};
 
     #[test]
     fn clipboard_sharing_is_carried_over_before_the_paired_devices_are_rewritten() {
@@ -169,6 +197,35 @@ mod tests {
         data.set_decoding(&decoding).unwrap();
         let reopened = Data::open(Some(dir.path().join("data"))).unwrap();
         assert_eq!(reopened.decoding().unwrap(), decoding);
+    }
+
+    #[test]
+    fn each_hosts_windows_are_remembered_until_it_is_forgotten() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = Data::open(Some(dir.path().join("data"))).unwrap();
+        let (studio, laptop) = (Fingerprint([1; 32]), Fingerprint([2; 32]));
+        assert_eq!(data.places(studio).unwrap(), Left::default());
+        let mut places = Left::default();
+        places.insert(
+            1,
+            Place {
+                monitor: r"\\?\DISPLAY#ABC1234#5&1".into(),
+                fill: Fill::FullScreen,
+                window: Rect {
+                    left: 10,
+                    top: 20,
+                    width: 1280,
+                    height: 720,
+                },
+            },
+        );
+        data.set_places(studio, &places).unwrap();
+        let reopened = Data::open(Some(dir.path().join("data"))).unwrap();
+        assert_eq!(reopened.places(studio).unwrap(), places);
+        assert_eq!(reopened.places(laptop).unwrap(), Left::default());
+        reopened.forget_places(studio).unwrap();
+        assert_eq!(reopened.places(studio).unwrap(), Left::default());
+        reopened.forget_places(studio).unwrap();
     }
 
     #[test]

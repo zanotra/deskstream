@@ -125,6 +125,20 @@ impl Videos {
         }
     }
 
+    pub fn screen(&self) -> Screen {
+        self.screen
+    }
+
+    /// Follows the window to `screen`, or to its new mode. What to ask the host for there in the
+    /// mode asked for last, or None when that is what it was asked for before.
+    pub fn follow(&mut self, screen: Screen) -> Result<Option<Choice>> {
+        let mode = self.asked();
+        let before = self.choice(mode)?;
+        self.screen = screen;
+        let now = self.choice(mode)?;
+        Ok((now != before).then_some(now))
+    }
+
     /// What to ask for in `mode`, of what the GPU shows.
     pub fn choice(&self, mode: Mode) -> Result<Choice> {
         let session = &self.session;
@@ -392,6 +406,7 @@ mod tests {
             end_with_stdin: false,
             max_frame_bytes: None,
             show: None,
+            remember_windows: false,
         };
         Videos::new(decoding, &view, screen)
     }
@@ -420,6 +435,34 @@ mod tests {
         assert_eq!(slower.choice(Mode::Quality).unwrap().fit.max_fps, 60);
         assert_eq!(videos.ask(Mode::Latency).unwrap().fit.max_height, 1296);
         assert_eq!(videos.ask(Mode::Quality).unwrap().fit, fit);
+    }
+
+    #[test]
+    fn a_window_moved_to_another_monitor_asks_for_what_fits_it() {
+        let screen = |width, height, refresh| Screen {
+            width,
+            height,
+            refresh,
+        };
+        let (small, large) = (screen(1920, 1080, 60), screen(2560, 1440, 60));
+        let mut moved = videos(&[HevcMain, H264], small);
+        let fit = |choice: Option<Choice>| {
+            let fit = choice.unwrap().fit;
+            (fit.max_width, fit.max_height)
+        };
+        assert_eq!(fit(moved.follow(large).unwrap()), (2560, 1440));
+        assert_eq!(
+            moved.follow(large).unwrap(),
+            None,
+            "moved on the same monitor"
+        );
+        moved.ask(Mode::Latency).unwrap();
+        assert_eq!(
+            moved.follow(screen(3840, 2160, 60)).unwrap(),
+            None,
+            "in the mode asked for last, which takes no more pixels there"
+        );
+        assert_eq!(fit(moved.follow(small).unwrap()), (1920, 1080));
     }
 
     #[test]

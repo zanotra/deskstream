@@ -23,6 +23,7 @@ fn controller(sound: Option<Sound>) -> Controller {
         end_with_stdin: false,
         max_frame_bytes: None,
         show: None,
+        remember_windows: false,
     };
     let screen = Screen {
         width: 1600,
