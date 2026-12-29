@@ -273,6 +273,16 @@ bottleneck even a busy 4K60 stream at 200 Mbps. On a slower link, try
 a lower bitrate. If motion still stutters, try 60 fps.
 Start with VSync off for low latency and turn it on if you see tearing.
 
+### Above 120 fps
+
+With a **Windows host**, set **Frame rate limit** to **144** or **240**. Both displays need to
+refresh at least that often. A Mac host stops at 120. More frames take more of the network: Auto
+bitrate asks for up to 212 Mbps at 2560×1440 and 144 fps in Highest quality, and 354 Mbps at 240.
+
+The host aims for the limit and can run a few frames over it. In a test at 2560×1440 in Highest
+quality, a PC with an RTX 4090 that was also busy with other work sent 148 fps at the 144 setting
+and about 190 at the 240 one.
+
 ## Sound
 
 Sessions play the device's sound on the output chosen in Settings, or by default on the PC's

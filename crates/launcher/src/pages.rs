@@ -103,7 +103,7 @@ pub enum Outcome {
 type Options<T> = &'static [(T, &'static str)];
 
 const EVERY: &str = "Default";
-const FRAME_RATES: [u32; 2] = [60, MAX_FPS];
+const FRAME_RATES: [u32; 4] = [60, 120, 144, MAX_FPS];
 const CLOSE: Options<Close> = &[(Close::Tray, "Keep running"), (Close::Quit, "Quit")];
 const THEMES: Options<Theme> = &[
     (Theme::System, "System"),
@@ -353,8 +353,8 @@ pub fn rows(section: Section, settings: &Settings, system: &System) -> Vec<Setti
                                 "For 4K120 from a Mac, choose H.264. Uses more CPU."
                             }
                         }
-                        Mode::Quality => "Up to 4K at 120 fps. Auto uses 60 fps.",
-                        Mode::Latency => "Up to 1296p at 120 fps. Text may look softer.",
+                        Mode::Quality => "Up to 4K. Auto uses 60 fps.",
+                        Mode::Latency => "Up to 1296p. Auto uses 120 fps. Text may look softer.",
                     },
                     MODES,
                     video.mode,
@@ -376,7 +376,13 @@ pub fn rows(section: Section, settings: &Settings, system: &System) -> Vec<Setti
                     },
                     "Auto",
                 ),
-                choice("fps", "Frame rate limit", "", &frame_rates, fps),
+                choice(
+                    "fps",
+                    "Frame rate limit",
+                    "Above 120 needs a Windows host.",
+                    &frame_rates,
+                    fps,
+                ),
                 toggle(
                     "vsync",
                     "VSync",

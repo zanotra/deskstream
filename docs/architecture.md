@@ -1012,9 +1012,11 @@ pages and the command line (`deskstream sound`, `deskstream microphone`, `deskst
   follows every setting keeps no entry.
 - Video modes limit pixel count and frame rate. Highest quality asks
   for the sharpest format both can do, up to 3840x2160 worth of pixels. Auto limits that
-  mode to 60 fps. An explicit rate can raise it to 120 fps. Lowest latency asks for HEVC
-  4:2:0, up to 2304x1296 worth of pixels at up to 120 fps. Both respect the display
-  refresh rates and the shared stream limit (`MAX_FPS`). Both keep the monitor's aspect
+  mode to 60 fps. Lowest latency asks for HEVC
+  4:2:0, up to 2304x1296 worth of pixels, which Auto limits to 120 fps. An explicit rate can raise
+  either to 240 fps (`control::MAX_FPS`). The host streams at the slowest of that, both displays
+  and its own limit (`sizing::MAX_FPS`): 240 fps on Windows, and 120 on a Mac, whose encoder has no
+  time for more. Both keep the monitor's aspect
   (3440x1440 gets 2656x1104 in Lowest latency, each side a multiple of 16). A format
   chosen in Settings replaces the mode's; the maximum bitrate and frame rate limit apply to both.
   A file from before the modes with HEVC 4:2:0 as its format loads as Lowest latency with Auto.
