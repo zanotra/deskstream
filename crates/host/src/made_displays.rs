@@ -233,11 +233,12 @@ impl MadeDisplays {
         self.shared.remove(ids);
     }
 
-    /// Starts holding displays for a session.
-    pub fn begin(&self, client: SessionClient) -> SessionDisplays {
+    /// Starts holding displays for a session that opens on `show`.
+    pub fn begin(&self, client: SessionClient, show: Option<Target>) -> SessionDisplays {
         SessionDisplays {
             shared: Arc::clone(&self.shared),
             client,
+            show,
         }
     }
 
@@ -408,7 +409,7 @@ impl Shared {
         client: &SessionClient,
     ) -> Result<Display, String> {
         let (serial, name) = {
-            let mut state = self.lock();
+            let state = self.lock();
             let count = state
                 .displays
                 .iter()
@@ -443,10 +444,22 @@ impl Shared {
                 0 => format!("DeskStream for {}", client.name),
                 _ => format!("DeskStream {} for {}", place + 1, client.name),
             };
-            let serial = first.wrapping_add(place);
-            state.coming = Some((serial, Some(client.fingerprint)));
-            (serial, name)
+            (first.wrapping_add(place), name)
         };
+        self.make_as(mode, serial, name, client, true)
+    }
+
+    /// Makes and adds a display of `mode` for `client` with a serial number no other made display
+    /// has, `used` by the running session or not. The caller holds `making`.
+    fn make_as(
+        self: &Arc<Self>,
+        mode: VirtualMode,
+        serial: u32,
+        name: String,
+        client: &SessionClient,
+        used: bool,
+    ) -> Result<Display, String> {
+        self.lock().coming = Some((serial, Some(client.fingerprint)));
         let made = self.adapter.make(mode, serial, name, self.when_lost());
         let mut state = self.lock();
         state.coming = None;
@@ -455,7 +468,7 @@ impl Shared {
         state.displays.push(Entry {
             held: display,
             client: Some(client.fingerprint),
-            used: true,
+            used,
             given: false,
             removing: false,
         });
@@ -485,6 +498,8 @@ impl Shared {
 pub struct SessionDisplays {
     shared: Arc<Shared>,
     client: SessionClient,
+    /// What the session's hello said to open on.
+    show: Option<Target>,
 }
 
 impl SessionDisplays {
@@ -517,13 +532,15 @@ impl SessionDisplays {
 
     /// The display for the next shape the session's hello listed: one there already, kept or
     /// made since for a stream that asked for the shape, else a new one, placed right of every
-    /// display there. None is given twice.
-    pub fn give(&self, mode: VirtualMode) -> Result<DisplayId, String> {
+    /// display there. None is given twice. A new one takes the place of one kept for the client
+    /// that the session has no use for, so changing the shapes in Settings does not add displays
+    /// to those kept from before. `later` are the shapes listed after this one.
+    pub fn give(&self, mode: VirtualMode, later: &[VirtualMode]) -> Result<DisplayId, String> {
         let _making = self.shared.making();
-        let there = |entry: &Entry| !entry.given && entry.held.mode() == mode;
-        let display = match self.reuse(there) {
+        let kept = self.next_to_give(&self.shared.lock(), mode);
+        let display = match kept.and_then(|id| self.reuse(id)) {
             Some(display) => display,
-            None => self.shared.make(mode, &self.client)?,
+            None => self.make_or_replace(mode, later)?,
         };
         let mut state = self.shared.lock();
         // Gone already when its process exited meanwhile, which the streams showing it hear.
@@ -538,17 +555,143 @@ impl SessionDisplays {
         Ok(DisplayId(display.id))
     }
 
+    /// Makes a display of `mode`, in place of one the session has no use for when there is one.
+    /// The caller holds `making`.
+    fn make_or_replace(&self, mode: VirtualMode, later: &[VirtualMode]) -> Result<Display, String> {
+        let mut state = self.shared.lock();
+        let unwanted = self.unwanted(&state, later);
+        let main = |at: &usize| self.shared.adapter.is_main(state.displays[*at].id());
+        // The Mac's main display can be the only one, as with the lid closed, so it goes last and
+        // only once the new one is there, which then has a number of its own.
+        let Some(at) = unwanted.iter().copied().find(|at| !main(at)) else {
+            let old = unwanted.first().map(|at| state.displays[*at].id());
+            drop(state);
+            let display = self.shared.make(mode, &self.client)?;
+            if let Some(old) = old {
+                self.release_unused(old);
+            }
+            return Ok(display);
+        };
+        // Taken out in the same step as it was chosen, before a stream can ask for it, and gone
+        // before the new one has its number and name.
+        let old = state.displays.remove(at).held;
+        drop(state);
+        let (was, serial, name) = (old.mode(), old.serial(), old.name().to_owned());
+        info!(display = old.display().id, %was, %mode, "replacing a kept display");
+        drop(old);
+        self.shared
+            .make_as(mode, serial, name.clone(), &self.client, true)
+            .inspect_err(|_| {
+                // Unused, so a later shape can take its place.
+                let again = self.shared.make_as(was, serial, name, &self.client, false);
+                if let Err(error) = again {
+                    warn!(mode = %was, %error, "could not make the replaced display again");
+                }
+                self.shared.save(&self.shared.lock());
+            })
+    }
+
+    /// Where the displays are that were kept for the session's client and that nothing in the
+    /// session has used, or will for what it opens on or the shapes `later`.
+    fn unwanted(&self, state: &State, later: &[VirtualMode]) -> Vec<usize> {
+        let mut needed = later.to_vec();
+        match self.show {
+            Some(Target::Virtual(mode))
+                if !needed.contains(&mode)
+                    && !state
+                        .displays
+                        .iter()
+                        .any(|entry| entry.used && entry.held.mode() == mode) =>
+            {
+                needed.push(mode);
+            }
+            _ => {}
+        }
+        let mut unwanted = Vec::new();
+        for at in self.for_giving(state) {
+            let entry = &state.displays[at];
+            match needed.iter().position(|shape| *shape == entry.held.mode()) {
+                Some(met) => {
+                    needed.swap_remove(met);
+                }
+                None if self.is_replaceable(state, entry) => unwanted.push(at),
+                None => {}
+            }
+        }
+        unwanted
+    }
+
+    /// Where the displays are that the session was not given yet, in the order it gets those of one
+    /// shape: the client's that have to stay, then its main one, the hardest to replace, then its
+    /// others, and another client's last.
+    fn for_giving(&self, state: &State) -> impl Iterator<Item = usize> {
+        let mut there: Vec<usize> = (0..state.displays.len())
+            .filter(|at| state.displays[*at].is_there() && !state.displays[*at].given)
+            .collect();
+        there.sort_by_key(|at| {
+            let entry = &state.displays[*at];
+            (
+                entry.client != Some(self.client.fingerprint),
+                self.is_replaceable(state, entry),
+                !self.shared.adapter.is_main(entry.id()),
+            )
+        });
+        there.into_iter()
+    }
+
+    /// The display of `mode` the session gets next, if one is there that it was not given yet.
+    fn next_to_give(&self, state: &State, mode: VirtualMode) -> Option<u32> {
+        self.for_giving(state)
+            .map(|at| &state.displays[at])
+            .find(|entry| entry.held.mode() == mode)
+            .map(Entry::id)
+    }
+
+    /// The display to show for `mode`: one the session has already, so showing a shape it was
+    /// given takes up no second display, else the one it would get next.
+    fn to_show(&self, state: &State, mode: VirtualMode) -> Option<u32> {
+        state
+            .displays
+            .iter()
+            .find(|entry| entry.is_there() && entry.used && entry.held.mode() == mode)
+            .map(Entry::id)
+            .or_else(|| self.next_to_give(state, mode))
+    }
+
+    /// Whether `entry` was kept for the session's client and nothing in the session shows or
+    /// used it.
+    fn is_replaceable(&self, state: &State, entry: &Entry) -> bool {
+        !entry.used
+            && entry.client == Some(self.client.fingerprint)
+            && self.show != Some(Target::Display(DisplayId(entry.id())))
+            && state.shown(entry.id()).next().is_none()
+    }
+
+    /// Lets display `id` go unless a stream has asked for it meanwhile.
+    fn release_unused(&self, id: u32) {
+        let mut state = self.shared.lock();
+        let shown = state.shown(id).next().is_some();
+        let at = state
+            .displays
+            .iter()
+            .position(|entry| entry.id() == id && !entry.used && !shown);
+        let old = at.map(|at| state.displays.remove(at));
+        drop(state);
+        drop(old);
+    }
+
     /// The display `target` names. A made display in the shape asked for is shown again while
     /// it is there; otherwise one is made.
     pub fn resolve(&self, target: Target) -> Result<Display, String> {
         match target {
-            Target::Display(DisplayId(id)) => match self.reuse(|entry| entry.id() == id) {
+            Target::Display(DisplayId(id)) => match self.reuse(id) {
                 Some(made) => Ok(made),
                 None => self.shared.adapter.find(DisplayId(id)),
             },
             Target::Virtual(mode) => {
                 let _making = self.shared.making();
-                if let Some(made) = self.reuse(|entry| entry.held.mode() == mode) {
+                let there = self.to_show(&self.shared.lock(), mode);
+                if let Some(made) = there.and_then(|id| self.reuse(id)) {
                     return Ok(made);
                 }
                 let display = self.shared.make(mode, &self.client)?;
@@ -558,14 +701,14 @@ impl SessionDisplays {
         }
     }
 
-    /// Marks the first made display there that `wanted` picks as the session's, and returns it
-    /// sized by its shape, which macOS may not report yet.
-    fn reuse(&self, wanted: impl Fn(&Entry) -> bool) -> Option<Display> {
+    /// Marks made display `id` as the session's while it is there, and returns it sized by its
+    /// shape, which macOS may not report yet.
+    fn reuse(&self, id: u32) -> Option<Display> {
         let mut state = self.shared.lock();
         let entry = state
             .displays
             .iter_mut()
-            .find(|entry| entry.is_there() && wanted(entry))?;
+            .find(|entry| entry.id() == id && entry.is_there())?;
         entry.used = true;
         Some(entry.held.display())
     }
@@ -668,6 +811,10 @@ mod tests {
         width: 1440,
         ..MODE
     };
+    const WIDE: VirtualMode = VirtualMode {
+        width: 1920,
+        ..MODE
+    };
     const WAIT: Duration = Duration::from_secs(5);
 
     fn client() -> SessionClient {
@@ -686,6 +833,8 @@ mod tests {
         live: Mutex<HashMap<u32, (u32, Lost)>>,
         saved: Mutex<Saved>,
         fail_save: AtomicBool,
+        /// A shape macOS would not make.
+        refused: Mutex<Option<VirtualMode>>,
         pause: Mutex<Option<(Sender<u32>, Receiver<()>)>>,
         dropped: Mutex<Option<Sender<u32>>>,
     }
@@ -764,6 +913,9 @@ mod tests {
             name: String,
             lost: Lost,
         ) -> Result<Box<dyn HeldDisplay>, String> {
+            if *self.refused.lock().unwrap() == Some(mode) {
+                return Err("refused".into());
+            }
             let id = self.next.fetch_add(1, Ordering::Relaxed) + 1;
             self.live.lock().unwrap().insert(id, (serial, lost));
             let pause = self.pause.lock().unwrap().take();
@@ -811,7 +963,10 @@ mod tests {
 
     /// The displays for a hello listing `make`, as the host asks for them.
     fn give(session: &SessionDisplays, make: &[VirtualMode]) -> Vec<Option<DisplayId>> {
-        make.iter().map(|&mode| session.give(mode).ok()).collect()
+        make.iter()
+            .enumerate()
+            .map(|(at, &mode)| session.give(mode, &make[at + 1..]).ok())
+            .collect()
     }
 
     fn watch(
@@ -832,9 +987,12 @@ mod tests {
         let os = Arc::new(Fake::default());
         let made = os.host();
         made.set_keep(true).unwrap();
-        let ids = give(&made.begin(client()), &[MODE; 7]);
+        let ids = give(&made.begin(client(), None), &[MODE; 7]);
         assert!(ids.iter().all(Option::is_some));
-        let session = made.begin(client());
+        // Of another client's displays it replaces none.
+        let mut other = client();
+        other.fingerprint.0[31] = 1;
+        let session = made.begin(other, None);
         assert_eq!(
             give(&session, &[MODE, OTHER, OTHER]),
             [ids[0], Some(DisplayId(8)), None]
@@ -856,16 +1014,150 @@ mod tests {
         assert_eq!(os.saved.lock().unwrap().displays.len(), 8);
     }
 
+    /// A session of the client's that asks for `make`, and what it was given.
+    fn session(made: &MadeDisplays, make: &[VirtualMode]) -> (SessionDisplays, Vec<u32>) {
+        let session = made.begin(client(), None);
+        let ids = give(&session, make);
+        (session, ids.into_iter().map(|id| id.unwrap().0).collect())
+    }
+
+    fn listed(made: &MadeDisplays) -> Vec<(u32, VirtualMode)> {
+        made.list().iter().map(|d| (d.id, d.mode)).collect()
+    }
+
+    #[test]
+    fn a_session_with_new_shapes_replaces_the_displays_kept_for_its_client() {
+        let os = Arc::new(Fake::default());
+        let made = os.host();
+        made.set_keep(true).unwrap();
+        assert_eq!(session(&made, &[MODE, MODE]).1, [1, 2]);
+        assert_eq!(session(&made, &[OTHER, OTHER]).1, [3, 4]);
+        assert_eq!(listed(&made), [(3, OTHER), (4, OTHER)]);
+        assert!(os.is_made_with(3, 0x04030201) && os.is_made_with(4, 0x04030202));
+        assert_eq!(made.list()[1].name, "DeskStream 2 for PC");
+        assert_eq!(os.saved.lock().unwrap().displays.len(), 2);
+        assert_eq!(
+            session(&made, &[MODE, OTHER]).1,
+            [5, 3],
+            "one of the two is left for the shape that comes next"
+        );
+        assert_eq!(session(&made, &[OTHER]).1, [3]);
+        assert_eq!(
+            listed(&made),
+            [(3, OTHER), (5, MODE)],
+            "asking for fewer removes none"
+        );
+    }
+
+    #[test]
+    fn a_new_shape_replaces_no_display_in_use_or_of_another_client() {
+        let os = Arc::new(Fake::default());
+        let made = os.host();
+        made.set_keep(true).unwrap();
+        let mut other = client();
+        other.fingerprint.0[31] = 1;
+        give(&made.begin(other, None), &[MODE]);
+        session(&made, &[MODE, OTHER]);
+        assert_eq!(listed(&made), [(1, MODE), (2, OTHER)]);
+        drop(session(&made, &[MODE, MODE, OTHER]));
+        assert_eq!(listed(&made), [(1, MODE), (2, OTHER), (3, MODE)]);
+        // A window shows one, and the session opens on the other.
+        let session = made.begin(client(), Some(Target::Display(DisplayId(3))));
+        watch(&session, 1, 2);
+        session.give(WIDE, &[]).unwrap();
+        assert_eq!(listed(&made), [(1, MODE), (2, OTHER), (3, MODE), (4, WIDE)]);
+    }
+
+    #[test]
+    fn a_shape_the_session_opens_on_needs_one_display_of_those_alike() {
+        let os = Arc::new(Fake::default());
+        let made = os.host();
+        made.set_keep(true).unwrap();
+        session(&made, &[MODE, MODE]);
+        os.main.store(2, Ordering::Relaxed);
+        let session = made.begin(client(), Some(Target::Virtual(MODE)));
+        assert_eq!(session.give(MODE, &[OTHER]), Ok(DisplayId(2)));
+        // Stream 0 opens before the shapes after its own are made.
+        assert_eq!(session.resolve(Target::Virtual(MODE)).unwrap().id, 2);
+        assert_eq!(session.give(OTHER, &[]), Ok(DisplayId(3)));
+        assert_eq!(listed(&made), [(2, MODE), (3, OTHER)]);
+    }
+
+    #[test]
+    fn of_displays_alike_those_that_have_to_stay_are_given_first() {
+        for main in [false, true] {
+            let os = Arc::new(Fake::default());
+            let made = os.host();
+            made.set_keep(true).unwrap();
+            session(&made, &[MODE; MAX_MADE_DISPLAYS]);
+            // The last one is the Mac's main display, or the one the session opens on.
+            let last = MAX_MADE_DISPLAYS as u32;
+            let show = if main {
+                os.main.store(last, Ordering::Relaxed);
+                None
+            } else {
+                Some(Target::Display(DisplayId(last)))
+            };
+            let session = made.begin(client(), show);
+            let mut make = [MODE; MAX_MADE_DISPLAYS];
+            make[MAX_MADE_DISPLAYS - 1] = OTHER;
+            let given = give(&session, &make);
+            assert_eq!(given[0], Some(DisplayId(last)));
+            assert!(given.iter().all(Option::is_some));
+            assert_eq!(made.list().len(), MAX_MADE_DISPLAYS);
+        }
+    }
+
+    #[test]
+    fn a_display_whose_replacement_cannot_be_made_is_made_again_as_it_was() {
+        let os = Arc::new(Fake::default());
+        let made = os.host();
+        made.set_keep(true).unwrap();
+        session(&made, &[MODE, MODE]);
+        made.remove(&[1]);
+        *os.refused.lock().unwrap() = Some(OTHER);
+        let session = made.begin(client(), None);
+        assert!(session.give(OTHER, &[]).is_err());
+        assert_eq!(listed(&made), [(3, MODE)]);
+        assert!(os.is_made_with(3, 0x04030202));
+        assert_eq!(
+            os.saved.lock().unwrap().displays[0].name,
+            "DeskStream 2 for PC"
+        );
+        assert_eq!(session.give(WIDE, &[]), Ok(DisplayId(4)));
+        assert_eq!(listed(&made), [(4, WIDE)]);
+    }
+
+    #[test]
+    fn a_kept_main_display_goes_only_once_its_replacement_is_there() {
+        let os = Arc::new(Fake::default());
+        let made = os.host();
+        made.set_keep(true).unwrap();
+        session(&made, &[MODE]);
+        os.main.store(1, Ordering::Relaxed);
+        let drops = os.drops();
+        let (started, resume) = os.pause_creation();
+        std::thread::scope(|scope| {
+            let given = scope.spawn(|| session(&made, &[OTHER]).1);
+            started.recv_timeout(WAIT).unwrap();
+            assert!(os.is_made(1));
+            resume.send(()).unwrap();
+            assert_eq!(given.join().unwrap(), [2]);
+        });
+        assert_eq!(drops.recv_timeout(WAIT).unwrap(), 1);
+        assert_eq!(listed(&made), [(2, OTHER)]);
+    }
+
     #[test]
     fn a_shape_a_stream_asked_for_before_its_turn_is_given_rather_than_made_twice() {
         let os = Arc::new(Fake::default());
         let made = os.host();
-        let session = made.begin(client());
-        assert_eq!(session.give(OTHER), Ok(DisplayId(1)));
+        let session = made.begin(client(), None);
+        assert_eq!(session.give(OTHER, &[]), Ok(DisplayId(1)));
         assert_eq!(session.resolve(Target::Virtual(MODE)).unwrap().id, 2);
-        assert_eq!(session.give(MODE), Ok(DisplayId(2)));
+        assert_eq!(session.give(MODE, &[]), Ok(DisplayId(2)));
         assert_eq!(
-            session.give(MODE),
+            session.give(MODE, &[]),
             Ok(DisplayId(3)),
             "each of one shape is a display of its own"
         );
@@ -879,12 +1171,12 @@ mod tests {
         let os = Arc::new(Fake::default());
         let made = os.host();
         made.set_keep(true).unwrap();
-        give(&made.begin(client()), &[MODE, MODE]);
+        give(&made.begin(client(), None), &[MODE, MODE]);
         assert!(os.is_made_with(1, 0x04030201));
         assert!(os.is_made_with(2, 0x04030202));
         let mut other = client();
         other.fingerprint.0[31] = 1;
-        let session = made.begin(other);
+        let session = made.begin(other, None);
         give(&session, &[MODE, OTHER]);
         assert!(!session.yours(1));
         assert!(session.remove(1).is_err());
@@ -895,7 +1187,7 @@ mod tests {
         assert_eq!(listed[2].mode, OTHER);
         assert!(session.resolve(Target::Display(DisplayId(99))).is_err());
         drop(session);
-        let owner = made.begin(client());
+        let owner = made.begin(client(), None);
         assert!(owner.yours(1));
         owner.remove(1).unwrap();
         assert!(!owner.yours(1));
@@ -912,7 +1204,7 @@ mod tests {
     fn coming_display_is_listed_for_its_client_but_cannot_be_removed_yet() {
         let os = Arc::new(Fake::default());
         let made = os.host();
-        let session = made.begin(client());
+        let session = made.begin(client(), None);
         let (started, resume) = os.pause_creation();
         std::thread::scope(|scope| {
             let making = scope.spawn(|| session.resolve(Target::Virtual(MODE)).unwrap());
@@ -945,12 +1237,12 @@ mod tests {
         }
         let updates_from_host = Arc::new(Updates(made.clone(), send));
         made.set_publisher(Arc::downgrade(&updates_from_host) as Weak<dyn Publisher>);
-        let first = made.begin(client());
+        let first = made.begin(client(), None);
         give(&first, &[MODE; 3]);
         made.set_keep(true).unwrap();
         assert!(!updates.try_recv().unwrap());
         drop(first);
-        let session = made.begin(client());
+        let session = made.begin(client(), None);
         session.resolve(Target::Display(DisplayId(1))).unwrap();
         watch(&session, 0, 2);
         os.fail_save.store(true, Ordering::Relaxed);
@@ -975,7 +1267,7 @@ mod tests {
             let os = Arc::new(Fake::default());
             let made = os.host();
             made.set_keep(true).unwrap();
-            let session = made.begin(client());
+            let session = made.begin(client(), None);
             let id = session.resolve(Target::Virtual(MODE)).unwrap().id;
             let (shown, first) = watch(&session, 0, id);
             let (_, second) = watch(&session, 1, id);
@@ -1007,7 +1299,7 @@ mod tests {
     fn main_display_is_released_without_waiting_for_the_watching_stream() {
         let os = Arc::new(Fake::default());
         let made = os.host();
-        let session = made.begin(client());
+        let session = made.begin(client(), None);
         let id = session.resolve(Target::Virtual(MODE)).unwrap().id;
         os.main.store(id, Ordering::Relaxed);
         let (_, stream) = watch(&session, 0, id);
@@ -1023,7 +1315,7 @@ mod tests {
     fn restart(os: &Arc<Fake>) -> MadeDisplays {
         let made = os.host();
         made.set_keep(true).unwrap();
-        give(&made.begin(client()), &[MODE, OTHER]);
+        give(&made.begin(client(), None), &[MODE, OTHER]);
         made.shutdown();
         assert!(os.live.lock().unwrap().is_empty());
         os.host()
@@ -1037,7 +1329,7 @@ mod tests {
         made.restore();
         let mut other = client();
         other.fingerprint.0[31] = 1;
-        let session = made.begin(other);
+        let session = made.begin(other, None);
         let id = started.recv_timeout(WAIT).unwrap();
         assert!(!session.yours(id));
         assert!(made.shared.making.try_lock().is_err());
@@ -1049,7 +1341,7 @@ mod tests {
         assert!(!session.yours(id));
         assert!(os.is_made_with(id, 0x04030201));
         drop(session);
-        assert!(made.begin(client()).yours(id));
+        assert!(made.begin(client(), None).yours(id));
     }
 
     #[test]
@@ -1075,7 +1367,7 @@ mod tests {
         let os = Arc::new(Fake::default());
         let made = os.host();
         made.set_keep(true).unwrap();
-        let session = made.begin(client());
+        let session = made.begin(client(), None);
         let id = session.resolve(Target::Virtual(MODE)).unwrap().id;
         let (_, first) = watch(&session, 0, id);
         let (_, second) = watch(&session, 1, id);

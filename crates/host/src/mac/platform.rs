@@ -565,8 +565,8 @@ impl PlatformSession for MacSession {
         }
     }
 
-    fn make(&self, mode: VirtualMode) -> Result<DisplayId, String> {
-        self.shared.displays.give(mode)
+    fn make(&self, mode: VirtualMode, later: &[VirtualMode]) -> Result<DisplayId, String> {
+        self.shared.displays.give(mode, later)
     }
 
     fn yours(&self, id: DisplayId) -> bool {
@@ -717,7 +717,7 @@ impl HostPlatform for MacPlatform {
                 shows_cursor: monitor.is_none(),
                 cursor: monitor,
                 injector: Injector::default(),
-                displays: self.made.begin(request.client.clone()),
+                displays: self.made.begin(request.client.clone(), request.show),
                 claims: Mutex::new([const { None }; MAX_STREAMS]),
             }),
             formats: request.formats.clone(),

@@ -193,7 +193,9 @@ cannot make displays; the session then shows its own and says so once.
 With **Keep made displays** on under Settings > Host on the Mac (or
 `deskstream host keep-displays on`), made displays stay when a session ends, until removed or
 DeskStream quits, and the host makes them again when it next starts. A session that asks for
-displays as it starts takes kept ones of the same shape first. Removing the display a session shows
+displays as it starts takes kept ones of the same shape first. For a new size or refresh rate it
+replaces ones kept for the same PC that it has no use for, rather than adding more. Asking for
+fewer displays leaves the rest there until you remove them. Removing the display a session shows
 moves the session to the Mac's main display.
 
 Up to 4 of the Mac's displays show at once, each in its own window on the PC. They share what

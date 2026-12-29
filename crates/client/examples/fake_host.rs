@@ -75,7 +75,7 @@ impl PlatformSession for FileSession {
         }
     }
 
-    fn make(&self, mode: VirtualMode) -> Result<DisplayId, String> {
+    fn make(&self, mode: VirtualMode, _: &[VirtualMode]) -> Result<DisplayId, String> {
         println!("making a display {mode}");
         Ok(MADE)
     }

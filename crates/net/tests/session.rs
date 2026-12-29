@@ -581,7 +581,7 @@ impl PlatformSession for FakeSession {
         self.microphone.lock().unwrap().push(packet);
     }
 
-    fn make(&self, mode: VirtualMode) -> Result<DisplayId, String> {
+    fn make(&self, mode: VirtualMode, _: &[VirtualMode]) -> Result<DisplayId, String> {
         let makes = &self.makes;
         assert_eq!(makes.now.fetch_add(1, Ordering::AcqRel), 0, "one at a time");
         if self.captures.pictures.load(Ordering::Acquire) == 0 {
