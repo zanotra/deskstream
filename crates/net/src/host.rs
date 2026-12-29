@@ -64,6 +64,8 @@ pub struct SessionRequest {
     /// Who the session is for, so a display made for it can carry the client's name and be
     /// recognised by the OS the next time.
     pub client: SessionClient,
+    /// What stream 0 opens on, when the client names it.
+    pub show: Option<Target>,
 }
 
 /// What one stream shows, and what it may be.
@@ -98,12 +100,14 @@ pub trait PlatformSession: Send + Sync + 'static {
 
     /// Makes a display of `mode`, which passed [`VirtualMode::check`], for the session's hello, or
     /// takes one kept from an earlier session that this did not return yet, and returns it once
-    /// it can be shown. Each new one goes right of every display there already. Called on a
+    /// it can be shown. `later` are the shapes the hello lists after this one, so the platform can
+    /// tell which kept displays the session has a use for. Each new one goes right of every display
+    /// there already. Called on a
     /// blocking thread, for one display at a time and also while streams run, and only on a
     /// platform that [`HostPlatform::makes_displays`]. The host waits for it before it drops the
     /// session, which removes the display. The error is a lower-case reason for the log.
-    fn make(&self, mode: VirtualMode) -> Result<DisplayId, String> {
-        let _ = mode;
+    fn make(&self, mode: VirtualMode, later: &[VirtualMode]) -> Result<DisplayId, String> {
+        let _ = (mode, later);
         Err("this host makes no displays".to_owned())
     }
 
@@ -872,6 +876,7 @@ impl Inner {
                 name: client.name.clone(),
                 fingerprint,
             },
+            show: hello.show,
         };
         let inner = Arc::clone(&self);
         let started = tokio::task::spawn_blocking(move || {

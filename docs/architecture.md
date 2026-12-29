@@ -868,8 +868,13 @@ from 1 in that order, which `deskstream displays`, `--display` and Ctrl+Alt+Shif
   when it ends, still children of the host, so they go when it quits. The host saves each one's shape, serial number and name in `made-displays.json` in its
   data directory and makes them again when it next starts, once its control channel is bound so
   a second copy makes none; the same serial keeps macOS's settings for each. A session asking
-  for shapes at the start takes kept ones of each shape first and makes only the rest, and so it
-  takes one a stream asked for meanwhile (`SessionDisplays::give`); kept ones
+  for shapes at the start takes kept ones of each shape first, its client's before another's, and makes only the rest, and so it
+  takes one a stream asked for meanwhile (`SessionDisplays::give`). A display it has to make takes
+  the place, number and name of one kept for the same client that is unused, unless the session
+  opens on it or a later shape in the list needs it: otherwise each change of shape in Settings
+  would add displays to those kept. One that is the Mac's main display is replaced last, and goes only
+  once the new one is there with a number of its own, since it can be the only one. When the new
+  one cannot be made, the old one is made again. Other kept ones
   it did not ask for stay listed and reachable. The menu lists each made display with Remove,
   then Remove All. One the session shows goes once no stream shows it: stream 0 moves to the
   main display, as the platform asks through `StreamControl::show_main`, which switches as a

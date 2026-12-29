@@ -41,8 +41,9 @@ impl Making {
                 return std::future::pending().await;
             };
             let platform = Arc::clone(platform);
+            let later: Vec<_> = self.left.iter().copied().collect();
             self.current = Some(tokio::task::spawn_blocking(move || {
-                match platform.make(mode) {
+                match platform.make(mode, &later) {
                     Ok(id) => {
                         info!(display = id.0, %mode, "a display for the session is ready");
                         Some(id)

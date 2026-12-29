@@ -39,8 +39,12 @@ use super::display::{self, Display};
 /// How long macOS may take to bring a new display online.
 const ONLINE_WITHIN: Duration = Duration::from_secs(3);
 
+/// How long macOS may refuse a display with the serial of one that has just gone: it lets a
+/// display go some time after the process that held it has exited.
+const LET_GO_WITHIN: Duration = Duration::from_secs(3);
+
 /// How long the host waits for the child to start and report its display.
-const REPORTED_WITHIN: Duration = Duration::from_secs(5);
+const REPORTED_WITHIN: Duration = Duration::from_secs(8);
 
 /// How long a child told to go may take before it is killed.
 const EXITS_WITHIN: Duration = Duration::from_secs(1);
@@ -296,10 +300,19 @@ pub fn serve(mode: VirtualMode, serial: u32, name: &str) -> Result<Infallible, S
         let _: () = msg_send![&descriptor, setVendorID: VENDOR];
         let _: () = msg_send![&descriptor, setProductID: PRODUCT];
         let _: () = msg_send![&descriptor, setSerialNum: serial];
-        let allocated: Allocated<AnyObject> = msg_send![class(DISPLAY)?, alloc];
-        let made: Option<Retained<AnyObject>> =
-            msg_send![allocated, initWithDescriptor: &*descriptor];
-        made.ok_or("macOS would not make the display")?
+        let started = Instant::now();
+        loop {
+            let allocated: Allocated<AnyObject> = msg_send![class(DISPLAY)?, alloc];
+            let made: Option<Retained<AnyObject>> =
+                msg_send![allocated, initWithDescriptor: &*descriptor];
+            if let Some(made) = made {
+                break made;
+            }
+            if started.elapsed() > LET_GO_WITHIN {
+                return Err("macOS would not make the display".to_owned());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
     };
     // SAFETY: as above. The mode's width and height are in points; HiDPI doubles the pixels.
     let applied = unsafe {
