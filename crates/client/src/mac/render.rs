@@ -33,7 +33,7 @@ use tracing::{info, warn};
 use super::convert::Converter;
 use super::decoder::{Decoder, Picture};
 use crate::overlay;
-use crate::refresh::{Pacer, Refreshes};
+use crate::refresh::{Aim, Pacer, Refreshes};
 use crate::render::Pipeline;
 use crate::stats::{ScreenTime, Shown, Stats};
 
@@ -126,9 +126,9 @@ pub struct MacPipeline {
     overlays_shown: [Option<(u64, f32)>; OVERLAY_LAYERS],
     /// The drawable each frame went out in, oldest first, until the screen shows it, with the
     /// refresh it should make.
-    on_the_way: VecDeque<(u64, Shown, Option<f64>)>,
-    /// The refresh the last drawable should make, in host seconds.
-    target: Option<f64>,
+    on_the_way: VecDeque<(u64, Shown, Option<Aim>)>,
+    /// The refresh the last drawable went for.
+    aim: Option<Aim>,
     reports: Arc<Mutex<Reports>>,
     last_drawable: Option<u64>,
     /// Drawables committed for presenting.
@@ -218,7 +218,7 @@ impl MacPipeline {
             on_the_way: VecDeque::with_capacity(Self::KEPT),
             reports: Arc::default(),
             last_drawable: None,
-            target: None,
+            aim: None,
             presents: 0,
         }
     }
@@ -298,7 +298,10 @@ impl MacPipeline {
         };
         let acquire = started.elapsed();
         let drawn_from = CACurrentMediaTime();
-        self.target = self.layers.refreshed.refreshes().pacer.target(drawn_from);
+        self.aim = self
+            .release
+            .as_ref()
+            .and_then(|_| self.layers.refreshed.refreshes().pacer.aim(drawn_from));
         let commands = self
             .converter
             .queue
@@ -326,7 +329,9 @@ impl MacPipeline {
         );
         let reports = Arc::clone(&self.reports);
         let refreshed = Arc::clone(&self.layers.refreshed);
-        let signal = self.release.clone();
+        // One sent for a refresh of its own holds nothing up. A composed window shows it only a
+        // refresh after that, so waiting for it would leave out every second refresh.
+        let signal = self.release.clone().filter(|_| self.aim.is_none());
         let report = RcBlock::new(
             move |drawable: std::ptr::NonNull<ProtocolObject<dyn MTLDrawable>>| {
                 // A skipped drawable also frees a slot, even if it reports no time.
@@ -388,6 +393,10 @@ impl Pipeline for MacPipeline {
         self.release.clone()
     }
 
+    fn waits_for_release(&self) -> bool {
+        self.aim.is_none()
+    }
+
     fn hold_until(&self) -> Option<Instant> {
         self.release.as_ref()?;
         let now = CACurrentMediaTime();
@@ -434,7 +443,7 @@ impl Pipeline for MacPipeline {
         if self.on_the_way.len() == Self::KEPT {
             self.on_the_way.pop_front();
         }
-        self.on_the_way.push_back((id, shown, self.target.take()));
+        self.on_the_way.push_back((id, shown, self.aim));
     }
 
     fn collect(&mut self, clock: &SessionClock, stats: &mut Stats) {
@@ -444,7 +453,7 @@ impl Pipeline for MacPipeline {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         // Read together, so the time since each presentation is measured on both clocks at once.
         let (now_us, now_s) = (clock.now_us(), CACurrentMediaTime());
-        while let Some((id, shown, target)) = self.on_the_way.front() {
+        while let Some((id, shown, aim)) = self.on_the_way.front() {
             let Some(screen_time) = reports.screen_time(*id) else {
                 break;
             };
@@ -454,8 +463,8 @@ impl Pipeline for MacPipeline {
                 let ago_us = ((now_s - at) * 1e6) as i64;
                 stats.displayed(shown, now_us.saturating_add_signed(-ago_us), how);
                 // An estimate says when the picture should have shown, not whether it did.
-                if let (Some(target), ScreenTime::Reported) = (target, how) {
-                    self.layers.refreshed.refreshes().pacer.shown(*target, at);
+                if let (Some(aim), ScreenTime::Reported) = (aim, how) {
+                    self.layers.refreshed.refreshes().pacer.shown(*aim, at);
                 }
             }
             self.on_the_way.pop_front();

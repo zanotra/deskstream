@@ -34,7 +34,7 @@ use super::gpu_time::GpuTimer;
 use super::overlay::Overlay;
 use crate::geometry::letterbox;
 use crate::overlay::Image;
-use crate::refresh::{Pacer, Refreshes};
+use crate::refresh::{Aim, Pacer, Refreshes};
 use crate::render::Pipeline;
 use crate::stats::{ScreenTime, Shown, Stats};
 
@@ -404,9 +404,9 @@ enum FlipState {
 struct DisplayTimes {
     /// Presents not reported yet, by present count, with the refresh each should make, in
     /// seconds of the performance counter.
-    on_the_way: VecDeque<(u32, Shown, Option<f64>)>,
-    /// The refresh the picture being drawn should make.
-    target: Option<f64>,
+    on_the_way: VecDeque<(u32, Shown, Option<Aim>)>,
+    /// The refresh the picture being drawn goes for.
+    aim: Option<Aim>,
     pacer: Pacer,
     /// Performance counter ticks per second, which the statistics count in.
     ticks_per_second: i64,
@@ -430,7 +430,7 @@ impl DisplayTimes {
         unsafe { QueryPerformanceFrequency(&mut ticks_per_second) }?;
         Ok(Self {
             on_the_way: VecDeque::with_capacity(Self::KEPT),
-            target: None,
+            aim: None,
             pacer: Pacer::default(),
             ticks_per_second: ticks_per_second.max(1),
             vblanks: None,
@@ -455,7 +455,7 @@ impl DisplayTimes {
 
     /// Notes that a picture goes out now.
     fn aim(&mut self) {
-        self.target = self.now().and_then(|now| self.pacer.target(now));
+        self.aim = self.now().and_then(|now| self.pacer.aim(now));
     }
 
     /// Notes the frame `swap_chain` just presented.
@@ -468,8 +468,7 @@ impl DisplayTimes {
         if self.on_the_way.len() == Self::KEPT {
             self.on_the_way.pop_front();
         }
-        self.on_the_way
-            .push_back((count, shown, self.target.take()));
+        self.on_the_way.push_back((count, shown, self.aim.take()));
     }
 
     /// Gives `stats` the screen time of the latest present shown, when it is one still waiting.
@@ -549,15 +548,14 @@ impl DisplayTimes {
             let ago_us = (now_ticks as f64 - ticks).max(0.0) * 1e6 / self.ticks_per_second as f64;
             now_us.saturating_sub(ago_us as u64)
         });
-        while let Some((count, shown, target)) = self.on_the_way.front() {
+        while let Some((count, shown, aim)) = self.on_the_way.front() {
             if count.wrapping_sub(frame.PresentCount) as i32 > 0 {
                 break;
             }
             if let Some(displayed_us) = displayed_us.filter(|_| *count == frame.PresentCount) {
                 stats.displayed(shown, displayed_us, ScreenTime::Reported);
-                if let (Some(target), Some(ticks)) = (target, shown_ticks) {
-                    self.pacer
-                        .shown(*target, ticks / self.ticks_per_second as f64);
+                if let (Some(aim), Some(ticks)) = (aim, shown_ticks) {
+                    self.pacer.shown(*aim, ticks / self.ticks_per_second as f64);
                 }
             }
             self.on_the_way.pop_front();

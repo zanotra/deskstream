@@ -32,17 +32,47 @@ impl Refreshes {
     }
 }
 
+/// The refresh a picture was sent for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Aim {
+    refresh: f64,
+    /// Whether it went early enough to judge the margin by.
+    in_time: bool,
+}
+
 /// Decides when a picture goes to a display that shows it on its next refresh: as late as is safe,
-/// so that a newer one can still take its place. Times are in seconds on one clock.
-#[derive(Debug, Default)]
+/// so that a newer one can still take its place, and one for each refresh. Times are in seconds on
+/// one clock.
+#[derive(Debug)]
 pub struct Pacer {
     refreshes: Option<Refreshes>,
     /// Refreshes in a row that came when the ones before said they would.
     steady: u32,
     /// How long recent pictures took from going out to the GPU finishing them.
     work: VecDeque<f64>,
-    /// Added to the margin after pictures came too late for their refresh.
+    /// Added to the margin until pictures come too late for their refresh.
     extra: f64,
+    /// The refresh the last picture went for. The next one goes for a later one.
+    aimed: Option<f64>,
+    /// The least time from the refresh a picture went for until it showed: a system that composes
+    /// the window first shows it a refresh later, however early it came.
+    delay: Option<f64>,
+    /// Pictures that went for a refresh up to this one say nothing new of being late.
+    judged: f64,
+}
+
+impl Default for Pacer {
+    fn default() -> Self {
+        Self {
+            refreshes: None,
+            steady: 0,
+            work: VecDeque::new(),
+            extra: Self::FIRST_EXTRA_S,
+            aimed: None,
+            delay: None,
+            judged: f64::NEG_INFINITY,
+        }
+    }
 }
 
 impl Pacer {
@@ -54,9 +84,13 @@ impl Pacer {
     const SLACK_S: f64 = 0.003;
     /// How late the timer may be before a picture counts as too late to judge the margin by.
     const TIMER_S: f64 = 0.0015;
+    /// Plenty at first, so that the first pictures show how long the display takes at best.
+    const FIRST_EXTRA_S: f64 = 0.004;
     const LATE_STEP_S: f64 = 0.001;
     /// Slow, or the margin would be tried too short again every few seconds.
     const EARLY_STEP_S: f64 = 0.000_005;
+    /// Refreshes until pictures sent after a late one have shown.
+    const SETTLES: f64 = 4.0;
 
     /// Notes a refresh. The same one may be noted again.
     pub fn refreshed(&mut self, refreshes: Refreshes) {
@@ -75,10 +109,12 @@ impl Pacer {
         self.refreshes = Some(refreshes);
     }
 
-    /// Forgets the refreshes, as when the window moves to another display.
+    /// Forgets the display, as when the window moves to another one.
     pub fn forget_refreshes(&mut self) {
-        self.refreshes = None;
-        self.steady = 0;
+        *self = Self {
+            work: std::mem::take(&mut self.work),
+            ..Self::default()
+        };
     }
 
     /// Notes how long a picture took from going out to the GPU finishing it.
@@ -96,27 +132,48 @@ impl Pacer {
         (at > now).then_some(at)
     }
 
-    /// The refresh a picture going out at `now` should make, or None when it may well be too late.
-    pub fn target(&self, now: f64) -> Option<f64> {
-        let next = self.next(now)?;
-        (next - now >= self.margin()? - Self::TIMER_S).then_some(next)
+    /// Notes that a picture goes out at `now`, and gives the refresh it goes for. None when the
+    /// refreshes or the GPU's time are unknown; the next picture then has to wait until this one
+    /// shows.
+    pub fn aim(&mut self, now: f64) -> Option<Aim> {
+        let (refresh, margin) = (self.next(now)?, self.margin()?);
+        self.aimed = Some(refresh);
+        Some(Aim {
+            refresh,
+            in_time: refresh - now >= margin - Self::TIMER_S,
+        })
     }
 
-    /// Notes that a picture meant for the refresh at `target` was shown at `at`.
-    pub fn shown(&mut self, target: f64, at: f64) {
+    /// Notes that a picture sent for `aim` was shown at `at`.
+    pub fn shown(&mut self, aim: Aim, at: f64) {
         let Some(Refreshes { period, .. }) = self.refreshes else {
             return;
         };
-        self.extra = if at > target + period / 2.0 {
-            (self.extra + Self::LATE_STEP_S).min(period)
-        } else {
-            (self.extra - Self::EARLY_STEP_S).max(0.0)
-        };
+        let took = at - aim.refresh;
+        let delay = self.delay.map_or(took, |delay| delay.min(took));
+        self.delay = Some(delay);
+        if took <= delay + period / 2.0 {
+            self.extra = (self.extra - Self::EARLY_STEP_S).max(0.0);
+        } else if aim.refresh > self.judged {
+            if aim.in_time {
+                self.extra = (self.extra + Self::LATE_STEP_S).min(period);
+            }
+            // The pictures after it queue behind it, each a refresh late, until one is left out.
+            self.aimed = self.aimed.map(|aimed| aimed + period);
+            self.judged = aim.refresh + Self::SETTLES * period;
+        }
     }
 
+    /// The next refresh no picture has gone for.
     fn next(&self, now: f64) -> Option<f64> {
         let refreshes = self.refreshes.filter(|_| self.steady >= Self::STEADY)?;
-        refreshes.first_after(now)
+        let next = refreshes.first_after(now)?;
+        match self.aimed {
+            Some(aimed) if next < aimed + refreshes.period / 2.0 => {
+                refreshes.first_after(aimed + refreshes.period / 2.0)
+            }
+            _ => Some(next),
+        }
     }
 
     fn margin(&self) -> Option<f64> {
@@ -190,8 +247,8 @@ mod tests {
     #[test]
     fn a_picture_waits_until_just_before_the_next_refresh() {
         let at = steady().hold_until(100.001).unwrap();
-        // 2 ms for the GPU and 3 ms to be safe.
-        assert!((at - (100.0 + PERIOD - 0.005)).abs() < 1e-6, "{at}");
+        // 2 ms for the GPU, 3 ms to be safe and 4 ms until the display has shown some.
+        assert!((at - (100.0 + PERIOD - 0.009)).abs() < 1e-6, "{at}");
     }
 
     #[test]
@@ -233,22 +290,112 @@ mod tests {
     }
 
     #[test]
-    fn missed_refreshes_lengthen_the_margin() {
+    fn each_picture_goes_for_a_refresh_of_its_own() {
         let mut pacer = steady();
-        let before = pacer.hold_until(100.001).unwrap();
-        let target = pacer.target(before + 0.001).unwrap();
-        assert!((target - (100.0 + PERIOD)).abs() < 1e-6);
-        pacer.shown(target, target + PERIOD);
-        let after = pacer.hold_until(100.001).unwrap();
-        assert!((before - after - 0.001).abs() < 1e-6, "{before} {after}");
-        // One on time hardly shortens it again.
-        pacer.shown(target, target);
-        let later = pacer.hold_until(100.001).unwrap();
-        assert!(later > after && later - after < 0.000_1);
+        let first = pacer.aim(100.001).unwrap();
+        assert!((first.refresh - (100.0 + PERIOD)).abs() < 1e-6);
+        let at = pacer.hold_until(100.002).unwrap();
+        assert!((at - (100.0 + 2.0 * PERIOD - 0.009)).abs() < 1e-6, "{at}");
+        let second = pacer.aim(at).unwrap();
+        assert!((second.refresh - first.refresh - PERIOD).abs() < 1e-6);
+    }
+
+    #[test]
+    fn missed_refreshes_lengthen_the_margin_and_leave_one_out() {
+        // As when shown on the refresh itself, and when composed first and shown on the next.
+        for delay in [0.0, PERIOD] {
+            let mut pacer = steady();
+            let aim = |refresh| Aim {
+                refresh,
+                in_time: true,
+            };
+            pacer.shown(aim(100.0), 100.0 + delay);
+            let before = pacer.margin().unwrap();
+            pacer.aimed = Some(100.0 + PERIOD);
+            pacer.shown(aim(100.0 + PERIOD), 100.0 + 2.0 * PERIOD + delay);
+            let after = pacer.margin().unwrap();
+            assert!((after - before - 0.001).abs() < 1e-6, "{before} {after}");
+            assert!((pacer.aimed.unwrap() - (100.0 + 2.0 * PERIOD)).abs() < 1e-6);
+            // The one queued behind it is late for the same reason.
+            pacer.shown(aim(100.0 + 2.0 * PERIOD), 100.0 + 3.0 * PERIOD + delay);
+            assert_eq!(pacer.margin().unwrap(), after);
+            // One on time hardly shortens it again.
+            pacer.shown(aim(100.0 + 9.0 * PERIOD), 100.0 + 9.0 * PERIOD + delay);
+            let later = pacer.margin().unwrap();
+            assert!(later < after && after - later < 0.000_1);
+        }
     }
 
     #[test]
     fn a_picture_sent_too_late_says_nothing_of_the_margin() {
-        assert_eq!(steady().target(100.0 + PERIOD - 0.002), None);
+        let mut pacer = steady();
+        let aim = pacer.aim(100.0 + PERIOD - 0.002).unwrap();
+        assert!(!aim.in_time);
+        let before = pacer.margin();
+        pacer.shown(
+            Aim {
+                refresh: 100.0,
+                in_time: true,
+            },
+            100.0,
+        );
+        pacer.shown(aim, aim.refresh + PERIOD);
+        assert!(pacer.margin() < before);
+    }
+
+    /// Plays pictures arriving `fps` times a second for `seconds` on a display that takes what came
+    /// `deadline` before a refresh, one a refresh and in order, and shows it `delay` later. Gives
+    /// how long each took from arriving to showing.
+    fn play(fps: f64, seconds: f64, deadline: f64, delay: f64) -> Vec<f64> {
+        let mut pacer = steady();
+        let mut reports: VecDeque<(Aim, f64)> = VecDeque::new();
+        let (mut waiting, mut arrived, mut took) = (None, 0u32, Vec::new());
+        let (mut taken, mut hold) = (100.0, None);
+        for step in 0..(seconds * 10_000.0) as u32 {
+            let now = 100.0 + f64::from(step) / 10_000.0;
+            let refresh = 100.0 + ((now - 100.0) / PERIOD).floor() * PERIOD;
+            pacer.refreshed(Refreshes {
+                at: refresh,
+                period: PERIOD,
+            });
+            while reports.front().is_some_and(|(_, at)| *at <= now) {
+                let (aim, at) = reports.pop_front().unwrap();
+                pacer.shown(aim, at);
+            }
+            if now >= 100.0 + f64::from(arrived) / fps {
+                waiting = Some(now);
+                arrived += 1;
+            }
+            let Some(came) = waiting else { continue };
+            if hold.is_none() {
+                hold = Some(pacer.hold_until(now).unwrap_or(now));
+            }
+            if hold.is_some_and(|at| now < at) {
+                continue;
+            }
+            (hold, waiting) = (None, None);
+            let aim = pacer.aim(now).unwrap();
+            let catches = 100.0 + ((now + deadline - 100.0) / PERIOD).ceil() * PERIOD;
+            taken = f64::max(catches, taken + PERIOD);
+            reports.push_back((aim, taken + delay));
+            took.push(taken + delay - came);
+        }
+        took
+    }
+
+    #[test]
+    fn a_steady_stream_shows_on_every_refresh_whatever_the_display_needs() {
+        for delay in [0.0, PERIOD] {
+            for deadline in [0.001, 0.006, 0.011] {
+                for fps in [60.0, 64.0] {
+                    let took = play(fps, 10.0, deadline, delay);
+                    let case = format!("{fps} fps, {deadline} s before, {delay} s after");
+                    assert!(took.len() > 580, "{case}: {} shown", took.len());
+                    let settled = &took[300..];
+                    let longest = settled.iter().copied().reduce(f64::max).unwrap();
+                    assert!(longest < 3.1 * PERIOD + delay, "{case}: {longest}");
+                }
+            }
+        }
     }
 }

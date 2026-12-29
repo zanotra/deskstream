@@ -44,6 +44,11 @@ pub trait Pipeline {
     fn arm_display_release(&mut self) -> Option<Arc<Notify>> {
         None
     }
+    /// Whether the next picture must wait for the signal of the one just presented. Not when that
+    /// went for a refresh of its own: `hold_until` then keeps them a refresh apart.
+    fn waits_for_release(&self) -> bool {
+        true
+    }
     /// When a picture ready now should be presented to just make the display's next refresh, or
     /// None for at once, as without VSync or while the refreshes are unknown.
     fn hold_until(&self) -> Option<Instant> {
@@ -828,7 +833,7 @@ fn render<P: Pipeline, F: FrameStream>(
         };
         let drawn_from_us = clock.now_us();
         if let Some(call) = pipeline.present(window, last.as_ref(), overlays)? {
-            if let Some(released) = &release {
+            if let Some(released) = release.as_ref().filter(|_| pipeline.waits_for_release()) {
                 pending = Some((
                     Arc::clone(released),
                     Instant::now() + Duration::from_millis(100),
