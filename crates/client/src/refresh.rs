@@ -25,11 +25,10 @@ impl Refreshes {
         Some(self.at + refreshes * self.period)
     }
 
-    /// Whether `later` came a whole number of periods after this one, and keeps to the same period.
-    fn agrees_with(&self, later: Self) -> bool {
-        let refreshes = (later.at - self.at) / self.period;
+    /// Whether a refresh at `time` is a whole number of periods from this one.
+    fn agrees_with(&self, time: f64) -> bool {
+        let refreshes = (time - self.at) / self.period;
         (refreshes - refreshes.round()).abs() <= 0.1
-            && (later.period / self.period - 1.0).abs() <= 0.1
     }
 }
 
@@ -39,6 +38,8 @@ pub struct Aim {
     refresh: f64,
     /// Whether it went early enough to judge the margin by.
     in_time: bool,
+    /// The display it went to, as in [`Pacer::since`].
+    since: f64,
 }
 
 /// Decides when a picture goes to a display that shows it on its next refresh: as late as is safe,
@@ -60,7 +61,7 @@ pub struct Pacer {
     delay: Option<f64>,
     /// Pictures sent to learn that delay.
     trials: u32,
-    /// The first refresh known. What went for one up to it went to another display.
+    /// The first refresh known, which tells this display from the one before.
     since: f64,
     /// Pictures that went for a refresh up to this one say nothing new of being late.
     judged: f64,
@@ -108,12 +109,16 @@ impl Pacer {
         }
         match self.refreshes {
             Some(last) if last.at == refreshes.at => return,
+            // Another display, or a new mode.
+            Some(last) if (refreshes.period / last.period - 1.0).abs() > 0.1 => {
+                self.forget_refreshes();
+            }
             // Too far apart to compare, as after a still screen.
             Some(last) if (refreshes.at - last.at).abs() > Refreshes::REACH_S => {}
-            Some(last) if last.agrees_with(refreshes) => {
+            Some(last) if last.agrees_with(refreshes.at) => {
                 self.steady = self.steady.saturating_add(1);
             }
-            // Another display, or a new mode.
+            // Another display at the same rate.
             Some(_) => self.forget_refreshes(),
             None => {}
         }
@@ -157,11 +162,16 @@ impl Pacer {
     pub fn aim(&mut self, now: f64) -> Option<Aim> {
         let (refresh, margin) = (self.next(now)?, self.margin()?);
         self.aimed = Some(refresh);
-        self.trials = self.trials.saturating_add(1);
         Some(Aim {
             refresh,
             in_time: refresh - now >= margin - Self::TIMER_S,
+            since: self.since,
         })
+    }
+
+    /// Notes that [`Self::shown`] will tell of the picture just sent, if the display ever does.
+    pub fn awaits_report(&mut self) {
+        self.trials = self.trials.saturating_add(1);
     }
 
     /// Notes that a picture sent for `aim` was shown at `at`.
@@ -169,7 +179,7 @@ impl Pacer {
         let Some(Refreshes { period, .. }) = self.refreshes else {
             return;
         };
-        if aim.refresh <= self.since {
+        if aim.since != self.since {
             return;
         }
         let took = at - aim.refresh;
@@ -283,7 +293,10 @@ mod tests {
         assert!((at - (100.0 + PERIOD)).abs() < 1e-6, "{at}");
         // Until the display says when it showed one, or never does.
         for _ in 0..Pacer::TRIALS {
+            // A redraw, which nothing is told of, does not count.
             pacer.aim(100.001).unwrap();
+            assert!(pacer.learning());
+            pacer.awaits_report();
         }
         pacer.aimed = None;
         let at = pacer.hold_until(100.001).unwrap();
@@ -292,17 +305,20 @@ mod tests {
 
     #[test]
     fn another_display_starts_over() {
-        let mut pacer = steady();
-        let aim = pacer.aim(100.001).unwrap();
         let faster = 1.0 / 144.0;
-        for refresh in 0..=Pacer::STEADY {
-            let at = 100.030 + f64::from(refresh) * faster;
-            pacer.refreshed(Refreshes { at, period: faster });
-            // The last one from the old display says nothing of this one.
-            pacer.shown(aim, 100.031);
+        // At once, and after a while without refreshes.
+        for start in [100.010, 100.5] {
+            let mut pacer = steady();
+            let aim = pacer.aim(100.001).unwrap();
+            for refresh in 0..=Pacer::STEADY {
+                let at = start + f64::from(refresh) * faster;
+                pacer.refreshed(Refreshes { at, period: faster });
+                // The last one from the old display says nothing of this one.
+                pacer.shown(aim, at);
+            }
+            assert_eq!(pacer.delay, None);
+            assert!(pacer.aim(start + 9.0 * faster).is_some());
         }
-        assert_eq!(pacer.delay, None);
-        assert!(pacer.aim(100.030 + 9.0 * faster).is_some());
     }
 
     #[test]
@@ -366,9 +382,11 @@ mod tests {
         // As when shown on the refresh itself, and when composed first and shown on the next.
         for delay in [0.0, PERIOD] {
             let mut pacer = steady();
+            let since = pacer.since;
             let aim = |refresh| Aim {
                 refresh,
                 in_time: true,
+                since,
             };
             pacer.delay = Some(delay);
             let before = pacer.margin().unwrap();
@@ -397,6 +415,7 @@ mod tests {
             Aim {
                 refresh: 100.0,
                 in_time: true,
+                since: aim.since,
             },
             100.0,
         );
@@ -439,6 +458,7 @@ mod tests {
             }
             (hold, waiting) = (None, None);
             let aim = pacer.aim(now).unwrap();
+            pacer.awaits_report();
             let catches = 100.0 + ((now + deadline - 100.0) / PERIOD).ceil() * PERIOD;
             taken = f64::max(catches, taken + PERIOD);
             reports.push_back((aim, taken + delay));

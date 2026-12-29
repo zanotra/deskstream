@@ -443,6 +443,9 @@ impl Pipeline for MacPipeline {
         if self.on_the_way.len() == Self::KEPT {
             self.on_the_way.pop_front();
         }
+        if self.aim.is_some() {
+            self.layers.refreshed.refreshes().pacer.awaits_report();
+        }
         self.on_the_way.push_back((id, shown, self.aim));
     }
 
