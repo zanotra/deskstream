@@ -33,6 +33,7 @@ struct Stream {
     sink: FrameSink,
     /// The bits a second it takes when nothing holds it back.
     bitrate: f64,
+    fps: f64,
 }
 
 impl Stream {
@@ -66,12 +67,13 @@ impl Link {
     }
 
     /// Holds stream `slot`, whose frames `sink` takes, to its part of the link from here on.
-    /// `bitrate` is what it takes when nothing holds it back.
-    pub fn share(&self, slot: Slot, sink: &FrameSink, bitrate: u64) {
+    /// `bitrate` is what it takes when nothing holds it back, at `fps`.
+    pub fn share(&self, slot: Slot, sink: &FrameSink, bitrate: u64, fps: u32) {
         let mut state = self.state();
         let stream = Stream {
             sink: sink.clone(),
             bitrate: bitrate as f64,
+            fps: f64::from(fps),
         };
         stream.hold_to(state.rate.part());
         state.streams[usize::from(slot)] = Some(stream);
@@ -165,8 +167,10 @@ impl Link {
         let loads: Vec<Load> = (0..)
             .zip(streams.iter())
             .filter_map(|(slot, stream)| {
+                let stream = stream.as_ref()?;
                 Some(Load {
-                    full: stream.as_ref()?.bitrate,
+                    full: stream.bitrate,
+                    needs: pipe.frame(slot) * 8.0 * stream.fps,
                     carried: pipe.carried(now, slot),
                 })
             })

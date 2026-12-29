@@ -190,7 +190,7 @@ impl Controller {
             .map_err(|_| format!("stream {} change did not finish", self.slot))??;
         self.video.divisor = divisor;
         let bitrate = u64::from(info.bitrate) * u64::from(divisor);
-        self.link.share(self.slot, &self.sink, bitrate);
+        self.link.share(self.slot, &self.sink, bitrate, info.fps);
         // Only a stream begun anew brings the keyframe the retry would ask for. A platform can
         // also find nothing to change, or change the rate of the encoder it runs.
         if self.sink.streams_begun() != begun {
@@ -647,7 +647,9 @@ impl Streams {
             )
             .await;
         });
-        self.link.share(slot, &sink, info.borrow().bitrate.into());
+        let began = *info.borrow();
+        self.link
+            .share(slot, &sink, began.bitrate.into(), began.fps);
         let controller = Controller {
             stream,
             slot,

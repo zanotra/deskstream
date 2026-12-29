@@ -29,11 +29,14 @@ const HUNGRY: f64 = 0.7;
 /// The smallest change worth making. An encoder can answer one with a keyframe.
 const STEP: f64 = 0.04;
 
-/// One stream's bitrate and what the link carried of it lately, both in bits a second.
+/// One stream's bitrate, what its picture needs and what the link carried of it lately, all in
+/// bits a second.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Load {
     /// What the stream takes in full.
     pub full: f64,
+    /// What it would take at its full frame rate with frames the size of its latest.
+    pub needs: f64,
     pub carried: f64,
 }
 
@@ -125,7 +128,14 @@ impl Rate {
             // The link has room for all they send, so sending less would not help.
             return;
         };
-        self.part = fits.min(self.part * (1.0 - STEP)).max(LEAST);
+        let part = fits.min(self.part * (1.0 - STEP)).max(LEAST);
+        // The frames of an almost still screen are smaller than the limit would make them, so
+        // whatever delays them, it does not help. It would only blur the picture that moves next. The
+        // link also seems as slow as the little it is given.
+        if loads.iter().all(|load| load.needs <= part * load.full) {
+            return;
+        }
+        self.part = part;
         self.course = Some(Course {
             since: now,
             from: self.part,
@@ -289,6 +299,7 @@ mod tests {
                         .enumerate()
                         .map(|(slot, stream)| Load {
                             full: stream.full,
+                            needs: pipe.frame(slot as Slot) * 8.0 * FPS,
                             carried: pipe.carried(at(now), slot as Slot),
                         })
                         .collect();
@@ -386,5 +397,20 @@ mod tests {
         let cuts: usize = seconds.iter().map(|second| second.cuts).sum();
         assert!(cuts <= 1, "{seconds:?}");
         assert!(seconds[19].part == 1.0, "{seconds:?}");
+    }
+
+    #[test]
+    fn a_delay_does_not_cut_a_still_picture() {
+        let low = Stream { full: 5e6, ..STILL };
+        // Something other than the video holds packets up for 0.4 s.
+        let trip = |time| {
+            if (3.0..3.4).contains(&time) {
+                0.08
+            } else {
+                0.0005
+            }
+        };
+        let seconds = run(&[low], 6, |_| 1e9, trip);
+        assert!(seconds.iter().all(|second| second.cuts == 0), "{seconds:?}");
     }
 }
