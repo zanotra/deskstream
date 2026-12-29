@@ -25,10 +25,11 @@ impl Refreshes {
         Some(self.at + refreshes * self.period)
     }
 
-    /// Whether a refresh at `time` is a whole number of periods from this one.
-    fn agrees_with(&self, time: f64) -> bool {
-        let refreshes = (time - self.at) / self.period;
+    /// Whether `later` came a whole number of periods after this one, and keeps to the same period.
+    fn agrees_with(&self, later: Self) -> bool {
+        let refreshes = (later.at - self.at) / self.period;
         (refreshes - refreshes.round()).abs() <= 0.1
+            && (later.period / self.period - 1.0).abs() <= 0.1
     }
 }
 
@@ -57,6 +58,10 @@ pub struct Pacer {
     /// The least time from the refresh a picture went for until it showed: a system that composes
     /// the window first shows it a refresh later, however early it came.
     delay: Option<f64>,
+    /// Pictures sent to learn that delay.
+    trials: u32,
+    /// The first refresh known. What went for one up to it went to another display.
+    since: f64,
     /// Pictures that went for a refresh up to this one say nothing new of being late.
     judged: f64,
 }
@@ -70,6 +75,8 @@ impl Default for Pacer {
             extra: Self::FIRST_EXTRA_S,
             aimed: None,
             delay: None,
+            trials: 0,
+            since: f64::NEG_INFINITY,
             judged: f64::NEG_INFINITY,
         }
     }
@@ -84,11 +91,13 @@ impl Pacer {
     const SLACK_S: f64 = 0.003;
     /// How late the timer may be before a picture counts as too late to judge the margin by.
     const TIMER_S: f64 = 0.0015;
-    /// Plenty at first, so that the first pictures show how long the display takes at best.
+    /// Plenty at first, so that few pictures come too late while the margin is found.
     const FIRST_EXTRA_S: f64 = 0.004;
     const LATE_STEP_S: f64 = 0.001;
     /// Slow, or the margin would be tried too short again every few seconds.
     const EARLY_STEP_S: f64 = 0.000_005;
+    /// A display that has not said when it showed any of these never will.
+    const TRIALS: u32 = 8;
     /// Refreshes until pictures sent after a late one have shown.
     const SETTLES: f64 = 4.0;
 
@@ -101,15 +110,20 @@ impl Pacer {
             Some(last) if last.at == refreshes.at => return,
             // Too far apart to compare, as after a still screen.
             Some(last) if (refreshes.at - last.at).abs() > Refreshes::REACH_S => {}
-            Some(last) if last.agrees_with(refreshes.at) => {
+            Some(last) if last.agrees_with(refreshes) => {
                 self.steady = self.steady.saturating_add(1);
             }
-            _ => self.steady = 0,
+            // Another display, or a new mode.
+            Some(_) => self.forget_refreshes(),
+            None => {}
+        }
+        if self.refreshes.is_none() {
+            self.since = refreshes.at;
         }
         self.refreshes = Some(refreshes);
     }
 
-    /// Forgets the display, as when the window moves to another one.
+    /// Forgets the display and what was learned of it.
     pub fn forget_refreshes(&mut self) {
         *self = Self {
             work: std::mem::take(&mut self.work),
@@ -128,7 +142,12 @@ impl Pacer {
     /// When a picture ready at `now` should go out, or None for at once: the refreshes or the
     /// GPU's time are unknown, or there is no time to spare.
     pub fn hold_until(&self, now: f64) -> Option<f64> {
-        let at = self.next(now)? - self.margin()?;
+        let (next, margin) = (self.next(now)?, self.margin()?);
+        if self.learning() {
+            // A whole refresh to spare shows how long the display takes at best.
+            return self.refreshes?.first_after(now);
+        }
+        let at = next - margin;
         (at > now).then_some(at)
     }
 
@@ -138,6 +157,7 @@ impl Pacer {
     pub fn aim(&mut self, now: f64) -> Option<Aim> {
         let (refresh, margin) = (self.next(now)?, self.margin()?);
         self.aimed = Some(refresh);
+        self.trials = self.trials.saturating_add(1);
         Some(Aim {
             refresh,
             in_time: refresh - now >= margin - Self::TIMER_S,
@@ -149,6 +169,9 @@ impl Pacer {
         let Some(Refreshes { period, .. }) = self.refreshes else {
             return;
         };
+        if aim.refresh <= self.since {
+            return;
+        }
         let took = at - aim.refresh;
         let delay = self.delay.map_or(took, |delay| delay.min(took));
         self.delay = Some(delay);
@@ -162,6 +185,10 @@ impl Pacer {
             self.aimed = self.aimed.map(|aimed| aimed + period);
             self.judged = aim.refresh + Self::SETTLES * period;
         }
+    }
+
+    fn learning(&self) -> bool {
+        self.delay.is_none() && self.trials < Self::TRIALS
     }
 
     /// The next refresh no picture has gone for.
@@ -237,11 +264,45 @@ mod tests {
             pacer.refreshed(Refreshes { at, period: PERIOD });
         }
         pacer.worked(0.002);
+        // A picture shown on the refresh it went for.
+        pacer.delay = Some(0.0);
         pacer
     }
 
     fn steady() -> Pacer {
         pacer(&[PERIOD; 10])
+    }
+
+    #[test]
+    fn the_first_pictures_have_a_whole_refresh_to_spare() {
+        let mut pacer = Pacer {
+            delay: None,
+            ..steady()
+        };
+        let at = pacer.hold_until(100.012).unwrap();
+        assert!((at - (100.0 + PERIOD)).abs() < 1e-6, "{at}");
+        // Until the display says when it showed one, or never does.
+        for _ in 0..Pacer::TRIALS {
+            pacer.aim(100.001).unwrap();
+        }
+        pacer.aimed = None;
+        let at = pacer.hold_until(100.001).unwrap();
+        assert!((at - (100.0 + PERIOD - 0.009)).abs() < 1e-6, "{at}");
+    }
+
+    #[test]
+    fn another_display_starts_over() {
+        let mut pacer = steady();
+        let aim = pacer.aim(100.001).unwrap();
+        let faster = 1.0 / 144.0;
+        for refresh in 0..=Pacer::STEADY {
+            let at = 100.030 + f64::from(refresh) * faster;
+            pacer.refreshed(Refreshes { at, period: faster });
+            // The last one from the old display says nothing of this one.
+            pacer.shown(aim, 100.031);
+        }
+        assert_eq!(pacer.delay, None);
+        assert!(pacer.aim(100.030 + 9.0 * faster).is_some());
     }
 
     #[test]
@@ -309,7 +370,7 @@ mod tests {
                 refresh,
                 in_time: true,
             };
-            pacer.shown(aim(100.0), 100.0 + delay);
+            pacer.delay = Some(delay);
             let before = pacer.margin().unwrap();
             pacer.aimed = Some(100.0 + PERIOD);
             pacer.shown(aim(100.0 + PERIOD), 100.0 + 2.0 * PERIOD + delay);
@@ -347,7 +408,10 @@ mod tests {
     /// `deadline` before a refresh, one a refresh and in order, and shows it `delay` later. Gives
     /// how long each took from arriving to showing.
     fn play(fps: f64, seconds: f64, deadline: f64, delay: f64) -> Vec<f64> {
-        let mut pacer = steady();
+        let mut pacer = Pacer {
+            delay: None,
+            ..steady()
+        };
         let mut reports: VecDeque<(Aim, f64)> = VecDeque::new();
         let (mut waiting, mut arrived, mut took) = (None, 0u32, Vec::new());
         let (mut taken, mut hold) = (100.0, None);
@@ -391,9 +455,12 @@ mod tests {
                     let took = play(fps, 10.0, deadline, delay);
                     let case = format!("{fps} fps, {deadline} s before, {delay} s after");
                     assert!(took.len() > 580, "{case}: {} shown", took.len());
-                    let settled = &took[300..];
-                    let longest = settled.iter().copied().reduce(f64::max).unwrap();
-                    assert!(longest < 3.1 * PERIOD + delay, "{case}: {longest}");
+                    // At most a refresh until its turn, then no more than the display needs.
+                    let mut settled = took[300..].to_vec();
+                    settled.sort_by(f64::total_cmp);
+                    let p90 = settled[settled.len() * 9 / 10] - delay;
+                    let needed = f64::max(deadline, 0.005) + 0.004;
+                    assert!(p90 < PERIOD + needed, "{case}: {p90}");
                 }
             }
         }

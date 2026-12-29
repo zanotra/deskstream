@@ -516,10 +516,12 @@ client pauses it.
   shows it a refresh later, so waiting left out about every second refresh of a 60 Hz display. A
   picture goes just before its refresh, so that a newer one can still replace it. The time to spare
   is the longest the GPU took over the last 60 pictures plus 7 ms at first, shrinks slowly, and
-  grows by 1 ms each time a picture misses its refresh. The refresh after a miss gets no picture,
-  or all that follow would queue and show late. A display with a variable rate may refresh as soon
-  as a picture comes, so nothing is held for it. The wait has a stage of its own in the timings,
-  and does not count as work when the client judges whether it is falling behind.
+  grows by 1 ms each time a picture misses its refresh. To tell a miss, the first pictures get a
+  whole refresh to spare, which shows how long the display takes at best. This starts over when the
+  refreshes change, as when the window moves to another display. The refresh after a miss gets no
+  picture, or all that follow would queue and show late. A display with a variable rate may refresh
+  as soon as a picture comes, so nothing is held for it. The wait has a stage of its own in the
+  timings, and does not count as work when the client judges whether it is falling behind.
   Two 5 s runs of each, with median times, on a MacBook Pro's display at 60 Hz, old and new in turn:
 
   | Stream | Waiting for the last picture: shown, arrival to screen | A refresh each: shown, arrival to screen |
@@ -1173,8 +1175,8 @@ its own session clock. `Ping` and `Pong` on the control stream relate the two cl
 gives the host's time at about the midpoint of its round trip, and the sample with the shortest
 round trip of the last 16 sets the offset, so a delayed reply never skews it. From those the
 client splits each frame's time into capture+encode, host queue, network, transfer, client queue,
-decode, refresh wait and draw+present. Decoding returns once the GPU has the work, so GPU decode time still
-running shows up in draw+present. The separate `present_call` histogram measures the part
+decode, refresh wait and draw+present. Decoding returns once the GPU has the work, so GPU decode
+time still running shows up in draw+present. The separate `present_call` histogram measures the part
 of draw+present spent acquiring a drawable with Metal's `nextDrawable` or calling DXGI
 `Present`. It includes only frames that were presented.
 
@@ -1191,7 +1193,8 @@ estimates the time as the first refresh of the window's display after the GPU fi
 drawable, from the command buffer's `GPUEndTime` and a display link on the window's view. That can
 be a refresh early or late, so the overlay and the summary mark the display and glass-to-glass
 stages with `*` and a note, and the JSON gives them `"estimated": true`. The first reported time
-replaces the estimates for the rest of the session and stops the display link.
+replaces the estimates for the rest of the session. It also stops the display link, unless VSync is
+on and needs it to time each picture.
 
 The report also says when each step of connecting finished, from the start: the handshake, the
 decoders listed, the host accepting (after its capture starts), the GPU device, that device prepared

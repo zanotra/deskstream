@@ -202,10 +202,11 @@ and client queue time from 0.02 to 4.34 ms. Capture+encode remained near 3.5 ms 
 decode near 2 ms. The extra delay was concentrated on the client. Those runs did
 not time individual display calls, so they cannot identify the exact wait.
 
-The Mac client now waits for presentation feedback before submitting another synced
-drawable. It continues decoding and keeps the newest picture while waiting. That wait
-counts toward draw+present, outside the narrower `present_call` timing. A headless test
-checks frame replacement and final delivery. Live display timing still needs a new run.
+The Mac client now continues decoding while a synced picture waits for the display, and
+keeps the newest one. That wait has a timing of its own, `refresh wait`. On a display at a
+fixed rate each picture goes for a refresh of its own, and on one at a variable rate it
+waits for the last one to show. The [latency rules](architecture.md#latency-rules) give the
+measured effect at 60 Hz.
 
 ### Measure your own desktop
 
