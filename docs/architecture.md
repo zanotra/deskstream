@@ -972,14 +972,14 @@ also decode the Constrained Baseline stream produced by the Mac's x264 preset.
   at once, one that comes early waits for the next slot, and a newer one takes its place, so the
   last picture before the screen goes still is sent too. When picture after picture has to wait,
   as for a 60 fps video that changes on the other refreshes, the slots move onto them. It encodes on a thread of its own, or
-  frames would come late behind the encoder. Medians of three runs on an M5 Pro, 3328x2160 at
-  60 fps in HEVC 4:2:0 from a 120 Hz display, by how often the picture changed:
+  frames would come late behind the encoder. Runs of 4 s on an M5 Pro, 3328x2160 at 60 fps in HEVC
+  4:2:0 from a 120 Hz display, by how often the picture changed:
 
-  | Changes a second | Minimum of 1/60 s: median / p95, rate | Picking frames: median / p95, rate |
+  | Changes a second | Minimum of 1/60 s: median, p95, rate | Picking frames: median, p95, rate |
   | --- | --- | --- |
-  | 60 | 19.4 / 26.6 ms, 56.7 fps | 11.4 / 16.7 ms, 59.8 fps |
-  | 78 | 18.9 / 26.6 ms, 48.3 fps | 10.7 / 17.1 ms, 50.0 fps |
-  | 120 | 18.8 / 26.7 ms, 58.0 fps | 10.6 / 16.5 ms, 60.0 fps |
+  | 60 | 19 ms, 26 to 27 ms, 56 to 58 fps | 12 to 13 ms, 14 to 20 ms, 60 fps |
+  | 78 | 18 ms, 26 to 27 ms, 48 to 49 fps | 12 to 13 ms, 20 ms, 54 fps |
+  | 120 | 14 to 19 ms, 17 to 27 ms, 58 fps | 12 ms, 13 to 20 ms, 60 fps |
 
   The times are from the display's stamp to the encoder's output.
 
