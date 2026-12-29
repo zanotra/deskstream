@@ -167,7 +167,7 @@ impl System for Os {
 struct Releases {
     checks: Cell<u32>,
     downloads: RefCell<Vec<Version>>,
-    /// Whether each install was allowed to end sessions.
+    /// Whether each install was allowed to end the service's session.
     installs: RefCell<Vec<bool>>,
     relaunches: Cell<u32>,
     cannot_relaunch: Cell<bool>,
@@ -180,8 +180,8 @@ impl Updater for Releases {
     fn download(&self, version: &Version) {
         self.downloads.borrow_mut().push(version.clone());
     }
-    fn install(&self, ends_sessions: bool) {
-        self.installs.borrow_mut().push(ends_sessions);
+    fn install(&self, ends_service_session: bool) {
+        self.installs.borrow_mut().push(ends_service_session);
     }
     fn relaunch(&self) -> Result<()> {
         self.relaunches.set(self.relaunches.get() + 1);
@@ -1107,7 +1107,11 @@ fn updating_during_sessions_ends_them_once_the_new_copy_is_in_place() {
 
     app.update_now();
     app.downloaded(Ok(()));
-    assert_eq!(*app.updater.installs.borrow(), [true]);
+    assert_eq!(
+        *app.updater.installs.borrow(),
+        [false],
+        "the service's session is asked about on its own"
+    );
     assert_eq!(app.connections.stops.get(), 0, "runs until it is installed");
     assert!(app.host.active.get().is_some());
     app.installed(Ok(Install::Done));
@@ -1168,6 +1172,14 @@ fn a_session_started_after_asking_to_update_holds_it_until_asked_again() {
     app.installed(Ok(Install::Done));
     assert_eq!(app.update, Update::Installed(version.clone()));
     assert_eq!(app.connections.stops.get(), 0);
+    // Allowed to end that one, a client that connects as it ends is another.
+    app.update_now();
+    app.host.active.set(Some(Fingerprint([2; 32])));
+    app.refresh_host();
+    assert_eq!(app.update, Update::Installed(version.clone()));
+    assert!(app.host.active.get().is_some());
+    app.host.active.set(None);
+    app.refresh_host();
     app.update_now();
     assert_eq!(app.connections.stops.get(), 1);
     assert_eq!(app.update, Update::Ending(version.clone()));

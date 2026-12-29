@@ -88,7 +88,7 @@ and Accessibility permissions.
 
 Updating restarts DeskStream, which ends a session in either direction. While one runs, the button
 says **End and update**. The session goes on during the download and ends once the new
-version is in place, so an update that fails leaves it running. You can update a device you are
+version is in place, so an update that fails before that leaves it running. You can update a device you are
 controlling this way too: connect to it again once it has restarted. A session that starts after
 you press **Update** holds the restart back until you press the button again.
 

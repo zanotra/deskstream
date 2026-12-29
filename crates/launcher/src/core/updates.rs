@@ -1,6 +1,7 @@
 //! Looking for a newer release, downloading it and restarting into it, as the update popup shows.
 
 use anyhow::Result;
+use deskstream_net::identity::Fingerprint;
 use deskstream_update::Version;
 
 use super::{Connections, HostControl, Launcher, System, Updater};
@@ -43,6 +44,28 @@ pub enum Install {
     /// Nothing changed: the Windows service runs this copy and hosts a session, which restarting
     /// the service would end.
     ServiceSession,
+}
+
+/// The sessions restarting would end, by who is at the other end.
+#[derive(Debug, Default, PartialEq)]
+pub(super) struct Sessions {
+    outgoing: Option<Fingerprint>,
+    hosted: Option<Fingerprint>,
+    /// One the Windows service hosts.
+    service: bool,
+}
+
+impl Sessions {
+    fn any(&self) -> bool {
+        *self != Self::default()
+    }
+
+    /// Whether each of these is among the `allowed`.
+    fn within(&self, allowed: &Self) -> bool {
+        (self.outgoing.is_none() || self.outgoing == allowed.outgoing)
+            && (self.hosted.is_none() || self.hosted == allowed.hosted)
+            && (!self.service || allowed.service)
+    }
 }
 
 impl Update {
@@ -121,7 +144,7 @@ impl<H: HostControl, C: Connections, O: System, U: Updater> Launcher<H, C, O, U>
     pub fn update_now(&mut self) {
         // Pressed while a session runs, the button said it ends the session. One that starts after
         // the press holds the update back until the next press.
-        self.update_ends_sessions = self.in_session();
+        self.update_ends = self.sessions();
         match self.update.clone() {
             Update::Available(version)
             | Update::Failed {
@@ -171,9 +194,9 @@ impl<H: HostControl, C: Connections, O: System, U: Updater> Launcher<H, C, O, U>
     }
 
     fn install(&mut self, version: Version) {
-        if !self.in_session() || self.update_ends_sessions {
+        if self.sessions().within(&self.update_ends) {
             self.service_session = false;
-            self.updater.install(self.update_ends_sessions);
+            self.updater.install(self.update_ends.service);
             self.update = Update::Installing(version);
         }
     }
@@ -194,8 +217,9 @@ impl<H: HostControl, C: Connections, O: System, U: Updater> Launcher<H, C, O, U>
 
     /// Restarts into the installed copy, once the sessions it may end have ended.
     fn restart(&mut self, version: Version) {
-        if self.in_session() {
-            if self.update_ends_sessions {
+        let sessions = self.sessions();
+        if sessions.any() {
+            if sessions.within(&self.update_ends) {
                 self.update = Update::Ending(version);
                 self.disconnect_session();
                 self.host.disconnect();
@@ -232,9 +256,12 @@ impl<H: HostControl, C: Connections, O: System, U: Updater> Launcher<H, C, O, U>
         };
     }
 
-    /// Whether a session runs in either direction, which restarting ends.
-    fn in_session(&self) -> bool {
-        self.busy() || self.snapshot.active.is_some() || self.service_session
+    fn sessions(&self) -> Sessions {
+        Sessions {
+            outgoing: self.session.as_ref().map(|s| s.peer.fingerprint),
+            hosted: self.snapshot.active,
+            service: self.service_session,
+        }
     }
 
     /// The page with the notes of the release the popup offers.
@@ -243,7 +270,7 @@ impl<H: HostControl, C: Connections, O: System, U: Updater> Launcher<H, C, O, U>
     }
 
     pub fn update_view(&self) -> UpdateView {
-        view(&self.update, self.in_session())
+        view(&self.update, self.sessions().any())
     }
 }
 

@@ -102,7 +102,7 @@ impl Updater for Releases {
         );
     }
 
-    fn install(&self, ends_sessions: bool) {
+    fn install(&self, ends_service_session: bool) {
         self.spawn(
             "deskstream-update-install",
             move |this| {
@@ -114,7 +114,9 @@ impl Updater for Releases {
                 #[cfg(windows)]
                 let service = service_runs_this_copy()?;
                 #[cfg(windows)]
-                if service && !ends_sessions && deskstream_host::win::service::session()?.is_some()
+                if service
+                    && !ends_service_session
+                    && deskstream_host::win::service::session()?.is_some()
                 {
                     this.state().staged = Some(staged);
                     return Ok(Install::ServiceSession);
@@ -122,13 +124,13 @@ impl Updater for Releases {
                 let swapped = staged.swap()?;
                 #[cfg(windows)]
                 let swapped = if service {
-                    restart_service(swapped, ends_sessions)?
+                    restart_service(swapped, ends_service_session)?
                 } else {
                     swapped
                 };
                 // Only Windows has a service to ask.
                 #[cfg(not(windows))]
-                let _ = ends_sessions;
+                let _ = ends_service_session;
                 this.state().swapped = Some(swapped);
                 Ok(Install::Done)
             },
@@ -176,9 +178,9 @@ fn service_runs_this_copy() -> Result<bool> {
 /// Restarts the `DeskstreamHost` service on the new copy, which needs an administrator. Anything
 /// short of a restart puts the old copy back.
 #[cfg(windows)]
-fn restart_service(swapped: Swapped, ends_sessions: bool) -> Result<Swapped> {
+fn restart_service(swapped: Swapped, ends_service_session: bool) -> Result<Swapped> {
     // Run by the new copy, so later versions must keep accepting these arguments.
-    let command = if ends_sessions {
+    let command = if ends_service_session {
         "host service restart --end-session"
     } else {
         // Refuses if a session started since the launcher asked.
@@ -187,8 +189,8 @@ fn restart_service(swapped: Swapped, ends_sessions: bool) -> Result<Swapped> {
     let failure = match crate::system::run_elevated(swapped.exe(), command) {
         Ok(Some(0)) => return Ok(swapped),
         Ok(Some(code)) => anyhow::anyhow!(
-            "the DeskstreamHost service did not restart (exit code {code}). Run `deskstream {command}` \
-             as administrator to see why"
+            "the DeskstreamHost service did not restart (exit code {code}) and may be stopped. Run \
+             `deskstream host service start` as administrator to start it or see why"
         ),
         Ok(None) => anyhow::anyhow!(
             "updating needs an administrator to restart the DeskstreamHost service. Try again and \

@@ -1133,8 +1133,9 @@ states and their order have unit tests with a fake updater.
 - Restarting ends sessions in both directions, so the popup's button says so while one runs, and
   pressing it then allows it. They end only after the new copy is in place, the outgoing one
   through its child process and the hosted one with an ordinary close, and the restart follows once
-  both are gone. A client that connects again meanwhile is disconnected again. A session that
-  starts after the press was not agreed to, so it holds the update until the next press.
+  both are gone. The press covers the sessions of that moment, by the fingerprint at the other
+  end: the same client connecting again meanwhile is disconnected again, and any other session
+  holds the update until the next press.
 - On a Mac the bundle is moved into the update folder and the new one renamed into its
   place, two renames on one volume. On Windows the running `.exe` is renamed to `<exe>.old`,
   which Windows allows, and `<exe>.new` takes its name. When the `DeskstreamHost` service runs that
@@ -1142,7 +1143,8 @@ states and their order have unit tests with a fake updater.
   old file back and the popup shows the failure. The launcher learns of the service's own session
   only when it installs: without leave to end it nothing is replaced and the popup asks, and with
   leave the command gets `--end-session`. The new copy runs that command, so later versions must
-  keep accepting it.
+  keep accepting it. If the service then fails to start, the old file is back but the service
+  stays stopped, and the popup says it may be.
 - The new copy starts with `--updated-from <pid>` and the same data directory, and waits up to
   30 seconds for the old one to quit before taking the single-instance lock. Every start removes
   what an update left behind: the Mac's update folder, or `<exe>.old` and `<exe>.new`.
