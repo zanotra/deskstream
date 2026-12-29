@@ -485,7 +485,9 @@ client pauses it.
   faster than that for a second raises the aim at once. The part is one number for the session:
   every stream may use that part of its own bitrate, and what a still one leaves goes to the
   others. It never goes below a quarter, where the Mac's encoder starts to leave frames out of busy
-  pictures. A link slower than that is left to the age limit above.
+  pictures. A link slower than that is left to the age limit above. An almost still screen is not
+  cut at all: its frames are already smaller than the least part allows, and the link seems as slow
+  as the little it is given.
 - Other traffic can fill the network's queue for good. The round trip that waits are measured from
   is the shortest of the last 2 to 4 s, so its queue becomes part of the trip, and video that waits
   in the network rather than on the host is not cut twice for it.

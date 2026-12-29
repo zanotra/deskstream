@@ -204,6 +204,13 @@ impl Pipe {
         }
     }
 
+    /// The mean bytes of stream `slot`'s frames that arrived lately.
+    pub fn frame(&self, slot: Slot) -> f64 {
+        let frames = || self.recent.iter().filter(|carried| carried.slot == slot);
+        let bytes: usize = frames().map(|carried| carried.bytes).sum();
+        bytes as f64 / frames().count().max(1) as f64
+    }
+
     /// Whether the link is too far behind for another frame. Every frame behind a keyframe waits
     /// for all of it, on a slow link for longer than the budget. Without the time the link needs
     /// for it added, each keyframe would leave the link late and ask for another.
