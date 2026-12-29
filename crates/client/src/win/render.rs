@@ -2,15 +2,12 @@
 //! render loop.
 
 use std::collections::VecDeque;
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use deskstream_net::SessionClock;
 use deskstream_proto::control::Codec;
-use tokio::sync::Notify;
-use windows::Win32::Foundation::{HANDLE, HWND, WAIT_OBJECT_0};
+use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_UNSPECIFIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
@@ -18,13 +15,12 @@ use windows::Win32::Graphics::Dxgi::Common::{
 use windows::Win32::Graphics::Dxgi::{
     DXGI_ERROR_FRAME_STATISTICS_DISJOINT, DXGI_ERROR_NOT_CURRENTLY_AVAILABLE,
     DXGI_FEATURE_PRESENT_ALLOW_TEARING, DXGI_FRAME_STATISTICS, DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT,
-    DXGI_PRESENT_ALLOW_TEARING, DXGI_SCALING_NONE, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
-    DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
-    DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice, IDXGIDevice1,
-    IDXGIFactory2, IDXGIFactory5, IDXGISwapChain1, IDXGISwapChain2,
+    DXGI_PRESENT_ALLOW_TEARING, DXGI_SCALING_NONE, DXGI_SWAP_CHAIN_DESC1,
+    DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING, DXGI_SWAP_EFFECT_FLIP_DISCARD,
+    DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice, IDXGIDevice1, IDXGIFactory2, IDXGIFactory5,
+    IDXGISwapChain1,
 };
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
-use windows::Win32::System::Threading::WaitForSingleObject;
 use windows_core::{BOOL, Interface};
 
 use super::convert::{Converter, texture_size};
@@ -34,7 +30,6 @@ use super::gpu_time::GpuTimer;
 use super::overlay::Overlay;
 use crate::geometry::letterbox;
 use crate::overlay::Image;
-use crate::refresh::{Aim, Pacer, Refreshes};
 use crate::render::Pipeline;
 use crate::stats::{ScreenTime, Shown, Stats};
 
@@ -75,17 +70,6 @@ impl WinPipeline {
 impl Pipeline for WinPipeline {
     type Picture = Picture;
 
-    fn arm_display_release(&mut self) -> Option<Arc<Notify>> {
-        let room = self.screen.room.as_mut()?;
-        room.signal = Arc::new(Notify::new());
-        Some(Arc::clone(&room.signal))
-    }
-
-    fn hold_until(&self) -> Option<Instant> {
-        self.screen.room.as_ref()?;
-        self.display_times.hold_until()
-    }
-
     fn codec(&self) -> Codec {
         self.decoder.codec
     }
@@ -109,11 +93,6 @@ impl Pipeline for WinPipeline {
         }
         if newest.is_none() {
             self.gpu_timer.cancel();
-        } else if self.screen.room.is_some() {
-            // The picture may wait for the display. Without this the GPU could leave it undecoded
-            // until it is presented, with no time left.
-            // SAFETY: a live immediate context, used on this thread only.
-            unsafe { self.device.context.Flush() };
         }
         Ok(newest)
     }
@@ -151,11 +130,6 @@ impl Pipeline for WinPipeline {
             .as_mut()
             .filter(|_| !overlays.is_empty())
             .map(|overlay| (overlay, overlays));
-        if self.screen.room.is_some() {
-            // What the picture waited for the display is no work of the GPU's.
-            self.gpu_timer.restart();
-            self.display_times.aim();
-        }
         let result = self.screen.present(
             window,
             picture,
@@ -176,9 +150,7 @@ impl Pipeline for WinPipeline {
     fn collect(&mut self, clock: &SessionClock, stats: &mut Stats) {
         self.display_times
             .collect(&self.screen.swap_chain, clock, stats);
-        if let Some(longest) = self.gpu_timer.collect(clock.now_us(), stats) {
-            self.display_times.pacer.worked(longest.as_secs_f64());
-        }
+        self.gpu_timer.collect(clock.now_us(), stats);
     }
 
     fn refresh_hz(&self) -> Option<f64> {
@@ -189,78 +161,8 @@ impl Pipeline for WinPipeline {
 struct Screen {
     swap_chain: IDXGISwapChain1,
     size: (u32, u32),
-    /// What the swap chain was made with, which resizing it must repeat.
-    flags: DXGI_SWAP_CHAIN_FLAG,
     tearing: bool,
-    /// With VSync, when the display takes another picture.
-    room: Option<Room>,
-}
-
-/// Says when the swap chain has room for another picture, so that the render thread goes on
-/// decoding meanwhile. Without it, `Present` would block until then.
-struct Room {
-    /// Counts the pictures the swap chain has room for.
-    count: Arc<OwnedHandle>,
-    /// Signalled when there is room again after the next picture presented.
-    signal: Arc<Notify>,
-    /// Asks the waiting thread to signal once there is. The thread ends with it.
-    presented: mpsc::Sender<Arc<Notify>>,
-}
-
-impl Room {
-    /// As long as the render loop waits before it presents anyway.
-    const LONGEST_MS: u32 = 100;
-
-    fn new(swap_chain: &IDXGISwapChain1) -> Result<Self> {
-        let swap_chain: IDXGISwapChain2 = swap_chain.cast()?;
-        // SAFETY: COM calls on a live swap chain made with the waitable flag; the handle it
-        // returns is the caller's to close.
-        let count = unsafe {
-            // One frame in flight, as without VSync.
-            swap_chain.SetMaximumFrameLatency(1)?;
-            let handle = swap_chain.GetFrameLatencyWaitableObject();
-            anyhow::ensure!(
-                !handle.is_invalid(),
-                "the swap chain gave no handle to wait on"
-            );
-            Arc::new(OwnedHandle::from_raw_handle(handle.0))
-        };
-        let (presented, waits) = mpsc::channel::<Arc<Notify>>();
-        let waited = Arc::clone(&count);
-        std::thread::Builder::new()
-            .name("deskstream-refresh".into())
-            .spawn(move || {
-                crate::raise_thread_priority();
-                for signal in waits {
-                    if take(&waited, Self::LONGEST_MS) {
-                        signal.notify_one();
-                    }
-                }
-            })
-            .context("could not start waiting for the display")?;
-        Ok(Self {
-            count,
-            signal: Arc::new(Notify::new()),
-            presented,
-        })
-    }
-
-    /// Every present must take one from the count. The first one has nothing to wait for, and
-    /// a wait given up on leaves one that would let a later picture go too soon.
-    fn before_present(&self) {
-        while take(&self.count, 0) {}
-    }
-
-    fn after_present(&self) {
-        // Fails only once the thread is gone; the render loop then goes on by its own time limit.
-        let _ = self.presented.send(Arc::clone(&self.signal));
-    }
-}
-
-/// Takes one from the semaphore `count`, waiting for it up to `longest_ms`.
-fn take(count: &OwnedHandle, longest_ms: u32) -> bool {
-    // SAFETY: the handle stays open for the call.
-    unsafe { WaitForSingleObject(HANDLE(count.as_raw_handle()), longest_ms) == WAIT_OBJECT_0 }
+    vsync: bool,
 }
 
 impl Screen {
@@ -281,13 +183,6 @@ impl Screen {
                     .is_ok()
                     && allowed.as_bool()
             });
-            let flags = if vsync {
-                DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT
-            } else if tearing {
-                DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING
-            } else {
-                DXGI_SWAP_CHAIN_FLAG(0)
-            };
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Format: DXGI_FORMAT_B8G8R8A8_UNORM,
                 SampleDesc: DXGI_SAMPLE_DESC {
@@ -301,7 +196,11 @@ impl Screen {
                 Scaling: DXGI_SCALING_NONE,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 AlphaMode: DXGI_ALPHA_MODE_UNSPECIFIED,
-                Flags: flags.0 as u32,
+                Flags: if tearing {
+                    DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as u32
+                } else {
+                    0
+                },
                 ..Default::default()
             };
             let swap_chain = factory
@@ -311,14 +210,12 @@ impl Screen {
             factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER)?;
             // One frame in flight: queueing more would add a frame of latency each.
             dxgi.cast::<IDXGIDevice1>()?.SetMaximumFrameLatency(1)?;
-            let room = vsync.then(|| Room::new(&swap_chain)).transpose()?;
             let desc = swap_chain.GetDesc1()?;
             Ok(Self {
                 swap_chain,
                 size: (desc.Width, desc.Height),
-                flags,
                 tearing,
-                room,
+                vsync,
             })
         }
     }
@@ -340,8 +237,19 @@ impl Screen {
         unsafe {
             if window != self.size {
                 converter.clear_outputs();
+                let flags = if self.tearing {
+                    DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as u32
+                } else {
+                    0
+                };
                 self.swap_chain
-                    .ResizeBuffers(0, window.0, window.1, DXGI_FORMAT_UNKNOWN, self.flags)
+                    .ResizeBuffers(
+                        0,
+                        window.0,
+                        window.1,
+                        DXGI_FORMAT_UNKNOWN,
+                        windows::Win32::Graphics::Dxgi::DXGI_SWAP_CHAIN_FLAG(flags as i32),
+                    )
                     .context("could not resize the window's buffers")?;
                 self.size = window;
             }
@@ -368,24 +276,18 @@ impl Screen {
             gpu_timer.end();
             // On the refresh, the present waits for it and cannot tear; at once, it shows as
             // soon as it can, tearing where the display allows.
-            let (interval, flags) = if self.room.is_some() {
+            let (interval, flags) = if self.vsync {
                 (1, DXGI_PRESENT(0))
             } else if self.tearing {
                 (0, DXGI_PRESENT_ALLOW_TEARING)
             } else {
                 (0, DXGI_PRESENT(0))
             };
-            if let Some(room) = &self.room {
-                room.before_present();
-            }
             let started = Instant::now();
             self.swap_chain
                 .Present(interval, flags)
                 .ok()
                 .context("could not present")?;
-            if let Some(room) = &self.room {
-                room.after_present();
-            }
             Ok(Some(started.elapsed()))
         }
     }
@@ -402,12 +304,8 @@ enum FlipState {
 /// refresh rate. DXGI reports only the latest present it showed, so presents replaced on screen
 /// before a report get no time.
 struct DisplayTimes {
-    /// Presents not reported yet, by present count, with the refresh each should make, in
-    /// seconds of the performance counter.
-    on_the_way: VecDeque<(u32, Shown, Option<Aim>)>,
-    /// The refresh the picture being drawn goes for.
-    aim: Option<Aim>,
-    pacer: Pacer,
+    /// Presents not reported yet, by present count.
+    on_the_way: VecDeque<(u32, Shown)>,
     /// Performance counter ticks per second, which the statistics count in.
     ticks_per_second: i64,
     /// The first vblank reported and the latest, as (refresh count, ticks).
@@ -430,32 +328,11 @@ impl DisplayTimes {
         unsafe { QueryPerformanceFrequency(&mut ticks_per_second) }?;
         Ok(Self {
             on_the_way: VecDeque::with_capacity(Self::KEPT),
-            aim: None,
-            pacer: Pacer::default(),
             ticks_per_second: ticks_per_second.max(1),
             vblanks: None,
             flip_state: None,
             has_presented: false,
         })
-    }
-
-    /// The performance counter's time in seconds.
-    fn now(&self) -> Option<f64> {
-        let mut ticks = 0;
-        // SAFETY: writes one integer.
-        unsafe { QueryPerformanceCounter(&mut ticks) }.ok()?;
-        Some(ticks as f64 / self.ticks_per_second as f64)
-    }
-
-    fn hold_until(&self) -> Option<Instant> {
-        let now = self.now()?;
-        let at = self.pacer.hold_until(now)?;
-        Some(Instant::now() + Duration::from_secs_f64(at - now))
-    }
-
-    /// Notes that a picture goes out now.
-    fn aim(&mut self) {
-        self.aim = self.now().and_then(|now| self.pacer.aim(now));
     }
 
     /// Notes the frame `swap_chain` just presented.
@@ -468,7 +345,7 @@ impl DisplayTimes {
         if self.on_the_way.len() == Self::KEPT {
             self.on_the_way.pop_front();
         }
-        self.on_the_way.push_back((count, shown, self.aim.take()));
+        self.on_the_way.push_back((count, shown));
     }
 
     /// Gives `stats` the screen time of the latest present shown, when it is one still waiting.
@@ -485,7 +362,6 @@ impl DisplayTimes {
             // relate to new ones.
             Err(error) if error.code() == DXGI_ERROR_FRAME_STATISTICS_DISJOINT => {
                 self.vblanks = None;
-                self.pacer.forget_refreshes();
                 self.on_the_way.clear();
                 self.flip_state = None;
                 tracing::debug!("DXGI frame statistics disjoint; resetting");
@@ -526,13 +402,6 @@ impl DisplayTimes {
             self.vblanks
                 .map_or((vblank, vblank), |(first, _)| (first, vblank)),
         );
-        if let Some(period) = self.refresh_ticks() {
-            let second = self.ticks_per_second as f64;
-            self.pacer.refreshed(Refreshes {
-                at: frame.SyncQPCTime as f64 / second,
-                period: period / second,
-            });
-        }
         // SyncQPCTime times the vblank SyncRefreshCount counts; the present appeared at
         // PresentRefreshCount, which can be an earlier or later one.
         let refreshes = frame
@@ -548,15 +417,12 @@ impl DisplayTimes {
             let ago_us = (now_ticks as f64 - ticks).max(0.0) * 1e6 / self.ticks_per_second as f64;
             now_us.saturating_sub(ago_us as u64)
         });
-        while let Some((count, shown, aim)) = self.on_the_way.front() {
+        while let Some((count, shown)) = self.on_the_way.front() {
             if count.wrapping_sub(frame.PresentCount) as i32 > 0 {
                 break;
             }
             if let Some(displayed_us) = displayed_us.filter(|_| *count == frame.PresentCount) {
                 stats.displayed(shown, displayed_us, ScreenTime::Reported);
-                if let (Some(aim), Some(ticks)) = (aim, shown_ticks) {
-                    self.pacer.shown(*aim, ticks / self.ticks_per_second as f64);
-                }
             }
             self.on_the_way.pop_front();
         }

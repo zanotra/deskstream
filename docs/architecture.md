@@ -503,23 +503,30 @@ client pauses it.
   queue and out-of-order frames each have a 24 MiB buffer budget. An empty decoder queue
   accepts one larger frame up to the protocol limit of 32 MiB.
 - The renderer decodes every frame but presents only when no newer one waits, so a backlog clears
-  in one present. With VSync on, the client allows one picture to await presentation.
-  The Metal presented handler releases that slot even when the drawable was skipped. On Windows
-  a thread waits on the swap chain's latency object, since `Present` itself would block decoding.
+  in one present. With VSync on, the Mac client allows one drawable to await presentation, on a
+  display whose refreshes it cannot tell in advance. The Metal presented handler releases that
+  slot even when the drawable was skipped.
   The render thread keeps decoding in the meantime and replaces any pending picture
   with the newest one. When the screen goes still, feedback wakes the thread to show
   the last picture. After 100 ms without feedback, the next submission uses
   a fresh signal so an old callback cannot release the new drawable.
-- With VSync on, a picture free to go waits until just before the display's next refresh
-  (`Pacer`), so that a newer one can still replace it. The time to spare is the longest the GPU
-  took over the last 60 pictures plus 7 ms at first, shrinks slowly, and grows by 1 ms each time a
-  picture misses its refresh. On a Mac each picture then goes for a refresh of its own, without
-  waiting for the last one to show: macOS composes the window first and shows it a refresh later,
-  so waiting left out about every second refresh of a 60 Hz display. When one misses its refresh,
-  the next refresh gets no picture, or all after it would queue and show late. A picture goes at once when the refreshes are unknown, as after a still screen or
-  while Windows composes the window, and when the display has no fixed rate, since it may then
-  refresh as soon as a picture comes. The wait has a stage of its own in the timings, and does
-  not count as work when the client judges whether it is falling behind.
+  The Windows swap chain already limits frame latency to one.
+- With VSync on and a display at a fixed rate, the Mac client sends each picture for a refresh of
+  its own (`Pacer`), without waiting for the last one to show: macOS composes the window first and
+  shows it a refresh later, so waiting left out about every second refresh of a 60 Hz display. A
+  picture goes just before its refresh, so that a newer one can still replace it. The time to spare
+  is the longest the GPU took over the last 60 pictures plus 7 ms at first, shrinks slowly, and
+  grows by 1 ms each time a picture misses its refresh. The refresh after a miss gets no picture,
+  or all that follow would queue and show late. A display with a variable rate may refresh as soon
+  as a picture comes, so nothing is held for it. The wait has a stage of its own in the timings,
+  and does not count as work when the client judges whether it is falling behind.
+  Two 5 s runs of each, with median times, on a MacBook Pro's display at 60 Hz, old and new in turn:
+
+  | Stream | Waiting for the last picture: shown, arrival to screen | A refresh each: shown, arrival to screen |
+  | --- | --- | --- |
+  | 60 fps | 177 and 222 of 301, 40 and 28 ms | 299 and 301, 24 and 33 ms |
+  | 64 fps | 169 and 181 of 321, 39 and 37 ms | 294 and 295, 31 ms |
+
 - The encoder runs in real-time mode, no B-frames, and makes a keyframe only on request, or on
   NVENC when its bitrate goes down.
 - Requested keyframes go out at most one per 250 ms. A request inside that interval is served when
@@ -1166,7 +1173,7 @@ its own session clock. `Ping` and `Pong` on the control stream relate the two cl
 gives the host's time at about the midpoint of its round trip, and the sample with the shortest
 round trip of the last 16 sets the offset, so a delayed reply never skews it. From those the
 client splits each frame's time into capture+encode, host queue, network, transfer, client queue,
-decode and draw+present. Decoding returns once the GPU has the work, so GPU decode time still
+decode, refresh wait and draw+present. Decoding returns once the GPU has the work, so GPU decode time still
 running shows up in draw+present. The separate `present_call` histogram measures the part
 of draw+present spent acquiring a drawable with Metal's `nextDrawable` or calling DXGI
 `Present`. It includes only frames that were presented.
