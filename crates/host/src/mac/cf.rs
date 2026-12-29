@@ -4,7 +4,8 @@ use objc2_core_foundation::{CFArray, CFDictionary, CFRetained, CFString, CFType}
 use objc2_core_media::CMSampleBuffer;
 
 /// A value that crosses to a framework callback thread. Only used for objects the frameworks
-/// document as safe to hand between threads (completed capture content, NSError results).
+/// document as safe to hand between threads (completed capture content, NSError results, captured
+/// pictures).
 pub struct SendBox<T>(pub T);
 
 // SAFETY: see the type's documentation; each use hands the value over once and never shares it.

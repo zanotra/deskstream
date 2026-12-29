@@ -343,21 +343,17 @@ impl MacStream {
     }
 
     /// Moves `running` to `fps` in the encoder and capture it has, which leaves no gap in the
-    /// picture. On an error it carries on as it was, unless the capture kept part of the change.
+    /// picture. On an error it carries on as it was.
     fn change_rate(&self, running: &mut Running, fps: u32) -> Result<(), String> {
-        let was = running.settings;
-        let settings = Settings { fps, ..was };
-        let bitrate =
-            |settings: &Settings| settings.bitrate(running.format, running.bitrate_divisor);
-        running.encoder.change_rate(fps, bitrate(&settings))?;
+        let settings = Settings {
+            fps,
+            ..running.settings
+        };
+        let bitrate = settings.bitrate(running.format, running.bitrate_divisor);
+        running.encoder.change_rate(fps, bitrate)?;
         // A paused stream has no capture, and resumes at the rate in its settings.
-        if let Some(capture) = &mut running.capture
-            && let Err(error) = capture.change_rate(fps)
-        {
-            if let Err(error) = running.encoder.change_rate(was.fps, bitrate(&was)) {
-                warn!(slot = self.slot, %error, "the encoder did not go back to its old rate");
-            }
-            return Err(format!("the capture refused {fps} fps: {error}"));
+        if let Some(capture) = &running.capture {
+            capture.change_rate(fps);
         }
         running.settings = settings;
         Ok(())
