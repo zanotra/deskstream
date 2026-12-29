@@ -306,7 +306,7 @@ impl<H: HostControl, C: Connections, O: System, U: Updater> Launcher<H, C, O, U>
             }
             Err(error) => self.session_failure(rows::capitalized(&format!("{error:#}"))),
         }
-        self.sessions_changed();
+        self.outgoing_ended();
     }
 
     pub fn pair(&mut self, address: &str, pin: &str) {

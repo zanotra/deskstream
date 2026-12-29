@@ -1157,8 +1157,10 @@ fn a_session_started_after_asking_to_update_holds_it_until_asked_again() {
     let mut app = launch(&dir, false);
     let version = offered(&mut app);
     app.paired("first", Ok(peer("first", 1)));
+    app.act(0);
     app.update_now();
-    // During the download, before anything changed on disk.
+    // During the download, before anything changed on disk, and with the same device.
+    app.ended(Ok(report()));
     app.act(0);
     app.downloaded(Ok(()));
     assert_eq!(app.update, Update::Ready(version.clone()));

@@ -46,7 +46,7 @@ pub enum Install {
     ServiceSession,
 }
 
-/// The sessions restarting would end, by who is at the other end.
+/// The sessions restarting would end, by the device at the other end.
 #[derive(Debug, Default, PartialEq)]
 pub(super) struct Sessions {
     outgoing: Option<Fingerprint>,
@@ -239,6 +239,12 @@ impl<H: HostControl, C: Connections, O: System, U: Updater> Launcher<H, C, O, U>
                 self.update = Update::Installed(version);
             }
         }
+    }
+
+    /// The next session, even with the same device, is another one the update must ask about.
+    pub(super) fn outgoing_ended(&mut self) {
+        self.update_ends.outgoing = None;
+        self.sessions_changed();
     }
 
     /// A session may have ended, or a client connected again while the update waited for it to.

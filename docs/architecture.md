@@ -1133,9 +1133,9 @@ states and their order have unit tests with a fake updater.
 - Restarting ends sessions in both directions, so the popup's button says so while one runs, and
   pressing it then allows it. They end only after the new copy is in place, the outgoing one
   through its child process and the hosted one with an ordinary close, and the restart follows once
-  both are gone. The press covers the sessions of that moment, by the fingerprint at the other
-  end: the same client connecting again meanwhile is disconnected again, and any other session
-  holds the update until the next press.
+  both are gone. The press covers the sessions of that moment. A hosted client that connects
+  again meanwhile is still covered, by its fingerprint, and is disconnected again; any other new
+  session holds the update until the next press.
 - On a Mac the bundle is moved into the update folder and the new one renamed into its
   place, two renames on one volume. On Windows the running `.exe` is renamed to `<exe>.old`,
   which Windows allows, and `<exe>.new` takes its name. When the `DeskstreamHost` service runs that
