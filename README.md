@@ -11,7 +11,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/zanotra/deskstream/releases/tag/v0.4.0"><img alt="Version 0.4.0" src="https://img.shields.io/badge/version-v0.4.0-4279da"></a>
+  <a href="https://github.com/zanotra/deskstream/releases/tag/v0.4.1"><img alt="Version 0.4.1" src="https://img.shields.io/badge/version-v0.4.1-4279da"></a>
   <a href="docs/guide.md#install-on-a-mac"><img alt="macOS 14.2+" src="https://img.shields.io/badge/macOS-14.2%2B-161616"></a>
   <a href="docs/guide.md#get-the-app-on-windows"><img alt="Windows 10 and 11" src="https://img.shields.io/badge/Windows-10%20%7C%2011-0078d4"></a>
   <a href="LICENSE"><img alt="License GPL-3.0-or-later" src="https://img.shields.io/badge/license-GPL--3.0--or--later-1081a8"></a>
@@ -20,8 +20,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/zanotra/deskstream/releases/download/v0.4.0/deskstream-0.4.0-windows-x86_64.exe"><img src="docs/images/windows.svg" width="208" alt="Download DeskStream 0.4.0 for Windows x64"></a>
-  <a href="https://github.com/zanotra/deskstream/releases/download/v0.4.0/deskstream-0.4.0-macos-arm64.dmg"><img src="docs/images/macos.svg" width="208" alt="Download DeskStream 0.4.0 for Apple silicon"></a>
+  <a href="https://github.com/zanotra/deskstream/releases/download/v0.4.1/deskstream-0.4.1-windows-x86_64.exe"><img src="docs/images/windows.svg" width="208" alt="Download DeskStream 0.4.1 for Windows x64"></a>
+  <a href="https://github.com/zanotra/deskstream/releases/download/v0.4.1/deskstream-0.4.1-macos-arm64.dmg"><img src="docs/images/macos.svg" width="208" alt="Download DeskStream 0.4.1 for Apple silicon"></a>
 </p>
 
 <p align="center">
