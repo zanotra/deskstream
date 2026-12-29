@@ -1,6 +1,6 @@
 //! How big, how fast and at what bitrate to stream, from the display and what the client asked for.
 
-use deskstream_proto::control::{MAX_FPS, VideoFormat};
+use deskstream_proto::control::VideoFormat;
 
 /// The capture size: the display's pixel size scaled down to fit the client's monitor, keeping the
 /// aspect ratio, never scaled up. Even on both axes because 4:2:0 video needs it. A scaled side
@@ -29,6 +29,14 @@ pub fn capture_size(display: (u32, u32), client_max: (u32, u32)) -> (u32, u32) {
     let side = |side: u64, max: u64| round(side, if side == max { 2 } else { 16 });
     (side(width, max_width), side(height, max_height))
 }
+
+/// The highest frame rate the host targets for one stream. A Mac's encoder takes 8 to 9 ms for
+/// 2560x1440, which leaves nothing above 120; NVENC on an RTX 4090 takes under 4 ms.
+const MAX_FPS: u32 = if cfg!(target_os = "macos") {
+    120
+} else {
+    deskstream_proto::control::MAX_FPS
+};
 
 /// The frame rate: the slower of the display and the client's monitor, capped at [`MAX_FPS`].
 /// Displays that report no refresh rate (some external and virtual ones) count as 60 Hz.
@@ -203,7 +211,8 @@ mod tests {
         assert_eq!(frame_rate(120.0, 144), 120);
         assert_eq!(frame_rate(59.94, 144), 60);
         assert_eq!(frame_rate(0.0, 144), 60);
-        assert_eq!(frame_rate(240.0, 240), MAX_FPS);
+        let most = if cfg!(target_os = "macos") { 120 } else { 240 };
+        assert_eq!(frame_rate(540.0, 540), most);
         assert_eq!(frame_rate(120.0, 60), 60);
     }
 

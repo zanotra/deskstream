@@ -79,7 +79,7 @@ A Windows host needs an NVIDIA GPU, and its Windows Service keeps sessions worki
 
 ## Inside a session
 
-- **Choose between sharp text and fast motion.** Highest quality defaults to 60 fps and can request [4K at 120 Hz](docs/guide.md#4k-at-120-hz). Lowest latency supports up to 1296p at 120 fps.
+- **Choose between sharp text and fast motion.** Highest quality defaults to 60 fps and can request [4K at 120 Hz](docs/guide.md#4k-at-120-hz). Lowest latency supports up to 1296p at 120 fps. A Windows host can go [above 120](docs/guide.md#above-120-fps).
 - **Use multiple displays.** Open remote displays in separate windows, or create a virtual display on a Mac to match your monitor. [Displays](docs/guide.md#displays)
 - **Move files and clipboard content.** Copy text and images between computers. Drop files onto the Windows session window to send them to the Mac, or copy from Finder and paste in Explorer. [Clipboard and files](docs/guide.md#clipboard)
 - **Listen and talk.** Play remote audio locally. To send a microphone to a Mac, install BlackHole 2ch on the Mac. [Sound](docs/guide.md#sound) · [Microphone](docs/guide.md#microphone)

@@ -188,6 +188,10 @@ impl From<StoredVideo> for Video {
     }
 }
 
+/// The most frames a second Auto asks for. More takes a Windows host and in proportion more of the
+/// network, so it is opt-in.
+const AUTO_MAX_FPS: u32 = 120;
+
 /// How to spend what the host's encoder can do in a frame's time, which follows the pixels it
 /// encodes: a Mac's takes about 16 ms for 3840x2160 whatever the format, and 8 to 9 ms for
 /// 2560x1440.
@@ -197,9 +201,9 @@ pub enum Mode {
     /// Defaults to 60 fps to fit the Mac encoder. A higher rate is opt-in.
     #[default]
     Quality,
-    /// HEVC 4:2:0, up to 2304x1296 worth of pixels at up to the monitor's rate, so a Mac
-    /// encodes each frame within 1/120 s. Its frames are smaller and decode sooner; text is
-    /// softer.
+    /// HEVC 4:2:0, up to 2304x1296 worth of pixels. Defaults to up to 120 fps, at which a Mac
+    /// still encodes each frame in time; a higher rate is opt-in. Its frames are smaller and
+    /// decode sooner; text is softer.
     Latency,
 }
 
@@ -555,7 +559,7 @@ impl SessionSettings {
     pub fn max_fps(&self, mode: Mode, refresh: u32) -> u32 {
         let limit = match (mode, self.frame_rate) {
             (Mode::Quality, FrameRate::Display) => 60,
-            (Mode::Latency, FrameRate::Display) => refresh,
+            (Mode::Latency, FrameRate::Display) => AUTO_MAX_FPS,
             (_, FrameRate::Limit(fps)) => fps,
         };
         limit.min(refresh).clamp(1, MAX_FPS)
@@ -1003,7 +1007,8 @@ mod tests {
             90,
             "never past the display"
         );
-        assert_eq!(settings.max_fps(Mode::Quality, 240), 120);
+        assert_eq!(settings.max_fps(Mode::Quality, 144), 144);
+        assert_eq!(settings.max_fps(Mode::Quality, 540), 240);
         settings.frame_rate = FrameRate::Limit(30);
         assert_eq!(settings.max_fps(Mode::Latency, 144), 30);
         assert_eq!(parse_bitrate(" 40 "), Some(40));
