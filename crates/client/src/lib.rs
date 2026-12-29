@@ -20,8 +20,8 @@ pub mod menu;
 pub mod overlay;
 pub mod periods;
 pub mod pointer;
-// Used by the Mac's display; tested everywhere.
-#[cfg(any(target_os = "macos", test))]
+// Used by the platforms' displays; tested everywhere.
+#[cfg(any(target_os = "macos", windows, test))]
 mod refresh;
 pub mod render;
 pub mod session;

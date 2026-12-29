@@ -2,6 +2,7 @@
 //! decode and video processor blit work without stalling the render thread.
 
 use std::collections::VecDeque;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use windows::Win32::Foundation::{S_FALSE, S_OK};
@@ -93,6 +94,18 @@ impl GpuTimer {
         self.cursor = (index + 1) % self.slots.len();
     }
 
+    /// Counts the current frame's GPU work from here instead, when its picture waited to be
+    /// drawn. Decoding still under way counts, since drawing waits for it.
+    pub fn restart(&mut self) {
+        let Some(index) = self.open else {
+            return;
+        };
+        // SAFETY: a live context and query; ending a timestamp query again replaces its time.
+        unsafe {
+            self.context.End(&self.slots[index].start);
+        }
+    }
+
     /// Marks the end of the current frame's GPU work and queues the slot for polling. Call
     /// before `Present` flushes the command buffer so the end timestamp executes with the frame
     /// instead of waiting for the next frame's flush.
@@ -123,8 +136,9 @@ impl GpuTimer {
     }
 
     /// Polls completed slots without flushing or blocking, recording finished GPU durations into
-    /// `stats`.
-    pub fn collect(&mut self, now_us: u64, stats: &mut Stats) {
+    /// `stats`. Returns the longest of them.
+    pub fn collect(&mut self, now_us: u64, stats: &mut Stats) -> Option<Duration> {
+        let mut longest = None;
         while let Some(&index) = self.in_flight.front() {
             let slot = &self.slots[index];
             let disjoint = match poll_query::<D3D11_QUERY_DATA_TIMESTAMP_DISJOINT>(
@@ -159,8 +173,10 @@ impl GpuTimer {
                 }
             };
             self.finish_slot();
-            stats.record_gpu_ticks(now_us, start, end, disjoint.Frequency, false);
+            let took = stats.record_gpu_ticks(now_us, start, end, disjoint.Frequency, false);
+            longest = longest.max(took);
         }
+        longest.map(Duration::from_micros)
     }
 
     fn next_free_slot(&self) -> Option<usize> {

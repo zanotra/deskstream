@@ -503,13 +503,20 @@ client pauses it.
   queue and out-of-order frames each have a 24 MiB buffer budget. An empty decoder queue
   accepts one larger frame up to the protocol limit of 32 MiB.
 - The renderer decodes every frame but presents only when no newer one waits, so a backlog clears
-  in one present. With VSync on, the Mac client allows one drawable to await presentation.
-  The Metal presented handler releases that slot even when the drawable was skipped.
+  in one present. With VSync on, the client allows one picture to await presentation.
+  The Metal presented handler releases that slot even when the drawable was skipped. On Windows
+  a thread waits on the swap chain's latency object, since `Present` itself would block decoding.
   The render thread keeps decoding in the meantime and replaces any pending picture
   with the newest one. When the screen goes still, feedback wakes the thread to show
   the last picture. After 100 ms without feedback, the next submission uses
   a fresh signal so an old callback cannot release the new drawable.
-  The Windows swap chain already limits frame latency to one.
+- With VSync on, a picture free to go waits until just before the display's next refresh
+  (`Pacer`), so that a newer one can still replace it. The time to spare is the longest the GPU
+  took over the last 60 pictures plus 3 ms, and grows by 1 ms each time a picture misses its
+  refresh. A picture goes at once when the refreshes are unknown, as after a still screen or
+  while Windows composes the window, and when the display has no fixed rate, since it may then
+  refresh as soon as a picture comes. The wait has a stage of its own in the timings, and does
+  not count as work when the client judges whether it is falling behind.
 - The encoder runs in real-time mode, no B-frames, and makes a keyframe only on request, or on
   NVENC when its bitrate goes down.
 - Requested keyframes go out at most one per 250 ms. A request inside that interval is served when

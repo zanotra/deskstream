@@ -26,6 +26,9 @@ pub enum Stage {
     Wait,
     /// Handing the frame to the GPU decoder until it returns the picture.
     Decode,
+    /// Waiting for the display, with VSync: for it to take another picture, then until just before
+    /// its next refresh. Next to nothing without.
+    Refresh,
     /// Converting the picture onto the screen's buffer and presenting it. GPU decode work that
     /// was still running when the decoder returned finishes here.
     Present,
@@ -39,13 +42,14 @@ pub enum Stage {
 }
 
 impl Stage {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Encode,
         Self::Queue,
         Self::Network,
         Self::Transfer,
         Self::Wait,
         Self::Decode,
+        Self::Refresh,
         Self::Present,
         Self::Total,
         Self::Display,
@@ -60,6 +64,7 @@ impl Stage {
             Self::Transfer => "transfer",
             Self::Wait => "client queue",
             Self::Decode => "decode",
+            Self::Refresh => "refresh wait",
             Self::Present => "draw+present",
             Self::Total => "total",
             Self::Display => "display",
@@ -113,6 +118,8 @@ pub struct Shown {
     pub sent_us: Option<i64>,
     pub decode_start_us: u64,
     pub decoded_us: u64,
+    /// When drawing it began.
+    pub drawn_from_us: u64,
     pub presented_us: u64,
 }
 
@@ -142,7 +149,8 @@ impl Shown {
             after(timing.received_us as i64, timing.first_byte_us as i64),
             after(self.decode_start_us as i64, timing.received_us as i64),
             after(self.decoded_us as i64, self.decode_start_us as i64),
-            after(self.presented_us as i64, self.decoded_us as i64),
+            after(self.drawn_from_us as i64, self.decoded_us as i64),
+            after(self.presented_us as i64, self.drawn_from_us as i64),
             captured.and_then(|captured| after(self.presented_us as i64, captured)),
             None,
             None,
@@ -870,6 +878,7 @@ mod tests {
             sent_us: sent_us.map(|_| base as i64),
             decode_start_us: base + 1_600,
             decoded_us: base + 2_400,
+            drawn_from_us: base + 2_500,
             presented_us: base + 3_400,
         };
         (number, frame)
@@ -888,7 +897,8 @@ mod tests {
                 Some(1_000),
                 Some(100),
                 Some(800),
-                Some(1_000),
+                Some(100),
+                Some(900),
                 Some(7_200 + 3_400),
                 None,
                 None
@@ -897,7 +907,10 @@ mod tests {
         let (_, unrelated) = shown(1, None);
         let stages = unrelated.stages();
         assert_eq!(
-            (stages[2], stages[7]),
+            (
+                stages[Stage::Network as usize],
+                stages[Stage::Total as usize]
+            ),
             (None, None),
             "no clock, no network or total"
         );
@@ -909,7 +922,7 @@ mod tests {
         frame.timing.encode_us = -2_000;
         let stages = frame.stages();
         assert_eq!(stages[0], Some(0));
-        assert_eq!(stages[7], Some(3_400 + 200 - 2_000));
+        assert_eq!(stages[Stage::Total as usize], Some(3_400 + 200 - 2_000));
     }
 
     #[test]
@@ -957,7 +970,7 @@ mod tests {
         );
         assert_eq!(summary.keyframes, 1, "counted even when not shown");
         assert_eq!(summary.round_trip_ms, Some(0.6));
-        let total = &summary.stages[7];
+        let total = &summary.stages[Stage::Total as usize];
         assert_eq!((total.stage, total.samples), ("total", 3));
         assert!((total.p50_ms - 10.6).abs() < 0.05, "{total:?}");
         assert!(summary.to_string().contains("total"));
@@ -1147,9 +1160,10 @@ mod tests {
             stats.trouble(now, Some(55_000), 60).as_deref(),
             Some("Network trouble: round trip 55 ms")
         );
-        // Decoding and drawing take 1.8 ms of a 1.7 ms frame at 600 fps.
-        assert!(stats.trouble(now, Some(800), 600).is_some_and(|text| {
-            text.starts_with(&format!("{} is falling behind: 1.8 ms", this_computer()))
+        // Decoding and drawing take 1.7 ms of a 1.6 ms frame at 620 fps. The 0.1 ms between them,
+        // waiting for the display, is no work.
+        assert!(stats.trouble(now, Some(800), 620).is_some_and(|text| {
+            text.starts_with(&format!("{} is falling behind: 1.7 ms", this_computer()))
         }),);
         second(&mut stats, 180, 4, 0);
         let now = 240 * 16_667;
