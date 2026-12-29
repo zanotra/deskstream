@@ -161,8 +161,6 @@ pub fn client_name() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::geometry::Rect;
-    use crate::places::{Fill, Place};
 
     #[test]
     fn clipboard_sharing_is_carried_over_before_the_paired_devices_are_rewritten() {
@@ -197,35 +195,6 @@ mod tests {
         data.set_decoding(&decoding).unwrap();
         let reopened = Data::open(Some(dir.path().join("data"))).unwrap();
         assert_eq!(reopened.decoding().unwrap(), decoding);
-    }
-
-    #[test]
-    fn each_hosts_windows_are_remembered_until_it_is_forgotten() {
-        let dir = tempfile::tempdir().unwrap();
-        let data = Data::open(Some(dir.path().join("data"))).unwrap();
-        let (studio, laptop) = (Fingerprint([1; 32]), Fingerprint([2; 32]));
-        assert_eq!(data.places(studio).unwrap(), Left::default());
-        let mut places = Left::default();
-        places.insert(
-            1,
-            Place {
-                monitor: r"\\?\DISPLAY#ABC1234#5&1".into(),
-                fill: Fill::FullScreen,
-                window: Rect {
-                    left: 10,
-                    top: 20,
-                    width: 1280,
-                    height: 720,
-                },
-            },
-        );
-        data.set_places(studio, &places).unwrap();
-        let reopened = Data::open(Some(dir.path().join("data"))).unwrap();
-        assert_eq!(reopened.places(studio).unwrap(), places);
-        assert_eq!(reopened.places(laptop).unwrap(), Left::default());
-        reopened.forget_places(studio).unwrap();
-        assert_eq!(reopened.places(studio).unwrap(), Left::default());
-        reopened.forget_places(studio).unwrap();
     }
 
     #[test]

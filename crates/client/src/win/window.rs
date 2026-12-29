@@ -33,15 +33,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, GetCursorPos,
     GetForegroundWindow, GetMessageW, HC_ACTION, HCURSOR, HTCLIENT, IDC_ARROW, KBDLLHOOKSTRUCT,
     LLKHF_EXTENDED, LLKHF_UP, LoadCursorW, LoadIconW, MSG, PostMessageW, PostQuitMessage,
-    RegisterClassExW, SC_MAXIMIZE, SC_RESTORE, SIZE_MINIMIZED, SPI_GETCLIENTAREAANIMATION,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-    SetCursor, SetForegroundWindow, SetWindowPos, SetWindowsHookExW, ShowWindow,
-    SystemParametersInfoW, TranslateMessage, UnhookWindowsHookEx, WA_INACTIVE, WH_KEYBOARD_LL,
-    WINDOWPOS, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
-    WM_DROPFILES, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_SYSCOMMAND, WM_WINDOWPOSCHANGED, WM_XBUTTONDOWN,
-    WM_XBUTTONUP, WNDCLASSEXW, WS_EX_ACCEPTFILES, WS_OVERLAPPEDWINDOW, WindowFromPoint, XBUTTON1,
+    RegisterClassExW, SIZE_MINIMIZED, SPI_GETCLIENTAREAANIMATION, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetCursor,
+    SetForegroundWindow, SetWindowPos, SetWindowsHookExW, ShowWindow, SystemParametersInfoW,
+    TranslateMessage, UnhookWindowsHookEx, WA_INACTIVE, WH_KEYBOARD_LL, WINDOWPOS, WM_ACTIVATE,
+    WM_APP, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES, WM_ENTERSIZEMOVE,
+    WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
+    WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
+    WM_SIZE, WM_WINDOWPOSCHANGED, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WS_EX_ACCEPTFILES,
+    WS_OVERLAPPEDWINDOW, WindowFromPoint, XBUTTON1,
 };
 use windows_core::{HSTRING, PCWSTR, w};
 
@@ -73,8 +73,7 @@ use crate::{Ended, View};
 const WM_POINTER_CHANGED: u32 = WM_APP + 2;
 /// Posted to the session's window when [`Event`]s wait for it.
 const WM_EVENTS: u32 = WM_APP + 3;
-/// Posted to a window that moved or changed size other than by a drag, or whose monitor may have
-/// changed, for [`settled`] once the call that did it is over.
+/// Posted to a window that was shown, moved or changed size, or whose monitor may have changed, for [`settled`] once the call that did it is over.
 const WM_SETTLED: u32 = WM_APP + 4;
 /// The pointer left the window. The windows crate has it only with the large common controls
 /// feature.
@@ -865,19 +864,10 @@ unsafe extern "system" fn window_proc(
             settled(hwnd, true);
             LRESULT(0)
         }
-        WM_SYSCOMMAND => {
-            // SAFETY: default handling, which maximizes or restores the window before it returns.
-            let handled = unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
-            // Windows keeps the low four bits for itself.
-            if matches!(wparam.0 as u32 & 0xfff0, SC_MAXIMIZE | SC_RESTORE) {
-                settled(hwnd, true);
-            }
-            handled
-        }
         WM_WINDOWPOSCHANGED => {
             // SAFETY: lparam points at the change for the duration of the message.
             let flags = unsafe { (*(lparam.0 as *const WINDOWPOS)).flags };
-            if !flags.contains(SWP_NOMOVE | SWP_NOSIZE) {
+            if !flags.contains(SWP_NOMOVE | SWP_NOSIZE) || flags.contains(SWP_SHOWWINDOW) {
                 post(handle(hwnd), WM_SETTLED);
             }
             // SAFETY: default handling, which sends WM_SIZE.

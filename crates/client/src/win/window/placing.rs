@@ -116,9 +116,10 @@ impl Opening {
 }
 
 /// Window `hwnd` came to rest, perhaps on another monitor or on one whose mode changed: asks for
-/// a stream that fits it there. `by_user` says that the person put it there, rather than Windows
-/// as when a monitor goes away, and so that it is to open there from now on.
-pub(super) fn settled(hwnd: HWND, by_user: bool) {
+/// a stream that fits it there, and keeps its place for the next session with the host. `dragged`
+/// says that the person just put it there. On another monitor for any other reason, such as its
+/// own going away, it still counts as left where it was.
+pub(super) fn settled(hwnd: HWND, dragged: bool) {
     if with_state(hwnd, |state| state.placement.dragged) != Some(false) {
         return;
     }
@@ -128,60 +129,45 @@ pub(super) fn settled(hwnd: HWND, by_user: bool) {
     };
     // SAFETY: plain query.
     let minimized = unsafe { IsIconic(hwnd) }.as_bool();
-    let refill = with_state(hwnd, |state| {
+    let settled = with_state(hwnd, |state| {
         state.controls.follow(monitor.screen);
         let placement = &mut state.placement;
-        if by_user {
+        if dragged {
             placement.left_on.clone_from(&monitor.name);
         }
-        if placement.windowed.is_none() {
+        let refill = if placement.windowed.is_none() {
             placement.filled = None;
-            return false;
-        }
-        // A minimized one fills its monitor once it is back.
-        !minimized
-            && placement
-                .filled
-                .replace(monitor.bounds)
-                .is_some_and(|filled| filled != monitor.bounds)
+            false
+        } else {
+            // A minimized one fills its monitor once it is back.
+            !minimized
+                && placement
+                    .filled
+                    .replace(monitor.bounds)
+                    .is_some_and(|filled| filled != monitor.bounds)
+        };
+        let left_here = placement.left_on == monitor.name;
+        (refill, left_here, placement.windowed, state.slot())
     });
-    if refill == Some(true) {
+    let Some((refill, left_here, windowed, slot)) = settled else {
+        return;
+    };
+    if refill {
         fill(hwnd, monitor.bounds);
     }
-    if by_user {
-        remember();
-    }
-}
-
-/// Keeps where the windows are for the next session with the host, but for those Windows moved
-/// off the monitor they were left on.
-pub(super) fn remember() {
-    let windows = with_app(|app| {
-        app.windows
-            .iter()
-            .map(|state| {
-                let Placement {
-                    windowed, left_on, ..
-                } = &state.placement;
-                (state.hwnd, state.slot(), *windowed, left_on.clone())
-            })
-            .collect::<Vec<_>>()
-    })
-    .unwrap_or_default();
-    let mut left = Vec::new();
-    for (hwnd, slot, windowed, left_on) in windows {
-        match place(hwnd, windowed) {
-            Ok(place) if place.monitor == left_on => left.push((slot, place)),
-            Ok(_) => {}
+    if left_here {
+        match place(hwnd, monitor, windowed) {
+            Ok(place) => {
+                with_app(|app| app.places.leave(slot, place));
+            }
             Err(error) => warn!(slot, "could not remember where a window is: {error:#}"),
         }
     }
-    with_app(|app| app.places.leave(left));
 }
 
-/// Where window `hwnd` is, `windowed` being its place outside full screen while it is in it.
-fn place(hwnd: HWND, windowed: Option<WINDOWPLACEMENT>) -> Result<Place> {
-    let monitor = monitor::of_window(hwnd)?;
+/// Where window `hwnd` is on `monitor`, `windowed` being its place outside full screen while it is
+/// in it.
+fn place(hwnd: HWND, monitor: Monitor, windowed: Option<WINDOWPLACEMENT>) -> Result<Place> {
     let mut placement = WINDOWPLACEMENT {
         length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
         ..Default::default()
@@ -326,5 +312,4 @@ pub(super) fn toggle_fullscreen(hwnd: HWND) {
             .shared
             .set_fullscreen(state.placement.windowed.is_some());
     });
-    settled(hwnd, true);
 }

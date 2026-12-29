@@ -12,7 +12,7 @@ use tracing::{info, warn};
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, GetClientRect, ShowWindow};
 
-use super::placing::{Opening, Placed, remember, settled};
+use super::placing::{Opening, Placed};
 use super::{
     App, Common, HostPointer, Own, State, WM_EVENTS, WM_POINTER_CHANGED, handle, new_shared, post,
     scale, title, with_app, with_state,
@@ -295,8 +295,6 @@ fn add_window(
     });
     // SAFETY: plain call on our own window.
     let _ = unsafe { ShowWindow(hwnd, show) };
-    // One beside another can be on the next monitor.
-    settled(hwnd, false);
     Ok(())
 }
 
@@ -349,7 +347,6 @@ fn start_window(
 
 /// Closes window `hwnd`. The session's window ends the session, closing every other first.
 pub(super) fn close_window(hwnd: HWND) {
-    remember();
     let main = with_app(|app| app.common.main);
     if main == Some(hwnd) {
         let others: Vec<HWND> = with_app(|app| {

@@ -18,20 +18,23 @@ use deskstream_proto::input::MouseButton;
 use deskstream_proto::keys::{CAPS_LOCK, usage_from_mac_keycode};
 use dispatch2::{DispatchQueue, MainThreadBound};
 use objc2::rc::Retained;
-use objc2::runtime::ProtocolObject;
+use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{
     AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel,
 };
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSCursor, NSEvent,
+    NSApplication, NSApplicationActivationPolicy,
+    NSApplicationDidChangeScreenParametersNotification, NSBackingStoreType, NSCursor, NSEvent,
     NSEventMask, NSEventModifierFlags, NSEventType, NSScreen, NSTrackingArea,
     NSTrackingAreaOptions, NSWindow, NSWindowCollectionBehavior, NSWindowDelegate,
     NSWindowOcclusionState, NSWindowStyleMask, NSWorkspace,
 };
-use objc2_core_graphics::CGColor;
+use objc2_core_foundation::{CFRetained, CFUUID};
+use objc2_core_graphics::{CGColor, CGDirectDisplayID};
 use objc2_foundation::{
-    NSNotification, NSNumber, NSObjectProtocol, NSPoint, NSRect, NSRunLoop, NSRunLoopCommonModes,
-    NSSize, NSString, ns_string,
+    NSNotification, NSNotificationCenter, NSNumber, NSObject, NSObjectNSDelayedPerforming,
+    NSObjectProtocol, NSPoint, NSRect, NSRunLoop, NSRunLoopCommonModes, NSSize, NSString,
+    ns_string,
 };
 use objc2_metal::MTLPixelFormat;
 use objc2_quartz_core::{CADisplayLink, CAMetalLayer};
@@ -90,15 +93,27 @@ fn mode(screen: &NSScreen) -> Screen {
     }
 }
 
-/// `screen`'s `CGDirectDisplayID`, which macOS keeps for the same monitor across restarts, or
-/// nothing when AppKit does not say.
+#[link(name = "ColorSync", kind = "framework")]
+unsafe extern "C" {
+    fn CGDisplayCreateUUIDFromDisplayID(display: CGDirectDisplayID) -> *mut CFUUID;
+}
+
+/// The UUID macOS gives `screen`'s monitor, since its `CGDirectDisplayID` can be another after a
+/// restart. Nothing when macOS does not say.
 fn name(screen: &NSScreen) -> String {
-    screen
-        .deviceDescription()
-        .objectForKey(ns_string!("NSScreenNumber"))
-        .and_then(|number| number.downcast::<NSNumber>().ok())
-        .map(|number| number.unsignedIntValue().to_string())
-        .unwrap_or_default()
+    let uuid = || {
+        let number = screen
+            .deviceDescription()
+            .objectForKey(ns_string!("NSScreenNumber"))?
+            .downcast::<NSNumber>()
+            .ok()?;
+        // SAFETY: a plain call; the result is a +1 CFUUID or null.
+        let uuid = unsafe { CGDisplayCreateUUIDFromDisplayID(number.unsignedIntValue()) };
+        // SAFETY: the UUID is ours to release.
+        let uuid = unsafe { CFRetained::from_raw(NonNull::new(uuid)?) };
+        CFUUID::new_string(None, Some(&uuid)).map(|text| text.to_string())
+    };
+    uuid().unwrap_or_default()
 }
 
 /// A rectangle in AppKit's screen points, whose origin is the bottom left: `top` holds its bottom
@@ -112,6 +127,9 @@ fn points(rect: NSRect) -> Rect {
     }
 }
 
+/// How long after the window last moved or changed size it counts as at rest, in seconds.
+const SETTLED_AFTER: f64 = 0.3;
+
 struct State {
     controls: Rc<Window>,
     host_pointer: watch::Receiver<Option<CursorImage>>,
@@ -124,6 +142,8 @@ struct State {
     places: Places,
     /// The display the person left the window on, by [`name`]. On another, macOS put it there.
     left_on: String,
+    /// The person moved the window since it last came to rest.
+    moved: bool,
     /// The window's frame for when it leaves full screen, from when it starts to enter it.
     windowed: Option<Rect>,
 }
@@ -236,6 +256,22 @@ define_class!(
 
         // The host's pointer over the video, and this Mac's arrow elsewhere: on the menu's
         // button, and everywhere while the menu is open or its button is pressed.
+        /// A display was connected, went away or changed its mode.
+        #[unsafe(method(displaysChanged:))]
+        fn displays_changed(&self, _notification: &NSNotification) {
+            self.settle_soon();
+        }
+
+        #[unsafe(method(settle:))]
+        fn settle(&self, _nothing: Option<&AnyObject>) {
+            // A drag that pauses is not over.
+            if NSEvent::pressedMouseButtons() != 0 {
+                self.settle_soon();
+            } else {
+                self.settled();
+            }
+        }
+
         #[unsafe(method(resetCursorRects))]
         fn reset_cursor_rects(&self) {
             let found = self.with_state(|state| {
@@ -270,7 +306,7 @@ define_class!(
     unsafe impl NSWindowDelegate for SessionView {
         #[unsafe(method(windowWillClose:))]
         fn window_will_close(&self, _notification: &NSNotification) {
-            self.remember();
+            self.settled();
             self.dispatch(Event::LostFocus);
             let app = NSApplication::sharedApplication(self.mtm());
             app.stop(None);
@@ -310,7 +346,7 @@ define_class!(
         #[unsafe(method(windowDidEnterFullScreen:))]
         fn window_did_enter_full_screen(&self, _notification: &NSNotification) {
             self.with_state(|state| state.controls.shared.set_fullscreen(true));
-            self.remember();
+            self.settled();
         }
 
         #[unsafe(method(windowDidExitFullScreen:))]
@@ -319,13 +355,24 @@ define_class!(
                 state.windowed = None;
                 state.controls.shared.set_fullscreen(false);
             });
-            self.remember();
+            self.settled();
         }
 
         #[unsafe(method(windowDidChangeScreen:))]
         fn window_did_change_screen(&self, _notification: &NSNotification) {
-            self.follow_screen();
-            self.moved_screen();
+            let connected = NSScreen::screens(self.mtm());
+            self.with_state(|state| {
+                // Else macOS moved it, since its display went away.
+                state.moved |= connected.iter().any(|screen| name(&screen) == state.left_on);
+            });
+            self.settle_soon();
+        }
+
+        #[unsafe(method(windowDidMove:))]
+        fn window_did_move(&self, _notification: &NSNotification) {
+            let dragged = NSEvent::pressedMouseButtons() != 0;
+            self.with_state(|state| state.moved |= dragged);
+            self.settle_soon();
         }
 
         // Minimized, hidden with its app, on another Space or covered by other windows.
@@ -523,42 +570,34 @@ impl SessionView {
         let scale = self.scale() as f32;
         self.with_state(|state| state.controls.shared.set_window(size, scale));
         self.update_pointer();
-        // A display that changes its mode resizes the full screen window on it.
-        self.follow_screen();
+        self.settle_soon();
     }
 
-    /// Asks for a stream that fits the display the window is on, if that or its mode changed.
-    fn follow_screen(&self) {
-        let Some(screen) = self.window().and_then(|window| window.screen()) else {
-            return;
-        };
-        let mode = mode(&screen);
-        self.with_state(|state| state.controls.follow(mode));
+    /// Calls [`settled`](Self::settled) once the window has been left alone for a moment.
+    fn settle_soon(&self) {
+        // SAFETY: the view implements the selector and takes no argument with it. `run` cancels
+        // the last one.
+        unsafe {
+            self.cancel_settling();
+            self.performSelector_withObject_afterDelay(sel!(settle:), None, SETTLED_AFTER);
+        }
     }
 
-    /// Counts the window as left on the display it is on now, unless macOS moved it there because
-    /// the one it was left on went away.
-    fn moved_screen(&self) {
-        let Some(screen) = self.window().and_then(|window| window.screen()) else {
-            return;
-        };
-        let now = name(&screen);
-        let connected: Vec<String> = NSScreen::screens(self.mtm())
-            .iter()
-            .map(|screen| name(&screen))
-            .collect();
-        let dragged = NSEvent::pressedMouseButtons() != 0;
-        self.with_state(|state| {
-            if dragged || connected.contains(&state.left_on) {
-                state.left_on = now;
-            }
-        });
-        self.remember();
+    fn cancel_settling(&self) {
+        // SAFETY: the view implements the selector.
+        unsafe {
+            NSObject::cancelPreviousPerformRequestsWithTarget_selector_object(
+                self,
+                sel!(settle:),
+                None,
+            );
+        }
     }
 
-    /// Keeps where the window is for the next session with the host, unless macOS moved it off
-    /// the display it was left on.
-    fn remember(&self) {
+    /// The window came to rest, perhaps on another display or on one whose mode changed: asks for
+    /// a stream that fits it there, and keeps its place for the next session with the host. On
+    /// another display because its own went away, it still counts as left where it was.
+    fn settled(&self) {
         let Some(window) = self.window() else {
             return;
         };
@@ -566,25 +605,32 @@ impl SessionView {
             return;
         };
         let (frame, area) = (points(window.frame()), points(screen.visibleFrame()));
-        let monitor = name(&screen);
+        let (monitor, mode) = (name(&screen), mode(&screen));
         self.with_state(|state| {
-            let normal = state.windowed.unwrap_or(frame);
-            let place = Place {
-                fill: if state.windowed.is_some() {
-                    Fill::FullScreen
-                } else {
-                    Fill::Window
-                },
-                window: Rect {
-                    left: normal.left - area.left,
-                    top: normal.top - area.top,
-                    ..normal
-                },
-                monitor,
-            };
-            if place.monitor == state.left_on {
-                state.places.leave([(0, place)]);
+            state.controls.follow(mode);
+            if std::mem::take(&mut state.moved) {
+                state.left_on.clone_from(&monitor);
             }
+            if state.left_on != monitor {
+                return;
+            }
+            let fill = if state.windowed.is_some() {
+                Fill::FullScreen
+            } else {
+                Fill::Window
+            };
+            let normal = state.windowed.unwrap_or(frame);
+            let window = Rect {
+                left: normal.left - area.left,
+                top: normal.top - area.top,
+                ..normal
+            };
+            let place = Place {
+                monitor,
+                fill,
+                window,
+            };
+            state.places.leave(0, place);
         });
     }
 
@@ -781,6 +827,7 @@ pub fn run(
         stream: session.stream.clone(),
         places,
         left_on,
+        moved: false,
         windowed: None,
     });
     // Says when the pointer leaves the view, which the menu's button fades on.
@@ -887,6 +934,16 @@ pub fn run(
     unsafe {
         display_link.addToRunLoop_forMode(&NSRunLoop::currentRunLoop(), NSRunLoopCommonModes)
     };
+    let notifications = NSNotificationCenter::defaultCenter();
+    // SAFETY: the view implements the selector, taking the notification, and is removed below.
+    unsafe {
+        notifications.addObserver_selector_name_object(
+            &view_object,
+            sel!(displaysChanged:),
+            Some(NSApplicationDidChangeScreenParametersNotification),
+            None,
+        );
+    }
     let tap = Tap::install(&view_object);
     if tap.is_none() {
         eprintln!(
@@ -909,6 +966,9 @@ pub fn run(
     drop(tap);
     // The link keeps the view as its target until invalidated.
     display_link.invalidate();
+    // SAFETY: the view was added above.
+    unsafe { notifications.removeObserver(&view_object) };
+    view_object.cancel_settling();
     if let Some(monitor) = monitor {
         // SAFETY: the monitor was installed above and is removed once.
         unsafe { NSEvent::removeMonitor(&monitor) };

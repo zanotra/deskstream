@@ -84,18 +84,21 @@ impl Places {
         self.left.get(&slot)
     }
 
-    /// Keeps where these windows are now, and those not among them where they were.
-    pub fn leave(&mut self, windows: impl IntoIterator<Item = (Slot, Place)>) {
-        let mut changed = false;
-        for (slot, place) in windows {
-            changed |= self.left.get(&slot) != Some(&place);
-            self.left.insert(slot, place);
+    /// Keeps `place` for the window of stream `slot`, for this session and the next.
+    pub fn leave(&mut self, slot: Slot, place: Place) {
+        if self.left.get(&slot) == Some(&place) {
+            return;
         }
-        if changed
-            && let Some((data, host)) = &self.kept
+        let before = self.left.insert(slot, place);
+        if let Some((data, host)) = &self.kept
             && let Err(error) = data.set_places(*host, &self.left)
         {
-            warn!("could not remember where the windows are: {error:#}");
+            warn!("could not remember where a window is: {error:#}");
+            // So the next time the window comes to rest it is tried again.
+            match before {
+                Some(before) => self.left.insert(slot, before),
+                None => self.left.remove(&slot),
+            };
         }
     }
 
@@ -211,10 +214,11 @@ mod tests {
         let data = Data::open(Some(dir.path().to_owned())).unwrap();
         let host = Fingerprint([7; 32]);
         let mut places = Places::of(&data, host);
-        places.leave([(0, left("main")), (1, left("b"))]);
+        places.leave(0, left("main"));
+        places.leave(1, left("b"));
         let mut next = Places::of(&data, host);
         assert_eq!(next.get(1), Some(&left("b")));
-        next.leave([(0, left("c"))]);
+        next.leave(0, left("c"));
         let last = Places::of(&data, host);
         assert_eq!(last.get(0), Some(&left("c")));
         assert_eq!(
@@ -222,6 +226,11 @@ mod tests {
             Some(&left("b")),
             "a window that did not open keeps its place"
         );
+        let other = Fingerprint([8; 32]);
+        assert_eq!(Places::of(&data, other).get(0), None);
+        data.forget_places(host).unwrap();
+        assert_eq!(Places::of(&data, host).get(0), None);
+        data.forget_places(host).unwrap();
     }
 
     #[test]
@@ -234,18 +243,18 @@ mod tests {
     fn monitors_follow_the_windows_left_on_them() {
         let monitors = ["main", "b", "c"];
         let mut places = Places::default();
-        places.leave([(1, left("c"))]);
+        places.leave(1, left("c"));
         assert_eq!(places.order(2, &monitors), [0, 2, 1]);
         assert_eq!(
             places.order(1, &monitors),
             [0, 1, 2],
             "a window that will not open counts for nothing"
         );
-        places.leave([(0, left("b"))]);
+        places.leave(0, left("b"));
         assert_eq!(places.order(2, &monitors), [1, 2, 0]);
-        places.leave([(1, left("b"))]);
+        places.leave(1, left("b"));
         assert_eq!(places.order(2, &monitors), [1, 0, 2], "two on one monitor");
-        places.leave([(0, left("gone"))]);
+        places.leave(0, left("gone"));
         assert_eq!(places.order(2, &monitors), [0, 1, 2]);
     }
 }

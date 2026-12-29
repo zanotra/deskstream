@@ -432,13 +432,14 @@ host captured and encoded on its own, in the session's formats.
 - `places::Places` holds them by stream, in `windows/<host's fingerprint>.json` in the data
   directory, one file per host since each session is a process of its own. Forgetting the device
   removes it. A benchmark neither reads nor writes it, so its runs compare.
-- The client saves each time the person leaves a window somewhere, and as one closes, since a
-  computer that shuts down ends the session without closing its windows. A window on another
-  monitor because its own went away, or was missing when it opened, does not count as left there
-  until the person moves it.
+- The client saves each time a window comes to rest, not only as it closes, since a computer that
+  shuts down ends the session without closing its windows. A window on another monitor because its
+  own went away, or was missing when it opened, does not count as left there until the person
+  moves it.
 - Windows names a monitor by its device interface (`EnumDisplayDevicesW`), which stays the same on
   the same connector; the number in `\\.\DISPLAY1` can move to another. On a Mac it is the
-  `CGDirectDisplayID`.
+  display's UUID (`CGDisplayCreateUUIDFromDisplayID`), since a `CGDirectDisplayID` need not outlive
+  a restart.
 - A stream fits the monitor its window is on. Once a window comes to rest on another, or its
   monitor changes mode, the client asks for the stream again (`Videos::follow`) if the fit there
   differs, as the menu's choice of video does. Not during a drag, which would restart the encoder
