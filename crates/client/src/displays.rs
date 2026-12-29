@@ -170,37 +170,33 @@ pub fn next_free(
     next(&free, current)
 }
 
-/// Which displays open in windows of their own at connect, and where, as the host makes those
-/// asked for: full screen on each monitor with no window, in turn, then beside the session's
-/// window, as None. The made ones come first, in the order asked for, then the host's others in
+/// Which displays open in windows of their own at connect, as the host makes those asked for. The
+/// made ones come first, in the order asked for, then the host's others in
 /// its order, once it has said what became of every one asked for.
-pub struct AtConnect<M> {
+pub struct AtConnect {
     /// Displays asked for, and how many of them the host has answered.
     asked: usize,
     answered: usize,
     /// Windows still to open.
     windows: usize,
-    free: std::vec::IntoIter<M>,
     all_answered: bool,
 }
 
 /// What [`AtConnect::next`] found due.
 #[derive(Debug, PartialEq, Eq)]
-pub struct Due<M> {
-    pub windows: Vec<(DisplayId, Option<M>)>,
+pub struct Due {
+    pub windows: Vec<DisplayId>,
     /// The host has just answered the last display asked for.
     pub last: bool,
 }
 
-impl<M> AtConnect<M> {
-    /// `windows` in all with the session's, for a session that asked for `asked` displays, on
-    /// the monitors `free`.
-    pub fn new(windows: usize, asked: usize, free: Vec<M>) -> Self {
+impl AtConnect {
+    /// `windows` in all with the session's, for a session that asked for `asked` displays.
+    pub fn new(windows: usize, asked: usize) -> Self {
         Self {
             asked,
             answered: 0,
             windows: windows.saturating_sub(1),
-            free: free.into_iter(),
             all_answered: false,
         }
     }
@@ -213,22 +209,21 @@ impl<M> AtConnect<M> {
         made: &[Option<DisplayId>],
         listed: &[Display],
         shown: &[DisplayId],
-    ) -> Due<M> {
+    ) -> Due {
         let last = !self.all_answered && made.len() >= self.asked;
         let answers = made.iter().skip(self.answered).flatten().copied();
         let others = listed
             .iter()
             .map(|display| display.id)
             .filter(|&id| last && !made.contains(&Some(id)));
-        let due: Vec<DisplayId> = answers
+        let windows: Vec<DisplayId> = answers
             .chain(others)
             .filter(|id| !shown.contains(id))
             .take(self.windows)
             .collect();
         self.answered = made.len();
         self.all_answered |= last;
-        self.windows -= due.len();
-        let windows = due.into_iter().map(|id| (id, self.free.next())).collect();
+        self.windows -= windows.len();
         Due { windows, last }
     }
 }
@@ -359,14 +354,13 @@ mod tests {
     }
 
     /// What opens at connect when the host has answered every display asked for by then.
-    fn at_connect<M: Clone>(
+    fn at_connect(
         windows: usize,
         made: &[Option<DisplayId>],
         listed: &[Display],
         shown: DisplayId,
-        free: &[M],
-    ) -> Vec<(DisplayId, Option<M>)> {
-        let mut at_connect = AtConnect::new(windows, made.len(), free.to_vec());
+    ) -> Vec<DisplayId> {
+        let mut at_connect = AtConnect::new(windows, made.len());
         let due = at_connect.next(made, listed, &[shown]);
         assert!(due.last);
         due.windows
@@ -376,7 +370,7 @@ mod tests {
     fn windows_open_as_the_displays_asked_for_are_made() {
         let mut listed = displays();
         let (first, second, fourth) = (DisplayId(100), DisplayId(101), DisplayId(103));
-        let mut at_connect = AtConnect::new(4, 4, vec!["right", "left"]);
+        let mut at_connect = AtConnect::new(4, 4);
         let mut made = vec![Some(first)];
         let due = |windows, last| Due { windows, last };
         assert_eq!(
@@ -391,7 +385,7 @@ mod tests {
         });
         assert_eq!(
             at_connect.next(&made, &listed, &[first]),
-            due(vec![(second, Some("right"))], false)
+            due(vec![second], false)
         );
         assert_eq!(
             at_connect.next(&made, &listed, &[first, second]),
@@ -402,12 +396,12 @@ mod tests {
         assert_eq!(
             at_connect.next(&made, &listed, &[first, second]),
             due(vec![], false),
-            "one that was not made leaves no monitor empty"
+            "one that was not made opens nothing"
         );
         made.push(Some(fourth));
         assert_eq!(
             at_connect.next(&made, &listed, &[first, second]),
-            due(vec![(fourth, Some("left")), (DisplayId(5), None)], true),
+            due(vec![fourth, DisplayId(5)], true),
             "the last one made, then the host's own up to four windows"
         );
         assert_eq!(
@@ -420,19 +414,19 @@ mod tests {
     #[test]
     fn a_made_display_given_a_window_meanwhile_gets_no_other() {
         let (first, second) = (DisplayId(100), DisplayId(101));
-        let mut at_connect = AtConnect::new(2, 2, vec!["right"]);
+        let mut at_connect = AtConnect::new(2, 2);
         at_connect.next(&[Some(first)], &displays(), &[first]);
         assert_eq!(
             at_connect
                 .next(&[Some(first), Some(second)], &displays(), &[second])
                 .windows,
-            [(DisplayId(5), Some("right"))],
+            [DisplayId(5)],
             "the session's window moved on to the second"
         );
     }
 
     #[test]
-    fn made_displays_fill_free_monitors_then_open_beside() {
+    fn made_displays_open_before_the_hosts_own() {
         let made = [
             Some(DisplayId(3)),
             None,
@@ -441,36 +435,28 @@ mod tests {
         ];
         let listed = displays();
         assert_eq!(
-            at_connect(4, &made, &listed, DisplayId(3), &["right"]),
-            [
-                (DisplayId(4), Some("right")),
-                (DisplayId(5), None),
-                (DisplayId(1), None)
-            ],
-            "one that was not made leaves no monitor empty"
+            at_connect(4, &made, &listed, DisplayId(3)),
+            [DisplayId(4), DisplayId(5), DisplayId(1)],
+            "one that was not made opens nothing"
         );
         assert_eq!(
-            at_connect(4, &made, &listed, DisplayId(1), &["right", "left"]),
-            [
-                (DisplayId(3), Some("right")),
-                (DisplayId(4), Some("left")),
-                (DisplayId(5), None)
-            ]
+            at_connect(4, &made, &listed, DisplayId(1)),
+            [DisplayId(3), DisplayId(4), DisplayId(5)]
         );
         assert_eq!(
-            at_connect(2, &made, &listed, DisplayId(3), &["right"]),
-            [(DisplayId(4), Some("right"))],
+            at_connect(2, &made, &listed, DisplayId(3)),
+            [DisplayId(4)],
             "the set number counts the session's window"
         );
-        assert_eq!(at_connect(1, &made, &listed, DisplayId(3), &["right"]), []);
+        assert_eq!(at_connect(1, &made, &listed, DisplayId(3)), []);
     }
 
     #[test]
     fn the_hosts_own_displays_open_after_the_made_ones() {
         let mut listed = displays();
         assert_eq!(
-            at_connect(4, &[Some(DisplayId(3))], &listed[1..], DisplayId(3), &[]),
-            [(DisplayId(1), None::<()>)],
+            at_connect(4, &[Some(DisplayId(3))], &listed[1..], DisplayId(3)),
+            [DisplayId(1)],
             "one made, which the session's window shows, beside the host's only display"
         );
         let made = [Some(DisplayId(3)), Some(DisplayId(4))];
@@ -479,17 +465,13 @@ mod tests {
             ..listed[0].clone()
         });
         assert_eq!(
-            at_connect(4, &made, &listed, DisplayId(3), &["right"]),
-            [
-                (DisplayId(4), Some("right")),
-                (DisplayId(5), None),
-                (DisplayId(1), None)
-            ],
+            at_connect(4, &made, &listed, DisplayId(3)),
+            [DisplayId(4), DisplayId(5), DisplayId(1)],
             "a made display opens once, listed by now or not"
         );
         assert_eq!(
-            at_connect(3, &made, &listed, DisplayId(3), &["right"]),
-            [(DisplayId(4), Some("right")), (DisplayId(5), None)],
+            at_connect(3, &made, &listed, DisplayId(3)),
+            [DisplayId(4), DisplayId(5)],
             "a set number takes the made ones first"
         );
     }
@@ -502,20 +484,17 @@ mod tests {
             ..listed[0].clone()
         });
         assert_eq!(
-            at_connect(2, &[], &listed, DisplayId(1), &["right", "left"]),
-            [(DisplayId(5), Some("right"))],
+            at_connect(2, &[], &listed, DisplayId(1)),
+            [DisplayId(5)],
             "two of three, the session's own first"
         );
         assert_eq!(
-            at_connect(4, &[None], &listed, DisplayId(5), &["right"]),
-            [(DisplayId(1), Some("right")), (DisplayId(7), None)],
+            at_connect(4, &[None], &listed, DisplayId(5)),
+            [DisplayId(1), DisplayId(7)],
             "a host that made none of those asked shows its own"
         );
-        assert_eq!(
-            at_connect(4, &[], &listed[..1], DisplayId(5), &["right"]),
-            []
-        );
-        assert_eq!(at_connect::<()>(4, &[], &[], DisplayId(1), &[]), []);
+        assert_eq!(at_connect(4, &[], &listed[..1], DisplayId(5)), []);
+        assert_eq!(at_connect(4, &[], &[], DisplayId(1)), []);
     }
 
     #[test]

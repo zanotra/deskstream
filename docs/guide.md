@@ -205,11 +205,17 @@ open. Ctrl+Alt+Shift+W opens the next display no window shows, and the window ic
 display in the session menu opens that one. Windows at connect in Settings > Displays opens
 more as the session starts, with or without made displays: One for each display, or a set number
 from 2 to 4 counting the first window. They show the displays made as the session starts, each as
-the Mac makes it, then the Mac's others in its order, filling each of this PC's other monitors in turn, then
-beside the first window once every monitor has one. Closing the first window ends the session; closing another closes only its
-display's stream. The trash icon beside a display the Mac made for this PC, kept ones included,
+the Mac makes it, then the Mac's others in its order. Closing the first window ends the session;
+closing another closes only its display's stream. The trash icon beside a display the Mac made for this PC, kept ones included,
 removes it: the first window moves to the Mac's main display, and another window showing it
 closes.
+
+DeskStream remembers where you leave each window, for each device. The first time, the session
+opens full screen on this computer's main monitor and any other window on top of it, at 1280x720.
+Drag that where you want it, and make it full screen there if you like: the next session opens
+each window on the monitor you left it on, full screen or not as it was. While a monitor is not
+connected, its window opens as the first time, and goes back once the monitor is there again.
+A window moved to another monitor changes to a picture that fits that one.
 
 ## Settings
 

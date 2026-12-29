@@ -18,7 +18,7 @@ use tracing::{debug, warn};
 
 use crate::menu::{self, Menu};
 use crate::overlay::{self, Painter};
-use crate::session::{Choice, Videos};
+use crate::session::{Choice, Screen, Videos};
 use crate::settings::{self, Mode};
 use crate::sharing;
 use crate::sound::Sound;
@@ -120,8 +120,8 @@ pub struct Shared {
     fullscreen: AtomicBool,
     /// Nobody can see any of the window.
     hidden: AtomicBool,
-    /// What each video mode in the menu asks for.
-    videos: Videos,
+    /// What each video mode in the menu asks for, on the monitor the window is on.
+    videos: Mutex<Videos>,
     menu: Mutex<Menu>,
     menu_dirty: AtomicBool,
     menu_status: Box<dyn Fn(&Shared) -> menu::Status + Send + Sync>,
@@ -160,7 +160,7 @@ impl Shared {
             stats_visible: AtomicBool::new(false),
             fullscreen: AtomicBool::new(false),
             hidden: AtomicBool::new(false),
-            videos,
+            videos: Mutex::new(videos),
             menu: Mutex::new(menu),
             menu_dirty: AtomicBool::new(true),
             menu_status: Box::new(menu_status),
@@ -248,7 +248,26 @@ impl Shared {
     /// What to ask the host for to stream in `mode`; None when the session has no choice of
     /// video.
     pub fn ask_video(&self, mode: Mode) -> Option<Choice> {
-        self.videos.ask(mode)
+        self.videos().ask(mode)
+    }
+
+    /// Follows the window to `screen`, or to its new mode. What to ask the host for there, or
+    /// None when the stream was asked for so already.
+    pub fn follow(&self, screen: Screen) -> anyhow::Result<Option<Choice>> {
+        let asked = self.videos().follow(screen);
+        // An open menu may offer other modes there.
+        self.wake.notify_one();
+        asked
+    }
+
+    /// The monitor the window is on.
+    pub fn screen(&self) -> Screen {
+        self.videos().screen()
+    }
+
+    fn videos(&self) -> std::sync::MutexGuard<'_, Videos> {
+        // Plain data, still whole after a panic elsewhere.
+        self.videos.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub fn toggle_stats(&self) {
@@ -979,10 +998,10 @@ impl Session {
                 Vec::new()
             },
             new_display: self.new_display,
-            video: shared
-                .videos
-                .offers_choice()
-                .then(|| shared.videos.in_use(&info)),
+            video: {
+                let videos = shared.videos();
+                videos.offers_choice().then(|| videos.in_use(&info))
+            },
             toggles,
         }
     }
@@ -1026,7 +1045,6 @@ mod tests {
 
     use super::*;
     use crate::decoding::Decoding;
-    use crate::session::Screen;
 
     struct TestFrames(mpsc::Receiver<VideoFrame>);
 
@@ -1131,6 +1149,7 @@ mod tests {
             end_with_stdin: false,
             max_frame_bytes: None,
             show: None,
+            remember_windows: false,
         };
         let videos = Videos::new(
             decoding,

@@ -317,7 +317,7 @@ The host serves one person, so it bounds what strangers on the network can make 
 
 1. Client sends `ClientHello`: protocol version, the video formats it can decode and show in
    order of preference, where its window opens, and its `Fit`: the largest picture and highest
-   frame rate it wants (the monitor under the pointer, bounded by the mode's pixels and
+   frame rate it wants (the monitor its window opens on, bounded by the mode's pixels and
    automatic frame rate). An explicit frame rate limit in [Settings](#settings) replaces
    the automatic rate within the monitor's refresh rate. The client also sends the decoder's
    frame size limit in bytes and the most bits per second it wants
@@ -409,12 +409,11 @@ host captured and encoded on its own, in the session's formats.
   host's pointer are the session's. The first window shows stream 0 and is the session's: closing
   it, or Disconnect in any window, ends the session; closing another closes its stream. A window
   opens for a display no window shows (Ctrl+Alt+Shift+W takes the next in the host's order, the
-  menu's window icon a given one), on the monitor of the window that asked and sized to it, beside
-  that window. Windows at connect opens more as the session starts: one for each display, or a
-  set number counting the first window, up to 4. They show the displays made at the start other
-  than stream 0's, then the rest the host lists in its order, filling the PC's monitors
-  other than the first window's in turn, left to right, then beside the first window once each
-  has one. The window of a made display opens as the host reports it, and those of the rest once
+  menu's window icon a given one), [where the window of that stream was left](#where-windows-open),
+  else beside the window that asked. Windows at connect opens more as the session starts: one for
+  each display, or a set number counting the first window, up to 4. They show the displays made at
+  the start other than stream 0's, then the rest the host lists in its order. The window of a made
+  display opens as the host reports it, and those of the rest once
   it has reported every one asked for, since how many it makes decides which fit
   (`displays::AtConnect`). A Windows host refuses each, and its window says why. No two windows show one
   display: Ctrl+Alt+Shift+D steps past displays other windows show, and a number or a menu row
@@ -423,6 +422,28 @@ host captured and encoded on its own, in the session's formats.
   stream of the session window under the pointer, or the last one it was over. The video choice
   applies to every window's stream. A stream the host closes, or one that cannot be shown, closes
   its window with a notice in the first. Only the first window's picture keeps the sound in step.
+
+### Where windows open
+
+- A window opens where the one of the same stream was left in the last session with that host: on
+  the same monitor, full screen, maximized or at the same place in its work area. The first
+  session, and one whose monitor is not connected, opens stream 0's window full screen on the main
+  monitor and any other at 1280x720 beside the one that asked for it.
+- `places::Places` holds them by stream, in `windows/<host's fingerprint>.json` in the data
+  directory, one file per host since each session is a process of its own. Forgetting the device
+  removes it. A benchmark neither reads nor writes it, so its runs compare.
+- The client saves each time a window comes to rest, not only as it closes, since a computer that
+  shuts down ends the session without closing its windows. A window on another monitor because its
+  own went away, or was missing when it opened, does not count as left there until the person
+  drags it.
+- Windows names a monitor by its device interface (`EnumDisplayDevicesW`), which stays the same on
+  the same connector; the number in `\\.\DISPLAY1` can move to another. On a Mac it is the
+  display's UUID (`CGDisplayCreateUUIDFromDisplayID`), since a `CGDirectDisplayID` need not outlive
+  a restart.
+- A stream fits the monitor its window is on. Once a window comes to rest on another, or its
+  monitor changes mode, the client asks for the stream again (`Videos::follow`) if the fit there
+  differs, as the menu's choice of video does. Not during a drag, which would restart the encoder
+  for each monitor it crosses. A full screen window whose monitor changes size fills it again.
 
 ### Hidden windows
 
@@ -861,8 +882,8 @@ from 1 in that order, which `deskstream displays`, `--display` and Ctrl+Alt+Shif
   BetterDisplay's screens, which keep a Mac with its lid closed awake between sessions.
 - Displays made at the start: `ClientHello.make` lists shapes for the host to make as the session
   starts, at most 8. The Windows client asks for them as [Settings](#settings) say: one
-  for each of the PC's monitors, sized as for Ctrl+Alt+Shift+0 and the monitor the window opens
-  on first, or a set number of one shape. The host makes them one at a time and in that order
+  for each of the PC's monitors, sized as for Ctrl+Alt+Shift+0, those the windows open on first
+  and in their order, or a set number of one shape. The host makes them one at a time and in that order
   (`Making`, `PlatformSession::make`), since each is placed right of the displays already there.
   Unless the
   hello names another display the session opens on the first one made, else the main display.

@@ -2,8 +2,9 @@
 //! protocol's normalized pointer coordinates.
 
 use deskstream_proto::input::POINTER_MAX;
+use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rect {
     pub left: i32,
     pub top: i32,
@@ -34,23 +35,6 @@ impl Rect {
             height,
         }
     }
-
-    /// How far a point lies outside, squared; 0 inside.
-    fn distance_squared(&self, x: i32, y: i32) -> i64 {
-        let gap =
-            |at: i32, start: i32, end: i32| i64::from((start - at).max(at - (end - 1)).max(0));
-        let (dx, dy) = (
-            gap(x, self.left, self.right()),
-            gap(y, self.top, self.bottom()),
-        );
-        dx * dx + dy * dy
-    }
-}
-
-/// Which of the displays' rectangles a point lies in, or failing that the nearest, as on an edge
-/// between two displays: the window opens on the display under the pointer.
-pub fn nearest(displays: &[Rect], x: i32, y: i32) -> Option<usize> {
-    (0..displays.len()).min_by_key(|&index| displays[index].distance_squared(x, y))
 }
 
 /// The largest rectangle of the video's aspect ratio that fits the window, centered, with black
@@ -106,28 +90,6 @@ mod tests {
         width: 1728,
         height: 1117,
     };
-    const MAIN: Rect = Rect {
-        left: 0,
-        top: 0,
-        width: 2560,
-        height: 1440,
-    };
-
-    #[test]
-    fn the_window_opens_on_the_display_under_the_pointer() {
-        let displays = [MAIN, LEFT];
-        assert_eq!(nearest(&displays, 100, 100), Some(0));
-        assert_eq!(nearest(&displays, -100, 400), Some(1));
-        // On the far edge, which AppKit reports for the top row, and off every display.
-        assert_eq!(nearest(&displays, 2560, 1440), Some(0));
-        assert_eq!(
-            nearest(&displays, -100, 300),
-            Some(1),
-            "just off the left one"
-        );
-        assert_eq!(nearest(&[], 0, 0), None);
-    }
-
     #[test]
     fn the_window_is_centered_and_fits() {
         assert_eq!(

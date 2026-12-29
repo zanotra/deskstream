@@ -3,13 +3,14 @@
 
 use std::path::PathBuf;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use deskstream_net::Tokens;
-use deskstream_net::identity::Identity;
+use deskstream_net::identity::{Fingerprint, Identity};
 use deskstream_net::store::{self, KnownHosts, PairedClients};
 
 use crate::decoding::Decoding;
 use crate::periods::Periods;
+use crate::places::Left;
 use crate::settings::{self, Settings};
 
 #[derive(Clone)]
@@ -104,6 +105,32 @@ impl Data {
         Ok(store::save(&self.dir.join(DECODING_FILE), decoding)?)
     }
 
+    /// Where the windows of sessions with `host` were left.
+    pub fn places(&self, host: Fingerprint) -> Result<Left> {
+        Ok(store::load(&self.places_path(host))?)
+    }
+
+    pub fn set_places(&self, host: Fingerprint, places: &Left) -> Result<()> {
+        Ok(store::save(&self.places_path(host), places)?)
+    }
+
+    pub fn forget_places(&self, host: Fingerprint) -> Result<()> {
+        let path = self.places_path(host);
+        match std::fs::remove_file(&path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                Err(error).with_context(|| format!("could not remove {}", path.display()))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Each host has a file of its own, since sessions with several run as separate processes.
+    fn places_path(&self, host: Fingerprint) -> PathBuf {
+        // Windows takes no colons in a file name.
+        let name = host.to_string().replace(':', "");
+        self.dir.join(PLACES_DIR).join(format!("{name}.json"))
+    }
+
     /// Which sound devices kept their rate at their shortest period, as last probed.
     pub fn periods(&self) -> Result<Periods> {
         Ok(store::load(&self.dir.join(PERIODS_FILE))?)
@@ -115,6 +142,7 @@ impl Data {
 }
 
 const TOKENS_DIR: &str = "tokens";
+const PLACES_DIR: &str = "windows";
 const DECODING_FILE: &str = "decoding.json";
 const PERIODS_FILE: &str = "periods.json";
 
@@ -132,8 +160,6 @@ pub fn client_name() -> String {
 
 #[cfg(test)]
 mod tests {
-    use deskstream_net::identity::Fingerprint;
-
     use super::*;
 
     #[test]

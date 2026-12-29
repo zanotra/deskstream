@@ -90,7 +90,8 @@ pub fn sound_devices() -> Result<(DeviceList, DeviceList)> {
 pub fn connect(data: &Data, host: KnownHost, network: &Network, view: View) -> Result<Ended> {
     let mtm = MainThreadMarker::new().context("a session runs on the main thread")?;
     let startup = Startup::new(Instant::now());
-    let screen = window::pointer_screen(mtm)?;
+    let places = view.places(data, host.fingerprint);
+    let screen = window::session_screen(mtm, &places)?;
     let settings = &view.settings;
     let opened = session::open::<Metal>(
         data,
@@ -149,6 +150,7 @@ pub fn connect(data: &Data, host: KnownHost, network: &Network, view: View) -> R
         feed,
         view,
         screen,
+        places,
         sound,
         opened.videos,
         data,

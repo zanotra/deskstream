@@ -10,42 +10,22 @@ use deskstream_net::client::ClientStream;
 use deskstream_proto::control::{DisplayId, MAX_STREAMS, Slot, Target};
 use tracing::{info, warn};
 use windows::Win32::Foundation::{HWND, RECT};
-use windows::Win32::UI::WindowsAndMessaging::{
-    DestroyWindow, GetClientRect, GetWindowRect, SW_SHOW, ShowWindow,
-};
+use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, GetClientRect, ShowWindow};
 
+use super::placing::{Opening, Placed};
 use super::{
-    App, CASCADE, Common, HostPointer, Own, State, WM_EVENTS, WM_POINTER_CHANGED, create,
-    enter_fullscreen, handle, new_shared, post, scale, title, with_app, with_state,
+    App, Common, HostPointer, Own, State, WM_EVENTS, WM_POINTER_CHANGED, handle, new_shared, post,
+    scale, title, with_app, with_state,
 };
 use crate::displays;
-use crate::geometry::Rect;
 use crate::render::{self, Feed, Shared};
-use crate::session::{Screen, Videos};
+use crate::session::Videos;
 use crate::settings::Mode;
 use crate::stats::Summary;
 use crate::win::d3d::Device;
-use crate::win::monitor::{self, Monitor};
+use crate::win::monitor;
 use crate::win::render::{WinPipeline, WindowHandle};
 use crate::window::{Event as WindowEvent, Window};
-
-/// Where a new window goes.
-#[derive(Clone, Copy)]
-pub(super) enum Place {
-    /// Beside the window that asked for it, on that window's monitor.
-    Beside(WindowHandle),
-    /// Filling the monitor with this work area and mode.
-    Fill { area: Rect, screen: Screen },
-}
-
-impl Place {
-    pub(super) fn filling(monitor: &Monitor) -> Self {
-        Self::Fill {
-            area: monitor.work_area,
-            screen: monitor.screen,
-        }
-    }
-}
 
 /// What other threads tell the window thread, through the session's window.
 pub(super) enum Event {
@@ -54,7 +34,7 @@ pub(super) enum Event {
         slot: Slot,
         display: DisplayId,
         asked: WindowHandle,
-        place: Place,
+        opening: Box<Opening>,
         /// What each video mode asks for on the window's monitor, and the mode whose fit the
         /// stream was opened at.
         videos: Videos,
@@ -101,26 +81,20 @@ pub(super) fn open_at_connect() {
     let Some((main, windows)) = due else {
         return;
     };
-    for (display, monitor) in windows {
-        let beside = Place::Beside(handle(main));
-        let place = monitor.map_or(beside, |monitor| Place::filling(&monitor));
-        open_window(main, Some(display), place);
+    for display in windows {
+        open_window(main, Some(display));
     }
 }
 
 /// Asks the host for stream of `display`, or with None its next display no window shows, for a
-/// new window at `place`. Window `asked` hears why when it cannot.
-pub(super) fn open_window(asked: HWND, display: Option<DisplayId>, place: Place) {
+/// new window: where the window of that stream was left, else beside window `asked`, which hears
+/// why when it cannot.
+pub(super) fn open_window(asked: HWND, display: Option<DisplayId>) {
     // Read outside the state: it asks Windows, which may send messages.
-    let screen = match place {
-        Place::Fill { screen, .. } => Ok(screen),
-        Place::Beside(beside) => {
-            monitor::of_window(HWND(beside.0 as *mut _)).map(|monitor| monitor.screen)
-        }
-    };
+    let (monitors, beside) = (monitor::all(), monitor::of_window(asked));
     with_app(|app| {
-        let screen = match screen {
-            Ok(screen) => screen,
+        let beside = match beside {
+            Ok(monitor) => monitor.screen,
             Err(error) => {
                 warn!("{error:#}");
                 return app.tell(asked, "This PC's monitors could not be read".to_owned());
@@ -149,7 +123,12 @@ pub(super) fn open_window(asked: HWND, display: Option<DisplayId>, place: Place)
                 format!("A session shows at most {MAX_STREAMS} displays at once"),
             );
         };
-        let videos = app.videos.on(screen);
+        let opening =
+            Opening::left(&app.places, slot, &monitors).unwrap_or(Opening::Beside(handle(asked)));
+        let videos = app.videos.on(match &opening {
+            Opening::Left { monitor, .. } | Opening::Filling(monitor) => monitor.screen,
+            Opening::Beside(_) => beside,
+        });
         let mode = videos.asked();
         let fit = match videos.choice(mode) {
             Ok(choice) => choice.fit,
@@ -172,7 +151,7 @@ pub(super) fn open_window(asked: HWND, display: Option<DisplayId>, place: Place)
                 slot,
                 display: id,
                 asked,
-                place,
+                opening: Box::new(opening),
                 videos,
                 mode,
                 opened,
@@ -200,14 +179,14 @@ pub(super) fn handle_events() {
                 slot,
                 display: id,
                 asked,
-                place,
+                opening,
                 videos,
                 mode,
                 opened,
             } => {
                 let asked = HWND(asked.0 as *mut _);
                 let added = opened.and_then(|(stream, frames)| {
-                    add_window(stream, frames, place, videos, mode)
+                    add_window(stream, frames, &opening, videos, mode)
                         .map_err(|error| format!("{error:#}"))
                 });
                 if let Err(reason) = added {
@@ -252,28 +231,12 @@ pub(super) fn handle_events() {
 fn add_window(
     stream: ClientStream,
     frames: Frames,
-    place: Place,
+    opening: &Opening,
     videos: Videos,
     mode: Mode,
 ) -> Result<()> {
     let Some(common) = with_app(|app| Rc::clone(&app.common)) else {
         anyhow::bail!("the session is ending");
-    };
-    // Read before the new window exists, which makes it the one in front.
-    let placed = match place {
-        Place::Fill { area, .. } => area.centered(1280, 720),
-        Place::Beside(beside) => {
-            let mut rect = RECT::default();
-            // SAFETY: a window handle, perhaps of a window gone, and an out pointer.
-            unsafe { GetWindowRect(HWND(beside.0 as *mut _), &mut rect) }
-                .context("could not find the window that asked")?;
-            Rect {
-                left: rect.left + CASCADE,
-                top: rect.top + CASCADE,
-                width: 1280,
-                height: 720,
-            }
-        }
     };
     // A mode chosen in a menu, before the window was asked for or since, asks for its own.
     let asked = videos.asked();
@@ -285,11 +248,13 @@ fn add_window(
     let device = Device::new().context("could not make a GPU device for the window")?;
     let feed = Feed::secondary(Arc::clone(&common.render), &stream, frames);
     let shared = Arc::new(new_shared(&common.settings, &feed, videos));
-    let hwnd = create(&title(&common.session.host_name), placed)?;
-    let windowed = matches!(place, Place::Fill { .. })
-        .then(|| enter_fullscreen(hwnd))
-        .flatten();
-    shared.set_fullscreen(windowed.is_some());
+    let remembered = with_app(|app| app.places.get(stream.slot).cloned()).flatten();
+    let Placed {
+        hwnd,
+        placement,
+        show,
+    } = opening.create(&title(&common.session.host_name), remembered.as_ref())?;
+    shared.set_fullscreen(placement.windowed.is_some());
     let (renderer, closed) = match start_window(hwnd, &stream, feed, &shared, device, &common) {
         Ok(started) => started,
         Err(error) => {
@@ -308,7 +273,7 @@ fn add_window(
             common.render.audio.sound.clone(),
             common.data.clone(),
         ),
-        windowed,
+        placement,
         host_pointer: common.session.cursor.clone(),
         shown_pointer: HostPointer::Hidden,
         pointer_scale: 0.0,
@@ -329,7 +294,7 @@ fn add_window(
         app.menus_changed();
     });
     // SAFETY: plain call on our own window.
-    let _ = unsafe { ShowWindow(hwnd, SW_SHOW) };
+    let _ = unsafe { ShowWindow(hwnd, show) };
     Ok(())
 }
 

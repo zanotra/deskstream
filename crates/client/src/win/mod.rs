@@ -100,11 +100,19 @@ pub fn sound_devices() -> Result<(DeviceList, DeviceList)> {
 pub fn connect(data: &Data, host: KnownHost, network: &Network, view: View) -> Result<Ended> {
     let startup = Startup::new(Instant::now());
     window::enable_dpi_awareness();
-    let monitor = monitor::under_pointer()?;
     let settings = &view.settings;
-    // The session's window opens on the first; made displays fill the others.
-    let monitors = monitor::all(&monitor);
-    let screens: Vec<session::Screen> = monitors.iter().map(|monitor| monitor.screen).collect();
+    let places = view.places(data, host.fingerprint);
+    let monitors = monitor::all();
+    let names: Vec<&str> = monitors
+        .iter()
+        .map(|monitor| monitor.name.as_str())
+        .collect();
+    let order = places.order(settings.connect_windows, &names);
+    let monitor = order
+        .first()
+        .map(|&first| monitors[first].clone())
+        .context("Windows reports no monitor")?;
+    let screens: Vec<session::Screen> = order.iter().map(|&at| monitors[at].screen).collect();
     let make = crate::displays::to_make(settings.made_displays, &screens);
     let asked = make.len();
     let verdicts = wasapi::Verdicts::load(data);
@@ -187,12 +195,6 @@ pub fn connect(data: &Data, host: KnownHost, network: &Network, view: View) -> R
     let mic = microphone
         .as_ref()
         .map(|capture| capture.microphone().clone());
-    let made = session.makes_displays.then(|| {
-        crate::displays::sized_to(
-            (monitor.screen.width, monitor.screen.height),
-            monitor.screen.refresh,
-        )
-    });
     let shown = Arc::new(crate::windows::Windows::new(session.stream.clone()));
     let feed = Feed::primary(
         &session,
@@ -213,11 +215,10 @@ pub fn connect(data: &Data, host: KnownHost, network: &Network, view: View) -> R
             feed,
             shown,
             view,
-            work_area: monitor.work_area,
-            made,
+            monitor,
+            places,
             videos,
             asked,
-            free_monitors: monitors[1..].to_vec(),
         },
         data,
     );

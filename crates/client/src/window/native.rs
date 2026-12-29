@@ -9,11 +9,12 @@ use deskstream_proto::control::Os;
 use deskstream_proto::share::Sharing;
 use tokio::runtime::Runtime;
 use tokio::task::JoinHandle;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use super::{Action, Command, Controller, Event, Shared};
 use crate::data::Data;
 use crate::geometry::Rect;
+use crate::session::Screen;
 use crate::settings::{Mode, SessionSettings};
 use crate::sound::Sound;
 use crate::stats::Summary;
@@ -74,6 +75,23 @@ impl Window {
         match self.shared.ask_video(mode) {
             Some(choice) => self.input.video(choice.formats, choice.fit),
             None => debug!("this window has no choice of video"),
+        }
+    }
+
+    /// Follows the window to `screen`, or to its new mode, with a stream that fits it there.
+    pub fn follow(&self, screen: Screen) {
+        match self.shared.follow(screen) {
+            Ok(Some(choice)) => {
+                info!(
+                    width = choice.fit.max_width,
+                    height = choice.fit.max_height,
+                    fps = choice.fit.max_fps,
+                    "asking for a stream that fits the window's monitor"
+                );
+                self.input.video(choice.formats, choice.fit);
+            }
+            Ok(None) => {}
+            Err(error) => warn!("a window keeps its stream: {error:#}"),
         }
     }
 
