@@ -67,12 +67,7 @@ pub fn stage(release: &Release, progress: &mut dyn FnMut(u64, Option<u64>)) -> R
             bail!(MOVE_TO_APPLICATIONS);
         }
         let folder = bundle.parent().unwrap_or(&bundle);
-        return Err(error).with_context(|| {
-            format!(
-                "cannot write to {}. Download the new version from the release page",
-                folder.display()
-            )
-        });
+        return Err(cannot_change(folder, error));
     }
     let staged = Staged {
         new: work.join("new").join("deskstream.app"),
@@ -128,12 +123,30 @@ fn run(command: &mut Command) -> Result<()> {
     Ok(())
 }
 
+/// Why `path` could not be written to or moved, naming the administrator macOS asks for when the
+/// new version is copied there by hand.
+fn cannot_change(path: &Path, error: std::io::Error) -> anyhow::Error {
+    // Not EPERM, which macOS answers for reasons an administrator does not change.
+    let message = if error.raw_os_error() == Some(libc::EACCES) {
+        format!(
+            "changing {} needs an administrator. Download the new version from the release page and \
+             copy it there with an administrator's password",
+            path.display()
+        )
+    } else {
+        format!(
+            "cannot change {}. Download the new version from the release page",
+            path.display()
+        )
+    };
+    anyhow::Error::new(error).context(message)
+}
+
 impl Staged {
     /// Moves the running bundle aside and puts the new one in its place.
     pub fn swap(self) -> Result<Swapped> {
         let old = self.work.join("old.app");
-        std::fs::rename(&self.bundle, &old)
-            .with_context(|| format!("could not move {} aside", self.bundle.display()))?;
+        std::fs::rename(&self.bundle, &old).map_err(|error| cannot_change(&self.bundle, error))?;
         if let Err(error) = std::fs::rename(&self.new, &self.bundle) {
             if let Err(back) = std::fs::rename(&old, &self.bundle) {
                 tracing::error!("could not put {} back: {back}", self.bundle.display());

@@ -14,7 +14,7 @@ pub use mac::{
 #[cfg(windows)]
 pub use win::{
     Instance, animates, attach_parent_console, carry_over_sign_in, copy_text, double_click_time,
-    open_file, open_url, run_elevated, start_at_sign_in, starts_at_sign_in, tell,
+    is_administrator, open_file, open_url, run_elevated, start_at_sign_in, starts_at_sign_in, tell,
 };
 
 /// Builds the macOS LaunchAgent property list for `exe` starting in the background at sign-in.
