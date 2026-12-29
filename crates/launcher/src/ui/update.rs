@@ -95,12 +95,8 @@ impl Frame<'_> {
             let mut right = x + w - PAD;
             let y = top + 12.;
             if !u.action.is_empty() {
-                let style = if u.can_act {
-                    Style::Primary
-                } else {
-                    Style::Disabled
-                };
-                right = self.button(right, y, &u.action, Glyph::None, style, A::Update) - 8.;
+                right =
+                    self.button(right, y, &u.action, Glyph::None, Style::Primary, A::Update) - 8.;
             }
             if notes {
                 // A failed update's page is where to download it by hand.

@@ -167,7 +167,8 @@ impl System for Os {
 struct Releases {
     checks: Cell<u32>,
     downloads: RefCell<Vec<Version>>,
-    installs: Cell<u32>,
+    /// Whether each install was allowed to end the service's session.
+    installs: RefCell<Vec<bool>>,
     relaunches: Cell<u32>,
     cannot_relaunch: Cell<bool>,
 }
@@ -179,8 +180,8 @@ impl Updater for Releases {
     fn download(&self, version: &Version) {
         self.downloads.borrow_mut().push(version.clone());
     }
-    fn install(&self) {
-        self.installs.set(self.installs.get() + 1);
+    fn install(&self, ends_service_session: bool) {
+        self.installs.borrow_mut().push(ends_service_session);
     }
     fn relaunch(&self) -> Result<()> {
         self.relaunches.set(self.relaunches.get() + 1);
@@ -1014,7 +1015,7 @@ fn automatic_checks_follow_the_setting_and_show_only_a_newer_release() {
     app.checked(Ok(Some(Version::new(9, 0, 0))));
     assert_eq!(app.update, Update::Available(Version::new(9, 0, 0)));
     let view = app.update_view();
-    assert!(view.badge && view.can_act);
+    assert!(view.badge);
     assert_eq!(view.action, "Update");
     assert_eq!(
         app.release_notes().as_deref(),
@@ -1046,29 +1047,26 @@ fn a_manual_check_shows_its_failure_and_tries_again() {
     assert_eq!(view.stage, UpdateStage::Failed);
     assert_eq!(view.title, "Could not check for updates");
     assert_eq!(view.detail, "Could not fetch the release.");
-    assert!(view.can_act && !view.badge);
+    assert!(!view.badge);
     app.update_now();
     assert_eq!(app.update, Update::Checking);
     assert_eq!(app.updater.checks.get(), 3);
 }
 
-#[test]
-fn updating_downloads_installs_and_restarts_only_between_sessions() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut app = launch(&dir, false);
+/// Offers `app` a newer version.
+fn offered(app: &mut App) -> Version {
     let version = Version::new(9, 0, 0);
     app.checked(Ok(Some(version.clone())));
-    app.paired("first", Ok(peer("first", 1)));
-    app.act(0);
-    assert!(app.busy());
-    assert!(
-        !app.update_view().can_act,
-        "a session holds the update back"
-    );
-    app.update_now();
-    assert!(app.updater.downloads.borrow().is_empty());
-    app.ended(Ok(report()));
+    version
+}
 
+const ENDS_SESSION: &str = "End and update";
+
+#[test]
+fn updating_downloads_installs_and_restarts() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = launch(&dir, false);
+    let version = offered(&mut app);
     app.update_now();
     assert_eq!(
         *app.updater.downloads.borrow(),
@@ -1082,20 +1080,129 @@ fn updating_downloads_installs_and_restarts_only_between_sessions() {
     app.check_for_updates(true);
     app.checked(Ok(None));
     assert_eq!(app.update_view().stage, UpdateStage::Downloading);
+    app.downloaded(Ok(()));
+    assert_eq!(*app.updater.installs.borrow(), [false]);
+    assert_eq!(app.update, Update::Installing(version.clone()));
+    app.take_updates();
+    app.installed(Ok(Install::Done));
+    assert_eq!(app.updater.relaunches.get(), 1);
+    assert!(app.take_updates().quit);
+    assert_eq!(app.update, Update::Restarting(version));
+}
 
-    // A session started during the download waits for its end.
+#[test]
+fn updating_during_sessions_ends_them_once_the_new_copy_is_in_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = launch(&dir, false);
+    let version = offered(&mut app);
+    assert_eq!(app.update_view().action, "Update");
+    app.paired("first", Ok(peer("first", 1)));
+    app.act(0);
+    let client = Fingerprint([2; 32]);
+    app.host.active.set(Some(client));
+    app.refresh_host();
+    let view = app.update_view();
+    assert_eq!(view.action, ENDS_SESSION);
+    assert!(view.detail.contains("ends the session"), "{}", view.detail);
+
+    app.update_now();
+    app.downloaded(Ok(()));
+    assert_eq!(
+        *app.updater.installs.borrow(),
+        [false],
+        "the service's session is asked about on its own"
+    );
+    assert_eq!(app.connections.stops.get(), 0, "runs until it is installed");
+    assert!(app.host.active.get().is_some());
+    app.installed(Ok(Install::Done));
+    assert_eq!(app.connections.stops.get(), 1);
+    assert!(app.host.active.get().is_none());
+    assert_eq!(app.update, Update::Ending(version.clone()));
+
+    // The client connects again before the session started here has ended.
+    app.host.active.set(Some(client));
+    app.refresh_host();
+    assert!(app.host.active.get().is_none(), "ended again");
+    app.refresh_host();
+    assert_eq!(app.updater.relaunches.get(), 0);
+    app.take_updates();
+    app.ended(Ok(report()));
+    assert_eq!(app.updater.relaunches.get(), 1);
+    assert!(app.take_updates().quit);
+    assert_eq!(app.update, Update::Restarting(version));
+}
+
+#[test]
+fn a_failed_update_leaves_the_session_running() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = launch(&dir, false);
+    offered(&mut app);
+    app.paired("first", Ok(peer("first", 1)));
+    app.act(0);
+    app.update_now();
+    app.downloaded(Err(anyhow::anyhow!("offline")));
+    let view = app.update_view();
+    assert_eq!(view.action, ENDS_SESSION);
+    assert_eq!(view.detail, "Offline. Updating ends the session.");
+    app.update_now();
+    app.downloaded(Ok(()));
+    app.installed(Err(anyhow::anyhow!("could not rename")));
+    assert!(app.busy());
+    assert_eq!(app.connections.stops.get(), 0);
+}
+
+#[test]
+fn a_session_started_after_asking_to_update_holds_it_until_asked_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = launch(&dir, false);
+    let version = offered(&mut app);
+    app.paired("first", Ok(peer("first", 1)));
+    app.act(0);
+    app.update_now();
+    // During the download, before anything changed on disk, and with the same device.
+    app.ended(Ok(report()));
     app.act(0);
     app.downloaded(Ok(()));
     assert_eq!(app.update, Update::Ready(version.clone()));
-    assert_eq!(app.updater.installs.get(), 0);
+    assert!(app.updater.installs.borrow().is_empty());
+    assert_eq!(app.update_view().action, ENDS_SESSION);
     app.ended(Ok(report()));
+    assert_eq!(app.update_view().action, "Restart");
     app.update_now();
-    assert_eq!(app.updater.installs.get(), 1);
-    assert_eq!(app.update, Update::Installing(version.clone()));
-    app.take_updates();
-    app.installed(Ok(()));
+    // During the install, which leaves only the restart.
+    app.act(0);
+    app.installed(Ok(Install::Done));
+    assert_eq!(app.update, Update::Installed(version.clone()));
+    assert_eq!(app.connections.stops.get(), 0);
+    // Allowed to end that one, a client that connects as it ends is another.
+    app.update_now();
+    app.host.active.set(Some(Fingerprint([2; 32])));
+    app.refresh_host();
+    assert_eq!(app.update, Update::Installed(version.clone()));
+    assert!(app.host.active.get().is_some());
+    app.host.active.set(None);
+    app.refresh_host();
+    app.update_now();
+    assert_eq!(app.connections.stops.get(), 1);
+    assert_eq!(app.update, Update::Ending(version.clone()));
+    app.ended(Ok(report()));
     assert_eq!(app.updater.relaunches.get(), 1);
-    assert!(app.take_updates().quit);
+    assert_eq!(app.update, Update::Restarting(version));
+}
+
+#[test]
+fn a_session_of_the_windows_service_is_ended_only_after_asking() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = launch(&dir, false);
+    let version = offered(&mut app);
+    app.update_now();
+    app.downloaded(Ok(()));
+    app.installed(Ok(Install::ServiceSession));
+    assert_eq!(app.update, Update::Ready(version.clone()));
+    assert_eq!(app.update_view().action, ENDS_SESSION);
+    app.update_now();
+    assert_eq!(*app.updater.installs.borrow(), [false, true]);
+    app.installed(Ok(Install::Done));
     assert_eq!(app.update, Update::Restarting(version));
 }
 
@@ -1109,7 +1216,7 @@ fn an_update_that_cannot_restart_stays_installed_for_the_next_start() {
     app.downloaded(Ok(()));
     app.updater.cannot_relaunch.set(true);
     app.take_updates();
-    app.installed(Ok(()));
+    app.installed(Ok(Install::Done));
     assert!(!app.take_updates().quit);
     assert_eq!(app.update_view().stage, UpdateStage::Installed);
     app.check_for_updates(true);
@@ -1118,32 +1225,6 @@ fn an_update_that_cannot_restart_stays_installed_for_the_next_start() {
     app.updater.cannot_relaunch.set(false);
     app.update_now();
     assert!(app.take_updates().quit);
-    assert_eq!(app.update, Update::Restarting(version));
-}
-
-#[test]
-fn a_session_started_while_installing_holds_the_restart_until_it_ends() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut app = launch(&dir, false);
-    let version = Version::new(9, 0, 0);
-    app.checked(Ok(Some(version.clone())));
-    app.update_now();
-    app.downloaded(Ok(()));
-    assert_eq!(app.update, Update::Installing(version.clone()));
-    app.paired("first", Ok(peer("first", 1)));
-    app.act(0);
-    app.take_updates();
-    app.installed(Ok(()));
-    assert_eq!(app.updater.relaunches.get(), 0);
-    assert!(!app.take_updates().quit);
-    assert_eq!(app.update, Update::Installed(version.clone()));
-    assert!(!app.update_view().can_act);
-    app.update_now();
-    assert_eq!(app.updater.relaunches.get(), 0);
-    app.ended(Ok(report()));
-    assert!(app.update_view().can_act);
-    app.update_now();
-    assert_eq!(app.updater.relaunches.get(), 1);
     assert_eq!(app.update, Update::Restarting(version));
 }
 
@@ -1158,7 +1239,7 @@ fn a_failed_download_or_install_offers_the_same_version_again() {
     let view = app.update_view();
     assert_eq!(view.title, "Could not update to 9.0.0");
     assert_eq!(view.detail, "The download does not match.");
-    assert!(view.badge && view.can_act);
+    assert!(view.badge);
     app.update_now();
     app.downloaded(Ok(()));
     app.installed(Err(anyhow::anyhow!("could not rename")));
