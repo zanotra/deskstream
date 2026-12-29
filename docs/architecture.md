@@ -503,13 +503,33 @@ client pauses it.
   queue and out-of-order frames each have a 24 MiB buffer budget. An empty decoder queue
   accepts one larger frame up to the protocol limit of 32 MiB.
 - The renderer decodes every frame but presents only when no newer one waits, so a backlog clears
-  in one present. With VSync on, the Mac client allows one drawable to await presentation.
-  The Metal presented handler releases that slot even when the drawable was skipped.
+  in one present. With VSync on, the Mac client allows one drawable to await presentation, on a
+  display whose refreshes it cannot tell in advance. The Metal presented handler releases that
+  slot even when the drawable was skipped.
   The render thread keeps decoding in the meantime and replaces any pending picture
   with the newest one. When the screen goes still, feedback wakes the thread to show
   the last picture. After 100 ms without feedback, the next submission uses
   a fresh signal so an old callback cannot release the new drawable.
   The Windows swap chain already limits frame latency to one.
+- With VSync on and a display at a fixed rate, the Mac client sends each picture for a refresh of
+  its own (`Pacer`), without waiting for the last one to show: macOS composes the window first and
+  shows it a refresh later, so waiting left out about every second refresh of a 60 Hz display. A
+  picture goes just before its refresh, so that a newer one can still replace it. The time to spare
+  is the longest the GPU took over the last 60 pictures plus 7 ms at first, shrinks slowly, and
+  grows by 1 ms each time a picture misses its refresh. To tell a miss, the first pictures get a
+  whole refresh to spare, which shows how long the display takes at best. This starts over when the
+  refreshes change, as when the window moves to another display. The refresh after a miss gets no
+  picture, or all that follow would queue and show late. A display with a variable rate may refresh
+  as soon as a picture comes, so nothing is held for it. The wait has a stage of its own in the
+  timings, and does not count as work when the client judges whether it is falling behind.
+  Four 5 s runs of each on a MacBook Pro's display at 60 Hz, old and new in turn. Waiting did well
+  only when pictures happened to come at a good time:
+
+  | Stream | Waiting for the last picture: shown, median arrival to screen | A refresh each: shown, median arrival to screen |
+  | --- | --- | --- |
+  | 60 fps | 177 to 293 of 301, 22 to 42 ms | 298 to 301, 22 to 33 ms |
+  | 64 fps | 169 to 239 of 321, 27 to 39 ms | 293 to 295, 31 to 32 ms |
+
 - The encoder runs in real-time mode, no B-frames, and makes a keyframe only on request, or on
   NVENC when its bitrate goes down.
 - Requested keyframes go out at most one per 250 ms. A request inside that interval is served when
@@ -977,11 +997,13 @@ also decode the Constrained Baseline stream produced by the Mac's x264 preset.
 
   | Changes a second | Minimum of 1/60 s: median, p95, rate | Picking frames: median, p95, rate |
   | --- | --- | --- |
-  | 60 | 19 ms, 26 to 27 ms, 56 to 58 fps | 12 to 13 ms, 14 to 20 ms, 60 fps |
+  | 60 | 14 to 19 ms, 16 to 27 ms, 56 to 58 fps | 12 to 13 ms, 14 to 21 ms, 60 fps |
   | 78 | 18 ms, 26 to 27 ms, 48 to 49 fps | 12 to 13 ms, 20 ms, 54 fps |
-  | 120 | 14 to 19 ms, 17 to 27 ms, 58 fps | 12 ms, 13 to 20 ms, 60 fps |
+  | 120 | 14 to 19 ms, 17 to 27 ms, 57 to 58 fps | 12 ms, 13 to 21 ms, 60 fps |
 
-  The times are from the display's stamp to the encoder's output.
+  The times are from the display's stamp to the encoder's output. The median and the rate were
+  better in every run, the 95th percentile not in every one: with the minimum it ranged from 16 to
+  27 ms at 60 changes a second.
 
 ### Frames too large for the decoder
 
@@ -1156,8 +1178,8 @@ its own session clock. `Ping` and `Pong` on the control stream relate the two cl
 gives the host's time at about the midpoint of its round trip, and the sample with the shortest
 round trip of the last 16 sets the offset, so a delayed reply never skews it. From those the
 client splits each frame's time into capture+encode, host queue, network, transfer, client queue,
-decode and draw+present. Decoding returns once the GPU has the work, so GPU decode time still
-running shows up in draw+present. The separate `present_call` histogram measures the part
+decode, refresh wait and draw+present. Decoding returns once the GPU has the work, so GPU decode
+time still running shows up in draw+present. The separate `present_call` histogram measures the part
 of draw+present spent acquiring a drawable with Metal's `nextDrawable` or calling DXGI
 `Present`. It includes only frames that were presented.
 
@@ -1174,7 +1196,8 @@ estimates the time as the first refresh of the window's display after the GPU fi
 drawable, from the command buffer's `GPUEndTime` and a display link on the window's view. That can
 be a refresh early or late, so the overlay and the summary mark the display and glass-to-glass
 stages with `*` and a note, and the JSON gives them `"estimated": true`. The first reported time
-replaces the estimates for the rest of the session and stops the display link.
+replaces the estimates for the rest of the session. It also stops the display link, unless VSync is
+on and needs it to time each picture.
 
 The report also says when each step of connecting finished, from the start: the handshake, the
 decoders listed, the host accepting (after its capture starts), the GPU device, that device prepared

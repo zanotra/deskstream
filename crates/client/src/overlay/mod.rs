@@ -637,6 +637,7 @@ fn stage_name(stage: Stage) -> &'static str {
         Stage::Transfer => "Transfer",
         Stage::Wait => "Client queue",
         Stage::Decode => "Decode",
+        Stage::Refresh => "Refresh wait",
         Stage::Present => "Draw and present",
         Stage::Total => "Total",
         Stage::Display => "Display",

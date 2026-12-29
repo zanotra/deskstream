@@ -205,13 +205,15 @@ define_class!(
         // The display link's callback, on each refresh of the window's display.
         #[unsafe(method(displayRefreshed:))]
         fn display_refreshed(&self, link: &CADisplayLink) {
- if self.ivars().refreshed.reported() {
- link.invalidate();
- return;
- }
-            self.ivars()
-                .refreshed
-                .record(link.timestamp(), link.targetTimestamp());
+            let refreshed = &self.ivars().refreshed;
+            if !refreshed.needed() {
+                link.invalidate();
+                return;
+            }
+            let fixed = self.window().and_then(|window| window.screen()).is_some_and(|screen| {
+                screen.maximumRefreshInterval() - screen.minimumRefreshInterval() < 1e-4
+            });
+            refreshed.record(link.timestamp(), link.targetTimestamp(), fixed);
         }
 
         // The host's pointer over the video, and this Mac's arrow elsewhere: on the menu's
@@ -629,7 +631,7 @@ pub fn run(
     for overlay in &overlays {
         video.addSublayer(overlay);
     }
-    let refreshed = Arc::new(Refreshed::default());
+    let refreshed = Arc::new(Refreshed::new(view.settings.vsync));
     let content = NSRect::new(NSPoint::new(0.0, 0.0), frame.size);
     let view_object = SessionView::new(mtm, content, Arc::clone(&refreshed));
     view_object.setLayer(Some(&video));

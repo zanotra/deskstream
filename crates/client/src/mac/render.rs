@@ -33,7 +33,7 @@ use tracing::{info, warn};
 use super::convert::Converter;
 use super::decoder::{Decoder, Picture};
 use crate::overlay;
-use crate::refresh::Refreshes;
+use crate::refresh::{Aim, Pacer, Refreshes};
 use crate::render::Pipeline;
 use crate::stats::{ScreenTime, Shown, Stats};
 
@@ -48,35 +48,64 @@ pub struct Layers {
     pub refreshed: Arc<Refreshed>,
 }
 
-/// The last refresh of the window's display, which its display link reports on the main thread.
-#[derive(Default)]
+/// The refreshes of the window's display, which its display link reports on the main thread.
 pub struct Refreshed {
-    latest: Mutex<Option<Refreshes>>,
+    refreshes: Mutex<LinkRefreshes>,
+    /// Whether drawables say when they reached the screen, so nothing needs estimating.
     reported: AtomicBool,
+    vsync: bool,
+}
+
+#[derive(Default)]
+struct LinkRefreshes {
+    latest: Option<Refreshes>,
+    pacer: Pacer,
 }
 
 impl Refreshed {
-    pub fn reported(&self) -> bool {
+    pub fn new(vsync: bool) -> Self {
+        Self {
+            refreshes: Mutex::default(),
+            reported: AtomicBool::new(false),
+            vsync,
+        }
+    }
+
+    /// Whether anything still asks when the display refreshes.
+    pub fn needed(&self) -> bool {
+        self.vsync || !self.reported()
+    }
+
+    fn reported(&self) -> bool {
         self.reported.load(Ordering::Relaxed)
     }
 
     /// Records a refresh that began at `at`, with the next due at `next`, in host seconds.
-    pub fn record(&self, at: f64, next: f64) {
-        *self
-            .latest
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Refreshes {
+    /// `fixed` says that the display keeps to one rate: on one that does not, a picture may show
+    /// before the next refresh due, so none should wait for it.
+    pub fn record(&self, at: f64, next: f64, fixed: bool) {
+        let refreshes = Refreshes {
             at,
             period: next - at,
-        });
+        };
+        let mut known = self.refreshes();
+        known.latest = Some(refreshes);
+        if fixed {
+            known.pacer.refreshed(refreshes);
+        } else {
+            known.pacer.forget_refreshes();
+        }
     }
 
     fn latest(&self) -> Option<Refreshes> {
         if self.reported() {
             return None;
         }
-        *self
-            .latest
+        self.refreshes().latest
+    }
+
+    fn refreshes(&self) -> std::sync::MutexGuard<'_, LinkRefreshes> {
+        self.refreshes
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
@@ -95,8 +124,11 @@ pub struct MacPipeline {
     /// The version and opacity of the drawing each overlay layer shows, or None while it is
     /// hidden.
     overlays_shown: [Option<(u64, f32)>; OVERLAY_LAYERS],
-    /// The drawable each frame went out in, oldest first, until the screen shows it.
-    on_the_way: VecDeque<(u64, Shown)>,
+    /// The drawable each frame went out in, oldest first, until the screen shows it, with the
+    /// refresh it should make.
+    on_the_way: VecDeque<(u64, Shown, Option<Aim>)>,
+    /// The refresh the last drawable went for.
+    aim: Option<Aim>,
     reports: Arc<Mutex<Reports>>,
     last_drawable: Option<u64>,
     /// Drawables committed for presenting.
@@ -186,6 +218,7 @@ impl MacPipeline {
             on_the_way: VecDeque::with_capacity(Self::KEPT),
             reports: Arc::default(),
             last_drawable: None,
+            aim: None,
             presents: 0,
         }
     }
@@ -264,6 +297,11 @@ impl MacPipeline {
             return Ok(None);
         };
         let acquire = started.elapsed();
+        let drawn_from = CACurrentMediaTime();
+        self.aim = self
+            .release
+            .as_ref()
+            .and_then(|_| self.layers.refreshed.refreshes().pacer.aim(drawn_from));
         let commands = self
             .converter
             .queue
@@ -282,6 +320,7 @@ impl MacPipeline {
                 // SAFETY: the command buffer is alive for the handler's call.
                 let ended = unsafe { commands.as_ref() }.GPUEndTime();
                 let refreshes = refreshed.latest();
+                refreshed.refreshes().pacer.worked(ended - drawn_from);
                 reports
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -290,7 +329,9 @@ impl MacPipeline {
         );
         let reports = Arc::clone(&self.reports);
         let refreshed = Arc::clone(&self.layers.refreshed);
-        let signal = self.release.clone();
+        // One sent for a refresh of its own holds nothing up. A composed window shows it only a
+        // refresh after that, so waiting for it would leave out every second refresh.
+        let signal = self.release.clone().filter(|_| self.aim.is_none());
         let report = RcBlock::new(
             move |drawable: std::ptr::NonNull<ProtocolObject<dyn MTLDrawable>>| {
                 // A skipped drawable also frees a slot, even if it reports no time.
@@ -352,6 +393,17 @@ impl Pipeline for MacPipeline {
         self.release.clone()
     }
 
+    fn waits_for_release(&self) -> bool {
+        self.aim.is_none()
+    }
+
+    fn hold_until(&self) -> Option<Instant> {
+        self.release.as_ref()?;
+        let now = CACurrentMediaTime();
+        let at = self.layers.refreshed.refreshes().pacer.hold_until(now)?;
+        Some(Instant::now() + Duration::from_secs_f64(at - now))
+    }
+
     fn codec(&self) -> Codec {
         self.decoder.codec
     }
@@ -391,7 +443,10 @@ impl Pipeline for MacPipeline {
         if self.on_the_way.len() == Self::KEPT {
             self.on_the_way.pop_front();
         }
-        self.on_the_way.push_back((id, shown));
+        if self.aim.is_some() {
+            self.layers.refreshed.refreshes().pacer.awaits_report();
+        }
+        self.on_the_way.push_back((id, shown, self.aim));
     }
 
     fn collect(&mut self, clock: &SessionClock, stats: &mut Stats) {
@@ -401,7 +456,7 @@ impl Pipeline for MacPipeline {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         // Read together, so the time since each presentation is measured on both clocks at once.
         let (now_us, now_s) = (clock.now_us(), CACurrentMediaTime());
-        while let Some((id, shown)) = self.on_the_way.front() {
+        while let Some((id, shown, aim)) = self.on_the_way.front() {
             let Some(screen_time) = reports.screen_time(*id) else {
                 break;
             };
@@ -410,6 +465,10 @@ impl Pipeline for MacPipeline {
                 // An estimate can lie a refresh ahead of now.
                 let ago_us = ((now_s - at) * 1e6) as i64;
                 stats.displayed(shown, now_us.saturating_add_signed(-ago_us), how);
+                // An estimate says when the picture should have shown, not whether it did.
+                if let (Some(aim), ScreenTime::Reported) = (aim, how) {
+                    self.layers.refreshed.refreshes().pacer.shown(*aim, at);
+                }
             }
             self.on_the_way.pop_front();
         }
@@ -417,7 +476,7 @@ impl Pipeline for MacPipeline {
         // given up on, are not waited for.
         reports
             .drawables
-            .retain(|id, _| self.on_the_way.iter().any(|(timed, _)| timed == id));
+            .retain(|id, _| self.on_the_way.iter().any(|(timed, ..)| timed == id));
     }
 
     fn refresh_hz(&self) -> Option<f64> {
