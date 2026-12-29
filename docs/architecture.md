@@ -512,8 +512,11 @@ client pauses it.
   a fresh signal so an old callback cannot release the new drawable.
 - With VSync on, a picture free to go waits until just before the display's next refresh
   (`Pacer`), so that a newer one can still replace it. The time to spare is the longest the GPU
-  took over the last 60 pictures plus 3 ms, and grows by 1 ms each time a picture misses its
-  refresh. A picture goes at once when the refreshes are unknown, as after a still screen or
+  took over the last 60 pictures plus 7 ms at first, shrinks slowly, and grows by 1 ms each time a
+  picture misses its refresh. On a Mac each picture then goes for a refresh of its own, without
+  waiting for the last one to show: macOS composes the window first and shows it a refresh later,
+  so waiting left out about every second refresh of a 60 Hz display. When one misses its refresh,
+  the next refresh gets no picture, or all after it would queue and show late. A picture goes at once when the refreshes are unknown, as after a still screen or
   while Windows composes the window, and when the display has no fixed rate, since it may then
   refresh as soon as a picture comes. The wait has a stage of its own in the timings, and does
   not count as work when the client judges whether it is falling behind.
