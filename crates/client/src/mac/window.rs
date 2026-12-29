@@ -36,7 +36,7 @@ use objc2_foundation::{
 use objc2_metal::MTLPixelFormat;
 use objc2_quartz_core::{CADisplayLink, CAMetalLayer};
 use tokio::sync::watch;
-use tracing::{debug, info, warn};
+use tracing::debug;
 
 use super::convert::Converter;
 use super::cursor::{around, cursor, invisible_cursor};
@@ -533,20 +533,7 @@ impl SessionView {
             return;
         };
         let mode = mode(&screen);
-        self.with_state(|state| match state.controls.shared.follow(mode) {
-            Ok(Some(choice)) => {
-                let fit = choice.fit;
-                info!(
-                    width = fit.max_width,
-                    height = fit.max_height,
-                    fps = fit.max_fps,
-                    "asking for a stream that fits the window's display"
-                );
-                state.controls.input.video(choice.formats, fit);
-            }
-            Ok(None) => {}
-            Err(error) => warn!("the window keeps its stream: {error:#}"),
-        });
+        self.with_state(|state| state.controls.follow(mode));
     }
 
     /// Counts the window as left on the display it is on now, unless macOS moved it there because

@@ -3,7 +3,7 @@
 
 use anyhow::{Context, Result};
 use deskstream_proto::control::Slot;
-use tracing::{info, warn};
+use tracing::warn;
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::UI::WindowsAndMessaging::{
     GWL_STYLE, GetWindowLongW, GetWindowPlacement, GetWindowRect, HWND_TOP, IsIconic,
@@ -35,10 +35,21 @@ pub(super) enum Opening {
 /// A window made where it opens, but not shown yet.
 pub(super) struct Placed {
     pub hwnd: HWND,
-    /// Its place for when it leaves full screen, if it opens so.
-    pub windowed: Option<WINDOWPLACEMENT>,
+    pub placement: Placement,
     /// How to show it.
     pub show: SHOW_WINDOW_CMD,
+}
+
+/// How a window sits on its monitor.
+pub(super) struct Placement {
+    /// Its place for when it leaves full screen, while it is in it.
+    pub windowed: Option<WINDOWPLACEMENT>,
+    /// What a full screen window fills, once it came to rest.
+    filled: Option<Rect>,
+    /// The person is dragging the window or its edge.
+    pub dragged: bool,
+    /// The monitor the person left the window on, by name. On another, Windows put it there.
+    left_on: String,
 }
 
 impl Opening {
@@ -52,7 +63,9 @@ impl Opening {
         })
     }
 
-    pub fn create(&self, title: &str) -> Result<Placed> {
+    /// Makes the window. It counts as left on the monitor of `remembered`, its place in the last
+    /// session, even while that is not connected: opening elsewhere meanwhile does not replace it.
+    pub fn create(&self, title: &str, remembered: Option<&Place>) -> Result<Placed> {
         let (rect, fill) = match self {
             Self::Left { place, monitor } => (place.on(monitor.work_area), place.fill),
             Self::Filling(monitor) => (monitor.work_area.centered(1280, 720), Fill::FullScreen),
@@ -79,26 +92,26 @@ impl Opening {
         } else {
             SW_SHOW
         };
+        let left_on = match remembered {
+            Some(place) => place.monitor.clone(),
+            None => monitor::of_window(hwnd).map_or_else(
+                |error| {
+                    warn!("a window is remembered only once it is moved: {error:#}");
+                    String::new()
+                },
+                |monitor| monitor.name,
+            ),
+        };
         Ok(Placed {
             hwnd,
-            windowed,
+            placement: Placement {
+                windowed,
+                filled: None,
+                dragged: false,
+                left_on,
+            },
             show,
         })
-    }
-}
-
-/// The monitor window `hwnd` counts as left on when it opens: the `remembered` one even while that
-/// is not connected, so opening elsewhere meanwhile does not replace it.
-pub(super) fn left_on(remembered: Option<&Place>, hwnd: HWND) -> String {
-    if let Some(place) = remembered {
-        return place.monitor.clone();
-    }
-    match monitor::of_window(hwnd) {
-        Ok(monitor) => monitor.name,
-        Err(error) => {
-            warn!("a window is remembered only once it is moved: {error:#}");
-            String::new()
-        }
     }
 }
 
@@ -106,7 +119,7 @@ pub(super) fn left_on(remembered: Option<&Place>, hwnd: HWND) -> String {
 /// a stream that fits it there. `by_user` says that the person put it there, rather than Windows
 /// as when a monitor goes away, and so that it is to open there from now on.
 pub(super) fn settled(hwnd: HWND, by_user: bool) {
-    if with_state(hwnd, |state| state.dragged) != Some(false) {
+    if with_state(hwnd, |state| state.placement.dragged) != Some(false) {
         return;
     }
     let monitor = match monitor::of_window(hwnd) {
@@ -116,31 +129,18 @@ pub(super) fn settled(hwnd: HWND, by_user: bool) {
     // SAFETY: plain query.
     let minimized = unsafe { IsIconic(hwnd) }.as_bool();
     let refill = with_state(hwnd, |state| {
-        match state.controls.shared.follow(monitor.screen) {
-            Ok(Some(choice)) => {
-                let fit = choice.fit;
-                info!(
-                    slot = state.slot(),
-                    width = fit.max_width,
-                    height = fit.max_height,
-                    fps = fit.max_fps,
-                    "asking for a stream that fits the window's monitor"
-                );
-                state.controls.input.video(choice.formats, fit);
-            }
-            Ok(None) => {}
-            Err(error) => warn!("a window keeps its stream: {error:#}"),
-        }
+        state.controls.follow(monitor.screen);
+        let placement = &mut state.placement;
         if by_user {
-            state.left_on.clone_from(&monitor.name);
+            placement.left_on.clone_from(&monitor.name);
         }
-        if state.windowed.is_none() {
-            state.filled = None;
+        if placement.windowed.is_none() {
+            placement.filled = None;
             return false;
         }
         // A minimized one fills its monitor once it is back.
         !minimized
-            && state
+            && placement
                 .filled
                 .replace(monitor.bounds)
                 .is_some_and(|filled| filled != monitor.bounds)
@@ -160,8 +160,10 @@ pub(super) fn remember() {
         app.windows
             .iter()
             .map(|state| {
-                let left_on = state.left_on.clone();
-                (state.hwnd, state.slot(), state.windowed, left_on)
+                let Placement {
+                    windowed, left_on, ..
+                } = &state.placement;
+                (state.hwnd, state.slot(), *windowed, left_on.clone())
             })
             .collect::<Vec<_>>()
     })
@@ -292,7 +294,7 @@ fn enter_fullscreen(hwnd: HWND) -> Option<WINDOWPLACEMENT> {
 
 /// Switches between a normal window and borderless fullscreen on its monitor.
 pub(super) fn toggle_fullscreen(hwnd: HWND) {
-    let saved = with_state(hwnd, |state| state.windowed.take()).flatten();
+    let saved = with_state(hwnd, |state| state.placement.windowed.take()).flatten();
     match saved {
         Some(placement) => {
             // SAFETY: Win32 calls on our own window with valid structures.
@@ -314,7 +316,7 @@ pub(super) fn toggle_fullscreen(hwnd: HWND) {
         }
         None => {
             if let Some(placement) = enter_fullscreen(hwnd) {
-                with_state(hwnd, |state| state.windowed = Some(placement));
+                with_state(hwnd, |state| state.placement.windowed = Some(placement));
             }
         }
     }
@@ -322,7 +324,7 @@ pub(super) fn toggle_fullscreen(hwnd: HWND) {
         state
             .controls
             .shared
-            .set_fullscreen(state.windowed.is_some());
+            .set_fullscreen(state.placement.windowed.is_some());
     });
     settled(hwnd, true);
 }

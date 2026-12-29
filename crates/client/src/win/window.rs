@@ -37,12 +37,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
     SetCursor, SetForegroundWindow, SetWindowPos, SetWindowsHookExW, ShowWindow,
     SystemParametersInfoW, TranslateMessage, UnhookWindowsHookEx, WA_INACTIVE, WH_KEYBOARD_LL,
-    WINDOWPLACEMENT, WINDOWPOS, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE,
-    WM_DPICHANGED, WM_DROPFILES, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_SYSCOMMAND, WM_WINDOWPOSCHANGED,
-    WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WS_EX_ACCEPTFILES, WS_OVERLAPPEDWINDOW,
-    WindowFromPoint, XBUTTON1,
+    WINDOWPOS, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
+    WM_DROPFILES, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_SYSCOMMAND, WM_WINDOWPOSCHANGED, WM_XBUTTONDOWN,
+    WM_XBUTTONUP, WNDCLASSEXW, WS_EX_ACCEPTFILES, WS_OVERLAPPEDWINDOW, WindowFromPoint, XBUTTON1,
 };
 use windows_core::{HSTRING, PCWSTR, w};
 
@@ -50,7 +49,7 @@ mod others;
 mod placing;
 
 use others::{Event, close_window, handle_events, open_at_connect, open_window, tell_main};
-use placing::{Opening, Placed, left_on, settled, toggle_fullscreen};
+use placing::{Opening, Placed, Placement, settled, toggle_fullscreen};
 
 use super::cursor::OwnedCursor;
 use super::d3d::Device;
@@ -138,13 +137,7 @@ pub fn enable_dpi_awareness() {
 struct State {
     hwnd: HWND,
     controls: Rc<Window>,
-    windowed: Option<WINDOWPLACEMENT>,
-    /// What a full screen window fills, once it came to rest.
-    filled: Option<Rect>,
-    /// The person is dragging the window or its edge.
-    dragged: bool,
-    /// The monitor the person left the window on, by name. On another, Windows put it there.
-    left_on: String,
+    placement: Placement,
     host_pointer: watch::Receiver<Option<CursorImage>>,
     /// The host's pointer at `pointer_scale` window pixels per video pixel.
     shown_pointer: HostPointer,
@@ -292,10 +285,10 @@ pub fn run(runtime: &tokio::runtime::Runtime, start: Start, data: &Data) -> Resu
         .unwrap_or(Opening::Filling(monitor));
     let Placed {
         hwnd,
-        windowed,
+        placement,
         show,
-    } = opening.create(&title(&session.host_name))?;
-    shared.set_fullscreen(windowed.is_some());
+    } = opening.create(&title(&session.host_name), places.get(0))?;
+    shared.set_fullscreen(placement.windowed.is_some());
     let mut client = RECT::default();
     // SAFETY: valid window and out pointer.
     unsafe { GetClientRect(hwnd, &mut client) }.context("could not size the window")?;
@@ -324,10 +317,7 @@ pub fn run(runtime: &tokio::runtime::Runtime, start: Start, data: &Data) -> Resu
             windows: vec![State {
                 hwnd,
                 controls: Rc::clone(&controls),
-                windowed,
-                filled: None,
-                dragged: false,
-                left_on: left_on(places.get(0), hwnd),
+                placement,
                 host_pointer: session.cursor.clone(),
                 shown_pointer: HostPointer::Hidden,
                 pointer_scale: 0.0,
@@ -867,11 +857,11 @@ unsafe extern "system" fn window_proc(
             LRESULT(0)
         }
         WM_ENTERSIZEMOVE => {
-            with_state(hwnd, |state| state.dragged = true);
+            with_state(hwnd, |state| state.placement.dragged = true);
             LRESULT(0)
         }
         WM_EXITSIZEMOVE => {
-            with_state(hwnd, |state| state.dragged = false);
+            with_state(hwnd, |state| state.placement.dragged = false);
             settled(hwnd, true);
             LRESULT(0)
         }
@@ -916,7 +906,7 @@ unsafe extern "system" fn window_proc(
         WM_DPICHANGED => {
             // A window keeps its size in pixels on a display of another scale unless it takes
             // the size Windows suggests; a fullscreen one already fills its display.
-            if with_state(hwnd, |state| state.windowed.is_none()) == Some(true) {
+            if with_state(hwnd, |state| state.placement.windowed.is_none()) == Some(true) {
                 // SAFETY: lparam points to the suggested window rectangle for the new scale.
                 let suggested = unsafe { *(lparam.0 as *const RECT) };
                 // SAFETY: plain call on our own window; resizing sends WM_SIZE, outside the

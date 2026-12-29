@@ -12,7 +12,7 @@ use tracing::{info, warn};
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, GetClientRect, ShowWindow};
 
-use super::placing::{Opening, Placed, left_on, remember, settled};
+use super::placing::{Opening, Placed, remember, settled};
 use super::{
     App, Common, HostPointer, Own, State, WM_EVENTS, WM_POINTER_CHANGED, handle, new_shared, post,
     scale, title, with_app, with_state,
@@ -248,12 +248,13 @@ fn add_window(
     let device = Device::new().context("could not make a GPU device for the window")?;
     let feed = Feed::secondary(Arc::clone(&common.render), &stream, frames);
     let shared = Arc::new(new_shared(&common.settings, &feed, videos));
+    let remembered = with_app(|app| app.places.get(stream.slot).cloned()).flatten();
     let Placed {
         hwnd,
-        windowed,
+        placement,
         show,
-    } = opening.create(&title(&common.session.host_name))?;
-    shared.set_fullscreen(windowed.is_some());
+    } = opening.create(&title(&common.session.host_name), remembered.as_ref())?;
+    shared.set_fullscreen(placement.windowed.is_some());
     let (renderer, closed) = match start_window(hwnd, &stream, feed, &shared, device, &common) {
         Ok(started) => started,
         Err(error) => {
@@ -272,10 +273,7 @@ fn add_window(
             common.render.audio.sound.clone(),
             common.data.clone(),
         ),
-        windowed,
-        filled: None,
-        dragged: false,
-        left_on: String::new(),
+        placement,
         host_pointer: common.session.cursor.clone(),
         shown_pointer: HostPointer::Hidden,
         pointer_scale: 0.0,
@@ -288,9 +286,6 @@ fn add_window(
             closed,
         }),
     };
-    let slot = state.slot();
-    let remembered = with_app(|app| app.places.get(slot).cloned()).flatten();
-    state.left_on = left_on(remembered.as_ref(), hwnd);
     // The window was sized before it had a state, so its pointer was never made.
     state.update_pointer();
     with_app(|app| {
