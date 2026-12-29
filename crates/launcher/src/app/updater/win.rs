@@ -39,12 +39,8 @@ pub(super) fn install(dir: &Path, ends_session: bool) -> Result<Option<Swapped>>
     if ends_session {
         parameters.push_str(" --end-session");
     }
-    let code = crate::system::run_elevated(&exe, &parameters).with_context(|| {
-        format!(
-            "updating {} needs an administrator, and Windows could not ask for one",
-            exe.display()
-        )
-    })?;
+    let code = crate::system::run_elevated(&exe, &parameters)
+        .with_context(|| format!("updating {} needs an administrator", exe.display()))?;
     match code {
         Some(0) => Swapped::by_administrator().map(Some),
         Some(code) if code == u32::from(SESSION) => Ok(None),
