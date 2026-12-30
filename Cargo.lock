@@ -646,7 +646,7 @@ checksum = "9e9de72ce2ad1f90dc62fa25f0f430ef85eb4b0d8fa0be4f30373bc40a21d28e"
 
 [[package]]
 name = "deskstream-app-icon"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "anyhow",
  "icns",
@@ -657,7 +657,7 @@ dependencies = [
 
 [[package]]
 name = "deskstream-audio"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "cpal",
  "deskstream-proto",
@@ -670,7 +670,7 @@ dependencies = [
 
 [[package]]
 name = "deskstream-client"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "anyhow",
  "block2",
@@ -711,7 +711,7 @@ dependencies = [
 
 [[package]]
 name = "deskstream-clipboard"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "anyhow",
  "bytes",
@@ -734,7 +734,7 @@ dependencies = [
 
 [[package]]
 name = "deskstream-ffmpeg"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "anyhow",
  "directories",
@@ -746,7 +746,7 @@ dependencies = [
 
 [[package]]
 name = "deskstream-host"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "anyhow",
  "block2",
@@ -790,7 +790,7 @@ dependencies = [
 
 [[package]]
 name = "deskstream-launcher"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "anyhow",
  "block2",
@@ -827,7 +827,7 @@ dependencies = [
 
 [[package]]
 name = "deskstream-net"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "bytes",
  "deskstream-audio",
@@ -854,7 +854,7 @@ dependencies = [
 
 [[package]]
 name = "deskstream-proto"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "postcard",
  "serde",
@@ -864,7 +864,7 @@ dependencies = [
 
 [[package]]
 name = "deskstream-update"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "anyhow",
  "libc",
