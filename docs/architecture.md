@@ -1458,7 +1458,7 @@ points. The Windows host maps them to the display's rectangle on the virtual des
   program posts. A Windows client sends its wheel as it turned and says so with `raw-wheel`
   (`CAPABILITY_RAW_WHEEL`) in its hello, so the Mac host does it (`crates/host/src/scroll.rs`): a
   slow notch goes 40 to 120 points by the Mac's mouse scroll speed, 65 at its default, and up to
-  four times that in a fast spin. Parts of a notch, as touchpads send, are never sped up. Without
+  four times that in a fast spin. Parts of a notch, as touchpads send, are not sped up. Without
   the capability, as from a Mac, which has sped its scrolling up itself, a notch is always
   `POINTS_PER_NOTCH` points.
 - Scrolling on the client: a trackpad's or Magic Mouse's precise points become wheel notches at

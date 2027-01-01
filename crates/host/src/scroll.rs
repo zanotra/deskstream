@@ -53,7 +53,8 @@ impl Scroll {
 
 #[derive(Debug, Default)]
 struct Axis {
-    /// The fraction of a point not scrolled yet.
+    /// What is left of a point not scrolled yet, in parts of [`SCROLL_NOTCH`] so that thirds of a
+    /// point add up exactly.
     left: f64,
     /// The last event that turned a wheel by whole notches.
     last: Option<Turn>,
@@ -71,18 +72,19 @@ impl Axis {
         if units == 0 {
             return 0;
         }
-        let notches = f64::from(units) / f64::from(SCROLL_NOTCH);
-        let mut distance = notches * f64::from(POINTS_PER_NOTCH);
+        let notch = f64::from(SCROLL_NOTCH);
+        let mut distance = f64::from(units) * f64::from(POINTS_PER_NOTCH);
         if let Some(speed) = speed {
             distance *= 1.0 + 2.0 * speed.clamp(0.0, 1.0);
-            // Touchpads send parts of a notch, already sped up by their driver.
+            // Touchpads mostly send parts of a notch, already sped up by their driver. One that
+            // sends whole notches cannot be told from a wheel.
             if speed >= 0.0 && units % SCROLL_NOTCH == 0 {
-                distance *= self.gain(notches, now);
+                distance *= self.gain(f64::from(units) / notch, now);
             }
         }
         let total = self.left + distance;
-        self.left = total.fract();
-        total.trunc() as i32
+        self.left = total % notch;
+        (total / notch).trunc() as i32
     }
 
     /// How many times its plain distance a turn of `notches` goes. It follows the pace over
@@ -128,6 +130,8 @@ mod tests {
         assert_eq!(scroll.points(0, 2, now), (0, 0));
         assert_eq!(scroll.points(0, 1, now), (0, 1));
         assert_eq!(scroll.points(-SCROLL_NOTCH, 0, now), (-40, 0));
+        let thirds: i32 = (0..3).map(|_| scroll.points(0, 40, now).1).sum();
+        assert_eq!(thirds, 40);
     }
 
     #[test]

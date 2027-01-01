@@ -189,8 +189,14 @@ fn post(state: &State, action: Action) -> Option<()> {
         }
         Action::Scroll { dx, dy, flags } => {
             // The second wheel scrolls content left for positive values.
-            let event =
-                CGEvent::new_scroll_wheel_event2(source, CGScrollEventUnit::Pixel, 2, dy, -dx, 0)?;
+            let event = CGEvent::new_scroll_wheel_event2(
+                source,
+                CGScrollEventUnit::Pixel,
+                2,
+                dy,
+                dx.saturating_neg(),
+                0,
+            )?;
             (event, flags)
         }
     };
