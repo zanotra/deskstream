@@ -12,7 +12,8 @@ use deskstream_proto::control::{
 };
 use deskstream_proto::share::Sharing;
 use deskstream_proto::{
-    CloseCode, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, local_capabilities, negotiate_protocol,
+    CAPABILITY_RAW_WHEEL, CloseCode, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, local_capabilities,
+    negotiate_protocol,
 };
 
 use crate::client::SessionOptions;
@@ -192,6 +193,10 @@ impl<'a> Client<'a> {
 
     pub async fn session(self, options: &SessionOptions) -> Result<(Channel, Accepted)> {
         let request = || {
+            let mut capabilities = local_capabilities();
+            if options.raw_wheel {
+                capabilities.push(CAPABILITY_RAW_WHEEL.to_owned());
+            }
             let opening = ExtensibleOpening::Session(ExtensibleClientHello {
                 min_protocol: MIN_PROTOCOL_VERSION,
                 max_protocol: PROTOCOL_VERSION,
@@ -203,7 +208,7 @@ impl<'a> Client<'a> {
                 make: options.make.clone(),
                 max_bitrate: options.max_bitrate,
                 requests: options.requests,
-                capabilities: local_capabilities(),
+                capabilities,
             });
             (opening, ())
         };

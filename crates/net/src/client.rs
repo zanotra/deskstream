@@ -58,6 +58,9 @@ pub struct SessionOptions {
     /// The most bits per second each stream may take, or None for what the host chooses.
     pub max_bitrate: Option<u32>,
     pub requests: SessionRequests,
+    /// Whether wheel notches are sent as the wheel turned, rather than sped up by this
+    /// machine's system: [`deskstream_proto::CAPABILITY_RAW_WHEEL`].
+    pub raw_wheel: bool,
 }
 
 /// A running session. Dropping it leaves the session running until [`ClientSession::close`] or

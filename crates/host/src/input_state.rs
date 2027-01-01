@@ -6,8 +6,10 @@
 use std::time::{Duration, Instant};
 
 use deskstream_proto::control::Slot;
-use deskstream_proto::input::{InputEvent, MouseButton, POINTS_PER_NOTCH, SCROLL_NOTCH};
+use deskstream_proto::input::{InputEvent, MouseButton};
 use deskstream_proto::keys::{self, Modifier};
+
+use crate::scroll::Scroll;
 
 /// A second press within this time and distance counts as a double click. 500 ms is the macOS
 /// default; the distance is in normalized pointer units, about four points on a 1440p display.
@@ -69,7 +71,7 @@ pub enum Action {
         clicks: i64,
         flags: Flags,
     },
-    /// Pixels; positive `dy` scrolls content up, positive `dx` scrolls right.
+    /// Points; positive `dy` scrolls content up, positive `dx` scrolls right.
     Scroll { dx: i32, dy: i32, flags: Flags },
 }
 
@@ -104,10 +106,17 @@ pub struct InputState {
     buttons: Vec<MouseButton>,
     position: Spot,
     last_click: Option<Click>,
-    scroll_remainder: (i32, i32),
+    scroll: Scroll,
 }
 
 impl InputState {
+    pub fn new(scroll: Scroll) -> Self {
+        Self {
+            scroll,
+            ..Self::default()
+        }
+    }
+
     pub fn flags(&self) -> Flags {
         let mut flags = if self.caps_lock { Flags::CAPS_LOCK } else { 0 };
         for usage in &self.modifiers {
@@ -129,7 +138,7 @@ impl InputState {
             InputEvent::Button { button, down, x, y } => {
                 self.button(button, down, Spot { slot, x, y }, now)
             }
-            InputEvent::Scroll { dx, dy } => self.scroll(dx, dy).into_iter().collect(),
+            InputEvent::Scroll { dx, dy } => self.scrolled(dx, dy, now).into_iter().collect(),
             InputEvent::Key { usage, down } => self.key(usage, down).into_iter().collect(),
             InputEvent::ReleaseAll => self.release_all(),
         }
@@ -213,12 +222,8 @@ impl InputState {
         actions
     }
 
-    fn scroll(&mut self, dx: i32, dy: i32) -> Option<Action> {
-        // Keep fractions of a pixel from high-resolution wheels for the next event.
-        let total_x = self.scroll_remainder.0 + dx.saturating_mul(POINTS_PER_NOTCH);
-        let total_y = self.scroll_remainder.1 + dy.saturating_mul(POINTS_PER_NOTCH);
-        self.scroll_remainder = (total_x % SCROLL_NOTCH, total_y % SCROLL_NOTCH);
-        let (dx, dy) = (total_x / SCROLL_NOTCH, total_y / SCROLL_NOTCH);
+    fn scrolled(&mut self, dx: i32, dy: i32, now: Instant) -> Option<Action> {
+        let (dx, dy) = self.scroll.points(dx, dy, now);
         (dx != 0 || dy != 0).then(|| Action::Scroll {
             dx,
             dy,
@@ -310,6 +315,7 @@ impl InputState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use deskstream_proto::input::SCROLL_NOTCH;
     use deskstream_proto::keys::{META_LEFT, SHIFT_LEFT};
 
     const KEY_C: u16 = 0x06;
@@ -536,40 +542,27 @@ mod tests {
     }
 
     #[test]
-    fn scroll_keeps_fractions_of_a_pixel() {
+    fn scrolling_carries_the_modifiers_and_less_than_a_point_posts_nothing() {
         let mut state = InputState::default();
         let now = Instant::now();
-        assert!(matches!(
-            state.apply(
-                0,
-                InputEvent::Scroll {
-                    dx: 0,
-                    dy: SCROLL_NOTCH
-                },
-                now
-            )[..],
-            [Action::Scroll { dx: 0, dy: 40, .. }]
-        ));
-        assert!(
-            state
-                .apply(0, InputEvent::Scroll { dx: 0, dy: 2 }, now)
-                .is_empty()
+        let scroll = |dy| InputEvent::Scroll { dx: 0, dy };
+        assert!(state.apply(0, scroll(1), now).is_empty());
+        state.apply(
+            0,
+            InputEvent::Key {
+                usage: 0xE1,
+                down: true,
+            },
+            now,
         );
-        assert!(matches!(
-            state.apply(0, InputEvent::Scroll { dx: 0, dy: 1 }, now)[..],
-            [Action::Scroll { dx: 0, dy: 1, .. }]
-        ));
-        assert!(matches!(
-            state.apply(
-                0,
-                InputEvent::Scroll {
-                    dx: -SCROLL_NOTCH,
-                    dy: 0
-                },
-                now
-            )[..],
-            [Action::Scroll { dx: -40, dy: 0, .. }]
-        ));
+        assert_eq!(
+            state.apply(0, scroll(SCROLL_NOTCH), now),
+            [Action::Scroll {
+                dx: 0,
+                dy: 40,
+                flags: Flags(Flags::SHIFT)
+            }]
+        );
     }
 
     #[test]

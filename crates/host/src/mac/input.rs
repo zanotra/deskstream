@@ -10,9 +10,11 @@ use objc2_core_graphics::{
     CGDirectDisplayID, CGDisplayBounds, CGEvent, CGEventField, CGEventFlags, CGEventSource,
     CGEventSourceStateID, CGEventTapLocation, CGEventType, CGMouseButton, CGScrollEventUnit,
 };
+use objc2_foundation::{NSNumber, NSUserDefaults, ns_string};
 use tracing::warn;
 
 use crate::input_state::{Action, Flags, InputState, MouseKind, Spot};
+use crate::scroll::{self, Scroll};
 
 struct State {
     input: InputState,
@@ -37,20 +39,33 @@ pub struct Injector {
 unsafe impl Send for Injector {}
 unsafe impl Sync for Injector {}
 
-impl Default for Injector {
-    fn default() -> Self {
+/// The Mac's scroll speed for a mouse, from System Settings.
+fn mouse_scroll_speed() -> f64 {
+    NSUserDefaults::standardUserDefaults()
+        .objectForKey(ns_string!("com.apple.scrollwheel.scaling"))
+        .and_then(|speed| speed.downcast::<NSNumber>().ok())
+        .map_or(scroll::DEFAULT_SPEED, |speed| speed.doubleValue())
+}
+
+impl Injector {
+    /// With `raw_wheel` the client sends its wheel as it turned, and it scrolls as a mouse on
+    /// this Mac would, at the speed set when the session starts.
+    pub fn new(raw_wheel: bool) -> Self {
+        let scroll = if raw_wheel {
+            Scroll::raw_wheel(mouse_scroll_speed())
+        } else {
+            Scroll::default()
+        };
         let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState);
         Self {
             state: Mutex::new(State {
-                input: InputState::default(),
+                input: InputState::new(scroll),
                 displays: [None; MAX_STREAMS],
                 source,
             }),
         }
     }
-}
 
-impl Injector {
     /// Pointer coordinates from stream `slot` map onto `display` from now on; with None, they
     /// land nowhere.
     pub fn set_display(&self, slot: Slot, display: Option<CGDirectDisplayID>) {
@@ -174,8 +189,14 @@ fn post(state: &State, action: Action) -> Option<()> {
         }
         Action::Scroll { dx, dy, flags } => {
             // The second wheel scrolls content left for positive values.
-            let event =
-                CGEvent::new_scroll_wheel_event2(source, CGScrollEventUnit::Pixel, 2, dy, -dx, 0)?;
+            let event = CGEvent::new_scroll_wheel_event2(
+                source,
+                CGScrollEventUnit::Pixel,
+                2,
+                dy,
+                dx.saturating_neg(),
+                0,
+            )?;
             (event, flags)
         }
     };

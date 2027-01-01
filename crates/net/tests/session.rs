@@ -992,6 +992,7 @@ fn options() -> SessionOptions {
         make: Vec::new(),
         max_bitrate: None,
         requests: SessionRequests::default(),
+        raw_wheel: false,
     }
 }
 
@@ -1583,6 +1584,24 @@ async fn negotiate(
         });
     let requests = fixture.platform.requests.lock().unwrap().clone();
     (chosen, requests)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_platform_hears_whether_the_client_sends_its_wheel_raw() {
+    for raw_wheel in [false, true] {
+        let fixture = start_host(FakePlatform::default());
+        let (identity, known) = paired(&fixture).await;
+        let options = SessionOptions {
+            raw_wheel,
+            ..options()
+        };
+        let (session, _incoming) = open_session(&identity, &known, options).await.unwrap();
+        assert_eq!(
+            fixture.platform.requests.lock().unwrap()[0].raw_wheel,
+            raw_wheel
+        );
+        session.close();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

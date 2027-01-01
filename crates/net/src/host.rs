@@ -15,7 +15,7 @@ use deskstream_proto::control::{
 };
 use deskstream_proto::input::InputEvent;
 use deskstream_proto::share::{MAX_TRANSFER_STREAMS, Sharing};
-use deskstream_proto::{CAPABILITY_MADE_LATER, CloseCode};
+use deskstream_proto::{CAPABILITY_MADE_LATER, CAPABILITY_RAW_WHEEL, CloseCode};
 use tokio::runtime::Handle;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tracing::{debug, info, warn};
@@ -66,6 +66,8 @@ pub struct SessionRequest {
     pub client: SessionClient,
     /// What stream 0 opens on, when the client names it.
     pub show: Option<Target>,
+    /// Whether the client sends its mouse wheel as it turned, rather than sped up by its system.
+    pub raw_wheel: bool,
 }
 
 /// What one stream shows, and what it may be.
@@ -877,6 +879,7 @@ impl Inner {
                 fingerprint,
             },
             show: hello.show,
+            raw_wheel: capabilities.iter().any(|can| can == CAPABILITY_RAW_WHEEL),
         };
         let inner = Arc::clone(&self);
         let started = tokio::task::spawn_blocking(move || {
