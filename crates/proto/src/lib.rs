@@ -34,7 +34,11 @@ pub const CAPABILITY_PAUSE: &str = "pause";
 /// would end the session on a message it cannot decode.
 pub const CAPABILITY_MADE_LATER: &str = "made-later";
 
-/// Capabilities supported by this build, exchanged in extensible handshakes.
+/// Capability of a client that sends its mouse wheel as it turned, on a system that does not speed
+/// wheels up. A Mac host then scrolls as it would for a mouse of its own.
+pub const CAPABILITY_RAW_WHEEL: &str = "raw-wheel";
+
+/// Capabilities supported by this build on every system, exchanged in extensible handshakes.
 pub fn local_capabilities() -> Vec<String> {
     vec![
         CAPABILITY_MUTUAL_PAIRING.to_owned(),

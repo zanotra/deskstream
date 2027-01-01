@@ -1454,7 +1454,14 @@ points. The Windows host maps them to the display's rectangle on the virtual des
 - The host's pointer is the window's cursor, made from the host's image at the video's scale.
 - Switching the host's display keeps the window where and how big it is; the new display is
   letterboxed in it, as a resize would.
-- Scrolling: a trackpad's or Magic Mouse's precise points become wheel notches at
+- Scrolling on the host: macOS speeds a mouse's wheel up before apps see it, but not events a
+  program posts. A Windows client sends its wheel as it turned and says so with `raw-wheel`
+  (`CAPABILITY_RAW_WHEEL`) in its hello, so the Mac host does it (`crates/host/src/scroll.rs`): a
+  slow notch goes 40 to 120 points by the Mac's mouse scroll speed, 65 at its default, and up to
+  four times that in a fast spin. Parts of a notch, as touchpads send, are never sped up. Without
+  the capability, as from a Mac, which has sped its scrolling up itself, a notch is always
+  `POINTS_PER_NOTCH` points.
+- Scrolling on the client: a trackpad's or Magic Mouse's precise points become wheel notches at
   `POINTS_PER_NOTCH` points each, with the remainder carried; a wheel's lines are a notch each.
 - `tools/install-mac.sh` builds the unified `deskstream.app` (`com.zanotra.deskstream`), signed
   with a persistent self-signed certificate so that macOS keeps its Screen Recording, Local

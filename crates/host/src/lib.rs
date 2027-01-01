@@ -17,6 +17,7 @@ mod made_displays;
 pub mod nvenc;
 pub mod pacing;
 pub mod pointer_shape;
+pub mod scroll;
 pub mod sizing;
 pub mod stream;
 #[cfg(any(windows, test))]

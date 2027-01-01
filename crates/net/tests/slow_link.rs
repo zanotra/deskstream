@@ -267,6 +267,7 @@ async fn busy_session() -> (ClientSession, Incoming, BusyScreen) {
         make: Vec::new(),
         max_bitrate: None,
         requests: SessionRequests::default(),
+        raw_wheel: false,
     };
     let endpoint = SessionEndpoint::default();
     let connecting = client::connect(&endpoint, &me, &known, None).await.unwrap();

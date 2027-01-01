@@ -712,7 +712,7 @@ impl HostPlatform for MacPlatform {
                 bitrate: self.bitrate,
                 shows_cursor: monitor.is_none(),
                 cursor: monitor,
-                injector: Injector::default(),
+                injector: Injector::new(request.raw_wheel),
                 displays: self.made.begin(request.client.clone(), request.show),
                 claims: Mutex::new([const { None }; MAX_STREAMS]),
             }),

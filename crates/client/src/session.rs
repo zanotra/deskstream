@@ -339,6 +339,8 @@ pub fn open<G: Gpu>(
                 .map(|wanted| wanted.target(crate::displays::sized_to(size, screen.refresh))),
             make,
             requests: view.settings.requests,
+            // macOS speeds a wheel up before the window hears of it; Windows does not.
+            raw_wheel: cfg!(windows),
         };
         let (session, incoming) = connected
             .start(options)

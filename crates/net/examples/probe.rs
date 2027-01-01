@@ -323,6 +323,7 @@ async fn record(
         make: displays.make.clone(),
         max_bitrate: None,
         requests: SessionRequests::default(),
+        raw_wheel: false,
     };
     let endpoint = SessionEndpoint::default();
     let started = Instant::now();

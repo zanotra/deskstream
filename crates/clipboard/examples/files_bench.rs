@@ -424,6 +424,7 @@ fn options(board: Board) -> SessionOptions {
         make: Vec::new(),
         max_bitrate: None,
         requests: SessionRequests::default(),
+        raw_wheel: false,
     }
 }
 
